@@ -227,28 +227,47 @@ void TestConstColor()
 //   layout(location = 0) out float r;
 //   void main() { r = a + b; }
 constexpr u32 add_two_floats[] = {
-    0x07230203, 0x00010000, 0u, 20u, 0u, (2u << 16) | 17u, 1u, // Capability Shader
-    (3u << 16) | 14u, 0u, 1u,                                  // MemoryModel Logical GLSL450
+    0x07230203, 0x00010000, 0u, 20u, 0u, (2u << 16) | 17u,
+    1u, // Capability Shader
+    (3u << 16) | 14u, 0u,
+    1u, // MemoryModel Logical GLSL450
     // EntryPoint Vertex(0) %4 "main" %a %b %r — interface 3 vars (a=10, b=11, r=12)
-    (8u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0u, 10u, 11u, 12u, (4u << 16) | 71u, 10u, 30u, 0u, // Decorate %a Location 0
-    (4u << 16) | 71u, 11u, 30u, 1u,                                                           // Decorate %b Location 1
-    (4u << 16) | 71u, 12u, 30u, 0u,                                                           // Decorate %r Location 0
-    (2u << 16) | 19u, 2u,                                                                     // TypeVoid
-    (3u << 16) | 33u, 3u, 2u,                                                                 // TypeFunction () -> void
-    (3u << 16) | 22u, 6u, 32u,                                                                // TypeFloat 32
-    (4u << 16) | 32u, 7u, 1u, 6u,                                                             // TypePointer Input %6
-    (4u << 16) | 32u, 8u, 3u, 6u,                                                             // TypePointer Output %6
-    (4u << 16) | 59u, 7u, 10u, 1u,                                                            // Variable %a Input
-    (4u << 16) | 59u, 7u, 11u, 1u,                                                            // Variable %b Input
-    (4u << 16) | 59u, 8u, 12u, 3u,                                                            // Variable %r Output
-    (5u << 16) | 54u, 2u, 4u, 0u, 3u,                                                         // Function main
-    (2u << 16) | 248u, 15u,                                                                   // Label
-    (4u << 16) | 61u, 6u, 16u, 10u,                                                           // %16 = Load %a
-    (4u << 16) | 61u, 6u, 17u, 11u,                                                           // %17 = Load %b
-    (5u << 16) | 129u, 6u, 18u, 16u, 17u,                                                     // %18 = FAdd %16 %17
-    (3u << 16) | 62u, 12u, 18u,                                                               // Store %r %18
-    (1u << 16) | 253u,                                                                        // Return
-    (1u << 16) | 56u,                                                                         // FunctionEnd
+    (8u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0u, 10u, 11u, 12u, (4u << 16) | 71u, 10u, 30u,
+    0u, // Decorate %a Location 0
+    (4u << 16) | 71u, 11u, 30u,
+    1u, // Decorate %b Location 1
+    (4u << 16) | 71u, 12u, 30u,
+    0u, // Decorate %r Location 0
+    (2u << 16) | 19u,
+    2u, // TypeVoid
+    (3u << 16) | 33u, 3u,
+    2u, // TypeFunction () -> void
+    (3u << 16) | 22u, 6u,
+    32u, // TypeFloat 32
+    (4u << 16) | 32u, 7u, 1u,
+    6u, // TypePointer Input %6
+    (4u << 16) | 32u, 8u, 3u,
+    6u, // TypePointer Output %6
+    (4u << 16) | 59u, 7u, 10u,
+    1u, // Variable %a Input
+    (4u << 16) | 59u, 7u, 11u,
+    1u, // Variable %b Input
+    (4u << 16) | 59u, 8u, 12u,
+    3u, // Variable %r Output
+    (5u << 16) | 54u, 2u, 4u, 0u,
+    3u, // Function main
+    (2u << 16) | 248u,
+    15u, // Label
+    (4u << 16) | 61u, 6u, 16u,
+    10u, // %16 = Load %a
+    (4u << 16) | 61u, 6u, 17u,
+    11u, // %17 = Load %b
+    (5u << 16) | 129u, 6u, 18u, 16u,
+    17u, // %18 = FAdd %16 %17
+    (3u << 16) | 62u, 12u,
+    18u,               // Store %r %18
+    (1u << 16) | 253u, // Return
+    (1u << 16) | 56u,  // FunctionEnd
 };
 
 void TestAddTwoFloats()
@@ -532,39 +551,67 @@ void TestDescriptorBinding()
 // OpReturnValue -> call-result copy. Inputs reuse module 2's
 // known-good constants so the expected sum is identical (3.75).
 constexpr u32 call_add_floats[] = {
-    0x07230203, 0x00010000, 0u, 26u, 0u,                      // header: bound 26
-    (2u << 16) | 17u, 1u,                                     // Capability Shader
-    (3u << 16) | 14u, 0u, 1u,                                 // MemoryModel Logical GLSL450
-    (8u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0u, 10u, 11u, 12u, // EntryPoint Vertex %4 "main" %a %b %r
-    (4u << 16) | 71u, 10u, 30u, 0u,                           // Decorate %a Location 0
-    (4u << 16) | 71u, 11u, 30u, 1u,                           // Decorate %b Location 1
-    (4u << 16) | 71u, 12u, 30u, 0u,                           // Decorate %r Location 0
-    (2u << 16) | 19u, 2u,                                     // TypeVoid %2
-    (3u << 16) | 33u, 3u, 2u,                                 // TypeFunction %3 = void()
-    (3u << 16) | 22u, 6u, 32u,                                // TypeFloat 32 %6
-    (5u << 16) | 33u, 21u, 6u, 6u, 6u,                        // TypeFunction %21 = float(float,float)
-    (4u << 16) | 32u, 7u, 1u, 6u,                             // TypePointer Input %6 -> %7
-    (4u << 16) | 32u, 8u, 3u, 6u,                             // TypePointer Output %6 -> %8
-    (4u << 16) | 59u, 7u, 10u, 1u,                            // Variable %a Input
-    (4u << 16) | 59u, 7u, 11u, 1u,                            // Variable %b Input
-    (4u << 16) | 59u, 8u, 12u, 3u,                            // Variable %r Output
+    0x07230203, 0x00010000, 0u, 26u,
+    0u, // header: bound 26
+    (2u << 16) | 17u,
+    1u, // Capability Shader
+    (3u << 16) | 14u, 0u,
+    1u, // MemoryModel Logical GLSL450
+    (8u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0u, 10u, 11u,
+    12u, // EntryPoint Vertex %4 "main" %a %b %r
+    (4u << 16) | 71u, 10u, 30u,
+    0u, // Decorate %a Location 0
+    (4u << 16) | 71u, 11u, 30u,
+    1u, // Decorate %b Location 1
+    (4u << 16) | 71u, 12u, 30u,
+    0u, // Decorate %r Location 0
+    (2u << 16) | 19u,
+    2u, // TypeVoid %2
+    (3u << 16) | 33u, 3u,
+    2u, // TypeFunction %3 = void()
+    (3u << 16) | 22u, 6u,
+    32u, // TypeFloat 32 %6
+    (5u << 16) | 33u, 21u, 6u, 6u,
+    6u, // TypeFunction %21 = float(float,float)
+    (4u << 16) | 32u, 7u, 1u,
+    6u, // TypePointer Input %6 -> %7
+    (4u << 16) | 32u, 8u, 3u,
+    6u, // TypePointer Output %6 -> %8
+    (4u << 16) | 59u, 7u, 10u,
+    1u, // Variable %a Input
+    (4u << 16) | 59u, 7u, 11u,
+    1u, // Variable %b Input
+    (4u << 16) | 59u, 8u, 12u,
+    3u, // Variable %r Output
     // main: r = add(a, b)
-    (5u << 16) | 54u, 2u, 4u, 0u, 3u,         // Function %4 main
-    (2u << 16) | 248u, 15u,                   // Label %15
-    (4u << 16) | 61u, 6u, 16u, 10u,           // %16 = Load %a
-    (4u << 16) | 61u, 6u, 17u, 11u,           // %17 = Load %b
-    (6u << 16) | 57u, 6u, 18u, 20u, 16u, 17u, // %18 = FunctionCall %add %16 %17
-    (3u << 16) | 62u, 12u, 18u,               // Store %r %18
-    (1u << 16) | 253u,                        // Return
-    (1u << 16) | 56u,                         // FunctionEnd
+    (5u << 16) | 54u, 2u, 4u, 0u,
+    3u, // Function %4 main
+    (2u << 16) | 248u,
+    15u, // Label %15
+    (4u << 16) | 61u, 6u, 16u,
+    10u, // %16 = Load %a
+    (4u << 16) | 61u, 6u, 17u,
+    11u, // %17 = Load %b
+    (6u << 16) | 57u, 6u, 18u, 20u, 16u,
+    17u, // %18 = FunctionCall %add %16 %17
+    (3u << 16) | 62u, 12u,
+    18u,               // Store %r %18
+    (1u << 16) | 253u, // Return
+    (1u << 16) | 56u,  // FunctionEnd
     // float add(float x, float y) { return x + y; }
-    (5u << 16) | 54u, 6u, 20u, 0u, 21u,   // Function %20 add -> float, type %21
-    (3u << 16) | 55u, 6u, 22u,            // FunctionParameter %6 %x
-    (3u << 16) | 55u, 6u, 23u,            // FunctionParameter %6 %y
-    (2u << 16) | 248u, 24u,               // Label %24
-    (5u << 16) | 129u, 6u, 25u, 22u, 23u, // %25 = FAdd %x %y
-    (2u << 16) | 254u, 25u,               // ReturnValue %25
-    (1u << 16) | 56u,                     // FunctionEnd
+    (5u << 16) | 54u, 6u, 20u, 0u,
+    21u, // Function %20 add -> float, type %21
+    (3u << 16) | 55u, 6u,
+    22u, // FunctionParameter %6 %x
+    (3u << 16) | 55u, 6u,
+    23u, // FunctionParameter %6 %y
+    (2u << 16) | 248u,
+    24u, // Label %24
+    (5u << 16) | 129u, 6u, 25u, 22u,
+    23u, // %25 = FAdd %x %y
+    (2u << 16) | 254u,
+    25u,              // ReturnValue %25
+    (1u << 16) | 56u, // FunctionEnd
 };
 
 void TestCallAddFloats()
@@ -597,6 +644,105 @@ void TestCallAddFloats()
         Fail("call_add: add(1.5,2.25) should be 3.75", r_bits);
 }
 
+// ------------------------------------------------------------------
+// Module 7: compute workgroup OpControlBarrier + shared Workgroup
+// memory + OpAtomicIAdd + StorageBuffer output.
+//
+// GLSL equivalent:
+//   #version 450
+//   layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+//   shared uint s_data[4];
+//   shared uint s_counter;
+//   layout(set = 0, binding = 0) buffer OutBuf { uint out_vals[5]; };
+//   void main() {
+//       uint lid = gl_LocalInvocationIndex;
+//       s_data[lid] = lid + 10u;
+//       barrier();
+//       out_vals[lid] = s_data[(lid + 1u) & 3u];
+//       atomicAdd(s_counter, lid + 1u);
+//       barrier();
+//       out_vals[4] = s_counter;
+//   }
+constexpr u32 compute_workgroup_barrier_atomic[] = {
+    0x07230203u,       0x00010000u, 0u,  50u,         0u,       // header: bound 50
+    (2u << 16) | 17u,  1u,                                      // Capability Shader
+    (3u << 16) | 14u,  0u,          1u,                         // MemoryModel Logical GLSL450
+    (6u << 16) | 15u,  5u,          4u,  0x6E69616Du, 0u,  20u, // EntryPoint GLCompute %4 "main" %20
+    (6u << 16) | 16u,  4u,          17u, 4u,          1u,  1u,  // ExecutionMode %4 LocalSize 4 1 1
+    (4u << 16) | 71u,  20u,         11u, 29u,                   // Decorate %20 BuiltIn LocalInvocationIndex
+    (4u << 16) | 71u,  11u,         6u,  4u,                    // Decorate %11 ArrayStride 4
+    (4u << 16) | 71u,  15u,         6u,  4u,                    // Decorate %15 ArrayStride 4
+    (3u << 16) | 71u,  16u,         2u,                         // Decorate %16 Block
+    (5u << 16) | 72u,  16u,         0u,  35u,         0u,       // MemberDecorate %16 0 Offset 0
+    (4u << 16) | 71u,  23u,         34u, 0u,                    // Decorate %23 DescriptorSet 0
+    (4u << 16) | 71u,  23u,         33u, 0u,                    // Decorate %23 Binding 0
+    (2u << 16) | 19u,  2u,                                      // TypeVoid %2
+    (3u << 16) | 33u,  3u,          2u,                         // TypeFunction %3 = void()
+    (4u << 16) | 21u,  6u,          32u, 0u,                    // TypeInt %6 u32
+    (4u << 16) | 43u,  6u,          7u,  4u,                    // Constant %7 = 4
+    (4u << 16) | 43u,  6u,          8u,  5u,                    // Constant %8 = 5
+    (4u << 16) | 43u,  6u,          9u,  0u,                    // Constant %9 = 0
+    (4u << 16) | 43u,  6u,          10u, 1u,                    // Constant %10 = 1
+    (4u << 16) | 43u,  6u,          12u, 10u,                   // Constant %12 = 10
+    (4u << 16) | 43u,  6u,          13u, 3u,                    // Constant %13 = 3
+    (4u << 16) | 43u,  6u,          14u, 2u,                    // Constant %14 = 2 (Scope Workgroup)
+    (4u << 16) | 43u,  6u,          17u, 0x108u,                // Constant %17 = 0x108 (AcquireRelease|WorkgroupMemory)
+    (4u << 16) | 28u,  11u,         6u,  7u,                    // TypeArray %11 = u32[4]
+    (4u << 16) | 28u,  15u,         6u,  8u,                    // TypeArray %15 = u32[5]
+    (3u << 16) | 30u,  16u,         15u,                        // TypeStruct %16 = { u32[5] }
+    (4u << 16) | 32u,  18u,         1u,  6u,                    // TypePointer Input u32
+    (4u << 16) | 32u,  19u,         4u,  11u,                   // TypePointer Workgroup u32[4]
+    (4u << 16) | 32u,  24u,         4u,  6u,                    // TypePointer Workgroup u32
+    (4u << 16) | 32u,  25u,         12u, 16u,                   // TypePointer StorageBuffer OutBuf
+    (4u << 16) | 32u,  26u,         12u, 6u,                    // TypePointer StorageBuffer u32
+    (4u << 16) | 59u,  18u,         20u, 1u,                    // Variable %20 Input (LocalInvocationIndex)
+    (4u << 16) | 59u,  19u,         21u, 4u,                    // Variable %21 Workgroup (s_data[4])
+    (4u << 16) | 59u,  24u,         22u, 4u,                    // Variable %22 Workgroup (s_counter)
+    (4u << 16) | 59u,  25u,         23u, 12u,                   // Variable %23 StorageBuffer (OutBuf)
+    (5u << 16) | 54u,  2u,          4u,  0u,          3u,       // Function %4 main
+    (2u << 16) | 248u, 30u,                                     // Label %30
+    (4u << 16) | 61u,  6u,          31u, 20u,                   // %31 = Load %20 (lid)
+    (5u << 16) | 128u, 6u,          32u, 31u,         12u,      // %32 = IAdd lid, 10
+    (5u << 16) | 65u,  24u,         33u, 21u,         31u,      // %33 = AccessChain &s_data[lid]
+    (3u << 16) | 62u,  33u,         32u,                        // Store %33, %32
+    (4u << 16) | 224u, 14u,         14u, 17u,                   // ControlBarrier Workgroup, Workgroup, 0x108
+    (5u << 16) | 128u, 6u,          34u, 31u,         10u,      // %34 = IAdd lid, 1
+    (5u << 16) | 199u, 6u,          35u, 34u,         13u,      // %35 = BitwiseAnd (lid+1), 3
+    (5u << 16) | 65u,  24u,         36u, 21u,         35u,      // %36 = AccessChain &s_data[neighbor]
+    (4u << 16) | 61u,  6u,          37u, 36u,                   // %37 = Load %36
+    (6u << 16) | 65u,  26u,         38u, 23u,         9u,  31u, // %38 = AccessChain &out_vals[lid]
+    (3u << 16) | 62u,  38u,         37u,                        // Store %38, %37
+    (7u << 16) | 234u, 6u,          39u, 22u,         14u, 9u,  34u, // %39 = AtomicIAdd s_counter, lid+1
+    (4u << 16) | 224u, 14u,         14u, 17u,                        // ControlBarrier Workgroup, Workgroup, 0x108
+    (4u << 16) | 61u,  6u,          40u, 22u,                        // %40 = Load s_counter
+    (6u << 16) | 65u,  26u,         41u, 23u,         9u,  7u,       // %41 = AccessChain &out_vals[4]
+    (3u << 16) | 62u,  41u,         40u,                             // Store %41, %40
+    (1u << 16) | 253u,                                               // Return
+    (1u << 16) | 56u,                                                // FunctionEnd
+};
+
+void TestWorkgroupBarrierAndAtomic()
+{
+    static Program prog;
+    const u32 wc = sizeof(compute_workgroup_barrier_atomic) / sizeof(compute_workgroup_barrier_atomic[0]);
+    if (!Parse(compute_workgroup_barrier_atomic, wc, &prog))
+        Fail("wg_barrier: Parse rejected", wc);
+
+    u32 out_vals[5] = {0, 0, 0, 0, 0};
+    BindDescriptorBufferRW(&prog, 0, 0, reinterpret_cast<u8*>(out_vals), sizeof(out_vals));
+    const u32 num_wg[3] = {1, 1, 1};
+    const u32 wg_id[3] = {0, 0, 0};
+    const u32 local_sz[3] = {4, 1, 1};
+    if (!ExecuteComputeWorkgroup(&prog, "main", num_wg, wg_id, local_sz))
+        Fail("wg_barrier: ExecuteComputeWorkgroup failed", 0);
+    // Neighbor values after barrier: lid 0->11, 1->12, 2->13, 3->10.
+    if (out_vals[0] != 11u || out_vals[1] != 12u || out_vals[2] != 13u || out_vals[3] != 10u)
+        Fail("wg_barrier: post-barrier shared read mismatch", out_vals[0]);
+    // Atomic sum of (1 + 2 + 3 + 4) = 10.
+    if (out_vals[4] != 10u)
+        Fail("wg_barrier: AtomicIAdd sum mismatch (expected 10)", out_vals[4]);
+}
+
 } // namespace
 
 void SelfTest()
@@ -607,7 +753,8 @@ void SelfTest()
     TestComputeLocalSize();
     TestDescriptorBinding();
     TestCallAddFloats();
-    arch::SerialWrite("[subsys/graphics/spirv] self-test PASS (6 modules executed)\n");
+    TestWorkgroupBarrierAndAtomic();
+    arch::SerialWrite("[subsys/graphics/spirv] self-test PASS (7 modules executed)\n");
 }
 
 } // namespace duetos::subsystems::graphics::spirv

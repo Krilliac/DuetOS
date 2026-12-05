@@ -5,6 +5,7 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "exec_meta_rust.h"
+#include "loader/image_patch.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -371,11 +372,18 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
         // anything that can exec.
         //
         // Reuse the existing mapping on conflict, exactly as the PE loader
-        // does at pe_loader.cpp:505: copy this segment's bytes into the frame
-        // already mapped there and skip the duplicate map call.
-        const PhysAddr existing = AddressSpaceLookupUserFrame(ctx.as, page_va);
-        const bool reusing = existing != kNullFrame;
-        PhysAddr frame = existing;
+        // does: probe via O(1) page-table walk instead of O(N) region scan,
+        // and write reused-page overlaps through mutation-locked
+        // `loader::ImageDirectWriteBytes` so no raw `PhysAddr` escapes outside
+        // newly allocated private frames. Every caller of ElfLoadEx holds
+        // either an unpublished AddressSpace (`refcount == 1`) or sole-task
+        // `execve` ownership under `Process::vm_transaction_lock`.
+        const bool reusing = AddressSpaceProbePte(ctx.as, page_va) != kNullFrame;
+        const u64 page_end = page_va + kPageSize;
+        const u64 seg_file_end = biased_vaddr + seg.filesz;
+        const u64 copy_lo = (biased_vaddr > page_va) ? biased_vaddr : page_va;
+        const u64 copy_hi = (seg_file_end < page_end) ? seg_file_end : page_end;
+
         if (!reusing)
         {
             auto frame_r = AllocateFrame();
@@ -385,50 +393,27 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
                 ctx.ok = false;
                 return;
             }
-            frame = frame_r.value();
-        }
-        // AllocateFrame zeroes the page for us (frame allocator
-        // contract for frames under the direct map). Still safe to
-        // rely on: the ELF bytes we copy below overwrite the
-        // filesz region; the tail stays zero. On the reuse path the
-        // earlier segment's bytes already live there — leave them.
-        auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
-
-        // Intersect [biased_vaddr, biased_vaddr + seg.filesz) with this
-        // page. Only the bytes inside the intersection are copied
-        // from the file; everything else in the page remains zero.
-        const u64 page_end = page_va + kPageSize;
-        const u64 seg_file_end = biased_vaddr + seg.filesz;
-        const u64 copy_lo = (biased_vaddr > page_va) ? biased_vaddr : page_va;
-        const u64 copy_hi = (seg_file_end < page_end) ? seg_file_end : page_end;
-        if (copy_hi > copy_lo)
-        {
-            const u64 page_off = copy_lo - page_va;
-            const u64 file_off = seg.file_offset + (copy_lo - biased_vaddr);
-            const u64 n = copy_hi - copy_lo;
-            for (u64 i = 0; i < n; ++i)
+            const PhysAddr frame = frame_r.value();
+            // AllocateFrame zeroes the page for us (frame allocator
+            // contract for frames under the direct map). The frame is
+            // private and unpublished until AddressSpaceMapUserPage.
+            auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
+            if (copy_hi > copy_lo)
             {
-                frame_direct[page_off + i] = ctx.file[file_off + i];
+                const u64 page_off = copy_lo - page_va;
+                const u64 file_off = seg.file_offset + (copy_lo - biased_vaddr);
+                const u64 n = copy_hi - copy_lo;
+                for (u64 i = 0; i < n; ++i)
+                {
+                    frame_direct[page_off + i] = ctx.file[file_off + i];
+                }
             }
-        }
-
-        if (!reusing)
-        {
             if (!AddressSpaceMapUserPage(ctx.as, page_va, frame, flags))
+            {
                 // MapUserPage can refuse three recoverable resource failures
-                // refusal paths (address_space.cpp: frame budget exhausted,
-                // region-table grow OOM, page-table walker OOM). Each one
-                // `return`s WITHOUT taking ownership of `frame` and without
-                // appending a regions row — but the header contract
-                // (address_space.h:205-208) tells callers not to FreeFrame a
-                // frame they handed to MapUserPage, so an unconditional
-                // Track() would leak the frame permanently AND record a VA
-                // the unwind walk could never reclaim (UnmapUserPage finds no
-                // regions row and returns false). Probe the leaf PTE to learn
-                // which happened: present == the AS took ownership.
-                //
-                // ProbePteRaw is an O(1) table walk; LookupUserFrame would be
-                // a linear scan of the regions ledger (address_space.h:336).
+                // (address_space.cpp: frame budget exhausted, region-table
+                // grow OOM, page-table walker OOM). Probe the leaf PTE as a
+                // defensive check: absent means ownership remained here.
                 if ((AddressSpaceProbePteRaw(ctx.as, page_va) & kPagePresent) == 0)
                 {
                     FreeFrame(frame);
@@ -438,11 +423,22 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
                     ctx.ok = false;
                     return;
                 }
+            }
             if (ctx.guard != nullptr)
                 ctx.guard->Track(page_va);
         }
         else
         {
+            if (copy_hi > copy_lo)
+            {
+                const u64 file_off = seg.file_offset + (copy_lo - biased_vaddr);
+                const u64 n = copy_hi - copy_lo;
+                if (!loader::ImageDirectWriteBytes(ctx.as, copy_lo, ctx.file + file_off, n))
+                {
+                    ctx.ok = false;
+                    return;
+                }
+            }
             // Same W^X-safe merge the PE loader applies to shared section
             // pages (pe_loader.cpp:536, GS-03 / CWE-281). Keeping only the
             // FIRST segment's protection would let a later segment's bytes

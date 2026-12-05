@@ -1155,6 +1155,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_AUDIO_WRITE:
         DoAudioWrite(frame);
         return;
+    case SYS_AUDIO_READ:
+        DoAudioRead(frame);
+        return;
     case SYS_NOW_NS:
         DoNowNs(frame);
         return;

@@ -450,6 +450,17 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
 /// `as` (and performed locally when this CPU uses it).
 bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt);
 
+/// [task context, thread-safe] Atomically unmap `virt` iff it is an ordinary
+/// (non-reserved, non-leased) owned user page whose region-ledger entry and
+/// present leaf PTE both name `expected_frame`. Performs the frame check,
+/// structural detach, TLB shootdown, and frame/table retirement inside one
+/// `mutation_lock` transaction — eliminating lookup-then-unmap TOCTOU races.
+/// Returns false without mutation if `as == nullptr`, `expected_frame` is
+/// `kNullFrame` or unaligned, `virt` is unmapped/reserved/leased, or the
+/// currently mapped frame differs from `expected_frame`. Panics on unaligned
+/// or non-user `virt`, matching `AddressSpaceUnmapUserPage`.
+bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expected_frame);
+
 /// Install a leaf PTE for a frame the AS does NOT own — the
 /// frame's lifetime is governed by some other ledger (e.g. a
 /// Win32 section pool). Same safety checks as MapUserPage
@@ -631,6 +642,14 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
 /// it when done.
 core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent);
 
+/// [task context] Same deep-copy semantics as `AddressSpaceFork`, for callers
+/// (such as multi-threaded `DoFork` with sibling quiescence) that already hold
+/// `parent->mutation_lock` (and `Process::vm_transaction_lock`). Preserves the
+/// lock order `vm_transaction_lock -> parent->mutation_lock -> g_sched_lock`
+/// without re-entering `parent->mutation_lock`. Asserts that the current Task
+/// owns `parent->mutation_lock`.
+core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* parent);
+
 /// Clear every user-region mapping in `as` without releasing
 /// the AS itself. Walks `regions[0..region_count)`, unmaps each
 /// leaf PTE, frees the backing frame back to the physical
@@ -658,14 +677,49 @@ void AddressSpaceClearUserMappings(AddressSpace* as);
 
 /// Reverse of MapUserPage: given a user VA, return the physical
 /// frame backing its containing page, or kNullFrame if unmapped.
-/// Walks the AS's `regions` array (small N, linear scan). Used
-/// by the PE loader to patch IAT slots from the kernel side
-/// without touching page-table flags — the kernel's direct map
-/// is always writable, so `PhysToVirt(LookupUserFrame(...))` is
-/// the shortest path to "modify this page that's currently RO
-/// in the user's view." The returned frame is an unpinned snapshot;
-/// callers must separately exclude concurrent unmap/release.
+/// Walks the AS's `regions` array (small N, linear scan).
+///
+/// CALLER LIFETIME CLASSIFICATION (Wave 13 audit — DO NOT add new callers):
+///   The returned `PhysAddr` is an UNPINNED snapshot; dereferencing it
+///   through `PhysToVirt()` is ONLY sound under one of two proven invariants:
+///     - Category A (Pre-Publication Exclusive): `as` has never been published
+///       to any Process or Task (`AddressSpaceIsExclusivePrePublication(as)`
+///       holds: `refcount == 1 && active_cpu_mask == 0`).
+///     - Category B (Mutation-Locked Loader Patch): caller holds
+///       `as->mutation_lock` across both lookup and direct-map access AND owns
+///       either an active `AddressSpaceReservationToken` (runtime DLL load) or
+///       exclusive pre-publication ownership (PE/ELF spawn). Today
+///       `kernel/loader/image_patch.h` is the SOLE kernel caller.
+///   All live-process / cross-AS / rollback callers MUST use transaction APIs:
+///     - `AddressSpaceReadUserMemory` / `AddressSpaceWriteUserMemory`
+///     - `AddressSpaceCopyUserRegionPageByIndex` (debugger full-AS scan)
+///     - `AddressSpaceUnmapUserPageIfFrame` (exact-frame rollback unmap)
+///     - `AddressSpaceAcquireWriteLease` / `AddressSpaceCopyToWriteLease`
 PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt);
+
+/// True iff `as` is exclusively owned (`refcount == 1`) and not loaded in CR3
+/// on any CPU (`active_cpu_mask == 0`). Used by pre-publication loaders
+/// (Category A) to assert that no concurrent task can mutate or observe `as`.
+bool AddressSpaceIsExclusivePrePublication(const AddressSpace* as);
+
+enum class AddressSpaceRegionCopyStatus : u8
+{
+    Ok = 0,
+    EndOfTable,
+    InvalidArgument,
+    CorruptLedger,
+};
+
+/// [task context, thread-safe] Transactionally copy the 4 KiB contents of
+/// owned user-region entry `index` into `kernel_dst` and emit its page-aligned
+/// user VA in `vaddr_out`. Validates region-table bounds and verifies the leaf
+/// PTE matches the ledger frame under `mutation_lock -> regions_lock`, then
+/// copies via the direct map while `mutation_lock` keeps the backing frame
+/// pinned. No raw `PhysAddr` or region-table pointer escapes. Returns
+/// `EndOfTable` when `index >= region_count` and `CorruptLedger` on any
+/// ledger/PTE disagreement.
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace* as, u16 index, u64* vaddr_out,
+                                                                   void* kernel_dst);
 
 /// [task context, thread-safe] Copy one bounded range from `as`'s user
 /// mapping into a trusted kernel buffer. The range must stay within one

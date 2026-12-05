@@ -7,6 +7,7 @@
  */
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_audio_mix.h"
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -48,6 +49,10 @@ typedef struct _MMTIME32
 
 static DWORD g_wave_bytes_written = 0;
 static DWORD g_wave_volume = 0xFFFFFFFFu;
+static UINT g_wave_fmt = DUET_AUDIO_FMT_S16;
+static UINT g_wave_ch = 2u;
+static UINT g_wave_rate = 48000u;
+static UINT g_wave_align = 4u;
 
 __declspec(dllexport) DWORD __stdcall timeGetTime(void)
 {
@@ -85,10 +90,11 @@ __declspec(dllexport) MMRESULT __stdcall waveOutOpen(HWAVEOUT* phwo, UINT uDevic
                                                      DWORD dwInstance, DWORD fdwOpen)
 {
     (void)uDeviceID;
-    (void)pwfx;
     (void)dwCallback;
     (void)dwInstance;
     (void)fdwOpen;
+    UINT bits = 16u;
+    duet_audio_parse_waveformat(pwfx, &g_wave_fmt, &g_wave_ch, &g_wave_rate, &bits, &g_wave_align);
     if (phwo != (HWAVEOUT*)0)
         *phwo = (HWAVEOUT)0x0000A001u;
     g_wave_bytes_written = 0;
@@ -119,9 +125,58 @@ __declspec(dllexport) MMRESULT __stdcall waveOutWrite(HWAVEOUT hwo, WAVEHDR32* p
         return MMSYSERR_INVALHANDLE;
     if (pwh == (WAVEHDR32*)0 || cbwh < sizeof(WAVEHDR32))
         return MMSYSERR_INVALPARAM;
-    if (pwh->lpData != (char*)0 && pwh->dwBufferLength > 0)
+    if (pwh->lpData != (char*)0 && pwh->dwBufferLength > 0u)
     {
-        (void)duet_syscall2(210 /* SYS_AUDIO_WRITE */, (unsigned)pwh->lpData, pwh->dwBufferLength);
+        UINT align = g_wave_align ? g_wave_align : 4u;
+        UINT src_frames = pwh->dwBufferLength / align;
+        int vol_l = duet_audio_u16vol_to_q15(g_wave_volume & 0xFFFFu);
+        int vol_r = duet_audio_u16vol_to_q15((g_wave_volume >> 16) & 0xFFFFu);
+        if (g_wave_fmt == DUET_AUDIO_FMT_S16 && g_wave_ch == 2u && g_wave_rate == 48000u &&
+            vol_l == DUET_AUDIO_Q15_UNITY && vol_r == DUET_AUDIO_Q15_UNITY)
+        {
+            (void)duet_syscall2(210 /* SYS_AUDIO_WRITE */, (unsigned)pwh->lpData, pwh->dwBufferLength);
+        }
+        else if (src_frames > 0u)
+        {
+            DuetAudioMixParams mp;
+            duet_audio_params_init_default(&mp);
+            mp.src_format = g_wave_fmt;
+            mp.src_channels = g_wave_ch ? g_wave_ch : 2u;
+            mp.src_sample_rate = g_wave_rate ? g_wave_rate : 48000u;
+            mp.dst_sample_rate = 48000u;
+            mp.use_matrix = 1;
+            if (mp.src_channels == 1u)
+            {
+                mp.matrix_q15[0] = vol_l;
+                mp.matrix_q15[1] = vol_r;
+            }
+            else
+            {
+                mp.matrix_q15[0] = vol_l;
+                mp.matrix_q15[mp.src_channels + 1u] = vol_r;
+            }
+
+            UINT step = 128u;
+            if (mp.src_sample_rate < 48000u)
+            {
+                step = (128u * mp.src_sample_rate) / 48000u;
+                if (step == 0u)
+                    step = 1u;
+            }
+            short out_buf[256u * 2u];
+            UINT off = 0u;
+            while (off < src_frames)
+            {
+                UINT chunk = src_frames - off;
+                if (chunk > step)
+                    chunk = step;
+                UINT got = duet_audio_mix_to_s16_stereo((const unsigned char*)pwh->lpData + off * align, chunk, &mp,
+                                                        out_buf, 256u, 0);
+                if (got > 0u)
+                    (void)duet_syscall2(210 /* SYS_AUDIO_WRITE */, (unsigned)out_buf, got * 4u);
+                off += chunk;
+            }
+        }
         g_wave_bytes_written += pwh->dwBufferLength;
     }
     pwh->dwFlags |= 0x00000001u; /* WHDR_DONE */
@@ -158,8 +213,21 @@ __declspec(dllexport) MMRESULT __stdcall waveOutGetPosition(HWAVEOUT hwo, MMTIME
     (void)hwo;
     if (pmmt == (MMTIME32*)0 || cbmmt < 8u)
         return MMSYSERR_INVALPARAM;
-    pmmt->wType = 0x0004u; /* TIME_BYTES */
-    pmmt->cb = g_wave_bytes_written;
+    int hw_pos = duet_syscall1(198 /* SYS_AUDIO_DEVICE_INFO */, 8u);
+    DWORD bytes_pos = (hw_pos > 0) ? (DWORD)hw_pos : g_wave_bytes_written;
+    if (pmmt->wType == 0x0002u /* TIME_SAMPLES */)
+    {
+        pmmt->cb = bytes_pos / 4u;
+    }
+    else if (pmmt->wType == 0x0001u /* TIME_MS */)
+    {
+        pmmt->cb = (bytes_pos / 4u) / 48u;
+    }
+    else
+    {
+        pmmt->wType = 0x0004u; /* TIME_BYTES */
+        pmmt->cb = bytes_pos;
+    }
     return MMSYSERR_NOERROR;
 }
 

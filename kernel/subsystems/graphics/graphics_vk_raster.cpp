@@ -7,29 +7,30 @@
 /*
  * DuetOS — Vulkan ICD software rasterizer.
  *
- * What this paints (v1.2):
+ * What this paints (v1.3):
  *   - Triangles, lines, and points emitted by `vkCmdDraw` and
- *     `vkCmdDrawIndexed` against either a scanout-backed rende
+ *     `vkCmdDrawIndexed` against either a scanout-backed render
  *     target (pixels land in the live framebuffer) or an
  *     image-backed render target (a non-scanout VkImage bound to
- *     host-visible memory in the default BGRA8 format — pixels
- *     land in the image backing; this is the D3D11→Vulkan
- *     back-buffer path).
+ *     host-visible memory in any recognised format — BGRA8,
+ *     RGBA8, R8, R8G8, R16, RGBA32F, RGB8, BGR8).
  *   - Topologies: PointList (0), LineList (1), LineStrip (2),
  *     TriangleList (3), TriangleStrip (4), TriangleFan (5).
- *   - Per-vertex colour interpolation (Gouraud shading) fo
+ *   - Per-vertex colour interpolation (Gouraud shading) for
  *     triangles via integer barycentric weights. Lines and
  *     points are flat-shaded with the first vertex's colour.
  *   - Per-pixel alpha when the interpolated alpha is < 0xFF —
- *     blended through `FramebufferBlendPixel` (src-over).
+ *     blended through `FramebufferBlendPixel` (src-over) or
+ *     format-aware read-modify-write on off-screen images.
  *   - Scissor enforcement when the most-recent
  *     `vkCmdSetScissor` recorded a non-empty rect.
  *   - Front-face culling: `vkCmdSetCullMode` +
  *     `vkCmdSetFrontFace` drop triangles whose screen-space
  *     orientation matches the cull selection before bbox walk.
- *   - Software 16-bit depth buffer when the vertex format is
- *     v1 and `vkCmdSetDepthTestEnable` is on; Z is
- *     interpolated barycentrically and compared pe
+ *   - Per-render-target 16-bit software depth buffer when the
+ *     vertex format is v1 and `vkCmdSetDepthTestEnable` is on
+ *     (for both scanout and off-screen image targets); Z is
+ *     interpolated barycentrically and compared per
  *     `vkCmdSetDepthCompareOp`.
  *
  * Vertex formats (selected by `vkCmdSetVertexFormatDuet`):
@@ -52,8 +53,6 @@
  *   - Multi-binding vertex buffers (only binding 0 is read).
  *   - Perspective-correct interpolation (rasterizer is affine).
  *   - Wide / textured lines.
- *   - Depth test on image-backed targets (the shared depth
- *     surface is sized to the scanout extent — see RasterizeOne).
  */
 
 namespace duetos::subsystems::graphics::internal
@@ -73,13 +72,15 @@ struct VertexV0
 // Resolved render-target descriptor. `scanout` targets paint
 // through the framebuffer driver (FramebufferPutPixel /
 // FramebufferBlendPixel + damage tracking); memory targets paint
-// directly into the image's host-visible BGRA8 backing.
+// directly into the image's host-visible backing in `format`.
 struct RasterTarget
 {
     bool scanout;
-    u32* base; // non-null iff !scanout — first texel of the backing
-    u32 w;     // image extent (texels)
+    u8* base; // non-null iff !scanout — first byte of the backing
+    u32 w;    // image extent (texels)
     u32 h;
+    u32 format;
+    u32 bytes_per_texel;
 };
 
 // Drawable surface extent. Scanout targets are additionally
@@ -109,6 +110,15 @@ inline bool TargetUnusable(const RasterTarget& t, const RasterState& st)
     return t.scanout && (st.fb_w == 0 || st.fb_h == 0);
 }
 
+// Format-aware readback into 0xAARRGGBB for off-screen targets.
+inline u32 TargetReadPixel(const RasterTarget& t, u32 x, u32 y)
+{
+    if (t.scanout || t.base == nullptr || x >= t.w || y >= t.h)
+        return 0xFF000000u;
+    const u64 off = (static_cast<u64>(y) * t.w + x) * t.bytes_per_texel;
+    return UnpackPixelFormatToArgb(t.format, t.base + off);
+}
+
 // Opaque store. `rgb` is 0x00RRGGBB; memory targets keep an opaque
 // alpha byte so a later readback compares equal to the packed
 // 0xFFRRGGBB the caller fed in.
@@ -119,12 +129,16 @@ inline void TargetPutPixel(const RasterTarget& t, u32 x, u32 y, u32 rgb)
         drivers::video::FramebufferPutPixel(x, y, rgb);
         return;
     }
-    if (x < t.w && y < t.h)
-        t.base[static_cast<u64>(y) * t.w + x] = 0xFF000000u | rgb;
+    if (t.base != nullptr && x < t.w && y < t.h)
+    {
+        const u64 off = (static_cast<u64>(y) * t.w + x) * t.bytes_per_texel;
+        PackPixelArgbToFormat(t.format, 0xFF000000u | rgb, t.base + off);
+    }
 }
 
-// Src-over blend. Mirrors FramebufferBlendPixel's intege
-// arithmetic so the two target kinds shade identically.
+// Src-over blend. Mirrors FramebufferBlendPixel's integer
+// arithmetic so the two target kinds shade identically across all
+// recognised image formats.
 inline void TargetBlendPixel(const RasterTarget& t, u32 x, u32 y, u32 argb)
 {
     if (t.scanout)
@@ -132,23 +146,23 @@ inline void TargetBlendPixel(const RasterTarget& t, u32 x, u32 y, u32 argb)
         drivers::video::FramebufferBlendPixel(x, y, argb);
         return;
     }
-    if (x >= t.w || y >= t.h)
+    if (t.base == nullptr || x >= t.w || y >= t.h)
         return;
     const u32 a = (argb >> 24) & 0xFFu;
-    u32* dst = &t.base[static_cast<u64>(y) * t.w + x];
+    const u64 off = (static_cast<u64>(y) * t.w + x) * t.bytes_per_texel;
     if (a == 0xFFu)
     {
-        *dst = argb;
+        PackPixelArgbToFormat(t.format, argb, t.base + off);
         return;
     }
     if (a == 0u)
         return;
     const u32 inv = 255u - a;
-    const u32 d = *dst;
+    const u32 d = TargetReadPixel(t, x, y);
     const u32 r = (((argb >> 16) & 0xFFu) * a + ((d >> 16) & 0xFFu) * inv + 127u) / 255u;
     const u32 g = (((argb >> 8) & 0xFFu) * a + ((d >> 8) & 0xFFu) * inv + 127u) / 255u;
     const u32 b = ((argb & 0xFFu) * a + (d & 0xFFu) * inv + 127u) / 255u;
-    *dst = 0xFF000000u | (r << 16) | (g << 8) | b;
+    PackPixelArgbToFormat(t.format, 0xFF000000u | (r << 16) | (g << 8) | b, t.base + off);
 }
 
 // Damage is a compositor concept — only scanout targets track it.
@@ -173,14 +187,6 @@ inline constexpr u32 kCullBack = 2;
 inline constexpr u32 kCullBoth = 3;
 inline constexpr u32 kFrontFaceCounterClockwise = 0;
 
-// Vulkan spec VkCompareOp.
-inline constexpr u32 kCompareNever = 0;
-inline constexpr u32 kCompareLess = 1;
-inline constexpr u32 kCompareEqual = 2;
-inline constexpr u32 kCompareLessOrEqual = 3;
-inline constexpr u32 kCompareGreater = 4;
-inline constexpr u32 kCompareNotEqual = 5;
-inline constexpr u32 kCompareGreaterOrEqual = 6;
 inline constexpr u32 kCompareAlways = 7;
 
 inline constexpr u64 kStrideV0 = 8;
@@ -250,37 +256,12 @@ bool FetchVertex(const u8* vb_base, u64 vb_size, u64 vertex_index, u32 vertex_fo
 
 // Map signed i16 depth (z_raw in [-32768, 32767]) to a u16 unorm
 // depth value where 0 = nearest and 65535 = farthest. The map is
-// `unorm = z_raw + 32768`, which preserves ordering (smalle
+// `unorm = z_raw + 32768`, which preserves ordering (smaller
 // z_raw = smaller unorm = closer).
 inline u32 EncodeDepthU16(i32 z_raw)
 {
     const i32 v = z_raw + 32768;
     return static_cast<u32>(v < 0 ? 0 : (v > 0xFFFF ? 0xFFFF : v));
-}
-
-// Depth compare per VkCompareOp spec values.
-inline bool DepthCompare(u32 src, u32 dst, u32 op)
-{
-    switch (op)
-    {
-    case kCompareNever:
-        return false;
-    case kCompareLess:
-        return src < dst;
-    case kCompareEqual:
-        return src == dst;
-    case kCompareLessOrEqual:
-        return src <= dst;
-    case kCompareGreater:
-        return src > dst;
-    case kCompareNotEqual:
-        return src != dst;
-    case kCompareGreaterOrEqual:
-        return src >= dst;
-    case kCompareAlways:
-    default:
-        return true;
-    }
 }
 
 struct ClippedBBox
@@ -498,17 +479,20 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     const u32 v2_b = v2.argb & 0xFFu;
     const u32 v2_a = (v2.argb >> 24) & 0xFFu;
 
-    // Depth test setup. Only honoured when the vertex format
-    // carries Z (v1) AND depth-test is enabled AND the depth
-    // surface can be allocated. Otherwise the rasterizer paints
-    // without sampling Z.
-    // GAP: depth is scanout-only — the shared depth surface is
-    // lazily sized to the live framebuffer extent, so an
-    // image-backed target (whose extent is unrelated) would index
-    // it out of shape. Revisit when an off-screen caller needs Z.
-    const bool depth_active = st.depth_test && st.vertex_format == 1 && tgt.scanout;
-    DepthSurface* dsurf = depth_active ? DepthSurfaceGetOrAlloc() : nullptr;
-    const bool depth_enabled = dsurf != nullptr;
+    // Depth test setup. Honoured whenever the vertex format carries Z
+    // (v1) AND depth-test is enabled AND a keyed depth surface can be
+    // allocated for this render target (scanout or off-screen VkImage).
+    const bool depth_active = st.depth_test && st.vertex_format == 1;
+    const VkImage depth_key = tgt.scanout ? kScanoutDepthKey : st.rt_image;
+    const i32 surf_w = SurfaceW(tgt, st);
+    const i32 surf_h = SurfaceH(tgt, st);
+    const DepthSurfaceLease depth_lease =
+        (depth_active && surf_w > 0 && surf_h > 0)
+            ? DepthSurfaceAcquireForTarget(depth_key, CurrentOwnerPid(), static_cast<u32>(surf_w),
+                                           static_cast<u32>(surf_h))
+            : DepthSurfaceLease{};
+    DepthSurface* dsurf = depth_lease.Get();
+    const bool depth_enabled = (dsurf != nullptr && dsurf->data != nullptr);
     const u32 v0_z = depth_enabled ? EncodeDepthU16(v0.z_raw) : 0;
     const u32 v1_z = depth_enabled ? EncodeDepthU16(v1.z_raw) : 0;
     const u32 v2_z = depth_enabled ? EncodeDepthU16(v2.z_raw) : 0;
@@ -542,14 +526,19 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
             // guarantees the index is in range.
             if (depth_enabled)
             {
-                const u64 z_acc = w0 * v0_z + w1 * v1_z + w2 * v2_z + (area_abs / 2u);
-                const u32 z_pix = static_cast<u32>(z_acc / area_abs);
-                const u32 idx = static_cast<u32>(py) * dsurf->w + static_cast<u32>(px);
-                const u32 dst_z = dsurf->data[idx];
-                if (!DepthCompare(z_pix, dst_z, depth_op))
-                    continue;
-                if (depth_write)
-                    dsurf->data[idx] = static_cast<u16>(z_pix);
+                const u32 upx = static_cast<u32>(px);
+                const u32 upy = static_cast<u32>(py);
+                if (upx < dsurf->w && upy < dsurf->h)
+                {
+                    const u64 z_acc = w0 * v0_z + w1 * v1_z + w2 * v2_z + (area_abs / 2u);
+                    const u32 z_pix = static_cast<u32>(z_acc / area_abs);
+                    const u64 idx = static_cast<u64>(upy) * dsurf->w + upx;
+                    const u32 dst_z = dsurf->data[idx];
+                    if (!DepthCompareOp(z_pix, dst_z, depth_op))
+                        continue;
+                    if (depth_write)
+                        dsurf->data[idx] = static_cast<u16>(z_pix);
+                }
             }
             if (flat)
             {
@@ -605,11 +594,9 @@ bool FetchIndex(const RasterState& st, u32 index_pos, u32& out)
 
 // Resolve the bound render-target image into a RasterTarget.
 // Scanout-backed images paint the live framebuffer. Non-scanout
-// images paint their host-visible backing — but only in the
-// default BGRA8 format (0), where one texel is one u32; othe
-// formats have no defined paint layout here.
-// GAP: image-backed targets are BGRA8-only — revisit when an
-// off-screen caller renders to an R8/R16/SFLOAT image.
+// images paint their host-visible backing in any recognised
+// format (`0..kVkFormatMaxRecognised`) via the canonical
+// pack/unpack helpers.
 bool ResolveRenderTarget(const RasterState& st, RasterTarget& out)
 {
     ImageRecord img{};
@@ -621,18 +608,18 @@ bool ResolveRenderTarget(const RasterState& st, RasterTarget& out)
         out.base = nullptr;
         out.w = img.extent.width;
         out.h = img.extent.height;
+        out.format = kVkFormatB8G8R8A8Unorm;
+        out.bytes_per_texel = 4u;
         return true;
     }
-    if (img.backing == nullptr || img.format != 0u)
-        return false;
-    // The bind offset could land the backing off u32 alignment;
-    // refuse rather than emit unaligned stores.
-    if ((reinterpret_cast<uptr>(img.backing) & 3u) != 0u)
+    if (img.backing == nullptr || !IsRecognisedImageFormat(img.format))
         return false;
     out.scanout = false;
-    out.base = static_cast<u32*>(img.backing);
+    out.base = static_cast<u8*>(img.backing);
     out.w = img.extent.width;
     out.h = img.extent.height;
+    out.format = img.format;
+    out.bytes_per_texel = BytesPerTexelForFormat(img.format);
     return true;
 }
 

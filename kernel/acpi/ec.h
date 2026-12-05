@@ -11,23 +11,20 @@
  * (aml_eval.cpp) calls a registered region handler, and THIS driver
  * is that handler.
  *
- * Transport: the de-facto-standard ACPI EC IO ports — 0x66
- * (command/status, EC_SC) and 0x62 (data, EC_DATA). Single-byte
- * polled transactions (RD_EC / WR_EC) with a bounded busy-wait on
- * the monotonic clock. Burst mode and SCI/_Qxx query dispatch are
- * not used in v0.
+ * Transport: ACPI EC IO ports discovered in priority order:
+ *   1. ACPI ECDT table (`EC_CONTROL` / `EC_DATA` SystemIO ports + GPE)
+ *   2. AML `PNP0C09` device `_CRS` I/O port descriptors (port[0] = data,
+ *      port[1] = command/status per ACPI 6.5 §12.11) + `_GPE`
+ *   3. Fallback de-facto standard ports `0x66` (EC_SC) / `0x62` (EC_DATA)
+ *      when an `EmbeddedControl` OperationRegion or `PNP0C09` exists.
+ * Single-byte polled transactions (RD_EC / WR_EC / CMD_QUERY) with a
+ * bounded busy-wait on the monotonic clock.
  *
- * Presence is firmware-driven: an EC exists iff the namespace
- * declared an `EmbeddedControl` OperationRegion (recorded by the
- * AML region index in aml.cpp). On platforms without one (e.g.
- * QEMU's default machine) the driver reports absent, registers no
- * handler, and every EC field reads back as Ones — the correct,
- * non-crashing v0 behaviour.
- *
- * GAP: EC IO ports are assumed 0x66/0x62 rather than parsed from
- * the ECDT table or the PNP0C09 `_CRS` — revisit if a target board
- * relocates them (rare on x86). No burst mode, no GPE/_Qxx query
- * handler (battery/lid still work via polled _BST/_PSR/_LID).
+ * Presence is firmware-driven: an EC exists iff ECDT, a PNP0C09
+ * device, or an `EmbeddedControl` OperationRegion is declared. On
+ * platforms without one (e.g. QEMU's default machine) the driver
+ * reports absent, registers no handler, and every EC field reads back
+ * as Ones — the correct, non-crashing behaviour.
  *
  * Context: kernel, process context only (polled busy-wait). Init
  * runs once after the AML namespace is built.
@@ -58,6 +55,16 @@ void AcpiEcInit();
 
 /// True iff an EC was detected and the region handler is live.
 bool AcpiEcPresent();
+
+/// Active EC command/status (EC_SC) and data (EC_DATA) I/O ports
+/// resolved from ECDT -> PNP0C09 `_CRS` -> fallback 0x66/0x62.
+u16 AcpiEcCmdPort();
+u16 AcpiEcDataPort();
+
+/// Returns true and writes `*out_bit` if ECDT or PNP0C09 `_GPE`
+/// advertised the EC's GPE index. Consumed by `acpi_sci.cpp` to
+/// selectively arm the EC GPE bit.
+bool AcpiEcGpeBit(u8* out_bit);
 
 /// Read / write one byte of EC address space (0x00..0xFF). Returns
 /// false if the EC is absent or the transaction timed out.

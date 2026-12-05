@@ -1,8 +1,23 @@
 #include "power/suspend.h"
 
 #include "acpi/acpi.h"
+#if defined(DUETOS_HOST_TEST) && defined(_MSC_VER) && !defined(__clang__)
+namespace duetos::arch
+{
+struct AcpiWakeContext
+{
+    u64 tss_rsp0;
+    u32 resume_count;
+};
+AcpiWakeContext& AcpiWakeContextGet();
+bool AcpiWakeArm();
+extern "C" u32 AcpiSuspendEnter(AcpiWakeContext* ctx, void (*enter_sleep)());
+u64 TssCurrentRsp0();
+} // namespace duetos::arch
+#else
 #include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/gdt.h"
+#endif
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
@@ -110,8 +125,10 @@ void ResumePlatform()
 #endif
 }
 
-// Collect verdicts. Returns the first refusing participant's name, or
-// nullptr when every participant is ready.
+// Collect verdicts in registration order. If participant `i` refuses, roll
+// back every already-prepared participant `0..i-1` in reverse order so no
+// driver is left stranded offline after a refused suspend attempt. Returns
+// the first refusing participant's name, or nullptr when all are ready.
 const char* CollectVerdicts()
 {
     for (u32 i = 0; i < g_participant_count; ++i)
@@ -119,9 +136,19 @@ const char* CollectVerdicts()
         if (g_participants[i].prepare == nullptr)
             continue;
         if (g_participants[i].prepare() != SuspendVerdict::Ready)
+        {
+            for (u32 k = i; k > 0; --k)
+                g_participants[k - 1].resume();
             return g_participants[i].name;
+        }
     }
     return nullptr;
+}
+
+void RollbackPreparedParticipants()
+{
+    for (u32 k = g_participant_count; k > 0; --k)
+        g_participants[k - 1].resume();
 }
 
 // The C callback AcpiSuspendEnter invokes once the CPU context is
@@ -223,9 +250,13 @@ SuspendOutcome PowerSuspendToRam()
     }
 
     // Arm last, so a refusal above never leaves a live waking vector
-    // pointing at a trampoline we then never enter.
+    // pointing at a trampoline we then never enter. If arming fails,
+    // resume all prepared participants before returning.
     if (!arch::AcpiWakeArm())
+    {
+        RollbackPreparedParticipants();
         return SuspendOutcome::NoWakingVector;
+    }
 
     // Give firmware its §7 sleep-prep methods before the SLP_TYP
     // write. On QEMU these are absent; on a real laptop the EC will
@@ -252,9 +283,9 @@ SuspendOutcome PowerSuspendToRam()
 
     if (slept == 0)
     {
-        // The SLP_TYP write returned. Nothing was torn down — the CPU
-        // context save is a no-op if we never left — so simply restore
-        // interrupts and report the platform declined.
+        // The SLP_TYP write returned. Resume every participant that
+        // quiesced in CollectVerdicts, then restore interrupts.
+        RollbackPreparedParticipants();
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
 #endif
@@ -371,6 +402,18 @@ void PowerSuspendSelfTest(bool run_live_cycle)
 }
 
 #if defined(DUETOS_HOST_TEST)
+void PowerSuspendResetForHostTest()
+{
+    for (u32 i = 0; i < kMaxParticipants; ++i)
+        g_participants[i] = {};
+    for (u32 i = 0; i < kMaxVetoes; ++i)
+        g_vetoes[i] = {};
+    g_participant_count = 0;
+    g_veto_count = 0;
+    g_s3_typa = 0;
+    g_s3_typb = 0;
+}
+
 void PowerResumePlatformForHostTest()
 {
     ResumePlatform();

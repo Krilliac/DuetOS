@@ -62,6 +62,10 @@ constexpr u64 kHdaRegIcis = 0x68;    // Immediate Command Status (16-bit)
 constexpr u16 kHdaIcisIcb = 1u << 0; // Immediate Command Busy
 constexpr u16 kHdaIcisIrv = 1u << 1; // Immediate Result Valid
 
+// DMA Position Buffer base registers (HDA spec §3.3.26-27).
+constexpr u64 kHdaRegDplbase = kHdaRegDplbaseOffset; // 0x70
+constexpr u64 kHdaRegDpubase = kHdaRegDpubaseOffset; // 0x74
+
 constexpr u32 kHdaGctlCrst = 1u << 0;
 constexpr u8 kHdaCorbctlRun = 1u << 1;
 constexpr u8 kHdaRirbctlDmaen = 1u << 1;
@@ -88,7 +92,8 @@ constexpr u64 kHdaSdRegBdlPu = 0x1C;  // 4 bytes — BDL phys high
 // + CBL/LVI/FORMAT + the stream tag, leaving RUN clear; StreamRun()
 // flips RUN once the caller's BDL points at real buffer pages.
 // STS (interrupt/error status) and FIFOD bits are not consumed
-// yet — see the position-buffer / IRQ GAP at StreamPosition().
+// yet; StreamPosition() reads the DMA Position Buffer (DPLBASE/
+// DPUBASE) with fallback to SD_LPIB.
 constexpr u8 kHdaSdCtlSrst = 1u << 0; // Stream reset
 constexpr u8 kHdaSdCtlRun = 1u << 1;  // Stream run
 
@@ -113,7 +118,12 @@ constexpr u32 kHdaFunctionGroupModem = 0x02;
 
 constexpr u64 kHdaCorbOffset = 0;
 constexpr u64 kHdaRirbOffset = kHdaCorbBytes;
+// Place the 256-byte DMA Position Buffer at 0xC00 inside the 4 KiB DMA32
+// scratch page (1024-byte aligned, satisfying HDA's 128-byte requirement).
+constexpr u64 kHdaPosBufOffset = kHdaRirbOffset + kHdaRirbBytes;
 constexpr u64 kHdaScratchBytes = mm::kPageSize;
+static_assert((kHdaPosBufOffset & 0x7Fu) == 0, "HDA DMA position buffer must be 128-byte aligned");
+static_assert(kHdaPosBufOffset + kHdaPosBufBytes <= kHdaScratchBytes, "HDA posbuf must fit inside scratch DMA page");
 
 // ----------------------------------------------------------------------------
 // MMIO accessor helpers. Read-only on null `mmio_virt` returns 0;
@@ -279,6 +289,8 @@ struct HdaState
     // Size must match ISS+OSS+BSS upper bound (15+15+30 = 60);
     // a 64-bit mask is the cleanest fit.
     u64 armed_mask;
+    bool posbuf_enabled;
+    u32 sd_cbl[kHdaPosBufMaxStreams];
 };
 constinit HdaState g = {};
 
@@ -628,6 +640,21 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     Mmio8Write(a, kHdaRegCorbctl, kHdaCorbctlRun);
     Mmio8Write(a, kHdaRegRirbctl, kHdaRirbctlDmaen);
 
+    // Enable the HDA DMA Position Buffer (DPLBASE/DPUBASE) inside the
+    // coherent DMA32 scratch page so StreamPosition() can read live DPIB
+    // updates without MMIO stalls, with automatic fallback to SD_LPIB if
+    // the controller/emulator ignores DPLBASE or leaves entries zeroed.
+    const mm::PhysAddr posbuf_phys = g.dma.phys + kHdaPosBufOffset;
+    auto* posbuf = reinterpret_cast<volatile u32*>(static_cast<u8*>(g.dma.virt) + kHdaPosBufOffset);
+    for (u32 i = 0; i < kHdaPosBufMaxStreams * 2u; ++i)
+        posbuf[i] = 0;
+    mm::DmaSyncForDevice(g.dma, kHdaPosBufOffset, kHdaPosBufBytes);
+    Mmio32Write(a, kHdaRegDpubase, EncodeDpubase(posbuf_phys));
+    Mmio32Write(a, kHdaRegDplbase, EncodeDplbase(posbuf_phys, true));
+    const u32 dpl_readback = Mmio32(a, kHdaRegDplbase);
+    g.posbuf_enabled = ((dpl_readback & kHdaDplbaseEnableBit) != 0);
+    KLOG_DEBUG_V("drivers/audio/hda", "DPLBASE readback", dpl_readback);
+
     u32 found = 0;
     for (u32 slot = 0; slot < 15; ++slot)
     {
@@ -666,13 +693,10 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     return {};
 }
 
-// GAP: input/capture streams are arm-able here (`StreamDirection::Input`)
-// and codec-side ADC routing is available via `FindFirstInputPath` +
-// `ConfigureInputPath`, but no userland capture ring consumer is wired yet.
-// Revisit when a mic/line-in capture syscall front-end lands.
-// Note: multi-producer software mixing into a single output SD lives above
-// this layer in `kernel/subsystems/audio/audio_backend.{h,cpp}` via the
-// LPIB-anchored per-producer write-cursor table.
+// Both output (`StreamDirection::Output`) and input/capture
+// (`StreamDirection::Input`) stream descriptors are supported here and
+// wired to the in-kernel playback mixer and capture ring in
+// `kernel/subsystems/audio/audio_backend.{h,cpp}`.
 ::duetos::core::Result<u8> StreamArm(const AudioControllerInfo& a, StreamDirection dir, const StreamFormat& fmt,
                                      u64 bdl_phys, u32 buffer_bytes, u8 last_valid_index)
 {
@@ -754,6 +778,17 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
 
     g.armed_mask |= (1ULL << sd_idx);
     ++g.streams_armed;
+    if (sd_idx < kHdaPosBufMaxStreams)
+    {
+        g.sd_cbl[sd_idx] = buffer_bytes;
+        if (g.dma.virt != nullptr)
+        {
+            auto* posbuf = reinterpret_cast<volatile u32*>(static_cast<u8*>(g.dma.virt) + kHdaPosBufOffset);
+            posbuf[static_cast<u32>(sd_idx) * 2u] = 0;
+            posbuf[static_cast<u32>(sd_idx) * 2u + 1u] = 0;
+            mm::DmaSyncForDevice(g.dma, kHdaPosBufOffset, kHdaPosBufBytes);
+        }
+    }
 
     arch::SerialWrite("[hda]   stream-arm sd=");
     arch::SerialWriteHex(sd_idx);
@@ -807,6 +842,11 @@ void Teardown()
     g.armed_mask = 0;
     g.streams_armed = 0;
 
+    // Disable DMA Position Buffer before halting CORB/RIRB and freeing DMA.
+    Mmio32Write(a, kHdaRegDplbase, 0);
+    Mmio32Write(a, kHdaRegDpubase, 0);
+    g.posbuf_enabled = false;
+
     // Halt CORB and RIRB DMA engines and wait for hardware acknowledgement.
     Mmio8Write(a, kHdaRegCorbctl, 0);
     Mmio8Write(a, kHdaRegRirbctl, 0);
@@ -854,6 +894,11 @@ void Teardown()
 bool IsBroughtUp()
 {
     return g.brought_up;
+}
+
+bool IsPosBufEnabled()
+{
+    return g.brought_up && g.posbuf_enabled;
 }
 
 u32 CodecVendorId(u8 slot)
@@ -927,12 +972,43 @@ u32 ArmedStreamCount()
     return {};
 }
 
-// GAP: position reporting reads SD_LPIB directly each call rather than
-// the DMA Position-In-Buffer (DPIB) buffer the controller can write to
-// host memory, and there is no IRQ-driven refill — the BDL is filled
-// once with IOC clear and the producer polls LPIB. A streaming workload
-// that needs sample-accurate wrap timing wants DPLBASE/DPUBASE + an SD
-// completion IRQ. Revisit when the audio server needs gapless refill.
+::duetos::core::Result<void> StreamDisarm(const AudioControllerInfo& a, u8 sd_idx)
+{
+    if (!g.brought_up || a.mmio_virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    const u8 total = static_cast<u8>(g.input_stream_count + g.output_stream_count);
+    if (sd_idx >= total)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if ((g.armed_mask & (1ULL << sd_idx)) == 0)
+        return {};
+    (void)StreamRun(a, sd_idx, false);
+    const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
+    bool stopped = false;
+    for (u32 spin = 0; spin < 1024; ++spin)
+    {
+        if ((Mmio8(a, sd_off + kHdaSdRegCtl) & kHdaSdCtlRun) == 0)
+        {
+            stopped = true;
+            break;
+        }
+        asm volatile("pause" ::: "memory");
+    }
+    if (!stopped)
+    {
+        KLOG_WARN_V("drivers/audio/hda", "StreamDisarm: RUN bit did not clear for sd_idx", sd_idx);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+    g.armed_mask &= ~(1ULL << sd_idx);
+    if (g.streams_armed > 0)
+        --g.streams_armed;
+    if (sd_idx < kHdaPosBufMaxStreams)
+        g.sd_cbl[sd_idx] = 0;
+    return {};
+}
+
+// Read stream position using the HDA DMA Position Buffer (DPLBASE/DPUBASE)
+// when enabled and populated with a valid in-range offset, falling back
+// cleanly to SD_LPIB when posbuf is disabled or left at 0 by an emulator.
 u32 StreamPosition(const AudioControllerInfo& a, u8 sd_idx)
 {
     if (!g.brought_up || a.mmio_virt == nullptr)
@@ -940,8 +1016,17 @@ u32 StreamPosition(const AudioControllerInfo& a, u8 sd_idx)
     const u8 total = static_cast<u8>(g.input_stream_count + g.output_stream_count);
     if (sd_idx >= total)
         return 0;
-    const u64 sd_off = kHdaSdBase + sd_idx * kHdaSdStride;
-    return Mmio32(a, sd_off + kHdaSdRegLpib);
+    const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
+    const u32 lpib = Mmio32(a, sd_off + kHdaSdRegLpib);
+    if (g.posbuf_enabled && g.dma.virt != nullptr && sd_idx < kHdaPosBufMaxStreams)
+    {
+        mm::DmaSyncForCpu(g.dma, kHdaPosBufOffset, kHdaPosBufBytes);
+        const auto* posbuf =
+            reinterpret_cast<const volatile u32*>(static_cast<const u8*>(g.dma.virt) + kHdaPosBufOffset);
+        const u32 posbuf_val = posbuf[static_cast<u32>(sd_idx) * 2u];
+        return SelectStreamPosition(posbuf_val, true, lpib, g.sd_cbl[sd_idx]);
+    }
+    return lpib;
 }
 
 ::duetos::core::Result<void> StreamFillBdl(void* bdl_virt, const BdlEntry* entries, u32 count)

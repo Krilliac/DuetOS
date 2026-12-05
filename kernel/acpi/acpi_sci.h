@@ -24,16 +24,14 @@
  *     wakes a caller-supplied WaitQueue so a process-context
  *     worker (the `env-monitor` task) can react.
  *
- * Status: GPE status is acked (so a firmware-raised GPE can't
- * keep the level-triggered SCI asserted). EC `_Qxx` events are
- * dispatched by the `env-monitor` task, which on any pending
- * GPE drains `AcpiEcDispatchPendingQuery` (acpi/ec.h) in a
- * bounded loop. That picks up lid / AC / battery events routed
- * through the EC. The remaining gap is per-GPE `_Lxx`/`_Exx`
- * dispatch for events whose firmware skips the EC (rare on
- * laptops); a full GPE dispatch worker that consults the
- * namespace is the documented follow-on. Power-button (the one
- * event QEMU can exercise) is fully handled via PM1 status.
+ * Status: GPE0/GPE1 enable bits are armed selectively for known
+ * `\_GPE._Lxx`/`\_GPE._Exx` methods and the EC `_GPE` index
+ * discovered in the AML namespace / ECDT — unknown GPE bits stay
+ * masked so an unhandled level-triggered line can never storm.
+ * Fired GPE bits are acked and masked in the ISR, dispatched in
+ * process context by `env-monitor` (`AcpiEcDispatchPendingQuery` +
+ * `_Lxx`/`_Exx`), and re-armed via `AcpiSciReenableGpes`. Power-
+ * button (the one event QEMU can exercise) is handled via PM1.
  *
  * Context: kernel. `AcpiSciInit` runs once at boot after AcpiInit
  * + IOAPIC are up and the scheduler is online (it needs the
@@ -49,6 +47,87 @@ struct WaitQueue;
 namespace duetos::acpi
 {
 
+/// Selective GPE0/GPE1 enable masks computed from known AML
+/// `\_GPE._Lxx`/`\_GPE._Exx` methods and EC `_GPE` indices.
+struct GpeEnableMasks
+{
+    u32 gpe0_mask = 0;
+    u32 gpe1_mask = 0;
+};
+
+namespace detail
+{
+constexpr bool ParseHexNibble(char c, u8* out)
+{
+    if (c >= '0' && c <= '9')
+    {
+        *out = static_cast<u8>(c - '0');
+        return true;
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        *out = static_cast<u8>(10 + (c - 'A'));
+        return true;
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        *out = static_cast<u8>(10 + (c - 'a'));
+        return true;
+    }
+    return false;
+}
+} // namespace detail
+
+/// Parse a canonical `\_GPE._Lxx` or `\_GPE._Exx` AML method path.
+/// Returns true iff `path` matches `\_GPE._Lhh` or `\_GPE._Ehh` (exact
+/// 10-char path with two hex digits).
+constexpr bool AcpiSciParseGpeMethodPath(const char* path, u8* out_gpe, bool* out_is_level)
+{
+    if (path == nullptr || out_gpe == nullptr || out_is_level == nullptr)
+        return false;
+    const char kPrefix[] = "\\_GPE._";
+    for (u32 i = 0; i < 7u; ++i)
+    {
+        if (path[i] != kPrefix[i])
+            return false;
+    }
+    if (path[7] != 'L' && path[7] != 'E')
+        return false;
+    u8 hi = 0;
+    u8 lo = 0;
+    if (!detail::ParseHexNibble(path[8], &hi) || !detail::ParseHexNibble(path[9], &lo) || path[10] != '\0')
+        return false;
+    *out_gpe = static_cast<u8>((hi << 4u) | lo);
+    *out_is_level = (path[7] == 'L');
+    return true;
+}
+
+/// Add a single known GPE index (`gpe`) into `masks` bounded by the FADT
+/// GPE0/GPE1 block sizes (`gpe0_half_bytes`, `gpe1_half_bytes`) and
+/// `gpe1_base`. Returns true iff `gpe` maps onto a valid register bit.
+constexpr bool AcpiSciAddGpeBit(GpeEnableMasks* masks, u8 gpe, u8 gpe0_half_bytes, u8 gpe1_half_bytes, u8 gpe1_base)
+{
+    if (masks == nullptr)
+        return false;
+    const u32 gpe0_bits = (static_cast<u32>(gpe0_half_bytes) * 8u > 32u) ? 32u : static_cast<u32>(gpe0_half_bytes) * 8u;
+    if (gpe < gpe0_bits)
+    {
+        masks->gpe0_mask |= (1u << gpe);
+        return true;
+    }
+    const u32 gpe1_bits = (static_cast<u32>(gpe1_half_bytes) * 8u > 32u) ? 32u : static_cast<u32>(gpe1_half_bytes) * 8u;
+    if (gpe1_bits > 0u && gpe >= gpe1_base)
+    {
+        const u32 rel = static_cast<u32>(gpe - gpe1_base);
+        if (rel < gpe1_bits)
+        {
+            masks->gpe1_mask |= (1u << rel);
+            return true;
+        }
+    }
+    return false;
+}
+
 /// What the SCI handler observed since the last `AcpiSciTakePending`.
 struct SciPending
 {
@@ -57,9 +136,9 @@ struct SciPending
     u32 gpe1_status;   // OR of GPE1 status bytes that fired (acked)
 };
 
-/// Enter ACPI mode if needed, arm the power button, install the
-/// SCI IRQ handler, and remember `wake` as the WaitQueue to
-/// `WaitQueueWakeOne` from the handler. No-op (logs + returns) if
+/// Enter ACPI mode if needed, arm the power button and known GPEs,
+/// install the SCI IRQ handler, and remember `wake` as the WaitQueue
+/// to `WaitQueueWakeOne` from the handler. No-op (logs + returns) if
 /// the FADT exposed no PM1 event block. Safe once.
 void AcpiSciInit(sched::WaitQueue* wake);
 
@@ -70,6 +149,11 @@ bool AcpiSciActive();
 /// process context (the woken worker). Returns an all-false record
 /// if nothing fired (e.g. a spurious wake).
 SciPending AcpiSciTakePending();
+
+/// Re-enable previously-armed GPE0/GPE1 bits after the process-context
+/// worker finishes draining EC `_Qxx` and `\_GPE._Lxx`/`_Exx` handlers.
+/// Only bits present in the selective armed mask are ever unmasked.
+void AcpiSciReenableGpes(u32 gpe0_bits, u32 gpe1_bits);
 
 /// Boot self-test: exercises the PM1-status decode predicate on a
 /// synthetic status word (no port I/O, never triggers a real

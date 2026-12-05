@@ -233,3 +233,4 @@ DUETOS_NATIVE_SYSCALL(SYS_STDIN_PEEK, 231, Static, (1ULL << ::duetos::core::kCap
 DUETOS_NATIVE_SYSCALL(SYS_FILE_TRUNCATE, 232, Static, (1ULL << ::duetos::core::kCapFsWrite), None, Filesystem, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_DLL_LIFECYCLE, 233, Dynamic, 0ULL, None, System, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_GAMEPAD_RUMBLE, 234, Static, (1ULL << ::duetos::core::kCapInput), None, Graphics, Scalar)
+DUETOS_NATIVE_SYSCALL(SYS_AUDIO_READ, 235, Dynamic, 0ULL, None, Audio, Buffer)

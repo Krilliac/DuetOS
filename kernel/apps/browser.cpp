@@ -5428,7 +5428,11 @@ void HandleAssistantEditChar(char c)
             g_state.assistant_input_len = 0;
             StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Thinking...");
             g_state.assistant_in_flight = true;
-            sched::SchedCreate(AssistantWorker, g_state.assistant_query_buf, "browser-assist");
+            if (sched::SchedCreate(AssistantWorker, g_state.assistant_query_buf, "browser-assist") == nullptr)
+            {
+                g_state.assistant_in_flight = false;
+                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: failed to start assistant task.");
+            }
             return;
         }
         char reply[kAssistReplyCap] = {};
@@ -6860,13 +6864,28 @@ void BrowserRenderSelfTest()
     using arch::SerialWrite;
     using arch::SerialWriteHex;
 
-    auto fail = [](u32 check)
+    auto cleanup = []()
+    {
+        DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
+        g_state.render_ready = false;
+        g_state.render_dl = nullptr;
+        g_state.render_total_h = 0;
+        g_state.body_len = 0;
+        g_state.body[0] = '\0';
+        g_state.page_ctx = nullptr;
+        g_state.page_doc = nullptr;
+        g_state.link_count = 0;
+        g_state.focus_link = kNoLink;
+        g_images.count = 0;
+    };
+
+    auto fail = [&](u32 check)
     {
         SerialWrite("[browser-render-selftest] FAIL check=");
         SerialWriteHex(check);
         SerialWrite("\n");
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, check);
-        DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
+        cleanup();
     };
 
     // A canned page exercising the full pipeline: an author stylesheet
@@ -7015,17 +7034,7 @@ void BrowserRenderSelfTest()
 
     // Leave g_state and Slot 0 clean — this ran against canned HTML, not a real
     // navigation, so release the default TabRuntime/JsDomContext slot too.
-    DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
-    g_state.render_ready = false;
-    g_state.render_dl = nullptr;
-    g_state.render_total_h = 0;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
-    g_state.page_ctx = nullptr;
-    g_state.page_doc = nullptr;
-    g_state.link_count = 0;
-    g_state.focus_link = kNoLink;
-    g_images.count = 0;
+    cleanup();
 
     SerialWrite("[browser-render-selftest] PASS (parse->style->script->layout->paint: box bg pixels, "
                 "red heading glyphs, script mutation 'Changed')\n");

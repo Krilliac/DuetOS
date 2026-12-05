@@ -66,6 +66,7 @@ constexpr u16 kOpTypeFloat = 22;
 constexpr u16 kOpTypeVector = 23;
 constexpr u16 kOpTypeMatrix = 24;
 constexpr u16 kOpTypeArray = 28;
+constexpr u16 kOpTypeRuntimeArray = 29;
 constexpr u16 kOpTypeStruct = 30;
 constexpr u16 kOpTypePointer = 32;
 constexpr u16 kOpTypeFunction = 33;
@@ -155,6 +156,8 @@ void RegisterId(Program* p, u32 id, IdKind kind, u32 table_index)
         return;
     p->id_kinds[id] = kind;
     p->id_to_index[id] = table_index;
+    if (id + 1u > p->id_bound)
+        p->id_bound = id + 1u;
 }
 
 // Round byte size up to 4-byte alignment for storage placement.
@@ -259,6 +262,14 @@ bool AssignStorage(Program* p, VariableRecord& var)
     case StorageClass::Uniform:
         h = &p->uniform;
         break;
+    case StorageClass::Workgroup:
+        h = &p->workgroup;
+        break;
+    case StorageClass::StorageBuffer:
+        // SSBOs are backed directly by descriptor_rw_data[] / descriptor_data[],
+        // never copied into the fixed 4 KiB per-storage heap.
+        var.storage_offset = 0;
+        return true;
     case StorageClass::PushConstant:
         h = &p->push_constant;
         break;
@@ -318,6 +329,7 @@ bool FirstPassScan(Program* p)
         case kOpTypeVector:
         case kOpTypeMatrix:
         case kOpTypeArray:
+        case kOpTypeRuntimeArray:
         case kOpTypeStruct:
         case kOpTypePointer:
         case kOpTypeFunction:
@@ -435,6 +447,14 @@ bool BuildTypesAndConstants(Program* p)
                 return false;
             ConstantRecord& c = p->constants[p->id_to_index[len_id]];
             t.component_count = c.components[0].bits;
+            break;
+        }
+        case kOpTypeRuntimeArray:
+        {
+            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            t.kind = TypeKind::Array;
+            t.component_id = p->words[i + 2];
+            t.component_count = 0; // runtime-sized; bounds checked against descriptor_data_size
             break;
         }
         case kOpTypeStruct:
@@ -831,6 +851,12 @@ bool BuildFunctionsAndInstructions(Program* p)
                 // fields.
                 ir.type_id = (wc >= 2) ? p->words[i + 1] : 0;
                 ir.result_id = (wc >= 3) ? p->words[i + 2] : 0;
+                if (ir.result_id < kMaxIds && ir.result_id + 1u > p->id_bound)
+                    p->id_bound = ir.result_id + 1u;
+                // Flag modules containing screen-space derivative ops (OpDPdx..OpFwidthCoarse)
+                // so the fragment rasterizer routes them through 2x2-quad execution.
+                if (op >= 207u && op <= 215u)
+                    p->has_derivatives = true;
             }
             break;
         }
@@ -854,6 +880,9 @@ bool Parse(const u32* words, u32 word_count, Program* prog)
         bytes[i] = 0u;
     prog->words = words;
     prog->word_count = word_count;
+    prog->id_bound = (words[3] > 0u) ? words[3] : 1u;
+    if (prog->id_bound > kMaxIds)
+        prog->id_bound = kMaxIds;
     for (u32 i = 0; i < kMaxIds; ++i)
         prog->id_kinds[i] = IdKind::None;
 
@@ -867,6 +896,10 @@ bool Parse(const u32* words, u32 word_count, Program* prog)
     ApplyDecorations(prog);
     if (!BuildFunctionsAndInstructions(prog))
         return false;
+    if (prog->id_bound == 0u)
+        prog->id_bound = 1u;
+    if (prog->id_bound > kMaxIds)
+        prog->id_bound = kMaxIds;
     prog->parse_ok = true;
     return true;
 }
@@ -1047,7 +1080,20 @@ void BindDescriptorBuffer(Program* prog, u32 set, u32 binding, const void* data,
     if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
         return;
     prog->descriptor_data[set][binding] = static_cast<const u8*>(data);
+    prog->descriptor_rw_data[set][binding] = nullptr;
     prog->descriptor_data_size[set][binding] = (data != nullptr) ? byte_size : 0u;
+}
+
+void BindDescriptorBufferRW(Program* prog, u32 set, u32 binding, void* data, u32 byte_size)
+{
+    if (prog == nullptr)
+        return;
+    if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
+        return;
+    auto* ptr = static_cast<u8*>(data);
+    prog->descriptor_data[set][binding] = ptr;
+    prog->descriptor_rw_data[set][binding] = ptr;
+    prog->descriptor_data_size[set][binding] = (ptr != nullptr) ? byte_size : 0u;
 }
 
 void WriteInputLocationDerivatives(Program* prog, u32 location, const u32 ddx_bits[4], const u32 ddy_bits[4])

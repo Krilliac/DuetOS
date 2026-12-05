@@ -2903,3 +2903,51 @@ add_host_test(web_layout_wave12)
 # favicon decode/bounds, DockSurface snap preview + hysteresis + reflow,
 # PrivExecArgv validation, SPKI pin fail-closed config, and RemoteLlm client.
 add_host_test(apps_browser_wave12)
+
+# Wave 13: AddressSpace remaining lifetime contracts (O(1) region copy,
+# atomic UnmapUserPageIfFrame, Win32 section pin/W^X ledgers, MT fork quiescence).
+add_host_test(as_lifetime_wave13)
+target_compile_definitions(test_as_lifetime_wave13 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_link_libraries(test_as_lifetime_wave13 PRIVATE Threads::Threads)
+
+# Wave 13: HDA DMA posbuf + capture ring, multi-producer PID mixer/LRU eviction,
+# and userland duet_audio_mix.h format conversion/resampling/gain/matrix.
+add_host_test(audio_wave13)
+
+# Wave 13: VirtIO multiport/scsi/vsock + surprise-removal, S3 quiesce/rollback,
+# ACPI ECDT/_CRS + selective GPE masks + computed AML OperationRegion evaluation.
+add_host_test(virtio_acpi_wave13)
+target_compile_definitions(test_virtio_acpi_wave13 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_acpi_wave13
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+)
+
+# Wave 13: per-target off-screen depth, multi-format 0..7 raster/clear/copy/blit,
+# SPIR-V compute workgroup barriers & real atomics, and 2x2-quad derivatives.
+# Uses production Vulkan kernel TUs with GCC/Clang atomics and freestanding
+# compiler builtins (same Unix/Clang host lane as the other whole-TU kernel tests).
+if(NOT MSVC)
+add_host_test(vulkan_spirv_wave13)
+target_compile_definitions(test_vulkan_spirv_wave13 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vulkan_spirv_wave13
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_vulkan_spirv_wave13 PRIVATE Threads::Threads)
+endif()

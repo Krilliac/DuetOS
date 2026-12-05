@@ -210,12 +210,21 @@ bool ReadNameString(const u8* p, u64 remaining, NameStringInfo* out, u32* out_co
 // must stay layout-compatible with the crate's FFI mirrors — a
 // drift here is a build break, not a silent runtime corruption.
 static_assert(sizeof(AmlNamespaceEntry) == sizeof(rust::DuetosAmlEntry), "AmlNamespaceEntry / DuetosAmlEntry layout");
+static_assert(sizeof(AmlRegionInfo) == 96, "AmlRegionInfo size");
 static_assert(sizeof(AmlRegionInfo) == sizeof(rust::DuetosAmlRegion), "AmlRegionInfo / DuetosAmlRegion layout");
 static_assert(sizeof(AmlFieldInfo) == sizeof(rust::DuetosAmlField), "AmlFieldInfo / DuetosAmlField layout");
 static_assert(__builtin_offsetof(AmlNamespaceEntry, aml_offset) == __builtin_offsetof(rust::DuetosAmlEntry, aml_offset),
               "AmlNamespaceEntry::aml_offset offset");
+static_assert(__builtin_offsetof(AmlRegionInfo, computed) == __builtin_offsetof(rust::DuetosAmlRegion, computed),
+              "AmlRegionInfo::computed offset");
+static_assert(__builtin_offsetof(AmlRegionInfo, expr_offset) == __builtin_offsetof(rust::DuetosAmlRegion, expr_offset),
+              "AmlRegionInfo::expr_offset offset");
+static_assert(__builtin_offsetof(AmlRegionInfo, expr_limit) == __builtin_offsetof(rust::DuetosAmlRegion, expr_limit),
+              "AmlRegionInfo::expr_limit offset");
 static_assert(__builtin_offsetof(AmlRegionInfo, base) == __builtin_offsetof(rust::DuetosAmlRegion, base),
               "AmlRegionInfo::base offset");
+static_assert(__builtin_offsetof(AmlRegionInfo, length) == __builtin_offsetof(rust::DuetosAmlRegion, length),
+              "AmlRegionInfo::length offset");
 static_assert(__builtin_offsetof(AmlFieldInfo, region) == __builtin_offsetof(rust::DuetosAmlField, region),
               "AmlFieldInfo::region offset");
 
@@ -753,6 +762,21 @@ bool AmlNameValue(const AmlNamespaceEntry* entry, const u8** data, u32* data_len
         return false;
     *data = aml + q;
     *data_len = aml_len - q;
+    return true;
+}
+
+bool AmlRegionExprBytes(const AmlRegionInfo* ri, const u8** expr_bytes, u32* expr_len)
+{
+    if (ri == nullptr || expr_bytes == nullptr || expr_len == nullptr || ri->computed == 0)
+        return false;
+    u32 aml_len = 0;
+    const u8* aml = MapSourceAml(ri->source_table_idx, &aml_len);
+    if (aml == nullptr)
+        return false;
+    if (ri->expr_offset >= ri->expr_limit || ri->expr_limit > aml_len)
+        return false;
+    *expr_bytes = aml + ri->expr_offset;
+    *expr_len = ri->expr_limit - ri->expr_offset;
     return true;
 }
 

@@ -256,6 +256,21 @@ u8 McfgStartBus();
 /// Last PCI bus covered by the MCFG region (inclusive).
 u8 McfgEndBus();
 
+/// Embedded Controller Boot Resources Table (ECDT, ACPI 6.5 §5.2.15).
+struct AcpiEcdtInfo
+{
+    u64 control_address;
+    u64 data_address;
+    u32 uid;
+    u8 control_space_id;
+    u8 data_space_id;
+    u8 gpe_bit;
+    char ec_id[64];
+};
+
+/// Returns true and fills `*out` if firmware supplied a valid ECDT table.
+bool AcpiEcdtGet(AcpiEcdtInfo* out);
+
 // -------------------------------------------------------------------
 // DSDT + SSDT discovery. These are the ACPI tables that contain
 // AML bytecode (power-management methods, battery / thermal-zone

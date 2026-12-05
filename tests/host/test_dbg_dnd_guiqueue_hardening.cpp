@@ -317,6 +317,11 @@ PhysAddr AddressSpaceLookupUserFrame(const AddressSpace*, u64)
     return kNullFrame;
 }
 
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace*, u16, u64*, void*)
+{
+    return AddressSpaceRegionCopyStatus::EndOfTable;
+}
+
 void* PhysToVirt(PhysAddr)
 {
     return nullptr;

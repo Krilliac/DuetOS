@@ -353,6 +353,12 @@ constinit u64 g_mcfg_address = 0;
 constinit u8 g_mcfg_start_bus = 0;
 constinit u8 g_mcfg_end_bus = 0;
 
+// ECDT-derived cache (ACPI 6.5 §5.2.15). Optional; parsed via Rust
+// `duetos_acpi_parse_ecdt` when firmware exposes an "ECDT" table.
+static_assert(sizeof(::duetos::acpi::rust::DuetosAcpiEcdt) == 88, "DuetosAcpiEcdt FFI layout size");
+constinit bool g_ecdt_present = false;
+constinit AcpiEcdtInfo g_ecdt_info = {};
+
 // DSDT + SSDT cache. DSDT address is resolved from FADT via
 // ResolveFadtPointers (preferring 64-bit X_DSDT when FADT revision >= 2,
 // length >= 148, and X_DSDT != 0; falling back to legacy 32-bit DSDT).
@@ -1275,6 +1281,37 @@ void AcpiInit(uptr multiboot_info_phys)
     srat::SratInit(srat_hdr);
     arch::SerialWrite("[acpi] step=srat-done\n");
 
+    // ECDT — optional Embedded Controller Boot Resources Table.
+    // Validated by the Rust decoder; malformed tables log a warning
+    // and leave g_ecdt_present=false so EC init falls back to
+    // PNP0C09 _CRS or legacy 0x66/0x62.
+    g_ecdt_present = false;
+    g_ecdt_info = AcpiEcdtInfo{};
+    const SdtHeader* ecdt_hdr = FindTable(*rsdp, "ECDT");
+    if (ecdt_hdr != nullptr)
+    {
+        ::duetos::acpi::rust::DuetosAcpiEcdt parsed{};
+        if (::duetos::acpi::rust::duetos_acpi_parse_ecdt(reinterpret_cast<const u8*>(ecdt_hdr), ecdt_hdr->length,
+                                                         &parsed) &&
+            parsed.ok != 0)
+        {
+            g_ecdt_present = true;
+            g_ecdt_info.control_address = parsed.control_address;
+            g_ecdt_info.data_address = parsed.data_address;
+            g_ecdt_info.uid = parsed.uid;
+            g_ecdt_info.control_space_id = parsed.control_space_id;
+            g_ecdt_info.data_space_id = parsed.data_space_id;
+            g_ecdt_info.gpe_bit = parsed.gpe_bit;
+            for (u32 i = 0; i < sizeof(g_ecdt_info.ec_id); ++i)
+                g_ecdt_info.ec_id[i] = parsed.ec_id[i];
+            g_ecdt_info.ec_id[sizeof(g_ecdt_info.ec_id) - 1] = '\0';
+        }
+        else
+        {
+            KLOG_WARN("acpi", "ECDT table present but failed validation — ignoring");
+        }
+    }
+
     SerialWrite("[acpi] srat=");
     if (srat::SratPresent())
     {
@@ -1500,6 +1537,14 @@ u8 McfgStartBus()
 u8 McfgEndBus()
 {
     return g_mcfg_end_bus;
+}
+
+bool AcpiEcdtGet(AcpiEcdtInfo* out)
+{
+    if (!g_ecdt_present || out == nullptr)
+        return false;
+    *out = g_ecdt_info;
+    return true;
 }
 
 u64 DsdtAddress()

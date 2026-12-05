@@ -250,67 +250,142 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
         child_fs_base = tls;
     }
 
-    // Allocate child AS as a deep copy of the parent. Pages are
-    // duplicated frame-by-frame with parent PTE flags preserved
-    // (W^X stays intact). No COW yet — sub-GAP.
-    auto child_as_r = mm::AddressSpaceFork(parent->as);
-    mm::AddressSpace* child_as = child_as_r.has_value() ? child_as_r.value() : nullptr;
-    if (child_as == nullptr)
-        return kENOMEM;
+    // Coherent multi-threaded fork() snapshot phase.
+    //
+    // Lock order: parent->vm_transaction_lock -> parent->as->mutation_lock -> g_sched_lock.
+    //   1. `ScopedProcessRuntimeAccess` holds `parent->vm_transaction_lock` and
+    //      verifies `Published` + live `as`, excluding concurrent execve,
+    //      mmap/munmap/mprotect/brk, Win32 sections, and `SchedCreateUser` (no
+    //      new CLONE_THREAD siblings can appear while held).
+    //   2. `ScopedParentAsMutationGuard` acquires `parent->as->mutation_lock`
+    //      BEFORE suspending siblings so no suspended sibling can remain parked
+    //      while holding `mutation_lock` across `AddressSpaceForkMutationLocked`.
+    //   3. `ScopedForkSiblingQuiesce` suspends all live siblings and waits
+    //      (bounded) for them to park off-CPU, guaranteeing a coherent
+    //      point-in-time snapshot of user RAM, brk, vDSO, CWD, security state,
+    //      mmap cursor, signals, and fds. On quiescence timeout/refusal it
+    //      resumes every sibling and fails closed with `kEAGAIN`.
+    //   4. All three guards unwind BEFORE `ProcessRegisterLinuxChildRelation`
+    //      (which re-acquires `parent->vm_transaction_lock`) and child release/publish.
+    struct ScopedParentAsMutationGuard
+    {
+        sched::Mutex* lock = nullptr;
+        explicit ScopedParentAsMutationGuard(mm::AddressSpace* as)
+        {
+            if (as != nullptr)
+            {
+                lock = &as->mutation_lock;
+                sched::MutexLock(lock);
+            }
+        }
+        ~ScopedParentAsMutationGuard()
+        {
+            if (lock != nullptr)
+            {
+                sched::MutexUnlock(lock);
+            }
+        }
+        ScopedParentAsMutationGuard(const ScopedParentAsMutationGuard&) = delete;
+        ScopedParentAsMutationGuard& operator=(const ScopedParentAsMutationGuard&) = delete;
+    };
 
-    // Build the child Process. Inherit caps, root, code_va,
-    // stack_va, tick_budget, CWD, vDSO, brk, mmap cursor, signals, and fds.
-    Process* child = core::ProcessCreate(parent->name, child_as, child_caps, parent->root, parent->user_code_va,
-                                         parent->user_stack_va, child_tick_budget, child_ceiling);
-    if (child == nullptr)
+    struct ScopedForkSiblingQuiesce
     {
-        mm::AddressSpaceRelease(child_as);
-        return kENOMEM;
+        sched::ForkSiblingQuiesceSet set{};
+        sched::ForkQuiesceStatus status{sched::ForkQuiesceStatus::InvalidArgument};
+        explicit ScopedForkSiblingQuiesce(const Process* proc) { status = sched::SchedQuiesceForkSiblings(proc, &set); }
+        ~ScopedForkSiblingQuiesce() { sched::SchedResumeForkSiblings(&set); }
+        ScopedForkSiblingQuiesce(const ScopedForkSiblingQuiesce&) = delete;
+        ScopedForkSiblingQuiesce& operator=(const ScopedForkSiblingQuiesce&) = delete;
+    };
+
+    Process* child = nullptr;
+    mm::AddressSpace* child_as = nullptr;
+    u64 parent_gs_base_snapshot = 0;
+    i64 snapshot_error = 0;
+    {
+        core::ScopedProcessRuntimeAccess parent_runtime(parent);
+        if (!parent_runtime)
+        {
+            return kEAGAIN;
+        }
+        ScopedParentAsMutationGuard parent_as_mutation(parent->as);
+        ScopedForkSiblingQuiesce sibling_quiesce(parent);
+        if (sibling_quiesce.status != sched::ForkQuiesceStatus::Ok)
+        {
+            return kEAGAIN;
+        }
+
+        // Allocate child AS as a deep copy of the quiesced parent. Pages are
+        // duplicated frame-by-frame with parent PTE flags preserved (W^X stays
+        // intact, kPageUserJit stripped). No COW yet — sub-GAP.
+        auto child_as_r = mm::AddressSpaceForkMutationLocked(parent->as);
+        child_as = child_as_r.has_value() ? child_as_r.value() : nullptr;
+        if (child_as == nullptr)
+        {
+            return kENOMEM;
+        }
+
+        // Build the child Process while parent siblings remain quiesced so
+        // brk, vDSO, CWD, task name, security state, mmap cursor, signals, and
+        // fds all reflect one consistent point-in-time snapshot.
+        child = core::ProcessCreate(parent->name, child_as, child_caps, parent->root, parent->user_code_va,
+                                    parent->user_stack_va, child_tick_budget, child_ceiling);
+        if (child == nullptr)
+        {
+            snapshot_error = kENOMEM;
+        }
+        else
+        {
+            parent_gs_base_snapshot = parent->user_gs_base;
+            child->abi_flavor = parent->abi_flavor;
+            child->user_gs_base = parent_gs_base_snapshot;
+            child->linux_brk_base = parent->linux_brk_base;
+            child->linux_brk_current = parent->linux_brk_current;
+            // Preserve Linux vDSO metadata — AddressSpaceForkMutationLocked
+            // already duplicated the vDSO page at the identical VA in child_as.
+            child->linux_vdso_base = parent->linux_vdso_base;
+            child->linux_vdso_rt_sigreturn_va = parent->linux_vdso_rt_sigreturn_va;
+            child->linux_vdso_clock_gettime_va = parent->linux_vdso_clock_gettime_va;
+            child->linux_vdso_gettimeofday_va = parent->linux_vdso_gettimeofday_va;
+            child->linux_vdso_time_va = parent->linux_vdso_time_va;
+            child->linux_vdso_getcpu_va = parent->linux_vdso_getcpu_va;
+            // Preserve parent's Linux CWD coherently through the leaf-lock helpers.
+            core::LinuxCwdSnapshot cwd_snap{};
+            if (core::ProcessSnapshotLinuxCwd(parent, &cwd_snap) && cwd_snap.length > 0)
+            {
+                (void)core::ProcessReplaceLinuxCwd(child, cwd_snap.path, cwd_snap.length);
+            }
+            for (u64 i = 0; i < Process::kLinuxTaskNameCap; ++i)
+                child->linux_task_name[i] = parent->linux_task_name[i];
+            // Preserve monotonic no_new_privs and Linux prctl capability/securebits
+            // state across fork/clone, bounded by the child's DuetOS cap_ceiling.
+            core::ProcessInheritLinuxSecurityState(parent, child);
+            // Snapshot automatic VM cursor while parent VM & siblings are quiesced.
+            child->linux_mmap_cursor = ::duetos::core::ProcessMmapCursorSnapshot(parent);
+            // POSIX fork(2): the child inherits the parent's signal mask and
+            // sigaction table; the pending-signal set is cleared.
+            LinuxSignalInheritForFork(parent, child);
+            child->linux_pending_signals = 0;
+            // fd inheritance is one failure-atomic export/import transaction.
+            if (!core::LinuxFdInheritFromParent(parent, child))
+            {
+                snapshot_error = kENOMEM;
+            }
+        }
     }
-    child->abi_flavor = parent->abi_flavor;
-    child->user_gs_base = parent->user_gs_base;
-    child->linux_brk_base = parent->linux_brk_base;
-    child->linux_brk_current = parent->linux_brk_current;
-    // Preserve Linux vDSO metadata — AddressSpaceFork already duplicated the
-    // vDSO page at the identical VA in child_as.
-    child->linux_vdso_base = parent->linux_vdso_base;
-    child->linux_vdso_rt_sigreturn_va = parent->linux_vdso_rt_sigreturn_va;
-    child->linux_vdso_clock_gettime_va = parent->linux_vdso_clock_gettime_va;
-    child->linux_vdso_gettimeofday_va = parent->linux_vdso_gettimeofday_va;
-    child->linux_vdso_time_va = parent->linux_vdso_time_va;
-    child->linux_vdso_getcpu_va = parent->linux_vdso_getcpu_va;
-    // Preserve parent's Linux CWD coherently through the leaf-lock helpers.
-    core::LinuxCwdSnapshot cwd_snap{};
-    if (core::ProcessSnapshotLinuxCwd(parent, &cwd_snap) && cwd_snap.length > 0)
+
+    if (snapshot_error != 0)
     {
-        (void)core::ProcessReplaceLinuxCwd(child, cwd_snap.path, cwd_snap.length);
-    }
-    for (u64 i = 0; i < Process::kLinuxTaskNameCap; ++i)
-        child->linux_task_name[i] = parent->linux_task_name[i];
-    // Preserve monotonic no_new_privs and Linux prctl capability/securebits
-    // state across fork/clone, bounded by the child's DuetOS cap_ceiling.
-    core::ProcessInheritLinuxSecurityState(parent, child);
-    // The parent may have sibling tasks claiming automatic VM/Section ranges.
-    // Snapshot atomically; the child is still unpublished and may be assigned
-    // directly.
-    child->linux_mmap_cursor = ::duetos::core::ProcessMmapCursorSnapshot(parent);
-    // POSIX fork(2): the child inherits the parent's signal mask
-    // and sigaction table; the pending-signal set is cleared. Snapshot under
-    // g_signal_deliver_lock so concurrent CLONE_THREAD sigaction/sigprocmask
-    // calls cannot produce a torn disposition in the child.
-    LinuxSignalInheritForFork(parent, child);
-    // Pending signals MUST start empty per POSIX.
-    child->linux_pending_signals = 0;
-    // fd inheritance is one failure-atomic export/import transaction. Every
-    // transferable descriptor shares its retained KFile/OFD identity with the
-    // child, including the FD_CLOEXEC bit. Process-owned directory snapshots
-    // (state 11) are filtered while still represented as private transfer
-    // receipts, before any child slot is published; they can therefore never
-    // expose a parent win32_dirs[] index through the child table.
-    if (!core::LinuxFdInheritFromParent(parent, child))
-    {
-        core::ProcessRelease(child);
-        return kENOMEM;
+        if (child != nullptr)
+        {
+            core::ProcessRelease(child);
+        }
+        else if (child_as != nullptr)
+        {
+            mm::AddressSpaceRelease(child_as);
+        }
+        return snapshot_error;
     }
 
     // Honor CLONE_CHILD_SETTID into child_as before publication so glibc's
@@ -336,7 +411,7 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     // ProcessCreate / SchedCreateInternal / AddressSpaceCreate.
     // See wiki/tooling/Coding-Standards.md (kmalloc zero-init).
     memset(desc, 0, sizeof(LinuxCloneDesc));
-    desc->frame = CaptureForkFrame(parent_tf, effective_rsp, child_fs_base, parent->user_gs_base);
+    desc->frame = CaptureForkFrame(parent_tf, effective_rsp, child_fs_base, parent_gs_base_snapshot);
     if ((clone_flags & kCloneChildCleartid) != 0 && ctid_user != 0 && LinuxIsCanonicalUserVa(ctid_user))
     {
         desc->clear_child_tid_va = ctid_user;

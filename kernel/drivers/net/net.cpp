@@ -346,6 +346,7 @@ struct E1000Ctx
     bool stack_bound;
     bool quarantined;
     bool gone;
+    bool s3_suspended;
     volatile u8* mmio; // BAR 0 kernel-virtual
     u64 mmio_bytes;
     mm::DmaBuffer rx_ring_dma;
@@ -462,6 +463,7 @@ void E1000ClearRuntimeFields(E1000Ctx& ctx)
     ctx.dma_armed = false;
     ctx.stack_bound = false;
     ctx.quarantined = false;
+    ctx.s3_suspended = false;
     __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.mmio = nullptr;
     ctx.mmio_bytes = 0;
@@ -1559,6 +1561,139 @@ bool HasOnlineBackendWithoutRestartContract()
     return false;
 }
 
+bool HasOnlineBackendWithoutS3Contract()
+{
+    for (u64 i = 0; i < g_nic_count; ++i)
+    {
+        const NicInfo& nic = g_nics[i];
+        if (!nic.driver_online)
+            continue;
+        if (nic.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(nic.device_id))
+            continue;
+        if (nic.vendor_id == kVendorAmd && nic.device_id == 0x2000)
+            continue;
+        if (nic.vendor_id == kVendorRedHatVirt && nic_ids::VirtioNetBringUpEligible(nic.device_id))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+void E1000SuspendResume()
+{
+    for (u32 i = 0u; i < g_e1000_count; ++i)
+    {
+        E1000Ctx& ctx = g_e1000s[i];
+        if (!ctx.s3_suspended)
+            continue;
+        ctx.s3_suspended = false;
+        if (ctx.mmio == nullptr || E1000IsGone(ctx) || ctx.rx_ring == nullptr || ctx.tx_ring == nullptr)
+            continue;
+
+        // Re-initialize hardware using cached MMIO and existing DMA rings ONLY
+        // (never call mm::MapMmio or AllocDmaCoherent during S3 resume).
+        if (!E1000PreparePciCommand(ctx) || !E1000Reset(ctx))
+            continue;
+        const u32 ctrl = E1000Read(ctx, kE1000RegCtrl) | kE1000CtrlSlu | kE1000CtrlAsde;
+        E1000Write(ctx, kE1000RegCtrl, ctrl);
+        E1000ClearMulticastTable(ctx);
+
+        for (u32 s = 0u; s < kE1000RxRingSlots; ++s)
+        {
+            ctx.rx_ring[s].addr = ctx.rx_buf_dma.phys + u64(s) * kE1000RxBufBytes;
+            ctx.rx_ring[s].length = 0u;
+            ctx.rx_ring[s].checksum = 0u;
+            ctx.rx_ring[s].status = 0u;
+            ctx.rx_ring[s].errors = 0u;
+            ctx.rx_ring[s].special = 0u;
+        }
+        ctx.rx_tail = kE1000RxRingSlots - 1u;
+        ctx.rx_discard_until_eop = false;
+        mm::DmaSyncForDevice(ctx.rx_ring_dma, 0u, kE1000RxRingSlots * sizeof(E1000RxDesc));
+        E1000Write(ctx, kE1000RegRctl, 0u);
+        E1000Write(ctx, kE1000RegRdbal, u32(ctx.rx_ring_dma.phys));
+        E1000Write(ctx, kE1000RegRdbah, u32(ctx.rx_ring_dma.phys >> 32u));
+        E1000Write(ctx, kE1000RegRdlen, kE1000RxRingSlots * sizeof(E1000RxDesc));
+        E1000Write(ctx, kE1000RegRdh, 0u);
+        E1000Write(ctx, kE1000RegRdt, ctx.rx_tail);
+
+        for (u32 s = 0u; s < kE1000TxRingSlots; ++s)
+        {
+            ctx.tx_ring[s] = {};
+        }
+        ctx.tx_tail = 0u;
+        ctx.tx_clean = 0u;
+        ctx.tx_in_flight = 0u;
+        mm::DmaSyncForDevice(ctx.tx_ring_dma, 0u, kE1000TxRingSlots * sizeof(E1000TxDesc));
+        E1000Write(ctx, kE1000RegTctl, 0u);
+        E1000Write(ctx, kE1000RegTdbal, u32(ctx.tx_ring_dma.phys));
+        E1000Write(ctx, kE1000RegTdbah, u32(ctx.tx_ring_dma.phys >> 32u));
+        E1000Write(ctx, kE1000RegTdlen, kE1000TxRingSlots * sizeof(E1000TxDesc));
+        E1000Write(ctx, kE1000RegTdh, 0u);
+        E1000Write(ctx, kE1000RegTdt, 0u);
+        E1000Write(ctx, kE1000RegTipg, 0x0060200Au);
+
+        if (E1000EnableDatapath(ctx))
+            (void)DriverOperationGateOpen(&ctx.operations);
+    }
+}
+
+bool E1000SuspendPrepare()
+{
+    for (u32 i = 0u; i < g_e1000_count; ++i)
+    {
+        E1000Ctx& ctx = g_e1000s[i];
+        if (ctx.mmio == nullptr || E1000IsGone(ctx) || !ctx.stack_bound)
+            continue;
+        if (DriverOperationGatePinCount(&ctx.operations) != 0u)
+        {
+            E1000SuspendResume();
+            return false;
+        }
+        (void)DriverOperationGateClose(&ctx.operations);
+        if (DriverOperationGatePinCount(&ctx.operations) != 0u)
+        {
+            (void)DriverOperationGateOpen(&ctx.operations);
+            E1000SuspendResume();
+            return false;
+        }
+        // Reclaim completed TX descriptors; refuse S3 if any TX is still in flight.
+        bool tx_busy = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(ctx.tx_lock);
+            while (ctx.tx_in_flight != 0u)
+            {
+                const u64 clean_off = u64(ctx.tx_clean) * sizeof(E1000TxDesc);
+                mm::DmaSyncForCpu(ctx.tx_ring_dma, clean_off, sizeof(E1000TxDesc));
+                if ((ctx.tx_ring[ctx.tx_clean].sta & kE1000TxStatusDd) == 0u)
+                    break;
+                ctx.tx_clean = (ctx.tx_clean + 1u) % kE1000TxRingSlots;
+                --ctx.tx_in_flight;
+            }
+            tx_busy = (ctx.tx_in_flight != 0u);
+            sync::SpinLockRelease(ctx.tx_lock, flags);
+        }
+        if (tx_busy)
+        {
+            (void)DriverOperationGateOpen(&ctx.operations);
+            E1000SuspendResume();
+            return false;
+        }
+        if (!E1000StatusGone(E1000Read(ctx, kE1000RegStatus)))
+        {
+            E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
+            (void)E1000Read(ctx, kE1000RegIcr);
+            E1000Write(ctx, kE1000RegRctl, 0u);
+            E1000Write(ctx, kE1000RegTctl, 0u);
+            (void)E1000Read(ctx, kE1000RegStatus);
+            E1000Delay();
+        }
+        (void)E1000DisableBusMaster(ctx);
+        ctx.s3_suspended = true;
+    }
+    return true;
+}
+
 } // namespace
 
 ::duetos::core::Result<void> NetShutdown()
@@ -1600,6 +1735,42 @@ bool HasOnlineBackendWithoutRestartContract()
     arch::SerialWriteHex(dropped);
     arch::SerialWrite(" NIC records\n");
     return {};
+}
+
+::duetos::power::SuspendVerdict NetSuspendPrepare()
+{
+    {
+        sync::SpinLockGuard guard(g_nic_registry_lock);
+        if (g_nic_registry_state == NicRegistryState::Stopped)
+            return ::duetos::power::SuspendVerdict::Ready;
+        if (g_nic_registry_state != NicRegistryState::Running)
+            return ::duetos::power::SuspendVerdict::Refuse;
+        if (HasOnlineBackendWithoutS3Contract())
+            return ::duetos::power::SuspendVerdict::Refuse;
+    }
+
+    if (!E1000SuspendPrepare())
+        return ::duetos::power::SuspendVerdict::Refuse;
+    if (!PcnetSuspendPrepare())
+    {
+        E1000SuspendResume();
+        return ::duetos::power::SuspendVerdict::Refuse;
+    }
+    if (!::duetos::drivers::virtio::VirtioNetSuspendPrepare())
+    {
+        PcnetSuspendResume();
+        E1000SuspendResume();
+        return ::duetos::power::SuspendVerdict::Refuse;
+    }
+    return ::duetos::power::SuspendVerdict::Ready;
+}
+
+void NetSuspendResume()
+{
+    E1000SuspendResume();
+    PcnetSuspendResume();
+    ::duetos::drivers::virtio::VirtioNetSuspendResume();
+    KLOG_INFO("drivers/net", "S3 resume complete (existing MMIO + DMA rings restored)");
 }
 
 u64 NicCount()

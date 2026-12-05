@@ -1,5 +1,6 @@
 #pragma once
 
+#include "power/suspend.h"
 #include "util/types.h"
 
 /*
@@ -88,6 +89,14 @@ void NvmeInit();
 /// framebuffer document for their MMIO mappings + block
 /// handles). Idempotent.
 void NvmeTeardown();
+
+/// S3 suspend hooks. Prepare refuses when any I/O is in flight; otherwise
+/// disables CC.EN (waiting for CSTS.RDY=0), masks MSI-X, and clears PCI BME
+/// while retaining mapped MMIO and DMA queue/staging buffers. Resume
+/// re-programs the controller over existing MMIO/DMA buffers without calling
+/// `mm::MapMmio` or allocating frames.
+::duetos::power::SuspendVerdict NvmeSuspendPrepare();
+void NvmeSuspendResume();
 
 /// Boot-time self-test: if an NVMe block device exists, reads
 /// LBA 0 and asserts the first 8 bytes match the marker

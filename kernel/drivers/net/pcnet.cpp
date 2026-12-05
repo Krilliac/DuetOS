@@ -68,6 +68,7 @@ struct PcnetCtx
     bool quarantined;
     bool online;
     bool gone;
+    bool s3_suspended;
 
     mm::DmaBuffer init_dma;
     mm::DmaBuffer rx_ring_dma;
@@ -168,6 +169,7 @@ void ClearRuntimeFields(PcnetCtx& ctx)
     ctx.quarantined = false;
     __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
+    ctx.s3_suspended = false;
     ctx.init_dma = {};
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
@@ -964,6 +966,120 @@ void PcnetHealthPoll()
                 PcnetMarkGone(ctx, raw, "poll");
         }
         ReleaseOperation(ctx);
+    }
+}
+
+bool PcnetSuspendPrepare()
+{
+    for (u32 i = 0u; i < g_pcnet_count; ++i)
+    {
+        PcnetCtx& ctx = g_pcnet[i];
+        if (PcnetIsGone(ctx) || !__atomic_load_n(&ctx.online, __ATOMIC_ACQUIRE))
+            continue;
+        if (DriverOperationGatePinCount(&ctx.operations) != 0u)
+        {
+            PcnetSuspendResume();
+            return false;
+        }
+        (void)DriverOperationGateClose(&ctx.operations);
+        if (DriverOperationGatePinCount(&ctx.operations) != 0u)
+        {
+            (void)DriverOperationGateOpen(&ctx.operations);
+            PcnetSuspendResume();
+            return false;
+        }
+        // Reclaim completed TX slots; refuse S3 if any TX descriptor is still in flight.
+        bool tx_busy = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(ctx.tx_lock);
+            while (ctx.tx_cursor.in_flight != 0u)
+            {
+                const u32 clean = ctx.tx_cursor.clean;
+                const u64 off = u64(clean) * sizeof(contract::PcnetDescriptor);
+                mm::DmaSyncForCpu(ctx.tx_ring_dma, off, sizeof(contract::PcnetDescriptor));
+                if ((ctx.tx_ring[clean].status & contract::kDescriptorOwn) != 0u)
+                    break;
+                (void)contract::TxReclaimOne(ctx.tx_cursor);
+            }
+            tx_busy = (ctx.tx_cursor.in_flight != 0u);
+            sync::SpinLockRelease(ctx.tx_lock, flags);
+        }
+        if (tx_busy)
+        {
+            (void)DriverOperationGateOpen(&ctx.operations);
+            PcnetSuspendResume();
+            return false;
+        }
+        // Stop controller and clear BME while retaining existing DMA buffers + I/O port.
+        WriteCsr(ctx, 0u, contract::kCsr0Stop);
+        for (u32 tries = 0u; tries < 10000u; ++tries)
+        {
+            const u32 raw = ReadCsrRaw32(ctx, 0u);
+            if (contract::Csr0IoGone(raw))
+                break;
+            const u16 status = static_cast<u16>(raw);
+            if ((status & contract::kCsr0Stop) != 0u && (status & (contract::kCsr0RxOn | contract::kCsr0TxOn)) == 0u)
+                break;
+            DelayController();
+        }
+        (void)DisableBusMaster(ctx);
+        ctx.dma_published = false;
+        ctx.s3_suspended = true;
+    }
+    return true;
+}
+
+void PcnetSuspendResume()
+{
+    for (u32 i = 0u; i < g_pcnet_count; ++i)
+    {
+        PcnetCtx& ctx = g_pcnet[i];
+        if (!ctx.s3_suspended)
+            continue;
+        ctx.s3_suspended = false;
+        if (PcnetIsGone(ctx) || ctx.io == 0u || ctx.rx_ring == nullptr || ctx.tx_ring == nullptr ||
+            ctx.init_block == nullptr)
+        {
+            continue;
+        }
+        // Re-program existing DMA rings in place without allocating memory or remapping BARs.
+        if (!EnableIoDecode(ctx) || !ResetAndSelectStyle(ctx))
+        {
+            __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
+            continue;
+        }
+        for (u32 s = 0u; s < contract::kRxRingSlots; ++s)
+        {
+            contract::PcnetDescriptor& d = ctx.rx_ring[s];
+            d.address = static_cast<u32>(ctx.rx_buf_dma.phys + u64(s) * contract::kBufferBytes);
+            d.buffer_count = contract::EncodeBufferCount(contract::kBufferBytes);
+            d.message = 0u;
+            d.reserved = 0u;
+            d.status = contract::kDescriptorOwn;
+        }
+        for (u32 s = 0u; s < contract::kTxRingSlots; ++s)
+        {
+            contract::PcnetDescriptor& d = ctx.tx_ring[s];
+            d.address = static_cast<u32>(ctx.tx_buf_dma.phys + u64(s) * contract::kBufferBytes);
+            d.buffer_count = 0u;
+            d.status = 0u;
+            d.message = 0u;
+            d.reserved = 0u;
+        }
+        ctx.rx_cursor = 0u;
+        ctx.rx_discard_until_end = false;
+        ctx.tx_cursor = {};
+        mm::DmaSyncForDevice(ctx.init_dma, 0u, sizeof(contract::PcnetInitBlock));
+        mm::DmaSyncForDevice(ctx.rx_ring_dma, 0u, contract::kRxRingSlots * sizeof(contract::PcnetDescriptor));
+        mm::DmaSyncForDevice(ctx.tx_ring_dma, 0u, contract::kTxRingSlots * sizeof(contract::PcnetDescriptor));
+        if (InitializeAndStart(ctx))
+        {
+            (void)DriverOperationGateOpen(&ctx.operations);
+        }
+        else
+        {
+            __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
+        }
     }
 }
 

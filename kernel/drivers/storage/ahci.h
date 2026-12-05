@@ -1,5 +1,6 @@
 #pragma once
 
+#include "power/suspend.h"
 #include "util/types.h"
 
 /*
@@ -62,6 +63,14 @@ void AhciInit();
 /// leaked because the block layer has no Unregister yet —
 /// future slice. Idempotent.
 void AhciTeardown();
+
+/// S3 suspend hooks. Prepare refuses when any port I/O is in flight; otherwise
+/// stops every online port's command engine and clears PCI Bus Master Enable
+/// while retaining mapped HBA MMIO and per-port DMA scratch regions. Resume
+/// re-enables GHC.AE and re-programs PxCLB/PxFB/FRE/ST over existing buffers
+/// without calling `mm::MapMmio` or allocating DMA memory.
+::duetos::power::SuspendVerdict AhciSuspendPrepare();
+void AhciSuspendResume();
 
 /// Boot-time self-test: if any SATA drive is registered, read
 /// LBA 0 and assert the 0x55AA boot signature at offset 510/511.

@@ -36,7 +36,7 @@ struct VirtioStats
 {
     u32 probed_total; // virtio PCI functions visited
     u32 attached;     // probed_total minus skipped / failed
-    u32 by_class[16]; // count per VirtioClass enum value (sparse)
+    u32 by_class[24]; // count per VirtioClass enum value (covers 0..23 incl. input=18, vsock=19)
     bool init_done;
     u8 _pad[3];
 };
@@ -60,19 +60,42 @@ u32 VirtioModuleGeneration();
 /// printer + the wiki sync to report what came online.
 VirtioStats GetStats();
 
-// Per-class probes and quiesce hooks.
+// Per-class probes, quiesce, and surprise-removal detach hooks.
 bool VirtioRngProbe(const VirtioPciLayout& L);
 void VirtioRngQuiesce();
+bool VirtioRngDetach(pci::DeviceAddress addr);
 bool VirtioBlkProbe(const VirtioPciLayout& L);
 bool VirtioBlkIsAttached(pci::DeviceAddress addr);
+bool VirtioBlkDetach(pci::DeviceAddress addr);
 bool VirtioNetProbe(const VirtioPciLayout& L);
 bool VirtioNetIsStaged(pci::DeviceAddress addr);
+bool VirtioNetDetach(pci::DeviceAddress addr);
 bool VirtioConsoleProbe(const VirtioPciLayout& L);
 void VirtioConsoleQuiesce();
+bool VirtioConsoleDetach(pci::DeviceAddress addr);
 bool VirtioBalloonProbe(const VirtioPciLayout& L);
 void VirtioBalloonQuiesce();
+bool VirtioBalloonDetach(pci::DeviceAddress addr);
 bool VirtioInputProbe(const VirtioPciLayout& L);
 void VirtioInputQuiesce();
+bool VirtioInputDetach(pci::DeviceAddress addr);
+bool VirtioScsiProbe(const VirtioPciLayout& L);
+void VirtioScsiQuiesce();
+bool VirtioScsiDetach(pci::DeviceAddress addr);
+bool VirtioVsockProbe(const VirtioPciLayout& L);
+void VirtioVsockQuiesce();
+bool VirtioVsockDetach(pci::DeviceAddress addr);
+
+/// Detach a specific VirtIO PCI function by BDF (surprise removal or explicit
+/// hot-unplug). Bumps the VirtIO module generation and routes to the owning
+/// class driver's detach/quiesce path. Returns true if an attached function
+/// matched `addr`.
+bool VirtioPciDetachDevice(pci::DeviceAddress addr);
+
+/// Boot-time self-test for VirtIO multiport console, SCSI/vsock ring builders,
+/// and PCI/MMIO surprise-removal guards. Safe to run when optional QEMU
+/// devices (virtio-scsi, virtio-vsock) are not attached.
+void VirtioSelfTest();
 
 /// Boot-time self-test for the virtio-input evdev → KeyEvent
 /// decoder. Pure translation (capture seam, no device); panics on
@@ -107,6 +130,13 @@ bool VirtioConsoleWrite(const char* buf, u32 len);
 /// caller wraps this in a busy-poll or in a future timer-tick
 /// driven shell-input loop.
 bool VirtioConsolePollByte(u8* out);
+
+/// Multiport virtio-console helpers (`VIRTIO_CONSOLE_F_MULTIPORT`). Port 0 is
+/// always the backward-compatible default port.
+bool VirtioConsoleWritePort(u32 port_id, const char* buf, u32 len);
+bool VirtioConsolePollBytePort(u32 port_id, u8* out);
+u32 VirtioConsolePortCount();
+bool VirtioConsolePortOpen(u32 port_id);
 
 /// Transmit one Ethernet frame over the attached virtio-net
 /// device. `frame` may point anywhere readable — the bytes are

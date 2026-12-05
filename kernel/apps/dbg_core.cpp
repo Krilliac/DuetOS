@@ -351,54 +351,34 @@ usize ScanBytes(u64 pid, const u8* needle, usize nlen, u64* hits, usize cap)
     if (!runtime_access)
         return 0;
     mm::AddressSpace* as = p->as;
-    // The sleepable mutation lock makes the region count and every numeric
-    // index stable for the complete scan. Each iteration copies only a VA
-    // while the structural spinlock is held; no region-table pointer escapes.
-    // AddressSpaceLookupUserFrame then returns an unpinned frame snapshot,
-    // whose lifetime remains stable because this scope still owns the mutation
-    // lock. Page copying and byte scanning happen with the spinlock released.
-    sched::MutexLock(&as->mutation_lock);
-    u16 region_count = 0;
-    bool ledger_valid = true;
-    {
-        sync::SpinLockGuard region_guard(as->regions_lock);
-        ledger_valid = as->region_count <= as->region_capacity && as->region_count <= as->frame_budget &&
-                       (as->region_count == 0 || as->regions != nullptr);
-        if (ledger_valid)
-            region_count = as->region_count;
-    }
+    // Walk owned user regions through the O(1) transaction-safe indexed copy
+    // helper. Each page copy holds `as->mutation_lock` across ledger/PTE
+    // validation and direct-map copy, so no raw `PhysAddr`, `PhysToVirt`, or
+    // region-table pointer escapes into `dbg_core.cpp` and full-AS scans stay
+    // O(N) instead of O(N^2).
     u8 page[mm::kPageSize];
+    bool ledger_valid = true;
     u16 failed_region = 0;
-    for (u16 r = 0; ledger_valid && r < region_count; ++r)
+    for (u16 r = 0; r < static_cast<u16>(mm::kMaxUserVmRegionsPerAs); ++r)
     {
         u64 base = 0;
+        const mm::AddressSpaceRegionCopyStatus status = mm::AddressSpaceCopyUserRegionPageByIndex(as, r, &base, page);
+        if (status == mm::AddressSpaceRegionCopyStatus::EndOfTable)
         {
-            sync::SpinLockGuard region_guard(as->regions_lock);
-            if (r >= as->region_count)
-            {
-                ledger_valid = false;
-                failed_region = r;
-                break;
-            }
-            base = as->regions[r].vaddr;
+            break;
         }
-        const mm::PhysAddr frame = mm::AddressSpaceLookupUserFrame(as, base);
-        if (frame == mm::kNullFrame)
+        if (status != mm::AddressSpaceRegionCopyStatus::Ok)
         {
             ledger_valid = false;
             failed_region = r;
             break;
         }
-        const auto* source = static_cast<const u8*>(mm::PhysToVirt(frame));
-        for (u64 offset = 0; offset < mm::kPageSize; ++offset)
-            page[offset] = source[offset];
         // Scan the 4 KiB page; tail-spill match must fit before
         // the page end (we deliberately don't span pages here —
         // a needle straddling a page boundary won't match. That's
         // a known v0 GAP; documented in the Disasm wiki page.
         ScanSpan(page, sizeof(page), base, needle, nlen, hits, cap, hit_count, match_count);
     }
-    sched::MutexUnlock(&as->mutation_lock);
     if (!ledger_valid)
         KLOG_WARN_V("apps/dbg", "ScanBytes aborted on incoherent region ledger index", failed_region);
     if (match_count > hit_count)

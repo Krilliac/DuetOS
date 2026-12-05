@@ -27,6 +27,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
+#include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "core/panic.h"
@@ -230,10 +231,21 @@ struct Controller
     // between polls instead of burning CPU. Polling-only fallback
     // preserved for controllers that don't expose MSI-X.
     u8 irq_vector;
+    pci::MsixRoute msix_route;
     duetos::sched::WaitQueue cq_wait;
+    bool suspended;
 };
 
 constinit Controller g_ctrl = {};
+constinit u32 g_nvme_in_flight = 0;
+
+struct NvmeIoFlightScope
+{
+    NvmeIoFlightScope() { __atomic_fetch_add(&g_nvme_in_flight, 1u, __ATOMIC_SEQ_CST); }
+    ~NvmeIoFlightScope() { __atomic_fetch_sub(&g_nvme_in_flight, 1u, __ATOMIC_ACQ_REL); }
+    NvmeIoFlightScope(const NvmeIoFlightScope&) = delete;
+    NvmeIoFlightScope& operator=(const NvmeIoFlightScope&) = delete;
+};
 constinit pci::DeviceAddress g_cached_pci_addr = {};
 constinit u64 g_cached_bar0_phys = 0;
 constinit u64 g_cached_bar0_size = 0;
@@ -972,11 +984,12 @@ void BuildPrp(u32 byte_count, u64* prp1_out, u64* prp2_out)
 
 i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
 {
+    NvmeIoFlightScope flight;
     if (count == 0)
     {
         return -1;
     }
-    if (!g_ctrl.online)
+    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
     {
         return -1;
     }
@@ -1087,7 +1100,8 @@ i32 NvmeBlockWrite(void* /*cookie*/, u64 lba, u32 count, const void* buf)
 i32 NvmeBlockFlush(void* /*cookie*/)
 {
     KDBG(Storage, "drivers/nvme", "NvmeBlockFlush");
-    if (!g_ctrl.online)
+    NvmeIoFlightScope flight;
+    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
         return -1;
 
     SqEntry e{};
@@ -1113,7 +1127,8 @@ i32 NvmeBlockFlush(void* /*cookie*/)
 i32 NvmeBlockDiscard(void* /*cookie*/, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockDiscard", "lba", lba, "count", count);
-    if (!g_ctrl.online)
+    NvmeIoFlightScope flight;
+    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0)
         return -1;
@@ -1572,7 +1587,7 @@ void NvmeInit()
         pci_addr.bus = dev->addr.bus;
         pci_addr.device = dev->addr.device;
         pci_addr.function = dev->addr.function;
-        auto r = pci::PciMsixBindSimple(pci_addr, /*entry_index=*/0, NvmeIrqHandler, /*out_route=*/nullptr);
+        auto r = pci::PciMsixBindSimple(pci_addr, /*entry_index=*/0, NvmeIrqHandler, &g_ctrl.msix_route);
         if (r.has_value())
         {
             g_ctrl.irq_vector = r.value();
@@ -1713,7 +1728,144 @@ void NvmeTeardown()
     g_ctrl.has_pci_addr = false;
     g_ctrl.pci_addr = {};
     g_ctrl.irq_vector = 0;
+    g_ctrl.msix_route = {};
     g_ctrl.cq_wait = {};
+    g_ctrl.suspended = false;
+}
+
+::duetos::power::SuspendVerdict NvmeSuspendPrepare()
+{
+    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE))
+        return ::duetos::power::SuspendVerdict::Ready;
+    if (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_ACQUIRE) != 0u || g_panic_write_active)
+        return ::duetos::power::SuspendVerdict::Refuse;
+
+    // Close admission first, then re-verify zero in-flight I/O with SEQ_CST
+    // Dekker ordering so no concurrent I/O request can slip past on SMP.
+    __atomic_store_n(&g_ctrl.online, false, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_SEQ_CST) != 0u)
+    {
+        __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
+        return ::duetos::power::SuspendVerdict::Refuse;
+    }
+
+    // Quiesce controller DMA and interrupts while retaining MMIO + DMA pages.
+    if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
+    {
+        const u32 cc = Reg32(kRegCc);
+        if ((cc & kCcEnable) != 0u)
+        {
+            Reg32(kRegCc) = cc & ~kCcEnable;
+            (void)WaitReady(0);
+        }
+    }
+    if (g_ctrl.has_pci_addr)
+    {
+        if (g_ctrl.irq_vector != 0u)
+            pci::PciMsixFunctionMask(g_ctrl.pci_addr);
+        const u32 cmd_status = pci::PciConfigRead32(g_ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & kPciCmdBusMaster) != 0u)
+            {
+                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
+                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
+            }
+        }
+    }
+    g_ctrl.suspended = true;
+    return ::duetos::power::SuspendVerdict::Ready;
+}
+
+void NvmeSuspendResume()
+{
+    if (!g_ctrl.suspended)
+        return;
+    g_ctrl.suspended = false;
+
+    if (!g_ctrl.has_pci_addr || g_ctrl.mmio == nullptr || g_ctrl.admin.sq_phys == 0 || g_ctrl.admin.cq_phys == 0 ||
+        g_ctrl.io.sq_phys == 0 || g_ctrl.io.cq_phys == 0)
+    {
+        return;
+    }
+
+    // Re-enable PCI MMIO decode + Bus Master without touching mm::MapMmio.
+    EnablePciBusMaster(g_ctrl.pci_addr);
+    if (Reg32(kRegCsts) == kMmioGone)
+        return;
+
+    // Reset existing queue memory and ring pointers in place (zero allocations).
+    ZeroFrame(g_ctrl.admin.sq_phys);
+    ZeroFrame(g_ctrl.admin.cq_phys);
+    ZeroFrame(g_ctrl.io.sq_phys);
+    ZeroFrame(g_ctrl.io.cq_phys);
+    g_ctrl.admin.sq_tail = 0;
+    g_ctrl.admin.cq_head = 0;
+    g_ctrl.admin.expected_phase = 1;
+    g_ctrl.io.sq_tail = 0;
+    g_ctrl.io.cq_head = 0;
+    g_ctrl.io.expected_phase = 1;
+
+    // Disable CC.EN -> wait RDY=0 -> reprogram AQA/ASQ/ACQ -> enable CC.EN -> wait RDY=1.
+    const u32 cc_pre = Reg32(kRegCc);
+    if ((cc_pre & kCcEnable) != 0u)
+    {
+        Reg32(kRegCc) = cc_pre & ~kCcEnable;
+        if (!WaitReady(0))
+            return;
+    }
+
+    const u32 aqs0 = (g_ctrl.admin_queue_entries - 1u) & 0xFFFu;
+    Reg32(kRegAqa) = aqs0 | (aqs0 << 16u);
+    Reg64(kRegAsq) = g_ctrl.admin.sq_phys;
+    Reg64(kRegAcq) = g_ctrl.admin.cq_phys;
+
+    u32 cc = 0u;
+    cc |= (kHostMpsEncoding & 0xFu) << 7u;
+    cc |= (6u << 16u); // IOSQES
+    cc |= (4u << 20u); // IOCQES
+    cc |= kCcEnable;
+    Reg32(kRegCc) = cc;
+    if (!WaitReady(kCstsReady))
+        return;
+
+    // Re-program MSI-X table entry over existing mapped table VA (no MapMmio).
+    if (g_ctrl.irq_vector != 0u && g_ctrl.msix_route.table_base != nullptr)
+    {
+        const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
+        pci::PciMsixSetEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size, g_ctrl.msix_route.entry_index,
+                             bsp_id, g_ctrl.irq_vector);
+        pci::PciMsixUnmaskEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size,
+                                g_ctrl.msix_route.entry_index);
+        pci::PciMsixEnable(g_ctrl.pci_addr);
+        pci::PciMsixFunctionUnmask(g_ctrl.pci_addr);
+    }
+
+    // Re-create I/O CQ and I/O SQ using the existing DMA ring pages. S3 resume
+    // runs with interrupts disabled, so use PanicWriteScope to stay strictly
+    // polled without taking sleeping mutexes.
+    PanicWriteScope polled_scope;
+    const u32 qs0 = (g_ctrl.io_queue_entries - 1u) & 0xFFFFu;
+
+    SqEntry cq_cmd{};
+    cq_cmd.cdw0 = kAdminOpCreateCq;
+    cq_cmd.prp1 = g_ctrl.io.cq_phys;
+    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    cq_cmd.cdw11 = 0x1u | ((g_ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
+    if (!SubmitAndWait(g_ctrl.admin, cq_cmd))
+        return;
+
+    SqEntry sq_cmd{};
+    sq_cmd.cdw0 = kAdminOpCreateSq;
+    sq_cmd.prp1 = g_ctrl.io.sq_phys;
+    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    sq_cmd.cdw11 = 0x1u | (1u << 16u);
+    if (!SubmitAndWait(g_ctrl.admin, sq_cmd))
+        return;
+
+    __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
+    KLOG_INFO("drivers/nvme", "S3 resume complete (existing MMIO + DMA rings restored)");
 }
 
 void NvmeSelfTest()

@@ -3,6 +3,7 @@
 
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
+#include "mm/kheap.h"
 
 /*
  * DuetOS — Vulkan WSI (surface + swapchain) implementation.
@@ -226,11 +227,16 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
         return;
     }
     auto& rec = g_swapchain_data[slot];
+    u16* detached_depths[kMaxSwapchainImages]{};
+    u32 detached_count = 0;
     for (u32 i = 0; i < rec.image_count; ++i)
     {
         if (HandleInRange(rec.images[i], kImageBase))
         {
             const u32 islot = SlotOf(rec.images[i], kImageBase);
+            u16* d = DepthSurfaceDetachLocked(rec.images[i]);
+            if (d != nullptr && detached_count < kMaxSwapchainImages)
+                detached_depths[detached_count++] = d;
             g_image_data[islot] = ImageRecord{};
             (void)PoolFree(g_image_pool, islot);
         }
@@ -238,6 +244,8 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
     rec = SwapchainRecord{};
     (void)PoolFree(g_swapchain_pool, slot);
     sync::SpinLockRelease(g_vk_lock, flags);
+    for (u32 i = 0; i < detached_count; ++i)
+        mm::KFree(detached_depths[i]);
 }
 
 VkResult VkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR sc, u32* count, VkImage* images)

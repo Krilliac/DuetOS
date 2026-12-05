@@ -23,6 +23,7 @@
 #include "net/socket.h"
 #include "proc/job.h"
 #include "util/string.h"
+#include "subsystems/audio/audio_backend.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
@@ -1342,6 +1343,9 @@ bool ProcessReserveWin32SectionHandle(Process* owner, Process::Win32SectionHandl
 {
     if (owner == nullptr || reservation_out == nullptr)
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool reserved = false;
     Process::Win32SectionHandleReservation reservation{};
@@ -1379,6 +1383,9 @@ bool ProcessPublishWin32SectionHandle(Process* owner, const Process::Win32Sectio
     {
         return false;
     }
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     const Process::Win32SectionHandleIdentity identity{reservation.slot, reservation.generation};
     const u64 handle = EncodeWin32SectionHandle(identity);
@@ -1425,6 +1432,9 @@ bool ProcessAcquireWin32SectionHandle(Process* owner, u64 handle, subsystems::wi
 {
     Process::Win32SectionHandleIdentity identity{};
     if (owner == nullptr || key_out == nullptr || !DecodeWin32SectionHandle(handle, &identity))
+        return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
         return false;
 
     subsystems::win32::section::SectionKey key = subsystems::win32::section::kInvalidSectionKey;
@@ -1473,6 +1483,9 @@ bool ProcessDetachWin32SectionHandle(Process* owner, u64 handle, subsystems::win
     Process::Win32SectionHandleIdentity identity{};
     if (owner == nullptr || key_out == nullptr || !DecodeWin32SectionHandle(handle, &identity))
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool detached = false;
     subsystems::win32::section::SectionKey key = subsystems::win32::section::kInvalidSectionKey;
@@ -1518,6 +1531,9 @@ bool ProcessReserveWin32SectionView(Process* owner, Process::Win32SectionViewRes
 {
     if (owner == nullptr || reservation_out == nullptr)
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool reserved = false;
     Process::Win32SectionViewReservation reservation{};
@@ -1548,16 +1564,34 @@ bool ProcessPublishWin32SectionView(Process* owner, const Process::Win32SectionV
                                     subsystems::win32::section::SectionKey key, u64 base_va)
 {
     if (owner == nullptr || reservation.slot >= Process::kWin32SectionCap || reservation.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0 || (base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool published = false;
     const u32 slot = static_cast<u32>(util::MaskedIndex(reservation.slot, Process::kWin32SectionCap));
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_section_lock);
+    bool duplicate_base = false;
+    for (u32 i = 0; i < Process::kWin32SectionCap; ++i)
+    {
+        if (i == slot)
+            continue;
+        const Process::Win32SectionView& other = owner->win32_section_views[i];
+        if ((other.state == Process::Win32SectionViewState::Live ||
+             other.state == Process::Win32SectionViewState::Claimed) &&
+            other.base_va == base_va)
+        {
+            duplicate_base = true;
+            break;
+        }
+    }
     Process::Win32SectionView& row = owner->win32_section_views[slot];
-    if (row.state == Process::Win32SectionViewState::Reserved && row.generation == reservation.generation)
+    if (!duplicate_base && row.state == Process::Win32SectionViewState::Reserved &&
+        row.generation == reservation.generation)
     {
         row.key = key;
         row.base_va = base_va;
@@ -1587,7 +1621,7 @@ void ProcessAbortWin32SectionView(Process* owner, const Process::Win32SectionVie
 
 bool ProcessClaimWin32SectionView(Process* owner, u64 base_va, Process::Win32SectionViewClaim* claim_out)
 {
-    if (owner == nullptr || claim_out == nullptr || base_va == 0)
+    if (owner == nullptr || claim_out == nullptr || base_va == 0 || (base_va & (mm::kPageSize - 1)) != 0)
         return false;
 
     bool claimed = false;
@@ -1622,7 +1656,8 @@ bool ProcessClaimWin32SectionViewExact(Process* owner, const Process::Win32Secti
                                        Process::Win32SectionViewClaim* claim_out)
 {
     if (owner == nullptr || claim_out == nullptr || reservation.slot >= Process::kWin32SectionCap ||
-        reservation.generation == 0 || !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0)
+        reservation.generation == 0 || !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0 ||
+        (base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1652,7 +1687,8 @@ bool ProcessClaimWin32SectionViewExact(Process* owner, const Process::Win32Secti
 bool ProcessRestoreWin32SectionView(Process* owner, const Process::Win32SectionViewClaim& claim)
 {
     if (owner == nullptr || claim.slot >= Process::kWin32SectionCap || claim.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0 ||
+        (claim.base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1674,7 +1710,8 @@ bool ProcessRestoreWin32SectionView(Process* owner, const Process::Win32SectionV
 bool ProcessFinishWin32SectionView(Process* owner, const Process::Win32SectionViewClaim& claim)
 {
     if (owner == nullptr || claim.slot >= Process::kWin32SectionCap || claim.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0 ||
+        (claim.base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1762,12 +1799,18 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
     if (owner == nullptr || snapshot == nullptr)
         return;
 
+    u32 leaked_reserved_handles = 0;
+    u32 leaked_reserved_views = 0;
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_section_lock);
     for (u32 slot = 0; slot < Process::kWin32SectionCap; ++slot)
     {
         Process::Win32SectionHandle& handle = owner->win32_section_handles[slot];
-        if (handle.state == Process::Win32SectionHandleState::Live &&
-            subsystems::win32::section::SectionKeyIsValid(handle.key))
+        if (handle.state == Process::Win32SectionHandleState::Reserved)
+        {
+            ++leaked_reserved_handles;
+        }
+        else if (handle.state == Process::Win32SectionHandleState::Live &&
+                 subsystems::win32::section::SectionKeyIsValid(handle.key))
         {
             snapshot->handle_keys[snapshot->handle_count++] = handle.key;
         }
@@ -1775,9 +1818,13 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
         handle.key = subsystems::win32::section::kInvalidSectionKey;
 
         Process::Win32SectionView& view = owner->win32_section_views[slot];
-        if ((view.state == Process::Win32SectionViewState::Live ||
-             view.state == Process::Win32SectionViewState::Claimed) &&
-            subsystems::win32::section::SectionKeyIsValid(view.key) && view.base_va != 0)
+        if (view.state == Process::Win32SectionViewState::Reserved)
+        {
+            ++leaked_reserved_views;
+        }
+        else if ((view.state == Process::Win32SectionViewState::Live ||
+                  view.state == Process::Win32SectionViewState::Claimed) &&
+                 subsystems::win32::section::SectionKeyIsValid(view.key) && view.base_va != 0)
         {
             Process::Win32SectionViewClaim& detached = snapshot->views[snapshot->view_count++];
             detached.slot = slot;
@@ -1790,6 +1837,11 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
         view.base_va = 0;
     }
     sync::SpinLockRelease(owner->win32_section_lock, flags);
+    if (leaked_reserved_handles != 0 || leaked_reserved_views != 0)
+    {
+        KLOG_WARN_2V("core/process", "DetachAllWin32SectionRows observed Reserved rows at teardown", "reserved_handles",
+                     leaked_reserved_handles, "reserved_views", leaked_reserved_views);
+    }
 }
 
 } // namespace
@@ -2208,6 +2260,9 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // Cancel and release any pending Win32 registry change-notification
     // watches owned by this PID so their KEvent refs do not leak.
     ::duetos::subsystems::win32::registry::ReleaseWatchesForProcess(p->pid);
+
+    // Release any audio mixer producer cursors claimed by this PID.
+    ::duetos::subsystems::audio::ReleaseProducersForOwner(p->pid);
 
     // Atomically detach every Section handle and view row before touching the
     // global pool or this address space. The Published -> Exiting transition

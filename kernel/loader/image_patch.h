@@ -14,10 +14,14 @@
 // and the loader's W^X-for-image guarantee.
 //
 // A frame returned by AddressSpaceLookupUserFrame is only a snapshot.
-// Every direct-map access below therefore holds the address-space mutation
-// transaction from lookup through the final byte access. This excludes
-// unmap/remap/release without weakening the user PTE's W^X permissions.
-// Callers must not already hold `as->mutation_lock`.
+// Classification (Wave 13 audit — Category B, Mutation-Locked Loader Patch):
+// `image_patch.h` is the sole remaining kernel caller of
+// `AddressSpaceLookupUserFrame`. Every direct-map access below acquires
+// `detail::ImagePatchMutationGuard` (`as->mutation_lock`) across both lookup
+// and final byte access, excluding unmap/remap/release without weakening user
+// PTE W^X permissions. Callers must not already hold `as->mutation_lock` and
+// must additionally hold either exclusive pre-publication ownership (PE/ELF
+// spawn) or an active `AddressSpaceReservationToken` (runtime DLL load).
 //
 // These checks/loops were duplicated three times (pe_loader reloc,
 // pe_loader IAT, dll_loader reloc). Three copies of one security

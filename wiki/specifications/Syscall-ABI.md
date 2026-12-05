@@ -1285,6 +1285,7 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 232 | `SYS_FILE_TRUNCATE` |
 | 233 | `SYS_DLL_LIFECYCLE` |
 | 234 | `SYS_GAMEPAD_RUMBLE` |
+| 235 | `SYS_AUDIO_READ` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -1543,4 +1544,5 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 232 | `SYS_FILE_TRUNCATE` | `rsi` = -1; `rdi` = Win32 file handle rsi = target size in bytes | — |
 | 233 | `SYS_DLL_LIFECYCLE` | `rdi` = DllLifecycleOp rsi; `r10` = operation-specific scalars / user pointers rax = non-zero... | — |
 | 234 | `SYS_GAMEPAD_RUMBLE` | `rdi` = slot index (0; `rsi` = left (strong / low-frequency) motor speed; `rdx` = right (weak / high-frequency) motor speed | 0 on success, u64(-1) on bad/disconnected slot, bad speed, or error |
+| 235 | `SYS_AUDIO_READ` | `rdi` = i16* user destination buffer rsi = u64 byte capacity of d... | frames copied, or 0 if capture inactive / empty / fault |
 <!-- /AUTO:syscall_args -->

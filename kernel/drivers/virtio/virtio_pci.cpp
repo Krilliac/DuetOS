@@ -146,11 +146,14 @@ VirtioPciLayout VirtioPciProbe(pci::DeviceAddress addr)
 {
     VirtioPciLayout L = {};
     L.addr = addr;
-    L.cls = VirtioClassFromDeviceId(pci::PciConfigRead16(addr, 0x02));
+    const u32 vendor_device = pci::PciConfigRead32(addr, 0x00);
+    if (VirtioPciIdGone(vendor_device) || static_cast<u16>(vendor_device & 0xFFFFu) != kVirtioVendorId)
+        return L;
+    L.cls = VirtioClassFromDeviceId(static_cast<u16>(vendor_device >> 16));
 
     // Capabilities-list present? PCI Status reg bit 4.
     const u16 status = pci::PciConfigRead16(addr, 0x06);
-    if ((status & (1U << 4)) == 0)
+    if (VirtioMmioGone16(status) || (status & (1U << 4)) == 0)
         return L;
     u8 cursor = pci::PciConfigRead8(addr, 0x34) & 0xFC;
     for (int hops = 0; hops < 48 && cursor != 0; ++hops)
@@ -223,32 +226,46 @@ VirtioPciLayout VirtioPciProbe(pci::DeviceAddress addr)
     // write the word back.
     {
         const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-        const u16 status16 = static_cast<u16>(cmd_status >> 16);
-        u16 cmd = static_cast<u16>(cmd_status & 0xFFFF);
+        if (VirtioMmioGone32(cmd_status))
+            return L;
+        u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
         cmd |= (kPciCmdMmio | kPciCmdBusMaster);
-        const u32 updated = static_cast<u32>(cmd) | (static_cast<u32>(status16) << 16);
-        pci::PciConfigWrite32(addr, 0x04, updated);
+        // W1C-safe write: leave upper 16-bit Status word zero.
+        pci::PciConfigWrite32(addr, 0x04, static_cast<u32>(cmd));
     }
 
     // Reset → wait for status to clear → ACK + DRIVER.
+    if (VirtioStatusGone(RdStatus(&L)))
+        return L;
     WrStatus(&L, 0);
     for (u32 i = 0; i < 1000; ++i)
     {
-        if (RdStatus(&L) == 0)
+        const u8 st = RdStatus(&L);
+        if (VirtioStatusGone(st))
+            return L;
+        if (st == 0)
             break;
         asm volatile("pause" ::: "memory");
     }
     L.device_status_after_reset = RdStatus(&L);
+    if (VirtioStatusGone(L.device_status_after_reset))
+        return L;
     WrStatus(&L, kStatusAck);
     WrStatus(&L, kStatusAck | kStatusDriver);
+    if (VirtioStatusGone(RdStatus(&L)))
+        return L;
 
     L.num_queues = *reinterpret_cast<volatile u16*>(L.common_cfg + kCcNumQueues);
+    if (VirtioMmioGone16(L.num_queues))
+        return L;
 
     // Snapshot device_features (low + high u32).
     *reinterpret_cast<volatile u32*>(L.common_cfg + kCcDeviceFeatureSelect) = 0;
     L.device_features_lo = *reinterpret_cast<volatile u32*>(L.common_cfg + kCcDeviceFeature);
     *reinterpret_cast<volatile u32*>(L.common_cfg + kCcDeviceFeatureSelect) = 1;
     L.device_features_hi = *reinterpret_cast<volatile u32*>(L.common_cfg + kCcDeviceFeature);
+    if (VirtioMmioGone32(L.device_features_lo) && VirtioMmioGone32(L.device_features_hi))
+        return L;
 
     L.present = true;
     KLOG_INFO_2V("drivers/virtio", "device probed", "device-id", static_cast<u64>(pci::PciConfigRead16(addr, 0x02)),
@@ -274,11 +291,14 @@ bool VirtioNegotiate(VirtioPciLayout* L, u64 driver_features)
     // Set FEATURES_OK and read back — device clears the bit if it
     // doesn't accept our subset.
     const u8 cur = RdStatus(L);
+    if (VirtioStatusGone(cur))
+        return false;
     WrStatus(L, static_cast<u8>(cur | kStatusFeaturesOk));
     const u8 reread = RdStatus(L);
-    if ((reread & kStatusFeaturesOk) == 0)
+    if (VirtioStatusGone(reread) || (reread & kStatusFeaturesOk) == 0)
     {
-        WrStatus(L, kStatusFailed);
+        if (!VirtioStatusGone(reread))
+            WrStatus(L, kStatusFailed);
         KLOG_WARN("drivers/virtio", "device rejected driver feature subset");
         return false;
     }
@@ -290,6 +310,18 @@ bool VirtioNegotiate(VirtioPciLayout* L, u64 driver_features)
     return true;
 }
 
+bool VirtioPciDeviceGone(const VirtioPciLayout* L)
+{
+    if (L == nullptr || !L->present)
+        return true;
+    const u32 vendor_device = pci::PciConfigRead32(L->addr, 0x00);
+    if (VirtioPciIdGone(vendor_device) || static_cast<u16>(vendor_device & 0xFFFFu) != kVirtioVendorId)
+        return true;
+    if (L->common_cfg != nullptr && VirtioStatusGone(RdStatus(L)))
+        return true;
+    return false;
+}
+
 void VirtioPciParkUnclaimed(VirtioPciLayout* L)
 {
     if (L == nullptr)
@@ -297,18 +329,25 @@ void VirtioPciParkUnclaimed(VirtioPciLayout* L)
     // W1C-safe PCI Command write FIRST: clear Bus Master Enable without
     // echoing upper-word Status W1C bits, stopping any further inbound DMA
     // or MSI-X memory writes before resetting the function or removing an ISR.
-    const u16 cmd = static_cast<u16>(pci::PciConfigRead16(L->addr, 0x04) & ~kPciCmdBusMaster);
+    const u16 raw_cmd = pci::PciConfigRead16(L->addr, 0x04);
+    if (VirtioMmioGone16(raw_cmd))
+        return;
+    const u16 cmd = static_cast<u16>(raw_cmd & ~kPciCmdBusMaster);
     pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
     if (L->common_cfg != nullptr)
     {
+        if (VirtioStatusGone(RdStatus(L)))
+            return;
         WrStatus(L, 0);
         for (u32 i = 0; i < 10000; ++i)
         {
-            if (RdStatus(L) == 0)
+            const u8 st = RdStatus(L);
+            if (st == 0 || VirtioStatusGone(st))
                 break;
             asm volatile("pause" ::: "memory");
         }
-        WrStatus(L, kStatusFailed);
+        if (!VirtioStatusGone(RdStatus(L)))
+            WrStatus(L, kStatusFailed);
     }
 }
 

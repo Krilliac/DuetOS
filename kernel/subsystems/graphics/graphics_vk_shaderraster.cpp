@@ -238,21 +238,16 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
 }
 
 // Run a fragment shader for one pixel. Sets gl_FragCoord then
-// executes the entry point; reads the Location 0 vec4 colour and
-// returns the packed BGRA8 word in `argb_out`. If `varyings` is
-// non-null, writes the interpolated values to each matching FS
-// Input Location before executing.
+// executes the entry point; reads the Location 0 vec4 colour into
+// `color_bits_out[4]` (Sf32 RGBA). If `varyings` is non-null, writes
+// the interpolated values to each matching FS Input Location before
+// executing.
 bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingSnapshot* varyings, u32 varying_n,
-                       const VaryingDerivs* derivs, u32* argb_out)
+                       const VaryingDerivs* derivs, u32 color_bits_out[4])
 {
-    if (fs == nullptr || argb_out == nullptr)
+    if (fs == nullptr || color_bits_out == nullptr)
         return false;
     spirv::ResetIO(fs);
-    // gl_FragCoord is a vec4 (x, y, z, 1/w). v1 supplies (px, py,
-    // 0, 1) so a shader that derives anything from gl_FragCoord
-    // sees the right pixel-space coordinate. Z and 1/w are zero
-    // because the v1 raster doesn't yet plumb perspective-correct
-    // interpolation.
     Sf32 fc[4] = {::duetos::core::Sf32FromU32(pixel_xy[0]), ::duetos::core::Sf32FromU32(pixel_xy[1]),
                   ::duetos::core::Sf32Zero(), ::duetos::core::Sf32One()};
     u32 fc_bits[4] = {Sf32ToBits(fc[0]), Sf32ToBits(fc[1]), Sf32ToBits(fc[2]), Sf32ToBits(fc[3])};
@@ -267,23 +262,59 @@ bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingS
     }
     if (!spirv::ExecuteEntryPoint(fs, "main"))
         return false;
-    // OpKill terminates the FS without producing a colour — the
-    // caller's per-pixel loop must skip the pixel paint. Return
-    // success-with-discard so RunFragmentShader's contract (true
-    // iff the shader executed) stays clean; the discard bit
-    // travels back through ExecuteEntryPointWasKilled() instead
-    // of an extra out-param.
     if (spirv::ExecuteEntryPointWasKilled())
     {
-        *argb_out = 0u;
+        color_bits_out[0] = 0u;
+        color_bits_out[1] = 0u;
+        color_bits_out[2] = 0u;
+        color_bits_out[3] = 0u;
         return true;
     }
-    u32 color_bits[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
-    if (!spirv::ReadOutputLocation(fs, 0, color_bits, sizeof(color_bits)))
-        return false;
-    *argb_out = PackArgb(Sf32FromBits(color_bits[0]), Sf32FromBits(color_bits[1]), Sf32FromBits(color_bits[2]),
-                         Sf32FromBits(color_bits[3]));
-    return true;
+    color_bits_out[0] = 0u;
+    color_bits_out[1] = 0u;
+    color_bits_out[2] = 0u;
+    color_bits_out[3] = Sf32ToBits(::duetos::core::Sf32One());
+    return spirv::ReadOutputLocation(fs, 0, color_bits_out, 16u);
+}
+
+inline void StoreFragmentPixel(bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt, u32 fb_w, u32 px, u32 py,
+                               const u32 color_bits[4])
+{
+    if (!rt_scanout && rt_backing != nullptr)
+    {
+        const u64 off = (static_cast<u64>(py) * fb_w + px) * rt_bpt;
+        PackPixelSf32ToFormat(rt_format, color_bits, rt_backing + off);
+    }
+    else if (rt_scanout)
+    {
+        const u32 argb = PackArgb(Sf32FromBits(color_bits[0]), Sf32FromBits(color_bits[1]), Sf32FromBits(color_bits[2]),
+                                  Sf32FromBits(color_bits[3]));
+        drivers::video::FramebufferPutPixel(px, py, argb);
+    }
+}
+
+inline u16 EncodeNdcDepthU16(Sf32 z_ndc)
+{
+    const Sf32 z_clamped = ::duetos::core::Sf32Clamp(z_ndc, ::duetos::core::Sf32NegOne(), ::duetos::core::Sf32One());
+    const Sf32 half = ::duetos::core::Sf32FromBits(0x3F000000u); // 0.5
+    const Sf32 mapped = ::duetos::core::Sf32Mul(::duetos::core::Sf32Add(z_clamped, ::duetos::core::Sf32One()),
+                                                ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(0xFFFFu), half));
+    const i32 z_int = ::duetos::core::Sf32ToI32(mapped);
+    return (z_int < 0) ? 0u : (z_int > 0xFFFF ? 0xFFFFu : static_cast<u16>(z_int));
+}
+
+// Convert a signed i64 edge-function value to Sf32 without truncation for
+// large triangle areas.
+inline Sf32 EdgeToSf32(i64 v)
+{
+    if (v >= -2147483647LL && v <= 2147483647LL)
+        return ::duetos::core::Sf32FromI32(static_cast<i32>(v));
+    const bool neg = (v < 0);
+    const u64 mag = neg ? static_cast<u64>(-v) : static_cast<u64>(v);
+    // Shift down by 16 bits and multiply by 65536.0f.
+    const Sf32 hi = ::duetos::core::Sf32FromU32(static_cast<u32>(mag >> 16));
+    const Sf32 scaled = ::duetos::core::Sf32Mul(hi, ::duetos::core::Sf32FromBits(0x47800000u));
+    return neg ? ::duetos::core::Sf32Neg(scaled) : scaled;
 }
 
 // Sf32 helper: a*w0 + b*w1 + c*w2 where w0+w1+w2 = 1. Used by
@@ -295,6 +326,172 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
     const Sf32 t1 = ::duetos::core::Sf32Mul(b, w1);
     const Sf32 t2 = ::duetos::core::Sf32Mul(c, w2);
     return ::duetos::core::Sf32Add(::duetos::core::Sf32Add(t0, t1), t2);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define DUET_VK_NOINLINE __attribute__((noinline))
+#else
+#define DUET_VK_NOINLINE
+#endif
+
+DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, i32 minx, i32 miny, i32 maxx,
+                                        i32 maxy, i64 area2, bool ccw, spirv::Program* fs, const RasterState& st,
+                                        u32 fb_w, u32 fb_h, bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt,
+                                        DepthSurface* dsurf, const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
+                                        const VaryingSnapshot* vdivw, bool persp, Sf32 inv_w0, Sf32 inv_w1, Sf32 inv_w2,
+                                        bool depth_test, Sf32 z0, Sf32 z1, Sf32 z2)
+{
+    auto edge = [](i32 x0, i32 y0, i32 x1, i32 y1, i32 px, i32 py) -> i64
+    { return static_cast<i64>(x1 - x0) * (py - y0) - static_cast<i64>(y1 - y0) * (px - x0); };
+
+    const Sf32 s_inv_area2 = ::duetos::core::Sf32Div(::duetos::core::Sf32One(), EdgeToSf32(area2));
+    constexpr u64 kMaxPaintedPixels = 2097152;
+    u64 painted = 0;
+
+    const i32 q_minx = minx & ~1;
+    const i32 q_miny = miny & ~1;
+    for (i32 qy = q_miny; qy <= maxy; qy += 2)
+    {
+        for (i32 qx = q_minx; qx <= maxx; qx += 2)
+        {
+            const i32 lpx[4] = {qx, qx + 1, qx, qx + 1};
+            const i32 lpy[4] = {qy, qy, qy + 1, qy + 1};
+            bool covered[4] = {false, false, false, false};
+            i64 lw0[4]{}, lw1[4]{}, lw2[4]{};
+            bool any_covered = false;
+
+            for (u32 l = 0; l < 4u; ++l)
+            {
+                lw0[l] = edge(bx, by, cx, cy, lpx[l], lpy[l]);
+                lw1[l] = edge(cx, cy, ax, ay, lpx[l], lpy[l]);
+                lw2[l] = edge(ax, ay, bx, by, lpx[l], lpy[l]);
+                if (lpx[l] < minx || lpx[l] > maxx || lpy[l] < miny || lpy[l] > maxy)
+                    continue;
+                const bool in_ccw = (lw0[l] >= 0 && lw1[l] >= 0 && lw2[l] >= 0);
+                const bool in_cw = (lw0[l] <= 0 && lw1[l] <= 0 && lw2[l] <= 0);
+                if (ccw ? in_ccw : in_cw)
+                {
+                    covered[l] = true;
+                    any_covered = true;
+                }
+            }
+            if (!any_covered)
+                continue;
+
+            spirv::QuadFragmentInputs quad_in[4]{};
+            u16 lane_z[4]{};
+            bool lane_depth_pass[4] = {true, true, true, true};
+            bool any_depth_pass = false;
+
+            for (u32 l = 0; l < 4u; ++l)
+            {
+                // Signed barycentric weights: sum == 1.0 both inside the
+                // triangle and on helper lanes outside edges so finite
+                // differences extrapolate the varying plane cleanly.
+                const Sf32 bw0 = ::duetos::core::Sf32Mul(EdgeToSf32(lw0[l]), s_inv_area2);
+                const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(lw1[l]), s_inv_area2);
+                const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(lw2[l]), s_inv_area2);
+
+                const Sf32 fcx = ::duetos::core::Sf32FromI32(lpx[l]);
+                const Sf32 fcy = ::duetos::core::Sf32FromI32(lpy[l]);
+                const Sf32 fcz = depth_test ? BaryLerp(z0, z1, z2, bw0, bw1, bw2) : ::duetos::core::Sf32Zero();
+                quad_in[l].frag_coord[0] = Sf32ToBits(fcx);
+                quad_in[l].frag_coord[1] = Sf32ToBits(fcy);
+                quad_in[l].frag_coord[2] = Sf32ToBits(fcz);
+                quad_in[l].frag_coord[3] = Sf32ToBits(::duetos::core::Sf32One());
+
+                if (covered[l] && depth_test && dsurf != nullptr)
+                {
+                    const u32 ux = static_cast<u32>(lpx[l]);
+                    const u32 uy = static_cast<u32>(lpy[l]);
+                    if (ux >= dsurf->w || uy >= dsurf->h)
+                    {
+                        lane_depth_pass[l] = false;
+                    }
+                    else
+                    {
+                        lane_z[l] = EncodeNdcDepthU16(fcz);
+                        const u64 zi = static_cast<u64>(uy) * dsurf->w + ux;
+                        if (!DepthCompareOp(lane_z[l], dsurf->data[zi], st.depth_compare))
+                            lane_depth_pass[l] = false;
+                    }
+                }
+                if (covered[l] && lane_depth_pass[l])
+                    any_depth_pass = true;
+
+                const u32 vcap = (varying_n < spirv::kMaxQuadVaryings) ? varying_n : spirv::kMaxQuadVaryings;
+                quad_in[l].varying_count = vcap;
+                if (persp)
+                {
+                    const Sf32 invw_pix = BaryLerp(inv_w0, inv_w1, inv_w2, bw0, bw1, bw2);
+                    const Sf32 w_pix = ::duetos::core::Sf32IsZero(invw_pix)
+                                           ? ::duetos::core::Sf32One()
+                                           : ::duetos::core::Sf32Div(::duetos::core::Sf32One(), invw_pix);
+                    for (u32 vi = 0; vi < vcap; ++vi)
+                    {
+                        const VaryingSnapshot& a_ss = vdivw[0 * varying_n + vi];
+                        const VaryingSnapshot& b_ss = vdivw[1 * varying_n + vi];
+                        const VaryingSnapshot& c_ss = vdivw[2 * varying_n + vi];
+                        quad_in[l].varying_locations[vi] = a_ss.location;
+                        const u32 cc_n = (a_ss.component_count < spirv::kMaxQuadVaryingComponents)
+                                             ? a_ss.component_count
+                                             : spirv::kMaxQuadVaryingComponents;
+                        quad_in[l].varying_components[vi] = cc_n;
+                        for (u32 cc = 0; cc < cc_n; ++cc)
+                        {
+                            const Sf32 lerped_over_w =
+                                BaryLerp(Sf32FromBits(a_ss.data[cc]), Sf32FromBits(b_ss.data[cc]),
+                                         Sf32FromBits(c_ss.data[cc]), bw0, bw1, bw2);
+                            quad_in[l].varying_data[vi][cc] = Sf32ToBits(::duetos::core::Sf32Mul(lerped_over_w, w_pix));
+                        }
+                    }
+                }
+                else
+                {
+                    for (u32 vi = 0; vi < vcap; ++vi)
+                    {
+                        const VaryingSnapshot& a_ss = varyings_per_vertex[0 * varying_n + vi];
+                        const VaryingSnapshot& b_ss = varyings_per_vertex[1 * varying_n + vi];
+                        const VaryingSnapshot& c_ss = varyings_per_vertex[2 * varying_n + vi];
+                        quad_in[l].varying_locations[vi] = a_ss.location;
+                        const u32 cc_n = (a_ss.component_count < spirv::kMaxQuadVaryingComponents)
+                                             ? a_ss.component_count
+                                             : spirv::kMaxQuadVaryingComponents;
+                        quad_in[l].varying_components[vi] = cc_n;
+                        for (u32 cc = 0; cc < cc_n; ++cc)
+                        {
+                            const Sf32 lerped = BaryLerp(Sf32FromBits(a_ss.data[cc]), Sf32FromBits(b_ss.data[cc]),
+                                                         Sf32FromBits(c_ss.data[cc]), bw0, bw1, bw2);
+                            quad_in[l].varying_data[vi][cc] = Sf32ToBits(lerped);
+                        }
+                    }
+                }
+            }
+
+            if (!any_depth_pass)
+                continue;
+
+            spirv::QuadFragmentOutputs quad_out[4]{};
+            if (!spirv::ExecuteFragmentQuad(fs, "main", quad_in, quad_out))
+                continue;
+
+            for (u32 l = 0; l < 4u; ++l)
+            {
+                if (!covered[l] || !lane_depth_pass[l] || !quad_out[l].ok || quad_out[l].killed)
+                    continue;
+                const u32 ux = static_cast<u32>(lpx[l]);
+                const u32 uy = static_cast<u32>(lpy[l]);
+                if (ux >= fb_w || uy >= fb_h)
+                    continue;
+                if (depth_test && dsurf != nullptr && st.depth_write && ux < dsurf->w && uy < dsurf->h)
+                    dsurf->data[static_cast<u64>(uy) * dsurf->w + ux] = lane_z[l];
+                StoreFragmentPixel(rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, ux, uy, quad_out[l].color_bits);
+                ++painted;
+                if (painted >= kMaxPaintedPixels)
+                    return;
+            }
+        }
+    }
 }
 
 // Convert a vec4 clip-space position into pixel coordinates by
@@ -337,11 +534,12 @@ bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py
 // Output at that vertex. The per-pixel loop interpolates them
 // linearly via barycentric weights and hands the result to the
 // fragment shader as Input Location N.
-void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Program* fs, u32 fb_w, u32 fb_h,
-                   bool rt_scanout, u32* rt_backing, const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
-                   const u32* inv_w_per_vertex_bits, const u32* z_per_vertex_bits)
+DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Program* fs,
+                                    const RasterState& st, u32 fb_w, u32 fb_h, bool rt_scanout, u8* rt_backing,
+                                    u32 rt_format, const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
+                                    const u32* inv_w_per_vertex_bits, const u32* z_per_vertex_bits)
 {
-    // Bounding box clipped to framebuffer extent.
+    // Bounding box clipped to framebuffer extent and optional scissor.
     i32 minx = ax;
     if (bx < minx)
         minx = bx;
@@ -370,6 +568,21 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
         maxx = static_cast<i32>(fb_w) - 1;
     if (maxy >= static_cast<i32>(fb_h))
         maxy = static_cast<i32>(fb_h) - 1;
+    if (st.has_scissor)
+    {
+        const i32 sx0 = st.scissor.offset.x;
+        const i32 sy0 = st.scissor.offset.y;
+        const i32 sx1 = sx0 + static_cast<i32>(st.scissor.extent.width) - 1;
+        const i32 sy1 = sy0 + static_cast<i32>(st.scissor.extent.height) - 1;
+        if (sx0 > minx)
+            minx = sx0;
+        if (sy0 > miny)
+            miny = sy0;
+        if (sx1 < maxx)
+            maxx = sx1;
+        if (sy1 < maxy)
+            maxy = sy1;
+    }
     if (maxx < minx || maxy < miny)
         return;
 
@@ -386,7 +599,7 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
     constexpr u64 kMaxPaintedPixels = 2097152;
     u64 painted = 0;
     u32 pixel_xy[2];
-    u32 argb = 0;
+    const u32 rt_bpt = BytesPerTexelForFormat(rt_format);
 
     // Precompute the inverse of |area2| as Sf32 plus signed barycentric
     // screen slopes db_dx / db_dy for OpDPdx / OpDPdy evaluation.
@@ -409,24 +622,18 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
         interp[i].component_count = varyings_per_vertex[i].component_count;
     }
 
-    // Perspective-correct interpolation precompute. When
-    // `inv_w_per_vertex_bits` is non-null, the rasterize
-    // divides each varying by its vertex's w at vertex-fetch time
-    // (here, just once before the per-pixel loop), interpolates
-    // those `v/w` values linearly, interpolates `1/w` linearly,
-    // then per-pixel multiplies `v/w` by the interpolated w to
-    // recover the correct attribute. Without inv_w, the path
-    // falls back to affine (linear-in-screen-space) interpolation.
     const bool persp = (inv_w_per_vertex_bits != nullptr);
 
-    // Depth-test precompute. When `z_per_vertex_bits` is non-null
-    // and the shared software depth surface allocates cleanly,
-    // each fragment computes its barycentric-interpolated Z (in
-    // NDC space, [-1, 1]) and tests it against the surface
-    // before invoking the FS. v3 uses LessOrEqual + writes; a
-    // future slice can plumb the per-pipeline compare op.
-    DepthSurface* dsurf = (z_per_vertex_bits != nullptr) ? DepthSurfaceGetOrAlloc() : nullptr;
-    const bool depth_test = (dsurf != nullptr);
+    // Per-render-target depth-test setup: obeys st.depth_test,
+    // st.depth_write, and st.depth_compare on both scanout and
+    // off-screen image targets. When depth_test is disabled, no depth
+    // surface is allocated (zero allocation overhead).
+    const VkImage depth_key = rt_scanout ? kScanoutDepthKey : st.rt_image;
+    const DepthSurfaceLease depth_lease = (st.depth_test && z_per_vertex_bits != nullptr)
+                                              ? DepthSurfaceAcquireForTarget(depth_key, CurrentOwnerPid(), fb_w, fb_h)
+                                              : DepthSurfaceLease{};
+    DepthSurface* dsurf = depth_lease.Get();
+    const bool depth_test = (dsurf != nullptr && dsurf->data != nullptr);
     Sf32 z0{0}, z1{0}, z2{0};
     if (depth_test)
     {
@@ -458,6 +665,22 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
         }
     }
 
+    // Fragment shaders using screen-space derivatives (OpDPdx/OpDPdy/OpFwidth)
+    // run in 2x2-quad mode so intermediate computed expressions yield true
+    // finite differences across neighbor pixels.
+    if (fs->has_derivatives)
+    {
+        PaintTriangleQuad(ax, ay, bx, by, cx, cy, minx, miny, maxx, maxy, area2, ccw, fs, st, fb_w, fb_h, rt_scanout,
+                          rt_backing, rt_format, rt_bpt, dsurf, varyings_per_vertex, varying_n, vdivw, persp, inv_w0,
+                          inv_w1, inv_w2, depth_test, z0, z1, z2);
+        if (rt_scanout)
+        {
+            drivers::video::FramebufferAddDamage(static_cast<u32>(minx), static_cast<u32>(miny),
+                                                 static_cast<u32>(maxx - minx + 1), static_cast<u32>(maxy - miny + 1));
+        }
+        return;
+    }
+
     for (i32 py = miny; py <= maxy; ++py)
     {
         for (i32 px = minx; px <= maxx; ++px)
@@ -472,50 +695,6 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
             pixel_xy[0] = static_cast<u32>(px);
             pixel_xy[1] = static_cast<u32>(py);
 
-            // Depth test (when enabled): compute the interpolated
-            // Z, map from NDC [-1, 1] to depth surface [0, 0xFFFF],
-            // compare against the stored value, write on pass.
-            if (depth_test)
-            {
-                const u64 aw0 = (w0 < 0) ? static_cast<u64>(-w0) : static_cast<u64>(w0);
-                const u64 aw1 = (w1 < 0) ? static_cast<u64>(-w1) : static_cast<u64>(w1);
-                const u64 aw2 = (w2 < 0) ? static_cast<u64>(-w2) : static_cast<u64>(w2);
-                // Use a scaled-int barycentric without the Sf32 cost:
-                // sum(|w|) == |area2|.
-                if (abs_area == 0)
-                    continue;
-                // Z in NDC: linearly interpolate without perspective
-                // (Vulkan/GL depth is interpolated linearly in screen
-                // space — perspective-correct Z lands when the
-                // pipeline carries a real depth-range descriptor).
-                const Sf32 inv_a = inv_area;
-                const Sf32 bw0z = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw0)), inv_a);
-                const Sf32 bw1z = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw1)), inv_a);
-                const Sf32 bw2z = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw2)), inv_a);
-                const Sf32 z_pix = BaryLerp(z0, z1, z2, bw0z, bw1z, bw2z);
-                // Map NDC [-1, 1] -> [0, 0xFFFF]. clamp first.
-                Sf32 z_clamped =
-                    ::duetos::core::Sf32Clamp(z_pix, ::duetos::core::Sf32NegOne(), ::duetos::core::Sf32One());
-                const Sf32 half = ::duetos::core::Sf32FromBits(0x3F000000u); // 0.5
-                const Sf32 mapped =
-                    ::duetos::core::Sf32Mul(::duetos::core::Sf32Add(z_clamped, ::duetos::core::Sf32One()),
-                                            ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(0xFFFFu), half));
-                const i32 z_int = ::duetos::core::Sf32ToI32(mapped);
-                u16 z_new = (z_int < 0) ? 0u : (z_int > 0xFFFF ? 0xFFFFu : static_cast<u16>(z_int));
-                const u64 zi = static_cast<u64>(py) * dsurf->w + px;
-                if (zi >= static_cast<u64>(dsurf->w) * dsurf->h)
-                    continue;
-                if (z_new > dsurf->data[zi])
-                    continue; // LessOrEqual fails
-                dsurf->data[zi] = z_new;
-            }
-
-            // Normalise barycentric weights. The unsigned edge
-            // magnitudes opposite each vertex sum to |area2|; dividing
-            // gives weights in [0, 1] that interpolate v0->v1->v2.
-            // For a CW triangle the sign flips but the magnitudes are
-            // still correct; |w_i| / |area2| is the right weight eithe
-            // way.
             const u64 aw0 = (w0 < 0) ? static_cast<u64>(-w0) : static_cast<u64>(w0);
             const u64 aw1 = (w1 < 0) ? static_cast<u64>(-w1) : static_cast<u64>(w1);
             const u64 aw2 = (w2 < 0) ? static_cast<u64>(-w2) : static_cast<u64>(w2);
@@ -523,11 +702,21 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
             const Sf32 bw1 = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw1)), inv_area);
             const Sf32 bw2 = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw2)), inv_area);
 
-            // Perspective-correct path: interpolate v/w by bary
-            // weights, also interpolate 1/w, then per-pixel divide
-            // to recover v. Mathematically equivalent to the
-            // textbook formula, packaged for a single Sf32Div pe
-            // pixel (which is the slow op).
+            // Early-Z test before running the fragment shader; depth write
+            // is deferred until after the FS completes without OpKill.
+            u16 z_new = 0u;
+            u64 zi = 0u;
+            if (depth_test)
+            {
+                if (abs_area == 0 || static_cast<u32>(px) >= dsurf->w || static_cast<u32>(py) >= dsurf->h)
+                    continue;
+                const Sf32 z_pix = BaryLerp(z0, z1, z2, bw0, bw1, bw2);
+                z_new = EncodeNdcDepthU16(z_pix);
+                zi = static_cast<u64>(py) * dsurf->w + static_cast<u64>(px);
+                if (!DepthCompareOp(z_new, dsurf->data[zi], st.depth_compare))
+                    continue;
+            }
+
             VaryingDerivs derivs[kMaxVaryings]{};
             if (persp)
             {
@@ -594,22 +783,15 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
                     }
                 }
             }
-            if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, &argb))
+            u32 color_bits[4]{};
+            if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits))
                 continue;
-            // OpKill in the FS leaves ExecuteEntryPointWasKilled()
-            // set — skip the pixel paint entirely. `painted`
-            // tracks only the pixels that actually reached the
-            // framebuffer.
             if (spirv::ExecuteEntryPointWasKilled())
                 continue;
-            if (!rt_scanout && rt_backing != nullptr)
-            {
-                rt_backing[static_cast<u64>(py) * fb_w + static_cast<u64>(px)] = argb;
-            }
-            else if (rt_scanout)
-            {
-                drivers::video::FramebufferPutPixel(static_cast<u32>(px), static_cast<u32>(py), argb);
-            }
+            if (depth_test && st.depth_write)
+                dsurf->data[zi] = z_new;
+            StoreFragmentPixel(rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, static_cast<u32>(px),
+                               static_cast<u32>(py), color_bits);
             ++painted;
             if (painted >= kMaxPaintedPixels)
             {
@@ -630,7 +812,8 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
     }
 }
 
-bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u32** backing_out, bool* scanout_out)
+bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backing_out, u32* format_out,
+                               bool* scanout_out)
 {
     if (st.rt_image != 0)
     {
@@ -642,16 +825,16 @@ bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u32** back
             *w = img.extent.width;
             *h = img.extent.height;
             *backing_out = nullptr;
+            *format_out = kVkFormatB8G8R8A8Unorm;
             *scanout_out = true;
             return *w > 0 && *h > 0;
         }
-        if (img.backing == nullptr || img.format != 0u)
-            return false;
-        if ((reinterpret_cast<uptr>(img.backing) & 3u) != 0u)
+        if (img.backing == nullptr || !IsRecognisedImageFormat(img.format))
             return false;
         *w = img.extent.width;
         *h = img.extent.height;
-        *backing_out = static_cast<u32*>(img.backing);
+        *backing_out = static_cast<u8*>(img.backing);
+        *format_out = img.format;
         *scanout_out = false;
         return *w > 0 && *h > 0;
     }
@@ -660,6 +843,7 @@ bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u32** back
         *w = st.fb_w;
         *h = st.fb_h;
         *backing_out = nullptr;
+        *format_out = kVkFormatB8G8R8A8Unorm;
         *scanout_out = true;
         return true;
     }
@@ -748,17 +932,19 @@ u32 BytesPerTexelForFormat(u32 format)
 {
     switch (format)
     {
-    case 0:
-    case 1:
+    case kVkFormatB8G8R8A8Unorm:
+    case kVkFormatR8G8B8A8Unorm:
         return 4u; // BGRA8 / RGBA8
-    case 2:
+    case kVkFormatR8Unorm:
         return 1u; // R8
-    case 3:
-        return 2u; // R8G8
-    case 4:
-        return 2u; // R16
-    case 5:
+    case kVkFormatR8G8Unorm:
+    case kVkFormatR16Unorm:
+        return 2u; // R8G8 / R16
+    case kVkFormatR32G32B32A32Sfloat:
         return 16u; // R32G32B32A32_SFLOAT
+    case kVkFormatR8G8B8Unorm:
+    case kVkFormatB8G8R8Unorm:
+        return 3u; // RGB8 / BGR8
     default:
         return 4u; // unknown — caller's bounds check still applies
     }
@@ -831,135 +1017,272 @@ void PutU32Le(u8* p, u32 v)
 }
 } // namespace
 
+void PackPixelArgbToFormat(u32 format, u32 argb, u8* dst)
+{
+    if (dst == nullptr)
+        return;
+    const u8 a = static_cast<u8>((argb >> 24) & 0xFFu);
+    const u8 r = static_cast<u8>((argb >> 16) & 0xFFu);
+    const u8 g = static_cast<u8>((argb >> 8) & 0xFFu);
+    const u8 b = static_cast<u8>(argb & 0xFFu);
+    switch (format)
+    {
+    case kVkFormatB8G8R8A8Unorm:
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = a;
+        break;
+    case kVkFormatR8G8B8A8Unorm:
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = a;
+        break;
+    case kVkFormatR8Unorm:
+        dst[0] = r;
+        break;
+    case kVkFormatR8G8Unorm:
+        dst[0] = r;
+        dst[1] = g;
+        break;
+    case kVkFormatR16Unorm:
+    {
+        // Expand 8-bit unorm cleanly to 16-bit unorm: r * 257 == (r << 8) | r.
+        const u16 r16 = static_cast<u16>((static_cast<u16>(r) << 8) | r);
+        dst[0] = static_cast<u8>(r16 & 0xFFu);
+        dst[1] = static_cast<u8>((r16 >> 8) & 0xFFu);
+        break;
+    }
+    case kVkFormatR32G32B32A32Sfloat:
+        PutU32Le(dst + 0, Sf32ToBits(U8ToSf32Unorm(r)));
+        PutU32Le(dst + 4, Sf32ToBits(U8ToSf32Unorm(g)));
+        PutU32Le(dst + 8, Sf32ToBits(U8ToSf32Unorm(b)));
+        PutU32Le(dst + 12, Sf32ToBits(U8ToSf32Unorm(a)));
+        break;
+    case kVkFormatR8G8B8Unorm:
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        break;
+    case kVkFormatB8G8R8Unorm:
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        break;
+    default:
+        break;
+    }
+}
+
+u32 UnpackPixelFormatToArgb(u32 format, const u8* src)
+{
+    if (src == nullptr)
+        return 0xFF000000u;
+    switch (format)
+    {
+    case kVkFormatB8G8R8A8Unorm:
+        return (static_cast<u32>(src[3]) << 24) | (static_cast<u32>(src[2]) << 16) | (static_cast<u32>(src[1]) << 8) |
+               static_cast<u32>(src[0]);
+    case kVkFormatR8G8B8A8Unorm:
+        return (static_cast<u32>(src[3]) << 24) | (static_cast<u32>(src[0]) << 16) | (static_cast<u32>(src[1]) << 8) |
+               static_cast<u32>(src[2]);
+    case kVkFormatR8Unorm:
+        return 0xFF000000u | (static_cast<u32>(src[0]) << 16);
+    case kVkFormatR8G8Unorm:
+        return 0xFF000000u | (static_cast<u32>(src[0]) << 16) | (static_cast<u32>(src[1]) << 8);
+    case kVkFormatR16Unorm:
+    {
+        const u16 r16 = static_cast<u16>(static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8));
+        const u32 r8 = (static_cast<u32>(r16) * 255u + 32767u) / 65535u;
+        return 0xFF000000u | (r8 << 16);
+    }
+    case kVkFormatR32G32B32A32Sfloat:
+    {
+        const u32 r = Sf32ToU8Unorm(LeU32FromBytes(src + 0));
+        const u32 g = Sf32ToU8Unorm(LeU32FromBytes(src + 4));
+        const u32 b = Sf32ToU8Unorm(LeU32FromBytes(src + 8));
+        const u32 a = Sf32ToU8Unorm(LeU32FromBytes(src + 12));
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    case kVkFormatR8G8B8Unorm:
+        return 0xFF000000u | (static_cast<u32>(src[0]) << 16) | (static_cast<u32>(src[1]) << 8) |
+               static_cast<u32>(src[2]);
+    case kVkFormatB8G8R8Unorm:
+        return 0xFF000000u | (static_cast<u32>(src[2]) << 16) | (static_cast<u32>(src[1]) << 8) |
+               static_cast<u32>(src[0]);
+    default:
+        return 0xFF000000u;
+    }
+}
+
+void PackPixelSf32ToFormat(u32 format, const u32 rgba_sf32[4], u8* dst)
+{
+    if (dst == nullptr || rgba_sf32 == nullptr)
+        return;
+    switch (format)
+    {
+    case kVkFormatB8G8R8A8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[2]);
+        dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
+        dst[2] = Sf32ToU8Unorm(rgba_sf32[0]);
+        dst[3] = Sf32ToU8Unorm(rgba_sf32[3]);
+        break;
+    case kVkFormatR8G8B8A8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[0]);
+        dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
+        dst[2] = Sf32ToU8Unorm(rgba_sf32[2]);
+        dst[3] = Sf32ToU8Unorm(rgba_sf32[3]);
+        break;
+    case kVkFormatR8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[0]);
+        break;
+    case kVkFormatR8G8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[0]);
+        dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
+        break;
+    case kVkFormatR16Unorm:
+    {
+        const u16 r = Sf32ToU16Unorm(rgba_sf32[0]);
+        dst[0] = static_cast<u8>(r & 0xFFu);
+        dst[1] = static_cast<u8>((r >> 8) & 0xFFu);
+        break;
+    }
+    case kVkFormatR32G32B32A32Sfloat:
+        PutU32Le(dst + 0, rgba_sf32[0]);
+        PutU32Le(dst + 4, rgba_sf32[1]);
+        PutU32Le(dst + 8, rgba_sf32[2]);
+        PutU32Le(dst + 12, rgba_sf32[3]);
+        break;
+    case kVkFormatR8G8B8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[0]);
+        dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
+        dst[2] = Sf32ToU8Unorm(rgba_sf32[2]);
+        break;
+    case kVkFormatB8G8R8Unorm:
+        dst[0] = Sf32ToU8Unorm(rgba_sf32[2]);
+        dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
+        dst[2] = Sf32ToU8Unorm(rgba_sf32[0]);
+        break;
+    default:
+        break;
+    }
+}
+
+void UnpackPixelFormatToSf32(u32 format, const u8* src, u32 out_rgba_sf32[4])
+{
+    if (out_rgba_sf32 == nullptr)
+        return;
+    out_rgba_sf32[0] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[1] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[2] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[3] = Sf32ToBits(::duetos::core::Sf32One());
+    if (src == nullptr)
+        return;
+    switch (format)
+    {
+    case kVkFormatB8G8R8A8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[2]));
+        out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
+        out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        out_rgba_sf32[3] = Sf32ToBits(U8ToSf32Unorm(src[3]));
+        break;
+    case kVkFormatR8G8B8A8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
+        out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[2]));
+        out_rgba_sf32[3] = Sf32ToBits(U8ToSf32Unorm(src[3]));
+        break;
+    case kVkFormatR8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        break;
+    case kVkFormatR8G8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
+        break;
+    case kVkFormatR16Unorm:
+    {
+        const u16 r = static_cast<u16>(static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8));
+        out_rgba_sf32[0] = Sf32ToBits(U16ToSf32Unorm(r));
+        break;
+    }
+    case kVkFormatR32G32B32A32Sfloat:
+        out_rgba_sf32[0] = LeU32FromBytes(src + 0);
+        out_rgba_sf32[1] = LeU32FromBytes(src + 4);
+        out_rgba_sf32[2] = LeU32FromBytes(src + 8);
+        out_rgba_sf32[3] = LeU32FromBytes(src + 12);
+        break;
+    case kVkFormatR8G8B8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
+        out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[2]));
+        break;
+    case kVkFormatB8G8R8Unorm:
+        out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[2]));
+        out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
+        out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        break;
+    default:
+        break;
+    }
+}
+
 void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
 {
-    using ::duetos::core::Sf32One;
-    using ::duetos::core::Sf32ToBits;
-    using ::duetos::core::Sf32Zero;
-    // Default to (0, 0, 0, 1) per spec for sampler-less OOB reads.
-    out[0] = Sf32ToBits(Sf32Zero());
-    out[1] = Sf32ToBits(Sf32Zero());
-    out[2] = Sf32ToBits(Sf32Zero());
-    out[3] = Sf32ToBits(Sf32One());
+    out[0] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out[1] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out[2] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out[3] = Sf32ToBits(::duetos::core::Sf32One());
     ImageRecord rec{};
     if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0)
+        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return;
     const u32 bpt = BytesPerTexelForFormat(rec.format);
     const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
     const u8* p = static_cast<const u8*>(rec.backing) + off;
-    switch (rec.format)
-    {
-    case 0:
-    case 1:
-        out[0] = Sf32ToBits(U8ToSf32Unorm(p[0]));
-        out[1] = Sf32ToBits(U8ToSf32Unorm(p[1]));
-        out[2] = Sf32ToBits(U8ToSf32Unorm(p[2]));
-        out[3] = Sf32ToBits(U8ToSf32Unorm(p[3]));
-        break;
-    case 2:
-        out[0] = Sf32ToBits(U8ToSf32Unorm(p[0]));
-        break;
-    case 3:
-        out[0] = Sf32ToBits(U8ToSf32Unorm(p[0]));
-        out[1] = Sf32ToBits(U8ToSf32Unorm(p[1]));
-        break;
-    case 4:
-    {
-        const u16 r = static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
-        out[0] = Sf32ToBits(U16ToSf32Unorm(r));
-        break;
-    }
-    case 5:
-        out[0] = LeU32FromBytes(p + 0);
-        out[1] = LeU32FromBytes(p + 4);
-        out[2] = LeU32FromBytes(p + 8);
-        out[3] = LeU32FromBytes(p + 12);
-        break;
-    default:
-        break;
-    }
+    UnpackPixelFormatToSf32(rec.format, p, out);
 }
 
 void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in[4])
 {
     ImageRecord rec{};
     if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0)
+        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return;
     const u32 bpt = BytesPerTexelForFormat(rec.format);
     const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
     u8* p = static_cast<u8*>(rec.backing) + off;
-    switch (rec.format)
-    {
-    case 0:
-    case 1:
-        p[0] = Sf32ToU8Unorm(in[0]);
-        p[1] = Sf32ToU8Unorm(in[1]);
-        p[2] = Sf32ToU8Unorm(in[2]);
-        p[3] = Sf32ToU8Unorm(in[3]);
-        break;
-    case 2:
-        p[0] = Sf32ToU8Unorm(in[0]);
-        break;
-    case 3:
-        p[0] = Sf32ToU8Unorm(in[0]);
-        p[1] = Sf32ToU8Unorm(in[1]);
-        break;
-    case 4:
-    {
-        const u16 r = Sf32ToU16Unorm(in[0]);
-        p[0] = static_cast<u8>(r & 0xFFu);
-        p[1] = static_cast<u8>((r >> 8) & 0xFFu);
-        break;
-    }
-    case 5:
-        PutU32Le(p + 0, in[0]);
-        PutU32Le(p + 4, in[1]);
-        PutU32Le(p + 8, in[2]);
-        PutU32Le(p + 12, in[3]);
-        break;
-    default:
-        break;
-    }
+    PackPixelSf32ToFormat(rec.format, in, p);
 }
 
 u32 FetchTexelBgra8(u64 resource_handle, u32 x, u32 y)
 {
     ImageRecord rec{};
     if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0)
-        return 0x00000000u;
-    if (BytesPerTexelForFormat(rec.format) < 4u)
+        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return 0x00000000u;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return 0x00000000u;
-    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * 4u;
-    const u8* p = static_cast<const u8*>(rec.backing) + off;
-    return (static_cast<u32>(p[3]) << 24) | (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) |
-           static_cast<u32>(p[2]);
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
+    return UnpackPixelFormatToArgb(rec.format, static_cast<const u8*>(rec.backing) + off);
 }
 
 void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb)
 {
     ImageRecord rec{};
     if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0)
-        return;
-    if (BytesPerTexelForFormat(rec.format) < 4u)
+        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return;
-    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * 4u;
-    u8* p = static_cast<u8*>(rec.backing) + off;
-    p[0] = static_cast<u8>((argb >> 16) & 0xFFu); // R
-    p[1] = static_cast<u8>((argb >> 8) & 0xFFu);  // G
-    p[2] = static_cast<u8>(argb & 0xFFu);         // B
-    p[3] = static_cast<u8>((argb >> 24) & 0xFFu); // A
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
+    PackPixelArgbToFormat(rec.format, argb, static_cast<u8*>(rec.backing) + off);
 }
 
 u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddressMode mode_u, SamplerAddressMode mode_v,
@@ -969,8 +1292,9 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddress
     if (!ResolveImageRecordSnapshot(resource_handle, &rec))
         return 0xFF000000u;
     if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0 ||
-        BytesPerTexelForFormat(rec.format) < 4u)
+        !IsRecognisedImageFormat(rec.format))
         return 0xFF000000u;
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
     using ::duetos::core::Sf32;
     using ::duetos::core::Sf32Clamp;
     using ::duetos::core::Sf32FromU32;
@@ -1053,10 +1377,8 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddress
         // already-clamped (ix, iy) coordinate.
         const u32 nx = clamp_to_extent(ix, rec.extent.width);
         const u32 ny = clamp_to_extent(iy, rec.extent.height);
-        const u64 noff = (static_cast<u64>(ny) * rec.extent.width + nx) * 4u;
-        const u8* np = static_cast<const u8*>(rec.backing) + noff;
-        return (static_cast<u32>(np[3]) << 24) | (static_cast<u32>(np[0]) << 16) | (static_cast<u32>(np[1]) << 8) |
-               static_cast<u32>(np[2]);
+        const u64 noff = (static_cast<u64>(ny) * rec.extent.width + nx) * bpt;
+        return UnpackPixelFormatToArgb(rec.format, static_cast<const u8*>(rec.backing) + noff);
     }
 
     // Sub-pixel offsets (the fractional parts) become the blend weights.
@@ -1070,10 +1392,8 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddress
 
     auto fetch_texel = [&](u32 x, u32 y) -> u32
     {
-        const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * 4u;
-        const u8* p = static_cast<const u8*>(rec.backing) + off;
-        return (static_cast<u32>(p[3]) << 24) | (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) |
-               static_cast<u32>(p[2]);
+        const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
+        return UnpackPixelFormatToArgb(rec.format, static_cast<const u8*>(rec.backing) + off);
     };
     const u32 t00 = fetch_texel(x0, y0);
     const u32 t10 = fetch_texel(x1, y0);
@@ -1201,13 +1521,13 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
             if (handle != 0 && HandleInRange(handle, kBufferBase) && SnapshotBufferRecord(handle, caller, &brec) &&
                 brec.backing != nullptr)
             {
-                spirv::BindDescriptorBuffer(vs, 0, b, brec.backing, static_cast<u32>(brec.size));
-                spirv::BindDescriptorBuffer(fs, 0, b, brec.backing, static_cast<u32>(brec.size));
+                spirv::BindDescriptorBufferRW(vs, 0, b, brec.backing, static_cast<u32>(brec.size));
+                spirv::BindDescriptorBufferRW(fs, 0, b, brec.backing, static_cast<u32>(brec.size));
             }
             else
             {
-                spirv::BindDescriptorBuffer(vs, 0, b, nullptr, 0u);
-                spirv::BindDescriptorBuffer(fs, 0, b, nullptr, 0u);
+                spirv::BindDescriptorBufferRW(vs, 0, b, nullptr, 0u);
+                spirv::BindDescriptorBufferRW(fs, 0, b, nullptr, 0u);
             }
         }
     }
@@ -1215,14 +1535,15 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     {
         for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
         {
-            spirv::BindDescriptorBuffer(vs, 0, b, nullptr, 0u);
-            spirv::BindDescriptorBuffer(fs, 0, b, nullptr, 0u);
+            spirv::BindDescriptorBufferRW(vs, 0, b, nullptr, 0u);
+            spirv::BindDescriptorBufferRW(fs, 0, b, nullptr, 0u);
         }
     };
     u32 fb_w = 0, fb_h = 0;
-    u32* rt_backing = nullptr;
+    u8* rt_backing = nullptr;
+    u32 rt_format = kVkFormatB8G8R8A8Unorm;
     bool rt_scanout = false;
-    if (!ResolveShaderRasterTarget(st, &fb_w, &fb_h, &rt_backing, &rt_scanout))
+    if (!ResolveShaderRasterTarget(st, &fb_w, &fb_h, &rt_backing, &rt_format, &rt_scanout))
     {
         clear_desc_buffers();
         return false;
@@ -1274,17 +1595,15 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         // shader.
         const u32 vary_n_use = vary_n[0];
 
-        // Pack into the contiguous form PaintTriangle expects:
-        // varyings_per_vertex[vert * vary_n_use + var]. The
-        // RunVertexShader call wrote to &vary[v * kMaxVaryings],
-        // so we'd need to repack — but PaintTriangle indexes as
-        // `[vert][var]` with vary_n_use stride, so just pass the
-        // pointer and trust the layout matches when vary_n_use
-        // <= kMaxVaryings, which it always is.
-        VaryingSnapshot packed[3 * kMaxVaryings]{};
-        for (u32 v = 0; v < 3; ++v)
-            for (u32 i = 0; i < vary_n_use; ++i)
-                packed[v * vary_n_use + i] = vary[v * kMaxVaryings + i];
+        // Compact per-vertex varyings in place to stride `vary_n_use` so
+        // `PaintTriangle` indexes `vary[vert * vary_n_use + var]` without
+        // allocating a second stack array.
+        if (vary_n_use < kMaxVaryings)
+        {
+            for (u32 v = 1; v < 3; ++v)
+                for (u32 i = 0; i < vary_n_use; ++i)
+                    vary[v * vary_n_use + i] = vary[v * kMaxVaryings + i];
+        }
         // Compute 1/w per vertex for perspective-correct
         // interpolation. pos[v][3] is gl_Position.w from the VS.
         // If any w is non-positive (orthographic projection o
@@ -1311,8 +1630,8 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         // Pass z only when perspective is valid — orthographic
         // projections can layer Z later via the v0 raster's depth
         // path when needed.
-        PaintTriangle(px[0], py[0], px[1], py[1], px[2], py[2], fs, fb_w, fb_h, rt_scanout, rt_backing, packed,
-                      vary_n_use, ortho ? nullptr : inv_w_bits, ortho ? nullptr : z_bits);
+        PaintTriangle(px[0], py[0], px[1], py[1], px[2], py[2], fs, st, fb_w, fb_h, rt_scanout, rt_backing, rt_format,
+                      vary, vary_n_use, ortho ? nullptr : inv_w_bits, ortho ? nullptr : z_bits);
     }
     clear_desc_buffers();
     {
@@ -1333,11 +1652,22 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         return false;
     const u64 caller = CurrentOwnerPid();
     VkShaderModule cs_handle = 0;
+    DescriptorSetRecord dsr_copy{};
+    bool has_ds = false;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
         if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
             cs_handle = g_pipeline_data[pslot].compute_shader;
+        if (st.bound_descriptor_set != 0 && HandleInRange(st.bound_descriptor_set, kDescSetBase))
+        {
+            const u32 dsslot = SlotOf(st.bound_descriptor_set, kDescSetBase);
+            if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
+            {
+                dsr_copy = g_desc_set_data[dsslot];
+                has_ds = true;
+            }
+        }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     if (cs_handle == 0)
@@ -1345,65 +1675,76 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
     spirv::Program* cs = ShaderProgram(cs_handle);
     if (cs == nullptr)
         return false;
-    // Find the entry point and its declared LocalSize.
     if (cs->entry_point_count == 0)
         return false;
-    spirv::EntryPointRecord ep = cs->entry_points[0];
-    // First entry point is the canonical "main"; if a future
-    // shader uses multiple entries the caller will need to pass
-    // a name — for v1 we honour the first.
+    const spirv::EntryPointRecord ep = cs->entry_points[0];
 
-    const u64 total_invocations = static_cast<u64>(group_count_x) * group_count_y * group_count_z *
-                                  static_cast<u64>(ep.local_size_x) * ep.local_size_y * ep.local_size_z;
+    const u32 local_x = (ep.local_size_x > 0u) ? ep.local_size_x : 1u;
+    const u32 local_y = (ep.local_size_y > 0u) ? ep.local_size_y : 1u;
+    const u32 local_z = (ep.local_size_z > 0u) ? ep.local_size_z : 1u;
+    const u64 wg_invocations = static_cast<u64>(local_x) * local_y * local_z;
+    if (wg_invocations == 0u || wg_invocations > spirv::kMaxWorkgroupInvocations)
+        return false;
+
+    const u64 total_invocations = static_cast<u64>(group_count_x) * group_count_y * group_count_z * wg_invocations;
     constexpr u64 kMaxInvocationsPerDispatch = 65536;
     const u64 cap = (total_invocations < kMaxInvocationsPerDispatch) ? total_invocations : kMaxInvocationsPerDispatch;
     if (cap == 0)
         return false;
 
-    // gl_NumWorkgroups (uvec3) is the same for every invocation; the
-    // SPIR-V `Input`-storage builtin is what shaders read. We write
-    // it once before the loop and rely on ResetIO not zeroing
-    // builtin-decorated inputs — actually ResetIO DOES wipe input
-    // storage between calls, so we re-write per invocation.
-    const u32 num_wg[3] = {group_count_x, group_count_y, group_count_z};
+    if (has_ds)
+    {
+        for (u32 b = 0; b < kMaxDescriptorBindings && b < spirv::Program::kMaxBindingsPerSet; ++b)
+        {
+            const u64 handle = dsr_copy.bindings[b].handle;
+            spirv::BindDescriptor(cs, 0, b, handle);
+            spirv::BindSampler(cs, 0, b, dsr_copy.bindings[b].sampler_handle);
+            BufferRecord brec{};
+            if (handle != 0 && HandleInRange(handle, kBufferBase) && SnapshotBufferRecord(handle, caller, &brec) &&
+                brec.backing != nullptr)
+            {
+                spirv::BindDescriptorBufferRW(cs, 0, b, brec.backing, static_cast<u32>(brec.size));
+            }
+            else
+            {
+                spirv::BindDescriptorBufferRW(cs, 0, b, nullptr, 0u);
+            }
+        }
+    }
+    auto clear_cs_buffers = [&]()
+    {
+        for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
+            spirv::BindDescriptorBufferRW(cs, 0, b, nullptr, 0u);
+    };
 
-    u64 painted = 0;
+    const u32 num_wg[3] = {group_count_x, group_count_y, group_count_z};
+    const u32 local_size[3] = {local_x, local_y, local_z};
+    const char* entry_name = (ep.name[0] != '\0') ? ep.name : "main";
+
+    u64 executed = 0;
     for (u32 gz = 0; gz < group_count_z; ++gz)
     {
         for (u32 gy = 0; gy < group_count_y; ++gy)
         {
             for (u32 gx = 0; gx < group_count_x; ++gx)
             {
-                const u32 wg[3] = {gx, gy, gz};
-                for (u32 lz = 0; lz < ep.local_size_z; ++lz)
+                if (executed + wg_invocations > cap)
                 {
-                    for (u32 ly = 0; ly < ep.local_size_y; ++ly)
-                    {
-                        for (u32 lx = 0; lx < ep.local_size_x; ++lx)
-                        {
-                            if (painted >= cap)
-                                return true;
-                            const u32 li[3] = {lx, ly, lz};
-                            const u32 gi[3] = {gx * ep.local_size_x + lx, gy * ep.local_size_y + ly,
-                                               gz * ep.local_size_z + lz};
-                            const u32 li_index = lz * ep.local_size_x * ep.local_size_y + ly * ep.local_size_x + lx;
-                            spirv::ResetIO(cs);
-                            (void)spirv::WriteInputBuiltin(cs, spirv::builtins::kNumWorkgroups, num_wg, sizeof(num_wg));
-                            (void)spirv::WriteInputBuiltin(cs, spirv::builtins::kWorkgroupId, wg, sizeof(wg));
-                            (void)spirv::WriteInputBuiltin(cs, spirv::builtins::kLocalInvocationId, li, sizeof(li));
-                            (void)spirv::WriteInputBuiltin(cs, spirv::builtins::kGlobalInvocationId, gi, sizeof(gi));
-                            (void)spirv::WriteInputBuiltin(cs, spirv::builtins::kLocalInvocationIndex, &li_index,
-                                                           sizeof(li_index));
-                            if (!spirv::ExecuteEntryPoint(cs, "main"))
-                                return painted > 0;
-                            ++painted;
-                        }
-                    }
+                    clear_cs_buffers();
+                    return executed > 0;
                 }
+                const u32 wg[3] = {gx, gy, gz};
+                if (!spirv::ExecuteComputeWorkgroup(cs, entry_name, num_wg, wg, local_size))
+                {
+                    clear_cs_buffers();
+                    return executed > 0;
+                }
+                executed += wg_invocations;
             }
         }
     }
-    return true;
+    clear_cs_buffers();
+    return executed > 0;
 }
 
 bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset)

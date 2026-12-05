@@ -74,6 +74,38 @@ inline constexpr u8 kStatusFailed = 0x80;
 // §6). Per-device feature bits sit below 32.
 inline constexpr u64 kFeatureVersion1 = 1ULL << 32;
 
+// PCIe / MMIO all-ones surprise-removal sentinels. A hot-unplugged or
+// link-dropped VirtIO PCI function decodes reads as all-ones at every
+// access width.
+inline constexpr u8 kVirtioMmioGone8 = 0xFFu;
+inline constexpr u16 kVirtioMmioGone16 = 0xFFFFu;
+inline constexpr u32 kVirtioMmioGone32 = 0xFFFFFFFFu;
+
+constexpr bool VirtioStatusGone(u8 status)
+{
+    return status == kVirtioMmioGone8;
+}
+
+constexpr bool VirtioMmioGone16(u16 value)
+{
+    return value == kVirtioMmioGone16;
+}
+
+constexpr bool VirtioMmioGone32(u32 value)
+{
+    return value == kVirtioMmioGone32;
+}
+
+constexpr bool VirtioMmioGone(u32 value)
+{
+    return value == kVirtioMmioGone32;
+}
+
+constexpr bool VirtioPciIdGone(u32 vendor_device)
+{
+    return vendor_device == kVirtioMmioGone32 || static_cast<u16>(vendor_device & 0xFFFFu) == kVirtioMmioGone16;
+}
+
 struct VirtioPciLayout
 {
     pci::DeviceAddress addr;
@@ -263,6 +295,17 @@ void VirtioMarkDriverOk(VirtioPciLayout* L);
 /// probe aborted: sets `kStatusFailed` in common_cfg and clears PCI Bus Master
 /// Enable using a W1C-safe command-register write.
 void VirtioPciParkUnclaimed(VirtioPciLayout* L);
+
+/// Live PCI config + common_cfg surprise-removal check. Returns true when
+/// `L` is absent, PCI Vendor/Device reads `0xFFFF`/`0xFFFFFFFF`, or the
+/// common_cfg `device_status` byte reads `0xFF`.
+bool VirtioPciDeviceGone(const VirtioPciLayout* L);
+
+/// Re-program an already-allocated split virtqueue's physical ring addresses
+/// into common_cfg after a controller reset (e.g. S3 resume) without
+/// allocating frames or calling `mm::MapMmio`. Zeroes the ring memory and
+/// resets `last_used_idx`/`next_avail` before enabling the queue.
+bool VirtioQueueReprogram(VirtioPciLayout* L, VirtioQueue* q);
 
 /// Bind MSI-X entry 0 to `handler` and route `queues[0..queue_count-1]` to
 /// entry 0 via `VirtioQueueMsixVectorSet`. Must run after `VirtioQueueSetup`

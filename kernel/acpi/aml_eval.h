@@ -30,8 +30,9 @@
  *   - Buffer / String capped at kAmlBufCap bytes.
  *   - Package capped at kAmlPkgCap elements; nesting via a fixed
  *     per-evaluation arena (kAmlArenaCap nodes).
- *   - Regions with computed (non-constant) offset/length are not
- *     indexed, so fields inside them read back as Ones.
+ *   - Regions with computed (non-constant) offset/length are lazily
+ *     evaluated via AmlEvaluateComputedRegionBounds on FieldRead /
+ *     FieldWrite with recursion + overflow + length bounds checks.
  *
  * Context: kernel, process context only (Stall/Sleep busy-wait on
  * the monotonic clock; never call from IRQ context).
@@ -115,11 +116,22 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
 // bracket the TermList; `args`/`argc` seed Arg0..ArgN.
 ::duetos::core::Result<void> AmlEvaluateRaw(const u8* aml, u32 len, const AmlValue* args, u32 argc, AmlValue* out);
 
+// Evaluate the two consecutive TermArg expressions (RegionOffset,
+// RegionLen) recorded for a computed OperationRegion inside `scope`.
+// Enforces non-zero length, non-Uninit operands, overflow-free
+// `[base, base + length)`, and bounded recursive region resolution.
+bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const char* scope, u64* out_base,
+                                     u64* out_length);
+
 // Boot self-test: drives AmlEvaluateRaw over a handful of synthetic
 // programs (arithmetic, If/Else, While, nested-call shape, Store to
 // Local, Package build) and panics on a wrong result. Emits one
 // `[acpi/aml-eval] selftest PASS` line. No init side effects.
 void AmlEvalSelfTest();
+
+// Boot self-test for computed OperationRegion bounds evaluation and
+// `_CRS` IO-port resource template decoding. Panics on regression.
+void AmlRegionSelfTest();
 
 #if defined(DUETOS_HOST_TEST)
 // Host-test seam for >1 GiB SystemMemory OpRegion MMIO mapping. Lets hosted
@@ -127,6 +139,7 @@ void AmlEvalSelfTest();
 // by `aml_eval.cpp` without kernel page tables.
 using AmlHostMapPageFn = void* (*)(void* ctx, u64 phys_page);
 using AmlHostRemapPageFn = void* (*)(void* ctx, void* existing_virt_page, u64 old_phys_page, u64 new_phys_page);
+using AmlHostRegionExprFn = bool (*)(void* ctx, const AmlRegionInfo* ri, const u8** expr_bytes, u32* expr_len);
 
 struct AmlHostMmioCacheStats
 {
@@ -138,6 +151,7 @@ struct AmlHostMmioCacheStats
 };
 
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
+void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx);
 void AmlResetHostMmioCache();
 AmlHostMmioCacheStats AmlGetHostMmioCacheStats();
 #endif

@@ -1589,7 +1589,10 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
     return true;
 }
 
-bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+namespace
+{
+
+bool UnmapOwnedUserPageInternal(AddressSpace* as, u64 virt, PhysAddr expected_frame, bool check_expected)
 {
     if (as == nullptr)
     {
@@ -1604,6 +1607,10 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
     {
         PanicAs("AddressSpaceUnmapUserPage: virt outside canonical low half", virt);
     }
+    if (check_expected && (expected_frame == kNullFrame || (expected_frame & 0xFFF) != 0))
+    {
+        return false;
+    }
     AddressSpaceMutationGuard mutation(*as);
     if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
     {
@@ -1613,7 +1620,7 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
     {
         sync::SpinLockGuard guard(as->regions_lock);
         // Find the region. Linear scan over region_count — typical
-        // region_count is small (≤128), and munmap is infrequent; this
+        // region_count is small (<=128), and munmap is infrequent; this
         // stays cheaper than building an index.
         u16 found = u16(-1);
         for (u16 i = 0; i < as->region_count; ++i)
@@ -1625,6 +1632,10 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
             }
         }
         if (found == u16(-1))
+        {
+            return false;
+        }
+        if (check_expected && as->regions[found].frame != expected_frame)
         {
             return false;
         }
@@ -1640,6 +1651,18 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
     FreeFrame(retired.frame);
     ReleaseRetiredPageTables(retired.page_tables);
     return true;
+}
+
+} // namespace
+
+bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+{
+    return UnmapOwnedUserPageInternal(as, virt, kNullFrame, false);
+}
+
+bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expected_frame)
+{
+    return UnmapOwnedUserPageInternal(as, virt, expected_frame, true);
 }
 
 bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
@@ -1829,10 +1852,13 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
     return *pte;
 }
 
-core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
+core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* parent)
 {
     if (parent == nullptr)
         return core::Err{core::ErrorCode::InvalidArgument};
+    KASSERT(sched::CurrentTask() != nullptr && parent->mutation_lock.owner == sched::CurrentTask(), "mm/as",
+            "AddressSpaceForkMutationLocked requires caller to own parent->mutation_lock");
+
     // Not RESULT_TRY_ASSIGN: clang-format misparses a pointer-typed
     // macro arg as multiplication (`AddressSpace * child`). The
     // explicit unwrap keeps the file's `Type* var` pointer style.
@@ -1841,10 +1867,9 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
         return core::Err{child_r.error()};
     AddressSpace* child = child_r.value();
 
-    // Stabilize the parent's owned-frame ledger for the whole copy, but
-    // take the IRQ-saving structural lock only long enough to snapshot
-    // one row and its PTE. Frame allocation and memcpy remain sleepable.
-    AddressSpaceMutationGuard parent_mutation(*parent);
+    // Caller holds parent->mutation_lock for the entire copy; take the
+    // IRQ-saving structural lock only long enough to snapshot one row and its
+    // PTE. Frame allocation and memcpy remain sleepable.
     u16 parent_region_count = 0;
     {
         sync::SpinLockGuard parent_guard(parent->regions_lock);
@@ -1907,6 +1932,14 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
         }
     }
     return child;
+}
+
+core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
+{
+    if (parent == nullptr)
+        return core::Err{core::ErrorCode::InvalidArgument};
+    AddressSpaceMutationGuard parent_mutation(*parent);
+    return AddressSpaceForkMutationLocked(parent);
 }
 
 void AddressSpaceClearUserMappings(AddressSpace* as)
@@ -2240,6 +2273,64 @@ PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt)
             return as->regions[i].frame;
     }
     return kNullFrame;
+}
+
+bool AddressSpaceIsExclusivePrePublication(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return false;
+    return __atomic_load_n(&as->refcount.value, __ATOMIC_ACQUIRE) == 1 &&
+           __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE) == 0;
+}
+
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace* as, u16 index, u64* vaddr_out,
+                                                                   void* kernel_dst)
+{
+    if (vaddr_out != nullptr)
+    {
+        *vaddr_out = 0;
+    }
+    if (as == nullptr || vaddr_out == nullptr || kernel_dst == nullptr)
+    {
+        return AddressSpaceRegionCopyStatus::InvalidArgument;
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    u64 vaddr = 0;
+    PhysAddr frame = kNullFrame;
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        if (as->region_count > as->region_capacity || as->region_count > as->frame_budget ||
+            (as->region_count != 0 && as->regions == nullptr))
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        if (index >= as->region_count)
+        {
+            return AddressSpaceRegionCopyStatus::EndOfTable;
+        }
+        const AddressSpaceUserRegion& region = as->regions[index];
+        constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+        if ((region.vaddr & (kPageSize - 1)) != 0 || region.vaddr > kUserLastPage || region.frame == kNullFrame ||
+            (region.frame & (kPageSize - 1)) != 0)
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        u64* pte = WalkToPteIn(as->pml4_virt, region.vaddr, nullptr);
+        constexpr u64 kReadableUser = kPagePresent | kPageUser;
+        if (pte == nullptr || (*pte & kReadableUser) != kReadableUser || (*pte & kAddrMask) != region.frame)
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        vaddr = region.vaddr;
+        frame = region.frame;
+    }
+
+    // mutation_lock remains held across the direct-map copy, pinning `frame`
+    // against concurrent unmap/release without holding regions_lock.
+    memcpy(kernel_dst, PhysToVirt(frame), kPageSize);
+    *vaddr_out = vaddr;
+    return AddressSpaceRegionCopyStatus::Ok;
 }
 
 bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpaceUserRegionSummary* out)
@@ -3165,6 +3256,80 @@ void AddressSpaceSelfTest()
     // wanted, spawn it via sched::SchedCreate after scheduler
     // bring-up — the worker's kernel stack is in kernel-half, so
     // the CR3 flip is safe from that context.
+
+    // Wave 13 lifetime contracts: exclusive pre-publication check, O(1)
+    // transaction-safe indexed region copy, atomic exact-frame unmap, and
+    // mutation-locked fork for sibling-quiesced MT fork().
+    if (!AddressSpaceIsExclusivePrePublication(a))
+    {
+        PanicAs("self-test: fresh private AS did not report exclusive pre-publication", 0);
+    }
+    AddressSpaceRetain(a);
+    if (AddressSpaceIsExclusivePrePublication(a))
+    {
+        AddressSpaceRelease(a);
+        PanicAs("self-test: shared AS reported exclusive pre-publication", 0);
+    }
+    AddressSpaceRelease(a);
+
+    {
+        u8 copied_page[kPageSize]{};
+        u64 copied_va = 0;
+        if (AddressSpaceCopyUserRegionPageByIndex(a, 0, &copied_va, copied_page) != AddressSpaceRegionCopyStatus::Ok ||
+            copied_va != kTestVa || copied_page[37] != leased_probe[0] || copied_page[40] != leased_probe[3])
+        {
+            PanicAs("self-test: AddressSpaceCopyUserRegionPageByIndex failed for index 0", copied_va);
+        }
+        if (AddressSpaceCopyUserRegionPageByIndex(a, 1, &copied_va, copied_page) !=
+                AddressSpaceRegionCopyStatus::EndOfTable ||
+            AddressSpaceCopyUserRegionPageByIndex(nullptr, 0, &copied_va, copied_page) !=
+                AddressSpaceRegionCopyStatus::InvalidArgument)
+        {
+            PanicAs("self-test: AddressSpaceCopyUserRegionPageByIndex boundary check failed", copied_va);
+        }
+    }
+
+    {
+        constexpr u64 kExactUnmapVa = 0x0000000058000000ULL;
+        auto exact_frame_r = AllocateFrame();
+        if (!exact_frame_r)
+        {
+            PanicAs("self-test: AllocateFrame failed for exact-frame unmap check", kExactUnmapVa);
+        }
+        const PhysAddr exact_frame = exact_frame_r.value();
+        if (!AddressSpaceMapUserPage(a, kExactUnmapVa, exact_frame,
+                                     kPagePresent | kPageWritable | kPageUser | kPageNoExecute))
+        {
+            FreeFrame(exact_frame);
+            PanicAs("self-test: MapUserPage failed for exact-frame unmap check", kExactUnmapVa);
+        }
+        if (AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, kNullFrame) ||
+            AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame + kPageSize) ||
+            AddressSpaceProbePte(a, kExactUnmapVa) != exact_frame ||
+            !AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame) ||
+            AddressSpaceProbePte(a, kExactUnmapVa) != kNullFrame ||
+            AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame))
+        {
+            PanicAs("self-test: AddressSpaceUnmapUserPageIfFrame contract failed", kExactUnmapVa);
+        }
+    }
+
+    {
+        sched::MutexLock(&a->mutation_lock);
+        auto locked_fork_r = AddressSpaceForkMutationLocked(a);
+        sched::MutexUnlock(&a->mutation_lock);
+        if (!locked_fork_r)
+        {
+            PanicAs("self-test: AddressSpaceForkMutationLocked failed", kTestVa);
+        }
+        AddressSpace* locked_fork = locked_fork_r.value();
+        if ((AddressSpaceProbePteRaw(locked_fork, kTestVa) & kPageUserEverWritable) == 0)
+        {
+            AddressSpaceRelease(locked_fork);
+            PanicAs("self-test: AddressSpaceForkMutationLocked lost sticky W^X bit", kTestVa);
+        }
+        AddressSpaceRelease(locked_fork);
+    }
 
     AddressSpaceRelease(a);
     AddressSpaceRelease(b);

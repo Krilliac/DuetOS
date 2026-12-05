@@ -731,17 +731,127 @@ bool RunCanonicalLifecycle()
                             internal::DynamicRenderingsCount());
     VkFreeCommandBuffers(dev, pool, 1, &dyn_cb);
 
-    // Format-properties leg: only B8G8R8A8_UNORM (format 0)
-    // is recognised; any other format reports zero features.
+    // Format-properties leg: recognised formats 0..7 report
+    // non-zero features; any unrecognised format reports zero.
     VkFormatProperties fmt_props{};
-    if (VkGetPhysicalDeviceFormatProperties(phys[0], 0, &fmt_props) != VkResult::Success ||
-        fmt_props.optimalTilingFeatures == 0)
-        return SelftestFail("[selftest:graphics] FormatProperties for B8G8R8A8 reported no features",
-                            fmt_props.optimalTilingFeatures);
+    for (u32 fmt = 0; fmt <= internal::kVkFormatB8G8R8Unorm; ++fmt)
+    {
+        fmt_props = VkFormatProperties{};
+        if (VkGetPhysicalDeviceFormatProperties(phys[0], fmt, &fmt_props) != VkResult::Success ||
+            fmt_props.optimalTilingFeatures == 0)
+            return SelftestFail("[selftest:graphics] FormatProperties for recognised format reported no features", fmt);
+    }
     VkFormatProperties unknown_fmt{};
     if (VkGetPhysicalDeviceFormatProperties(phys[0], 0xDEAD, &unknown_fmt) != VkResult::Success ||
         unknown_fmt.optimalTilingFeatures != 0)
         return SelftestFail("[selftest:graphics] FormatProperties for unknown format leaked features", 0);
+
+    // Per-render-target off-screen depth occlusion + RGBA8 format
+    // leg: draw a near red triangle then a far blue triangle into
+    // an off-screen R8G8B8A8_UNORM image with Z-buffer enabled,
+    // verify near red survives in RGBA byte order and destroying
+    // the image reclaims its keyed depth surface.
+    {
+        const u32 depth_before = internal::DepthSurfaceLiveCount();
+        VkImage rt_img = 0;
+        VkDeviceMemory rt_mem = 0;
+        VkImageView rt_view = 0;
+        VkRenderPass rt_rp = 0;
+        VkFramebuffer rt_fb = 0;
+        VkBuffer rt_vb = 0;
+        VkDeviceMemory rt_vb_mem = 0;
+        VkCommandBuffer rt_cb = 0;
+        if (VkCreateImageWithFormat(dev, VkExtent3D{8, 8, 1}, internal::kVkFormatR8G8B8A8Unorm, 0, &rt_img) !=
+                VkResult::Success ||
+            VkAllocateMemory(dev, 8u * 8u * 4u, /*memory_type_index=*/1, &rt_mem) != VkResult::Success ||
+            VkBindImageMemory(dev, rt_img, rt_mem, 0) != VkResult::Success ||
+            VkCreateImageView(dev, rt_img, &rt_view) != VkResult::Success ||
+            VkCreateRenderPass(dev, &rt_rp) != VkResult::Success ||
+            VkCreateFramebuffer(dev, rt_rp, rt_view, VkExtent2D{8, 8}, &rt_fb) != VkResult::Success ||
+            VkCreateBuffer(dev, 256, &rt_vb) != VkResult::Success ||
+            VkAllocateMemory(dev, 256, /*memory_type_index=*/1, &rt_vb_mem) != VkResult::Success ||
+            VkBindBufferMemory(dev, rt_vb, rt_vb_mem, 0) != VkResult::Success ||
+            VkAllocateCommandBuffers(dev, pool, 1, &rt_cb) != VkResult::Success)
+            return SelftestFail("[selftest:graphics] offscreen Z+RGBA8 setup failed", 0);
+
+        void* vb_map = nullptr;
+        if (VkMapMemory(dev, rt_vb_mem, 0, 256, &vb_map) != VkResult::Success || vb_map == nullptr)
+            return SelftestFail("[selftest:graphics] offscreen Z+RGBA8 vb map failed", 0);
+        auto write_v1 = [](u8* dst, i16 x, i16 y, i16 z, u32 argb)
+        {
+            const u16 ux = static_cast<u16>(x);
+            const u16 uy = static_cast<u16>(y);
+            const u16 uz = static_cast<u16>(z);
+            dst[0] = static_cast<u8>(ux & 0xFFu);
+            dst[1] = static_cast<u8>((ux >> 8) & 0xFFu);
+            dst[2] = static_cast<u8>(uy & 0xFFu);
+            dst[3] = static_cast<u8>((uy >> 8) & 0xFFu);
+            dst[4] = static_cast<u8>(uz & 0xFFu);
+            dst[5] = static_cast<u8>((uz >> 8) & 0xFFu);
+            dst[6] = 0;
+            dst[7] = 0;
+            dst[8] = static_cast<u8>(argb & 0xFFu);
+            dst[9] = static_cast<u8>((argb >> 8) & 0xFFu);
+            dst[10] = static_cast<u8>((argb >> 16) & 0xFFu);
+            dst[11] = static_cast<u8>((argb >> 24) & 0xFFu);
+        };
+        auto* vbp = static_cast<u8*>(vb_map);
+        // Near triangle (z = -20000 -> unorm 12768), solid red.
+        write_v1(vbp + 0 * 12, 0, 0, -20000, 0xFFFF0000u);
+        write_v1(vbp + 1 * 12, 7, 0, -20000, 0xFFFF0000u);
+        write_v1(vbp + 2 * 12, 0, 7, -20000, 0xFFFF0000u);
+        // Far triangle (z = +20000 -> unorm 52768), solid blue.
+        write_v1(vbp + 3 * 12, 0, 0, 20000, 0xFF0000FFu);
+        write_v1(vbp + 4 * 12, 7, 0, 20000, 0xFF0000FFu);
+        write_v1(vbp + 5 * 12, 0, 7, 20000, 0xFF0000FFu);
+        VkUnmapMemory(dev, rt_vb_mem);
+
+        const u64 vb_off0 = 0;
+        VkClearColorValue rt_clear{};
+        rt_clear.uint32[0] = 0u;
+        rt_clear.uint32[1] = 0u;
+        rt_clear.uint32[2] = 0u;
+        rt_clear.uint32[3] = 0xFFu;
+        const VkRect2D rt_area{VkOffset2D{0, 0}, VkExtent2D{8, 8}};
+        if (VkBeginCommandBuffer(rt_cb) != VkResult::Success ||
+            VkCmdBeginRenderPass(rt_cb, rt_rp, rt_fb, rt_area, rt_clear) != VkResult::Success ||
+            VkCmdSetVertexFormatDuet(rt_cb, 1) != VkResult::Success ||
+            VkCmdSetDepthTestEnable(rt_cb, 1) != VkResult::Success ||
+            VkCmdSetDepthWriteEnable(rt_cb, 1) != VkResult::Success ||
+            VkCmdSetDepthCompareOp(rt_cb, 1) != VkResult::Success ||
+            VkCmdBindVertexBuffers(rt_cb, 0, 1, &rt_vb, &vb_off0) != VkResult::Success ||
+            VkCmdDraw(rt_cb, 3, 1, 0, 0) != VkResult::Success || VkCmdDraw(rt_cb, 3, 1, 3, 0) != VkResult::Success ||
+            VkCmdEndRenderPass(rt_cb) != VkResult::Success || VkEndCommandBuffer(rt_cb) != VkResult::Success ||
+            VkQueueSubmit(queue, 1, &rt_cb, 0) != VkResult::Success || VkQueueWaitIdle(queue) != VkResult::Success)
+            return SelftestFail("[selftest:graphics] offscreen Z+RGBA8 draw failed", 0);
+
+        if (internal::DepthSurfaceLiveCount() <= depth_before)
+            return SelftestFail("[selftest:graphics] offscreen Z-buffer did not allocate keyed surface",
+                                internal::DepthSurfaceLiveCount());
+
+        void* rt_map = nullptr;
+        if (VkMapMemory(dev, rt_mem, 0, 8u * 8u * 4u, &rt_map) != VkResult::Success || rt_map == nullptr)
+            return SelftestFail("[selftest:graphics] offscreen Z+RGBA8 rt map failed", 0);
+        const auto* px = static_cast<const u8*>(rt_map) + (1u * 8u + 1u) * 4u;
+        const bool red_rgba = (px[0] == 0xFFu && px[1] == 0x00u && px[2] == 0x00u && px[3] == 0xFFu);
+        VkUnmapMemory(dev, rt_mem);
+        if (!red_rgba)
+            return SelftestFail("[selftest:graphics] offscreen Z-buffer occlusion / RGBA8 pixel mismatch",
+                                static_cast<u32>(px[0]) | (static_cast<u32>(px[1]) << 8) |
+                                    (static_cast<u32>(px[2]) << 16) | (static_cast<u32>(px[3]) << 24));
+
+        VkFreeCommandBuffers(dev, pool, 1, &rt_cb);
+        VkDestroyFramebuffer(dev, rt_fb);
+        VkDestroyRenderPass(dev, rt_rp);
+        VkDestroyImageView(dev, rt_view);
+        VkDestroyImage(dev, rt_img);
+        VkFreeMemory(dev, rt_mem);
+        VkDestroyBuffer(dev, rt_vb);
+        VkFreeMemory(dev, rt_vb_mem);
+        if (internal::DepthSurfaceLiveCount() != depth_before)
+            return SelftestFail("[selftest:graphics] VkDestroyImage did not reclaim offscreen depth surface",
+                                internal::DepthSurfaceLiveCount());
+    }
 
     // BindMemory2 leg: bind a buffer through the array form.
     {
@@ -1173,6 +1283,12 @@ VkResult GraphicsIcdSelfTest()
         return VkResult::ErrorInitializationFailed;
     if (!internal::LeakCheckHandlePools())
         return VkResult::ErrorInitializationFailed;
+    if (internal::DepthSurfaceLiveCount() != 0)
+    {
+        KLOG_WARN_V("subsystems/graphics", "[selftest:graphics] depth surface leak after teardown",
+                    internal::DepthSurfaceLiveCount());
+        return VkResult::ErrorInitializationFailed;
+    }
     if (internal::InvalidSpirvRejectionsCount() == 0)
     {
         KLOG_WARN("subsystems/graphics",

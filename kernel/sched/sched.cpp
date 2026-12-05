@@ -4147,7 +4147,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     next = RunqueuePopRunnable();
     if (next == nullptr)
     {
-        if (Current()->state != TaskState::Running)
+        if (Current()->state != TaskState::Running || Current()->suspend_count != 0)
         {
             // Last-resort fallback: this CPU's idle task is always
             // available, even when the runqueue's Idle band has
@@ -8791,6 +8791,195 @@ bool SchedProcessReadyForExec(const core::Process* process)
         found_self = true;
     }
     return found_self;
+}
+
+ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSiblingQuiesceSet* out_set)
+{
+    if (out_set != nullptr)
+    {
+        *out_set = ForkSiblingQuiesceSet{};
+    }
+    if (!cpu::BspInstalled() || process == nullptr || out_set == nullptr)
+    {
+        return ForkQuiesceStatus::InvalidArgument;
+    }
+    const Task* self = CurrentTask();
+    if (self == nullptr || self->process != process || self->state == TaskState::Dead)
+    {
+        return ForkQuiesceStatus::InvalidArgument;
+    }
+
+    constexpr u64 kRflagsIfBit = 1ULL << 9;
+    const bool incoming_if = (arch::ReadRflags() & kRflagsIfBit) != 0u;
+
+    // Phase 1: atomically snapshot and suspend every live sibling under
+    // g_sched_lock. Because the caller holds Process::vm_transaction_lock,
+    // SchedCreateUser cannot publish a new sibling during this window.
+    // Sample cpu::CurrentCpu() inside each g_sched_lock section (IF=0) so
+    // CPU migration across yields can never suppress resched IPIs to our old CPU.
+    u32 initial_resched_mask = 0;
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        const cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+        const u32 self_cpu_id = (self_cpu != nullptr) ? self_cpu->cpu_id : ~u32{0};
+        const u32 cpu_limit = arch::SmpCpuIdLimit();
+        auto rollback_locked = [&]()
+        {
+            for (u32 i = 0; i < out_set->count; ++i)
+            {
+                Task* t = FindTaskByTidLocked(out_set->tids[i]);
+                if (t != nullptr && t->suspend_count > 0)
+                {
+                    --t->suspend_count;
+                }
+            }
+            *out_set = ForkSiblingQuiesceSet{};
+        };
+
+        for (Task* task = g_all_tasks_head; task != nullptr; task = task->all_next)
+        {
+            if (task->process != process || task == self || task->state == TaskState::Dead)
+            {
+                continue;
+            }
+            if (out_set->count >= ForkSiblingQuiesceSet::kMaxSiblings)
+            {
+                rollback_locked();
+                return ForkQuiesceStatus::TooManySiblings;
+            }
+            if (task->suspend_count == ~u32{0})
+            {
+                rollback_locked();
+                return ForkQuiesceStatus::SuspendOverflow;
+            }
+            out_set->tids[out_set->count++] = task->id;
+            ++task->suspend_count;
+
+            if (__atomic_load_n(&task->on_cpu, __ATOMIC_ACQUIRE) != 0)
+            {
+                for (u32 cpu_id = 0; cpu_id < cpu_limit && cpu_id < 32u; ++cpu_id)
+                {
+                    cpu::PerCpu* peer = arch::SmpGetPercpu(cpu_id);
+                    if (peer != nullptr && peer->current_task == task && cpu_id != self_cpu_id)
+                    {
+                        initial_resched_mask |= (u32{1} << cpu_id);
+                    }
+                }
+            }
+        }
+        out_set->active = true;
+    }
+
+    // Fast path: single-threaded process — zero yields, zero IPIs.
+    if (out_set->count == 0)
+    {
+        return ForkQuiesceStatus::Ok;
+    }
+
+    // SmpSendReschedIpi already guards against self-IPI using the live
+    // cpu::CurrentCpu() on every call; never filter with a stale captured CPU ID.
+    auto send_resched_mask = [](u32 mask)
+    {
+        const u32 limit = arch::SmpCpuIdLimit();
+        for (u32 cpu_id = 0; cpu_id < limit && cpu_id < 32u; ++cpu_id)
+        {
+            if ((mask & (u32{1} << cpu_id)) != 0)
+            {
+                arch::SmpSendReschedIpi(cpu_id);
+            }
+        }
+    };
+
+    if (initial_resched_mask != 0)
+    {
+        send_resched_mask(initial_resched_mask);
+    }
+
+    // Phase 2: bounded wait until every suspended sibling has parked off-CPU
+    // (`on_cpu == 0`) or exited (`Dead`). Fail closed with TimedOut after
+    // restoring all suspend counts if a peer cannot quiesce in time.
+    constexpr u32 kMaxQuiesceYields = 256;
+    for (u32 attempt = 0; attempt < kMaxQuiesceYields; ++attempt)
+    {
+        bool any_on_cpu = false;
+        u32 retry_mask = 0;
+        {
+            sync::SpinLockGuard guard(g_sched_lock);
+            const cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+            const u32 self_cpu_id = (self_cpu != nullptr) ? self_cpu->cpu_id : ~u32{0};
+            const u32 cpu_limit = arch::SmpCpuIdLimit();
+            for (u32 i = 0; i < out_set->count; ++i)
+            {
+                Task* t = FindTaskByTidLocked(out_set->tids[i]);
+                if (t == nullptr || t->state == TaskState::Dead)
+                {
+                    continue;
+                }
+                if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) != 0)
+                {
+                    any_on_cpu = true;
+                    for (u32 cpu_id = 0; cpu_id < cpu_limit && cpu_id < 32u; ++cpu_id)
+                    {
+                        cpu::PerCpu* peer = arch::SmpGetPercpu(cpu_id);
+                        if (peer != nullptr && peer->current_task == t && cpu_id != self_cpu_id)
+                        {
+                            retry_mask |= (u32{1} << cpu_id);
+                        }
+                    }
+                }
+            }
+        }
+        if (!any_on_cpu)
+        {
+            if (!incoming_if)
+            {
+                arch::Cli();
+            }
+            return ForkQuiesceStatus::Ok;
+        }
+        if ((attempt & 7u) == 0 && retry_mask != 0)
+        {
+            send_resched_mask(retry_mask);
+        }
+        SchedYield();
+    }
+
+    SchedResumeForkSiblings(out_set);
+    if (!incoming_if)
+    {
+        arch::Cli();
+    }
+    return ForkQuiesceStatus::TimedOut;
+}
+
+void SchedResumeForkSiblings(ForkSiblingQuiesceSet* set)
+{
+    if (set == nullptr || !set->active)
+    {
+        return;
+    }
+    if (set->count > 0 && cpu::BspInstalled())
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        for (u32 i = 0; i < set->count; ++i)
+        {
+            Task* target = FindTaskByTidLocked(set->tids[i]);
+            if (target == nullptr || target->state == TaskState::Dead)
+            {
+                continue;
+            }
+            if (target->suspend_count > 0)
+            {
+                --target->suspend_count;
+                if (target->suspend_count == 0 && SuspendedListRemove(target))
+                {
+                    target->state = TaskState::Ready;
+                    RunqueuePush(target);
+                }
+            }
+        }
+    }
+    *set = ForkSiblingQuiesceSet{};
 }
 
 // ---------------------------------------------------------------------------

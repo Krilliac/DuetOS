@@ -270,6 +270,48 @@ bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process
 /// exact reservation release.
 bool SchedProcessReadyForExec(const core::Process* process);
 
+/// Bounded set of sibling TIDs temporarily suspended during a coherent
+/// multi-threaded `fork()` snapshot. Owned on the `DoFork` kernel stack and
+/// always paired with `SchedResumeForkSiblings`.
+struct ForkSiblingQuiesceSet
+{
+    static constexpr u32 kMaxSiblings = 32;
+    u64 tids[kMaxSiblings]{};
+    u32 count = 0;
+    bool active = false;
+};
+
+enum class ForkQuiesceStatus : u8
+{
+    Ok = 0,
+    InvalidArgument,
+    TimedOut,
+    TooManySiblings,
+    SuspendOverflow,
+};
+
+/// [task context] Quiesce every live sibling Task of `process` (all non-Dead
+/// tasks belonging to `process` other than `CurrentTask()`) for a coherent
+/// point-in-time `fork()` snapshot.
+///
+/// Preconditions (lock order: `vm_transaction_lock -> as->mutation_lock -> g_sched_lock`):
+///   - Caller MUST hold `process->vm_transaction_lock` so `SchedCreateUser`
+///     cannot publish a new sibling during quiescence.
+///   - Caller MUST hold `process->as->mutation_lock` before suspending siblings
+///     so no suspended sibling can remain parked while holding `mutation_lock`.
+///
+/// Single-threaded processes take the zero-yield fast path (`count == 0`).
+/// Multi-threaded processes suspend every live sibling, send resched IPIs to
+/// peer CPUs running them, and wait in a bounded yield loop until all recorded
+/// siblings are off-CPU (`on_cpu == 0`) or Dead. On timeout or capacity
+/// refusal, every suspended sibling is resumed automatically before returning
+/// a non-Ok status so callers can fail closed with `-EAGAIN`.
+ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSiblingQuiesceSet* out_set);
+
+/// Resume every sibling recorded by `SchedQuiesceForkSiblings` and clear `set`.
+/// Safe to call on an empty or already-resumed set.
+void SchedResumeForkSiblings(ForkSiblingQuiesceSet* set);
+
 /// True iff the task's state is Dead. Used by syscalls that track
 /// thread-handle signaling (WaitForSingleObject on a CreateThread
 /// handle, WaitForMultipleObjects, GetExitCodeThread) — the

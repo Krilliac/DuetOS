@@ -91,6 +91,52 @@ inline constexpr u32 kHdaRirbBytes = kHdaRirbEntries * 8;
 inline constexpr u32 kHdaBdlEntries = 256;
 inline constexpr u32 kHdaBdlBytes = kHdaBdlEntries * 16;
 
+// DMA Position Buffer (HDA spec §3.3.26-27 / §3.6.4).
+// Each stream descriptor has an 8-byte slot in a 128-byte-aligned host
+// buffer: low 32 bits = DMA Position in Buffer (DPIB), high 32 bits = 0.
+inline constexpr u64 kHdaRegDplbaseOffset = 0x70;
+inline constexpr u64 kHdaRegDpubaseOffset = 0x74;
+inline constexpr u32 kHdaDplbaseEnableBit = 1u << 0;
+inline constexpr u32 kHdaDplbaseAddrMask = 0xFFFFFF80u;
+inline constexpr u32 kHdaPosBufEntryBytes = 8;
+inline constexpr u32 kHdaPosBufMaxStreams = 32;
+inline constexpr u32 kHdaPosBufBytes = kHdaPosBufMaxStreams * kHdaPosBufEntryBytes;
+
+/// Encode DPLBASE (0x70): 128-byte-aligned low 32 bits of the DMA Position
+/// Buffer physical address plus optional bit 0 enable.
+inline constexpr u32 EncodeDplbase(u64 phys_addr, bool enable)
+{
+    const u32 lo = static_cast<u32>(phys_addr & 0xFFFFFFFFu) & kHdaDplbaseAddrMask;
+    return enable ? (lo | kHdaDplbaseEnableBit) : lo;
+}
+
+/// Encode DPUBASE (0x74): upper 32 bits of the DMA Position Buffer physical
+/// address.
+inline constexpr u32 EncodeDpubase(u64 phys_addr)
+{
+    return static_cast<u32>(phys_addr >> 32);
+}
+
+/// Read the 32-bit DPIB word for stream descriptor `sd_idx` from a DMA
+/// Position Buffer array of 32-bit words (2 DWORDs per stream descriptor).
+inline constexpr u32 DecodePosBufEntry(const u32* posbuf_dwords, u8 sd_idx, u8 total_streams)
+{
+    if (posbuf_dwords == nullptr || sd_idx >= total_streams || sd_idx >= kHdaPosBufMaxStreams)
+        return 0;
+    return posbuf_dwords[static_cast<u32>(sd_idx) * 2u];
+}
+
+/// Choose between a DMA Position Buffer reading and SD_LPIB. Uses the posbuf
+/// value when enabled, non-zero, and strictly within `cbl_bytes` (when
+/// `cbl_bytes != 0`); otherwise falls back cleanly to `lpib_val` (handling
+/// emulators/controllers that do not update the position buffer or at wrap).
+inline constexpr u32 SelectStreamPosition(u32 posbuf_val, bool posbuf_enabled, u32 lpib_val, u32 cbl_bytes = 0)
+{
+    if (posbuf_enabled && posbuf_val != 0 && (cbl_bytes == 0 || posbuf_val < cbl_bytes))
+        return posbuf_val;
+    return lpib_val;
+}
+
 inline constexpr bool HdaTeardownQuiesced(bool streams_halted, bool corb_rirb_halted, bool bus_master_disabled)
 {
     return streams_halted && corb_rirb_halted && bus_master_disabled;
@@ -121,6 +167,7 @@ void Teardown();
 
 /// Diagnostic accessors — used by audio shell logging.
 bool IsBroughtUp();
+bool IsPosBufEnabled();
 u32 CodecVendorId(u8 slot);
 u32 CodecDacCount(u8 slot);
 u32 CodecAdcCount(u8 slot);
@@ -144,6 +191,11 @@ u32 ArmedStreamCount();
 /// whatever's in the un-initialised buffer). Returns Ok on
 /// success.
 ::duetos::core::Result<void> StreamRun(const AudioControllerInfo& a, u8 sd_idx, bool run);
+
+/// Halt stream descriptor `sd_idx` (clear RUN) and release its slot in the
+/// controller's armed-stream bitmap so subsequent `StreamArm` calls can reuse
+/// the descriptor cleanly (idempotent).
+::duetos::core::Result<void> StreamDisarm(const AudioControllerInfo& a, u8 sd_idx);
 
 /// Read stream descriptor `sd_idx`'s Link Position In Buffer
 /// (SD_LPIB) — the byte offset the DMA engine has consumed within

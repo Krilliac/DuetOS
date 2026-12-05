@@ -105,4 +105,9 @@ void PowerSuspendInit();
 /// a normal boot must never suspend itself.
 void PowerSuspendSelfTest(bool run_live_cycle);
 
+#if defined(DUETOS_HOST_TEST)
+void PowerSuspendResetForHostTest();
+void PowerResumePlatformForHostTest();
+#endif
+
 } // namespace duetos::power

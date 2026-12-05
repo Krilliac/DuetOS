@@ -174,11 +174,38 @@ struct ImageRecord
     u64 backing_offset;
 };
 
+// DuetOS-internal format ids. Maps to the same numbering as
+// VkGetPhysicalDeviceFormatProperties and ImageRecord::format.
+inline constexpr u32 kVkFormatB8G8R8A8Unorm = 0u;
+inline constexpr u32 kVkFormatR8G8B8A8Unorm = 1u;
+inline constexpr u32 kVkFormatR8Unorm = 2u;
+inline constexpr u32 kVkFormatR8G8Unorm = 3u;
+inline constexpr u32 kVkFormatR16Unorm = 4u;
+inline constexpr u32 kVkFormatR32G32B32A32Sfloat = 5u;
+inline constexpr u32 kVkFormatR8G8B8Unorm = 6u;
+inline constexpr u32 kVkFormatB8G8R8Unorm = 7u;
+inline constexpr u32 kVkFormatMaxRecognised = 7u;
+
+inline bool IsRecognisedImageFormat(u32 format)
+{
+    return format <= kVkFormatMaxRecognised;
+}
+
 /// Bytes consumed per texel for each recognised DuetOS-internal
-/// format id. Drives offset arithmetic in the storage-image path.
-/// Returns 4 (BGRA8 stride) for any unknown format so a bogus id
-/// can't divide-by-zero or wander past the backing.
+/// format id. Drives offset arithmetic in the storage-image and
+/// render-target paths. Returns 4 (BGRA8 stride) for any unknown
+/// format so a bogus id can't divide-by-zero or wander past backing.
 u32 BytesPerTexelForFormat(u32 format);
+
+/// Canonical single-source format pack/unpack helpers used by
+/// rasterizer targets, shader rasterizer targets, clears, copies,
+/// blits, sampling, and storage-image reads/writes.
+/// `argb` is packed 0xAARRGGBB; `rgba_sf32[4]` holds four Sf32 bit
+/// patterns (R, G, B, A).
+void PackPixelArgbToFormat(u32 format, u32 argb, u8* dst);
+u32 UnpackPixelFormatToArgb(u32 format, const u8* src);
+void PackPixelSf32ToFormat(u32 format, const u32 rgba_sf32[4], u8* dst);
+void UnpackPixelFormatToSf32(u32 format, const u8* src, u32 out_rgba_sf32[4]);
 
 struct ShaderRecord
 {
@@ -847,12 +874,16 @@ bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 inde
 /// would otherwise saturate for minutes.
 bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_count_y, u32 group_count_z);
 
-/// Lazy-allocated shared software depth buffer.
+/// Lazy-allocated per-render-target software depth buffer.
 ///
 /// Storage: 16-bit unorm depth, `width * height * 2` bytes, one
-/// entry per pixel. Lazily allocated by `DepthSurfaceGetOrAlloc`
-/// on the first Z-test draw and sized to the live framebuffe
-/// extent. Cleared to `0xFFFF` (far) on alloc.
+/// entry per pixel. Keyed by render-target identity (`kScanoutDepthKey`
+/// for the scanout framebuffer, or the off-screen `VkImage` handle for
+/// image-backed render targets) and sized to the target extent.
+/// Cleared to `0xFFFF` (far) on alloc.
+inline constexpr VkImage kScanoutDepthKey = 0;
+inline constexpr u32 kMaxDepthSurfaces = 64;
+
 struct DepthSurface
 {
     u16* data;
@@ -860,17 +891,104 @@ struct DepthSurface
     u32 h;
 };
 
-/// Get or lazy-alloc the shared depth surface. Returns `nullptr`
-/// when the framebuffer is unavailable or the alloc fails — the
-/// caller treats that as "depth test off" and falls back to
-/// non-depth rasterization.
+/// Compare `src` against `dst` using a Vulkan `VkCompareOp` value
+/// (0=Never, 1=Less, 2=Equal, 3=LessOrEqual, 4=Greater, 5=NotEqual,
+/// 6=GreaterOrEqual, 7=Always).
+inline bool DepthCompareOp(u32 src, u32 dst, u32 op)
+{
+    switch (op)
+    {
+    case 0u: // Never
+        return false;
+    case 1u: // Less
+        return src < dst;
+    case 2u: // Equal
+        return src == dst;
+    case 3u: // LessOrEqual
+        return src <= dst;
+    case 4u: // Greater
+        return src > dst;
+    case 5u: // NotEqual
+        return src != dst;
+    case 6u: // GreaterOrEqual
+        return src >= dst;
+    case 7u: // Always
+    default:
+        return true;
+    }
+}
+
+/// Release a pinned depth-surface slot acquired via
+/// `DepthSurfaceAcquireForTarget`. If the entry was detached while
+/// pinned, the last release reclaims the slot and frees its backing
+/// strictly outside `g_vk_lock`.
+void DepthSurfaceReleaseSlot(u32 slot);
+
+/// RAII pin holding a live depth surface across rasterization / clear
+/// work outside `g_vk_lock`. Prevents concurrent `VkDestroyImage`,
+/// `VkDestroySwapchainKHR`, `VkReapByOwner`, or extent-resize
+/// reallocation from freeing the backing buffer while in use.
+struct DepthSurfaceLease
+{
+    DepthSurface* surface = nullptr;
+    u32 slot = kMaxDepthSurfaces;
+
+    DepthSurfaceLease() = default;
+    DepthSurfaceLease(DepthSurface* s, u32 sl) : surface(s), slot(sl) {}
+    DepthSurfaceLease(const DepthSurfaceLease&) = delete;
+    DepthSurfaceLease& operator=(const DepthSurfaceLease&) = delete;
+    DepthSurfaceLease(DepthSurfaceLease&& other) noexcept : surface(other.surface), slot(other.slot)
+    {
+        other.surface = nullptr;
+        other.slot = kMaxDepthSurfaces;
+    }
+    ~DepthSurfaceLease()
+    {
+        if (slot < kMaxDepthSurfaces)
+            DepthSurfaceReleaseSlot(slot);
+    }
+
+    DepthSurface* Get() const { return surface; }
+    explicit operator bool() const { return surface != nullptr && surface->data != nullptr; }
+};
+
+/// Acquire (or lazy-allocate) a pinned 16-bit depth surface for
+/// `(key, owner_pid, w, h)`. Enforces target ownership (`kScanoutDepthKey`
+/// requires `owner_pid == 0`; non-zero `VkImage` requires a live image
+/// owned by `owner_pid`) under `g_vk_lock`. Returns an empty lease if
+/// bounds/ownership fail, the table is full, or `KMalloc` fails
+/// (fail-closed, OOM-safe).
+DepthSurfaceLease DepthSurfaceAcquireForTarget(VkImage key, u64 owner_pid, u32 w, u32 h);
+
+/// Clear the keyed depth surface owned by `owner_pid` to `value`
+/// (0..65535). Pins the entry under `g_vk_lock` and clears outside the
+/// lock. No-op if not allocated or not owned by `owner_pid`.
+void DepthSurfaceClearForTarget(VkImage key, u64 owner_pid, u16 value);
+
+/// Detach the depth surface associated with `key` while the caller
+/// ALREADY holds `g_vk_lock` (must run BEFORE `PoolFree(g_image_pool, ...)`
+/// so a concurrently recycled `VkImage` slot can never alias or steal
+/// this entry). Returns a `u16*` buffer to pass to `mm::KFree` AFTER
+/// releasing `g_vk_lock`, or `nullptr` if none was attached or if
+/// active leases remain (in which case the entry is marked retiring and
+/// the final `DepthSurfaceReleaseSlot` frees it outside `g_vk_lock`).
+u16* DepthSurfaceDetachLocked(VkImage key);
+
+/// Reclaim the depth surface associated with `key` (standalone wrapper
+/// acquiring `g_vk_lock`, detaching, and freeing outside the lock).
+void DepthSurfaceFreeForTarget(VkImage key);
+
+/// Free every allocated depth surface (used by teardown / tests).
+void DepthSurfaceFreeAll();
+
+/// Number of currently allocated depth surfaces (including retiring
+/// entries still held by active leases, for leak checks).
+u32 DepthSurfaceLiveCount();
+
+/// Legacy scanout-target depth surface wrappers (implemented in
+/// `graphics_vk_depth.cpp`, delegating to `kScanoutDepthKey`).
 DepthSurface* DepthSurfaceGetOrAlloc();
-
-/// Clear the depth surface to `value` (0..65535). No-op if not
-/// allocated.
 void DepthSurfaceClear(u16 value);
-
-/// Free the surface (used by the boot self-test teardown).
 void DepthSurfaceFree();
 
 /// Non-indexed draw: walk the vertex buffer in topology order.

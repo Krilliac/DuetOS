@@ -549,6 +549,11 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
                 KLOG_ERROR_2V("loader/dll", "reloc target outside image", "page_rva", page_rva, "offset", offset);
                 return false;
             }
+            // Category B (Mutation-Locked Loader Patch): `as` may already be
+            // published (runtime LoadLibrary), so `DllLoad` owns an active
+            // `AddressSpaceReservationToken` over this DLL's VA window while
+            // `ImageDirectReadLe` / `ImageDirectWriteLe` hold `as->mutation_lock`
+            // across lookup and direct-map access.
             u64 orig = 0;
             if (!loader::ImageDirectReadLe(as, patch_va, patch_bytes, orig))
             {

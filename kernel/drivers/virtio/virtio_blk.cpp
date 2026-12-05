@@ -151,13 +151,14 @@ struct ReqSlot
 
 struct DeviceState
 {
+    bool attached;
     bool up;
     bool read_only;
     bool discard;
     u8 irq_vector;        // bound MSI-X IDT vector; 0 = polling mode
     u8 num_slots;         // usable slots: min(kBlkSlots, queue_size / 3)
     bool irq_path_logged; // one-shot "irq-completion path active" sentinel
-    u8 _pad[2];
+    u8 _pad[1];
 
     VirtioPciLayout layout;
     VirtioQueue q;
@@ -321,6 +322,12 @@ bool WaitForSlot(DeviceState* dev, u32 slot)
             (void)DrainCompletedSlots(dev, /*from_irq=*/false);
             return __atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0;
         }
+        if (VirtioPciDeviceGone(&dev->layout))
+        {
+            __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
+            KLOG_WARN("drivers/virtio/blk", "device vanished during I/O wait; failing fast");
+            return false;
+        }
         if (dev->irq_vector != 0)
         {
             (void)duetos::sched::WaitQueueBlockTimeout(&dev->cq_wait, kBlkWaitChunkTicks);
@@ -455,8 +462,13 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
 
 i32 VirtioBlkBlockRequest(DeviceState* dev, u64 lba, u32 count, void* buf, bool is_write)
 {
-    if (dev == nullptr || !dev->up || buf == nullptr || count == 0)
+    if (dev == nullptr || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE) || buf == nullptr || count == 0)
         return -1;
+    if (VirtioPciDeviceGone(&dev->layout))
+    {
+        __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
+        return -1;
+    }
     if (is_write && dev->read_only)
         return -1;
 
@@ -551,12 +563,57 @@ constinit const duetos::drivers::storage::BlockOps kBlkOps = {
 
 bool VirtioBlkIsAttached(pci::DeviceAddress addr)
 {
-    return g_blk.up && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+    return __atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE) && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+}
+
+bool VirtioBlkDetach(pci::DeviceAddress addr)
+{
+    if (!VirtioBlkIsAttached(addr))
+        return false;
+    __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
+    VirtioPciParkUnclaimed(&g_blk.layout);
+    if (g_blk.irq_vector != 0u)
+    {
+        duetos::arch::IrqInstall(g_blk.irq_vector, nullptr);
+        g_blk.irq_vector = 0u;
+    }
+    duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);
+    duetos::sched::WaitQueueWakeAll(&g_blk.slot_free_wait);
+
+    // Tear down virtqueue & scratch page when no waiters still hold active
+    // request slots; if an I/O waiter is still unwinding, retain DMA safely.
+    bool any_in_use = false;
+    {
+        auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
+        for (u8 i = 0u; i < g_blk.num_slots && i < kBlkSlots; ++i)
+        {
+            if (g_blk.slots[i].in_use != 0u)
+            {
+                any_in_use = true;
+                break;
+            }
+        }
+        if (!any_in_use)
+        {
+            VirtioQueueTeardown(&g_blk.q);
+            if (g_blk.hdr_phys != mm::kNullFrame)
+            {
+                mm::FreeFrame(g_blk.hdr_phys);
+                g_blk.hdr_phys = mm::kNullFrame;
+                g_blk.hdr_virt = nullptr;
+            }
+            g_blk.layout = {};
+        }
+        sync::SpinLockRelease(g_blk.vq_lock, flags);
+    }
+    KLOG_WARN("drivers/virtio/blk", "detached (surprise removal / explicit detach)");
+    return true;
 }
 
 bool VirtioBlkProbe(const VirtioPciLayout& L)
 {
-    if (g_blk.up)
+    if (__atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE))
     {
         // Second virtio-blk device — v0 supports only one. The
         // probe still acks/drives the device so it doesn't sit
@@ -665,7 +722,8 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     g_blk.discard = ((want & kBlkFeatureDiscard) != 0);
     g_blk.irq_vector = irq_vector;
     g_blk.num_slots = num_slots;
-    g_blk.up = true;
+    __atomic_store_n(&g_blk.attached, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_blk.up, true, __ATOMIC_RELEASE);
 
     duetos::drivers::storage::BlockDesc desc{};
     desc.name = "vblk0";
@@ -677,7 +735,8 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     if (h == duetos::drivers::storage::kBlockHandleInvalid)
     {
         KLOG_WARN("drivers/virtio/blk", "BlockDeviceRegister failed");
-        g_blk.up = false;
+        __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
         return false;
     }
     g_blk.block_handle = h;

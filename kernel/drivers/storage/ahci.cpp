@@ -186,6 +186,7 @@ struct Port
     u32 block_handle;          // block layer handle, or kBlockHandleInvalid
     char name[12];             // "sata0".."sata7"
     bool online;
+    bool suspended_online;
     sched::Mutex lock; // Serialises slot-0 + scratch_dma across SMP callers.
 };
 
@@ -201,7 +202,17 @@ struct CachedCtrl
 Port g_ports[kMaxPorts];
 u32 g_port_count = 0;
 bool g_init_done = false;
+constinit bool g_ahci_suspended = false;
+constinit u32 g_ahci_in_flight = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
+
+struct AhciIoFlightScope
+{
+    AhciIoFlightScope() { __atomic_fetch_add(&g_ahci_in_flight, 1u, __ATOMIC_SEQ_CST); }
+    ~AhciIoFlightScope() { __atomic_fetch_sub(&g_ahci_in_flight, 1u, __ATOMIC_ACQ_REL); }
+    AhciIoFlightScope(const AhciIoFlightScope&) = delete;
+    AhciIoFlightScope& operator=(const AhciIoFlightScope&) = delete;
+};
 
 struct PortLockScope
 {
@@ -522,9 +533,10 @@ const char* SignatureName(u32 sig)
 i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
+    AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
         return -1;
@@ -558,9 +570,10 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockWrite", "lba", lba, "count", count);
+    AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
         return -1;
@@ -627,9 +640,10 @@ void BuildNonDataCmd(Port& p, u8 ata_cmd)
 i32 AhciBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
+    AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     BuildNonDataCmd(*p, kAtaCmdFlushCacheExt);
     if (!IssueSlot0(p->regs))
@@ -661,9 +675,10 @@ i32 AhciBlockFlush(void* cookie)
 i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockDiscard", "lba", lba, "count", count);
+    AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0)
         return -1;
@@ -1145,7 +1160,100 @@ void AhciTeardown()
     }
     g_port_count = 0;
     g_init_done = false;
+    g_ahci_suspended = false;
     KLOG_INFO("drivers/ahci", "teardown — all SATA ports offline");
+}
+
+::duetos::power::SuspendVerdict AhciSuspendPrepare()
+{
+    if (!g_init_done || g_port_count == 0u)
+        return ::duetos::power::SuspendVerdict::Ready;
+    if (__atomic_load_n(&g_ahci_in_flight, __ATOMIC_ACQUIRE) != 0u)
+        return ::duetos::power::SuspendVerdict::Refuse;
+
+    // Close admission on all online ports and verify no I/O raced in
+    // using SEQ_CST Dekker ordering (paired with AhciIoFlightScope + online load).
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        g_ports[i].suspended_online = __atomic_load_n(&g_ports[i].online, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_ports[i].online, false, __ATOMIC_SEQ_CST);
+    }
+    if (__atomic_load_n(&g_ahci_in_flight, __ATOMIC_SEQ_CST) != 0u)
+    {
+        for (u32 i = 0u; i < g_port_count; ++i)
+        {
+            if (g_ports[i].suspended_online)
+                __atomic_store_n(&g_ports[i].online, true, __ATOMIC_RELEASE);
+            g_ports[i].suspended_online = false;
+        }
+        return ::duetos::power::SuspendVerdict::Refuse;
+    }
+
+    // Stop port command engines and clear PCI Bus Master Enable while
+    // retaining all mapped ABAR MMIO pointers and per-port DMA scratch buffers.
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        if (p.suspended_online && p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
+            PortStop(p.regs);
+    }
+    for (u32 c = 0u; c < kMaxControllers; ++c)
+    {
+        if (!g_ctrls[c].active)
+            continue;
+        const u32 cmd_status = pci::PciConfigRead32(g_ctrls[c].addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & 0x4u) != 0u)
+            {
+                const u16 new_cmd = static_cast<u16>(cmd & ~0x4u);
+                pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
+            }
+        }
+    }
+    g_ahci_suspended = true;
+    return ::duetos::power::SuspendVerdict::Ready;
+}
+
+void AhciSuspendResume()
+{
+    if (!g_ahci_suspended)
+        return;
+    g_ahci_suspended = false;
+
+    // Re-enable PCI MMIO/BME and AHCI mode using cached MMIO pointers ONLY
+    // (never call mm::MapMmio or AllocDmaCoherent during S3 resume).
+    for (u32 c = 0u; c < kMaxControllers; ++c)
+    {
+        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
+            continue;
+        EnableMmioAndBusMaster(g_ctrls[c].addr);
+        if (Reg(g_ctrls[c].mmio, kHbaRegCap) != kMmioGone)
+            Reg(g_ctrls[c].mmio, kHbaRegGhc) |= kGhcAe;
+    }
+
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        if (!p.suspended_online)
+            continue;
+        p.suspended_online = false;
+        if (p.regs == nullptr || p.scratch_phys == 0 || AhciPortVanished(p.regs))
+            continue;
+        PortStop(p.regs);
+        const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
+        const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
+        Reg(p.regs, kPortRegClb) = static_cast<u32>(clb_phys & 0xFFFFFFFFu);
+        Reg(p.regs, kPortRegClbu) = static_cast<u32>(clb_phys >> 32u);
+        Reg(p.regs, kPortRegFb) = static_cast<u32>(fb_phys & 0xFFFFFFFFu);
+        Reg(p.regs, kPortRegFbu) = static_cast<u32>(fb_phys >> 32u);
+        Reg(p.regs, kPortRegSerr) = 0xFFFFFFFFu;
+        Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
+        if (PortStart(p.regs))
+            __atomic_store_n(&p.online, true, __ATOMIC_RELEASE);
+    }
+    KLOG_INFO("drivers/ahci", "S3 resume complete (existing MMIO + DMA buffers restored)");
 }
 
 void AhciSelfTest()

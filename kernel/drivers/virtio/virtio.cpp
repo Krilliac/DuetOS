@@ -1,7 +1,12 @@
 #include "drivers/virtio/virtio.h"
 
+#include "arch/x86_64/serial.h"
 #include "core/init.h"
+#include "core/panic.h"
 #include "drivers/pci/pci.h"
+#include "drivers/virtio/virtio_console_contract.h"
+#include "drivers/virtio/virtio_scsi.h"
+#include "drivers/virtio/virtio_vsock.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/driver_domain.h"
@@ -57,7 +62,7 @@ void VirtioInit()
             (pre_cls == VirtioClass::kNetwork && VirtioNetIsStaged(d.addr)))
         {
             ++g_stats.probed_total;
-            if (pre_cls_idx < 16)
+            if (pre_cls_idx < 24u)
                 ++g_stats.by_class[pre_cls_idx];
             ++g_stats.attached;
             continue;
@@ -69,7 +74,7 @@ void VirtioInit()
             continue;
 
         const u16 cls_idx = static_cast<u16>(L.cls);
-        if (cls_idx < 16)
+        if (cls_idx < 24u)
             ++g_stats.by_class[cls_idx];
 
         bool attached = false;
@@ -101,13 +106,10 @@ void VirtioInit()
             attached = VirtioInputProbe(L);
             break;
         case VirtioClass::kScsi:
+            attached = VirtioScsiProbe(L);
+            break;
         case VirtioClass::kSocket:
-            // GAP: virtio-scsi and virtio-vsock class drivers are not in tree
-            // yet — park unclaimed functions with FAILED status and BME off so
-            // they never sit half-initialized with bus mastering live. Revisit
-            // when vsock remote-debug or virtio-scsi lands.
-            VirtioPciParkUnclaimed(&L);
-            KLOG_INFO_V("drivers/virtio", "unclaimed class parked (FAILED, BME off)", static_cast<u64>(cls_idx));
+            attached = VirtioVsockProbe(L);
             break;
         case VirtioClass::kInvalid:
         default:
@@ -134,8 +136,69 @@ void VirtioInit()
     VirtioConsoleQuiesce();
     VirtioBalloonQuiesce();
     VirtioRngQuiesce();
+    VirtioScsiQuiesce();
+    VirtioVsockQuiesce();
     g_stats.init_done = false;
     return {};
+}
+
+bool VirtioPciDetachDevice(pci::DeviceAddress addr)
+{
+    __atomic_fetch_add(&g_module_generation, 1u, __ATOMIC_ACQ_REL);
+    bool detached = false;
+    detached = VirtioConsoleDetach(addr) || detached;
+    detached = VirtioInputDetach(addr) || detached;
+    detached = VirtioBalloonDetach(addr) || detached;
+    detached = VirtioRngDetach(addr) || detached;
+    detached = VirtioScsiDetach(addr) || detached;
+    detached = VirtioVsockDetach(addr) || detached;
+    detached = VirtioBlkDetach(addr) || detached;
+    detached = VirtioNetDetach(addr) || detached;
+    if (detached)
+    {
+        KLOG_INFO_V("drivers/virtio", "detached PCI function; generation", static_cast<u64>(VirtioModuleGeneration()));
+    }
+    return detached;
+}
+
+void VirtioSelfTest()
+{
+    // 1. Surprise-removal MMIO/PCI read guards.
+    if (!VirtioStatusGone(kVirtioMmioGone8) || VirtioStatusGone(kStatusDriverOk) ||
+        !VirtioMmioGone16(kVirtioMmioGone16) || VirtioMmioGone16(32u) || !VirtioMmioGone(kVirtioMmioGone32) ||
+        VirtioMmioGone(0x10411AF4u) || !VirtioPciIdGone(0xFFFFFFFFu) || !VirtioPciIdGone(0x1041FFFFu) ||
+        VirtioPciIdGone(0x10411AF4u))
+    {
+        core::Panic("drivers/virtio", "selftest: surprise-removal guard misclassified");
+    }
+
+    // 2. Multiport console control-packet state machine.
+    {
+        namespace cc = virtio_console_contract;
+        cc::PortTable tbl{};
+        cc::InitPortTable(&tbl, /*multiport=*/true, /*device_max_ports=*/4u);
+        const cc::ControlMessage add0 = {0u, cc::kCtrlPortAdd, 0u};
+        const cc::ControlReply r0 = cc::HandleHostControl(&tbl, add0, nullptr, 0u, /*num_queues=*/10u);
+        if (!r0.send_port_ready || r0.port_ready_value != 1u || !r0.send_port_open || !cc::CanRoutePortIo(tbl, 0u))
+            core::Panic("drivers/virtio", "selftest: multiport PORT_ADD port 0 failed");
+
+        const cc::ControlMessage add1 = {1u, cc::kCtrlPortAdd, 0u};
+        const cc::ControlReply r1 = cc::HandleHostControl(&tbl, add1, nullptr, 0u, /*num_queues=*/10u);
+        if (!r1.setup_port_queues || tbl.ports[1].rx_queue_idx != 4u || tbl.ports[1].tx_queue_idx != 5u)
+            core::Panic("drivers/virtio", "selftest: multiport PORT_ADD port 1 queue mapping wrong");
+
+        const u8 pname[] = "com.duetos.diag";
+        const cc::ControlMessage name1 = {1u, cc::kCtrlPortName, 0u};
+        (void)cc::HandleHostControl(&tbl, name1, pname, sizeof(pname) - 1u, /*num_queues=*/10u);
+        if (tbl.ports[1].name[0] != 'c' || tbl.ports[1].name[14] != 'g' || tbl.ports[1].name[15] != '\0')
+            core::Panic("drivers/virtio", "selftest: multiport PORT_NAME decode wrong");
+    }
+
+    // 3. virtio-scsi and virtio-vsock class self-tests (skip gracefully when absent).
+    VirtioScsiSelfTest();
+    VirtioVsockSelfTest();
+
+    arch::SerialWrite("[virtio-selftest] PASS (multiport-console, scsi, vsock, surprise-removal)\n");
 }
 
 namespace

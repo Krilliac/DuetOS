@@ -1552,6 +1552,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         duetos::security::RegisterDriverDomain("acpi/aml", aml_init, aml_teardown);
     }
     DUETOS_BOOT_SELFTEST(duetos::acpi::AmlEvalSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::acpi::AmlRegionSelfTest());
     duetos::acpi::AcpiEcInit();
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiEcSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiPowerSelfTest());
@@ -2358,6 +2359,7 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Probing VirtIO PCI devices.\n");
     duetos::drivers::virtio::VirtioInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
 
     // Initialise the ME/PSP fence BEFORE the coprocessor probes
     // so each probe can register its BAR + BDF immediately after
@@ -2702,16 +2704,17 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::drivers::storage::AhciInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::AhciSelfTest());
 
-    // GAP: neither the block-storage nor the NIC drivers have an S3
-    // quiesce/re-init pair, and the platform resets their controllers
-    // on wake — so from this point on the machine declines S3 rather
-    // than resuming onto a dead queue. Registered here, at the attach
-    // site, rather than unconditionally at PowerSuspendInit: the veto
-    // has to describe what is actually present. Revisit per driver;
-    // each one that grows a restore path moves to
-    // PowerSuspendRegister and drops its veto line.
-    duetos::power::PowerSuspendVeto("block-storage", "no NVMe/AHCI controller re-init after platform reset");
-    duetos::power::PowerSuspendVeto("net", "no NIC controller re-init after platform reset");
+    // Register S3 quiesce/resume callbacks for NVMe, AHCI, and NIC
+    // backends. Each prepare hook refuses cleanly if I/O or a NIC
+    // operation is in flight, otherwise quiesces hardware/BME; each
+    // resume hook re-initializes controller registers over existing
+    // cached MMIO + DMA buffers without calling mm::MapMmio.
+    duetos::power::PowerSuspendRegister("nvme", duetos::drivers::storage::NvmeSuspendPrepare,
+                                        duetos::drivers::storage::NvmeSuspendResume);
+    duetos::power::PowerSuspendRegister("ahci", duetos::drivers::storage::AhciSuspendPrepare,
+                                        duetos::drivers::storage::AhciSuspendResume);
+    duetos::power::PowerSuspendRegister("net", duetos::drivers::net::NetSuspendPrepare,
+                                        duetos::drivers::net::NetSuspendResume);
 
     // Security event ring + IR runbook: stand up the structured
     // event surface BEFORE any wall TU starts publishing. Storage

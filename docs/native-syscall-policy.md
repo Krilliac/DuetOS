@@ -235,3 +235,4 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 232 | `SYS_FILE_TRUNCATE` | static: kCapFsWrite | none | filesystem | mixed | `rdi` handle; `rsi` scalar |
 | 233 | `SYS_DLL_LIFECYCLE` | dynamic | none | system | mixed | `rdi` scalar; `rsi` scalar; `rdx` user_pointer; `r10` size |
 | 234 | `SYS_GAMEPAD_RUMBLE` | static: kCapInput | none | graphics | scalar | `rdi` scalar; `rsi` scalar; `rdx` scalar |
+| 235 | `SYS_AUDIO_READ` | dynamic | none | audio | buffer | `rdi` user_pointer; `rsi` user_buffer |

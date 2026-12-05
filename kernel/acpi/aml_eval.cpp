@@ -298,6 +298,8 @@ constinit void* g_host_mmio_ctx = nullptr;
 using AmlHostForbiddenMmioFn = bool (*)(void* ctx, u64 phys, u64 bytes);
 constinit AmlHostForbiddenMmioFn g_host_forbidden_fn = nullptr;
 constinit void* g_host_forbidden_ctx = nullptr;
+constinit AmlHostRegionExprFn g_host_region_expr_fn = nullptr;
+constinit void* g_host_region_expr_ctx = nullptr;
 
 struct HostMmioBackend
 {
@@ -453,13 +455,80 @@ bool RegionAccess(AmlRegionSpace space, bool write, u64 addr, u32 width_bits, u6
     return false; // no backend → Ones on read, dropped write
 }
 
+// Derive the parent scope of a canonical AML path (e.g. "\_SB.PCI0.REG0"
+// -> "\_SB.PCI0", "\REG0" -> "\").
+void DeriveParentScope(const char* path, char* out, u32 cap)
+{
+    if (path == nullptr || out == nullptr || cap < 2)
+        return;
+    u32 len = StrLen(path);
+    u32 last_dot = len;
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (path[i] == '.')
+            last_dot = i;
+    }
+    if (last_dot < len && last_dot > 0)
+    {
+        u32 n = last_dot < (cap - 1) ? last_dot : (cap - 1);
+        for (u32 i = 0; i < n; ++i)
+            out[i] = path[i];
+        out[n] = '\0';
+        return;
+    }
+    out[0] = '\\';
+    out[1] = '\0';
+}
+
+bool FetchRegionExprBytes(const AmlRegionInfo* ri, const u8** expr_bytes, u32* expr_len)
+{
+#if !defined(DUETOS_HOST_TEST)
+    return AmlRegionExprBytes(ri, expr_bytes, expr_len);
+#else
+    if (g_host_region_expr_fn != nullptr)
+        return g_host_region_expr_fn(g_host_region_expr_ctx, ri, expr_bytes, expr_len);
+    return false;
+#endif
+}
+
+struct Arena;
+
+bool EvalComputedRegionBoundsInArena(const u8* expr_bytes, u32 expr_len, const char* scope, Arena* caller_arena,
+                                     u8 depth, u64* out_base, u64* out_length);
+
+bool ResolveRegionBounds(const AmlRegionInfo* ri, Arena* caller_arena, u8 region_depth, u64* out_base, u64* out_length)
+{
+    if (ri == nullptr || out_base == nullptr || out_length == nullptr)
+        return false;
+    if (ri->computed == 0)
+    {
+        if (ri->length > 0 && ri->base > (~0ULL - ri->length))
+            return false;
+        *out_base = ri->base;
+        *out_length = ri->length;
+        return true;
+    }
+    const u8* expr_bytes = nullptr;
+    u32 expr_len = 0;
+    if (!FetchRegionExprBytes(ri, &expr_bytes, &expr_len))
+        return false;
+    char scope[64];
+    DeriveParentScope(ri->path, scope, sizeof(scope));
+    return EvalComputedRegionBoundsInArena(expr_bytes, expr_len, scope, caller_arena, region_depth, out_base,
+                                           out_length);
+}
+
 // Read/write a FieldUnit. Splits the access into access_bytes-sized
 // units (the AccessType the Field declared) and assembles up to 64
 // bits. Read-modify-write on the partial head/tail unit for writes.
-bool FieldRead(const AmlFieldInfo* fi, u64* out)
+bool FieldRead(const AmlFieldInfo* fi, u64* out, Arena* caller_arena, u8 region_depth)
 {
     const AmlRegionInfo* ri = AmlRegionFind(fi->region);
     if (ri == nullptr || fi->bit_width == 0 || fi->bit_width > 64)
+        return false;
+    u64 reg_base = 0;
+    u64 reg_len = 0;
+    if (!ResolveRegionBounds(ri, caller_arena, region_depth, &reg_base, &reg_len))
         return false;
     const u32 acc = fi->access_bytes ? fi->access_bytes : 1;
     const u32 acc_bits = acc * 8;
@@ -471,9 +540,11 @@ bool FieldRead(const AmlFieldInfo* fi, u64* out)
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
         const u64 byte_off = unit_index * static_cast<u64>(acc);
-        if (ri->base > (~0ULL - byte_off))
+        if (reg_len > 0 && (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off)))
             return false;
-        const u64 unit_addr = ri->base + byte_off;
+        if (reg_base > (~0ULL - byte_off))
+            return false;
+        const u64 unit_addr = reg_base + byte_off;
         u64 raw = 0;
         if (!RegionAccess(ri->space, false, unit_addr, acc_bits, &raw))
             return false;
@@ -489,10 +560,14 @@ bool FieldRead(const AmlFieldInfo* fi, u64* out)
     return true;
 }
 
-bool FieldWrite(const AmlFieldInfo* fi, u64 in)
+bool FieldWrite(const AmlFieldInfo* fi, u64 in, Arena* caller_arena, u8 region_depth)
 {
     const AmlRegionInfo* ri = AmlRegionFind(fi->region);
     if (ri == nullptr || fi->bit_width == 0 || fi->bit_width > 64)
+        return false;
+    u64 reg_base = 0;
+    u64 reg_len = 0;
+    if (!ResolveRegionBounds(ri, caller_arena, region_depth, &reg_base, &reg_len))
         return false;
     const u32 acc = fi->access_bytes ? fi->access_bytes : 1;
     const u32 acc_bits = acc * 8;
@@ -503,9 +578,11 @@ bool FieldWrite(const AmlFieldInfo* fi, u64 in)
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
         const u64 byte_off = unit_index * static_cast<u64>(acc);
-        if (ri->base > (~0ULL - byte_off))
+        if (reg_len > 0 && (byte_off > reg_len || static_cast<u64>(acc) > (reg_len - byte_off)))
             return false;
-        const u64 unit_addr = ri->base + byte_off;
+        if (reg_base > (~0ULL - byte_off))
+            return false;
+        const u64 unit_addr = reg_base + byte_off;
         u32 put = acc_bits - unit_lo;
         if (put > fi->bit_width - done)
             put = fi->bit_width - done;
@@ -557,6 +634,7 @@ constexpr u8 kMaxCallDepth = 12;
 // can recurse ~300+ bytes/frame and overrun the 64 KiB kernel stack.
 constexpr u16 kMaxExprDepth = 64;
 constexpr u16 kMaxTermDepth = 32;
+constexpr u8 kMaxRegionEvalDepth = 4u;
 
 struct EvalState
 {
@@ -569,9 +647,10 @@ struct EvalState
     bool returned = false;
     bool brk = false;
     bool cont = false;
-    u16 expr_depth = 0; // TermArg operand recursion depth (ML-04 guard)
-    u16 term_depth = 0; // ExecTermList statement-block nesting depth guard
-    u8 depth = 0;       // method-call recursion depth
+    u16 expr_depth = 0;        // TermArg operand recursion depth (ML-04 guard)
+    u16 term_depth = 0;        // ExecTermList statement-block nesting depth guard
+    u8 depth = 0;              // method-call recursion depth
+    u8 region_eval_depth = 0u; // per-evaluation computed OperationRegion depth guard
 
     EvalState(Arena& a, const char* s, const AmlValue* in_args, u32 in_argc) : arena(a), scope(s)
     {
@@ -692,7 +771,7 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
         }
         break;
     case Target::Kind::Field:
-        FieldWrite(tgt.field, AsInteger(v));
+        FieldWrite(tgt.field, AsInteger(v), &st.arena, st.region_eval_depth);
         break;
     case Target::Kind::Discard:
     default:
@@ -712,7 +791,10 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
         if (const AmlFieldInfo* fi = AmlFieldFind(abs))
         {
             u64 v = 0;
-            out = AmlValue::Int(FieldRead(fi, &v) ? v : ~0ULL);
+            const bool ok = FieldRead(fi, &v, &st.arena, st.region_eval_depth);
+            if (!ok && st.region_eval_depth > 0u)
+                return false;
+            out = AmlValue::Int(ok ? v : ~0ULL);
             return true;
         }
         if (const AmlNamespaceEntry* e = AmlNamespaceFind(abs))
@@ -730,6 +812,7 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
                 u32 sp = 0;
                 EvalState sub{st.arena, abs, st.args, st.argc};
                 sub.depth = st.depth;
+                sub.region_eval_depth = st.region_eval_depth;
                 return EvalTermArg(body, blen, sp, sub, out);
             }
             out = AmlValue{};
@@ -1419,13 +1502,75 @@ bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& s
     }
     EvalState sub{st.arena, abs_path, callee_args, margc};
     sub.depth = st.depth + 1;
+    sub.region_eval_depth = st.region_eval_depth;
     if (!ExecTermList(body, blen, 0, blen, sub))
         return false;
     out = sub.returned ? sub.retval : AmlValue{};
     return true;
 }
 
+bool EvalComputedRegionBoundsCore(const u8* expr_bytes, u32 expr_len, const char* scope, Arena& arena, u8 depth,
+                                  u64* out_base, u64* out_length)
+{
+    if (expr_bytes == nullptr || expr_len == 0 || out_base == nullptr || out_length == nullptr)
+        return false;
+    if (depth >= kMaxRegionEvalDepth)
+        return false;
+
+    EvalState st{arena, scope != nullptr ? scope : "\\", nullptr, 0};
+    st.region_eval_depth = static_cast<u8>(depth + 1u);
+    u32 pos = 0;
+    AmlValue off_v{};
+    if (!EvalTermArg(expr_bytes, expr_len, pos, st, off_v))
+        return false;
+    AmlValue len_v{};
+    if (!EvalTermArg(expr_bytes, expr_len, pos, st, len_v))
+        return false;
+    if ((off_v.type != AmlType::Integer && off_v.type != AmlType::Buffer) ||
+        (len_v.type != AmlType::Integer && len_v.type != AmlType::Buffer))
+        return false;
+
+    const u64 base = AsInteger(off_v);
+    const u64 length = AsInteger(len_v);
+    if (length == 0 || base > (~0ULL - length))
+        return false;
+    *out_base = base;
+    *out_length = length;
+    return true;
+}
+
+// Separate non-inline top-level Arena owner so the compiler never hoists a
+// 26 KiB Arena onto the stack frame of recursive `EvalComputedRegionBoundsInArena`.
+#if !defined(_MSC_VER)
+[[gnu::noinline]]
+#endif
+bool EvalComputedRegionBoundsTopLevel(const u8* expr_bytes, u32 expr_len, const char* scope, u64* out_base,
+                                      u64* out_length)
+{
+    Arena top_arena;
+    return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, top_arena, 0u, out_base, out_length);
+}
+
+// Reuses the caller's Arena when invoked from an active evaluation so nested
+// computed-region resolution never stacks 26 KiB Arenas. Allocates a single
+// top-level Arena only when called without an enclosing evaluation.
+bool EvalComputedRegionBoundsInArena(const u8* expr_bytes, u32 expr_len, const char* scope, Arena* caller_arena,
+                                     u8 depth, u64* out_base, u64* out_length)
+{
+    if (depth >= kMaxRegionEvalDepth)
+        return false;
+    if (caller_arena != nullptr)
+        return EvalComputedRegionBoundsCore(expr_bytes, expr_len, scope, *caller_arena, depth, out_base, out_length);
+    return EvalComputedRegionBoundsTopLevel(expr_bytes, expr_len, scope, out_base, out_length);
+}
+
 } // namespace
+
+bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const char* scope, u64* out_base,
+                                     u64* out_length)
+{
+    return EvalComputedRegionBoundsInArena(expr_bytes, expr_len, scope, nullptr, 0u, out_base, out_length);
+}
 
 ::duetos::core::Result<void> AmlEvaluateRaw(const u8* aml, u32 len, const AmlValue* args, u32 argc, AmlValue* out)
 {
@@ -1448,7 +1593,7 @@ bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& s
     if (const AmlFieldInfo* fi = AmlFieldFind(path))
     {
         u64 v = 0;
-        if (!FieldRead(fi, &v))
+        if (!FieldRead(fi, &v, nullptr, 0u))
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
         *out = AmlValue::Int(v);
         return {};
@@ -1637,12 +1782,60 @@ void AmlEvalSelfTest()
                 AmlNamespaceCountByKind(AmlObjectKind::Method));
 }
 
+void AmlRegionSelfTest()
+{
+    // 1. Computed OperationRegion bounds: Add(0x1000, 0x20), Add(0x30, 0x10) -> base=0x1020, len=0x40
+    static const u8 kGoodExpr[] = {
+        0x72, 0x0B, 0x00, 0x10, 0x0A, 0x20, 0x00, // Add(0x1000, 0x20, NullName)
+        0x72, 0x0A, 0x30, 0x0A, 0x10, 0x00,       // Add(0x30, 0x10, NullName)
+    };
+    u64 base = 0;
+    u64 length = 0;
+    if (!AmlEvaluateComputedRegionBounds(kGoodExpr, sizeof(kGoodExpr), "\\", &base, &length) || base != 0x1020ULL ||
+        length != 0x40ULL)
+        core::Panic("acpi/aml-eval", "AmlRegionSelfTest: computed bounds evaluation failed");
+
+    // 2. Reject zero-length computed region.
+    static const u8 kZeroLenExpr[] = {0x0B, 0x00, 0x20, 0x00}; // base=0x2000, len=0
+    if (AmlEvaluateComputedRegionBounds(kZeroLenExpr, sizeof(kZeroLenExpr), "\\", &base, &length))
+        core::Panic("acpi/aml-eval", "AmlRegionSelfTest: zero-length computed region accepted");
+
+    // 3. Reject 64-bit wraparound [base, base+length).
+    static const u8 kOverflowExpr[] = {
+        0xFF, // Ones (~0ULL)
+        0x0A,
+        0x10, // length 16 -> wraps u64
+    };
+    if (AmlEvaluateComputedRegionBounds(kOverflowExpr, sizeof(kOverflowExpr), "\\", &base, &length))
+        core::Panic("acpi/aml-eval", "AmlRegionSelfTest: overflowing computed region accepted");
+
+    // 4. Verify PNP0C09 _CRS IO-port resource template parser.
+    static const u8 kCrs[] = {
+        0x47, 0x01, 0x62, 0x00, 0x62, 0x00, 0x01, 0x01, // IO 0x62 len 1
+        0x4B, 0x66, 0x00, 0x01,                         // FixedIO 0x66 len 1
+        0x79, 0x00,                                     // EndTag
+    };
+    u16 ports[4] = {};
+    u32 count = 0;
+    if (!AmlParseCrsIoPorts(kCrs, sizeof(kCrs), ports, 4, &count) || count != 2 || ports[0] != 0x62 || ports[1] != 0x66)
+        core::Panic("acpi/aml-eval", "AmlRegionSelfTest: _CRS IO-port decode failed");
+
+    arch::SerialWrite("[acpi/aml-region] selftest PASS\n");
+    KLOG_INFO("acpi/aml-eval", "AmlRegionSelfTest PASS");
+}
+
 #if defined(DUETOS_HOST_TEST)
 void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx)
 {
     g_host_map_fn = map_fn;
     g_host_remap_fn = remap_fn;
     g_host_mmio_ctx = ctx;
+}
+
+void AmlSetHostRegionExprHook(AmlHostRegionExprFn fn, void* ctx)
+{
+    g_host_region_expr_fn = fn;
+    g_host_region_expr_ctx = ctx;
 }
 
 void AmlSetHostForbiddenMmioHook(AmlHostForbiddenMmioFn fn, void* ctx)

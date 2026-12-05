@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/net/nic_ids.h"
+#include "power/suspend.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -122,6 +123,13 @@ struct NicInfo
 /// if an exact worker generation or operation pin does not drain in time.
 /// Stable MMIO mappings remain owned by the bounded BDF/BAR cache.
 ::duetos::core::Result<void> NetShutdown();
+
+/// S3 suspend hooks across all live NIC backends (e1000, PCnet, virtio-net).
+/// Refuses cleanly if any NIC operation/TX is in flight or an online backend
+/// lacks an S3 restore path. Resume re-initializes controllers over existing
+/// mapped MMIO/DMA buffers without calling `mm::MapMmio`.
+::duetos::power::SuspendVerdict NetSuspendPrepare();
+void NetSuspendResume();
 
 /// Number of NICs discovered.
 u64 NicCount();

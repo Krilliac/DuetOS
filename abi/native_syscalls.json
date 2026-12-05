@@ -8861,6 +8861,45 @@
         "enabled": true,
         "profile": "scalar"
       }
+    },
+    {
+      "name": "SYS_AUDIO_READ",
+      "number": 235,
+      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Ensures capture stream is started, bounded-copies available frames via CopyToUser, and returns frames read (0 if inactive, empty, bad args, or fault).",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "user_pointer",
+          "description": "user destination PCM buffer"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_buffer",
+          "description": "byte capacity of the destination buffer"
+        }
+      ],
+      "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "Matches SYS_AUDIO_DEVICE_INFO / SYS_AUDIO_WRITE dynamic open audio policy."
+      },
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "No HandleTable object is involved; reads from the kernel audio capture ring.",
+        "rights": []
+      },
+      "trace": {
+        "category": "audio",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "buffer"
+      }
     }
   ]
 }

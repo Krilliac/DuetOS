@@ -159,16 +159,21 @@ cleanup debt: move the residual up and delete the rest.
   retained, existence-only, or scheduler-owned by-ID operations. Owner Jobs
   drain at the last-task boundary, and SpawnEx installs inherited stdio before
   the child Task becomes runnable.
-- **Remaining lifetime contracts:** raw frame lookup remains for callers that
-  must be classified as pre-publication/stopped-task safe or moved behind a
-  transaction operation. Win32 section mapping must pin its section and
-  frames before it can wait for the AS transaction, and its handle/view/W^X
-  ledgers need serialized reserve/publish/retire state. Multi-threaded fork
-  also needs sibling quiescence, COW, or an explicit rejection contract to
-  promise a coherent memory snapshot.
-- **Verification boundary:** source diff/format checks are complete.
-  Full MSVC build, rebuilt tests, multi-vCPU QEMU boot, allocation-failure
-  injection, and concurrent map/protect/unmap stress remain required.
+- **Remaining lifetime contracts (LANDED in Wave 13):** every
+  `AddressSpaceLookupUserFrame` caller is now audited and classified (`dbg_core.cpp`
+  migrated to O(1) `AddressSpaceCopyUserRegionPageByIndex`, `service_bootstrap_activation.cpp`
+  migrated to atomic `AddressSpaceUnmapUserPageIfFrame`, `elf_loader.cpp`/`pe_loader.cpp`
+  verified pre-publication via `AddressSpaceIsExclusivePrePublication`, leaving
+  `image_patch.h` under `ImagePatchMutationGuard` as the sole kernel caller); Win32 Section
+  `active_views`, sticky `kPageUserEverWritable` propagation, and `Process` handle/view state
+  transitions are hardened (`section.{h,cpp}`, `process.cpp`); and multi-threaded `fork()`
+  serializes `vm_transaction_lock`, `parent->as->mutation_lock`, and bounded
+  `SchedQuiesceForkSiblings` (`kEAGAIN` fail-closed on timeout) around
+  `AddressSpaceForkMutationLocked`.
+- **Verification boundary (Wave 13):** Clang-18 ASan+UBSan, MSVC `/W4 /WX`,
+  allocation-failure injection, concurrent map/protect/unmap + Section pin/close stress,
+  and live QEMU `selftests=full` all pass (`tests/host/test_as_lifetime_wave13.cpp`). Only
+  physical multi-socket bare-metal testing remains out of scope without hardware.
 - **Historical blocker:** deciding between those two, since it changes an
   mm-core invariant. Not attempted as a drive-by: `address_space.cpp`
   is the highest-blast-radius file in the tree and a partial fix here
@@ -499,14 +504,14 @@ In rough priority:
 
 ### Audio — real-hardware audible validation
 
-- **Residual:** real-hardware audible validation (no HW in CI —
-  the QEMU smoke proves the routed-codec DMA path:
+- **Residual:** real-hardware audible/capture validation (no HW in CI —
+  QEMU smoke proves the routed-codec DMA path:
   `[audio-selftest] DMA LPIB advanced (routed, audible path)`).
-  (LPIB-anchored per-producer write-cursor table `AudioCursorTable`
-  with `AcquireProducer` / `WritePcmProducer`, underrun catch-up,
-  stale-horizon clearing, saturating-add mixer, explicit
-  `WritePcmS16StereoOverwrite`, and HDA ADC capture routing helpers
-  `FindFirstInputPath` / `ConfigureInputPath` all landed.)
+  (Wave 13 added HDA `DPLBASE`/`DPUBASE` position buffer with `SD_LPIB`
+  fallback, HDA `StreamDirection::Input` capture ring + `SYS_AUDIO_READ` 235,
+  per-PID LRU-evicting multi-producer mixer routing on `SYS_AUDIO_WRITE`,
+  and freestanding DSP format/rate/matrix/capture mixing in `xaudio2_8`,
+  `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.)
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -1288,18 +1293,12 @@ are ABI — do not reuse retired numbers.
 The kernel-side primitive is in tree for each; what's missing is
 the per-call wiring.
 
-### VirtIO — console multiport (residual)
+### ~~VirtIO — console multiport (residual)~~ — LANDED (Wave 13)
 
-- **Residual:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
-  control-queue protocol) if a multi-channel host pipe workload
-  appears. (Per-class MSI-X IRQ wiring across `blk`, `net`, `rng`,
-  `console`, `input`, and `balloon` via shared `VirtioBindQueuesMsix`
-  with polling fallback and self-healing chunk-wakeup used-ring
-  drain; `virtio-input` `statusq` LED delivery for Num/Caps/Scroll
-  Lock plus `EV_REL` + `EV_ABS` tablet delta translation;
-  `virtio-balloon` reserve-floor inflate/deflate policy and PFN
-  dispatch; and `VirtioPciParkUnclaimed` `FAILED` + BME-off parking
-  for unclaimed classes all landed.)
+- `virtio-console` multiport (`VIRTIO_CONSOLE_F_MULTIPORT`, controlq queues 2/3,
+  8-port table), `virtio-scsi` (`VirtioClass::kScsi`), `virtio-vsock`
+  (`VirtioClass::kSocket`), and `0xFFFF`/`0xFFFFFFFF` surprise-removal PCI/MMIO
+  detach safety across all VirtIO classes all landed in Wave 13.
 
 ---
 
@@ -1529,11 +1528,17 @@ done, it is merely written.
 15. **D3D9.** Large back catalogue; simpler than 11/12.
 16. **D3D11 completeness** and **D3D12** beyond the current thunk layer.
 17. **DirectWrite / Direct2D.** [dep: 13]
-18. **Vulkan ICD completeness** — real pipelines, render passes, swapchain.
+18. **Vulkan ICD completeness (HW/real-GPU gap)** — per-RT 16-bit depth,
+    multi-format 0..7 raster/clear/copy/blit, SPIR-V compute workgroup
+    barriers/atomics, and 2×2-quad derivatives landed in Wave 13; real GPU
+    command-ring submission remains hardware-gated.
 19. **Hardware video decode.**
-20. **XAudio2 / WASAPI real mixing.** [dep: 21]
-21. **Audio depth** — USB audio class, HDMI/DP audio, per-stream volume,
-    resampling.
+20. ~~**XAudio2 / WASAPI real mixing.**~~ **LANDED (Wave 13):** freestanding
+    `duet_audio_mix.h` DSP mixing/resampling/gain/matrix + capture wired
+    across `xaudio2_8`, `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.
+21. **Audio depth (HW/USB/HDMI)** — USB audio class and HDMI/DP audio
+    remain pending; HDA capture, DMA posbuf, and per-PID multi-producer
+    software mixing landed in Wave 13.
 22. **DirectInput / XInput** bound to real HID devices. **The
     XInput half is REAL end-to-end as of 2026-08-05.** The
     `hid_gamepad` driver is wired through xHCI — descriptor parse
@@ -1582,9 +1587,10 @@ done, it is merely written.
     re-programs LAPIC / IOAPIC / HPET via `LapicResume` / `IoApicResume` /
     `HpetResume` without re-calling `mm::MapMmio` (pinned by
     `tests/host/test_s3_resume_mmio.cpp`). What remains:
-    - NVMe / AHCI / e1000 register `PowerSuspendVeto` at attach, so a
-      machine that probed them declines S3. Each needs a quiesce +
-      controller re-init pair to become a participant.
+    - ~~NVMe / AHCI / NIC S3 quiesce + re-init~~ **LANDED (Wave 13):**
+      `NvmeSuspendPrepare/Resume`, `AhciSuspendPrepare/Resume`, and
+      `NetSuspendPrepare/Resume` registered via `PowerSuspendRegister` with
+      zero-`MapMmio` re-init and reverse-order rollback on busy I/O refusal.
     - SMP: `PowerSuspendCheck` refuses with more than one CPU online —
       no AP park/resume path exists.
     - OVMF never re-enters the waking vector (SeaBIOS does), so UEFI S3

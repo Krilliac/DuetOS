@@ -547,37 +547,31 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
     {
         // PE sections occasionally share a 4 KiB page with their neighbour
         // (small SectionAlignment, or one section's BSS tail spilling
-        // into the next section's first page). Reuse the existing
-        // mapping on conflict — copy the bytes into the existing frame
-        // and skip a duplicate AddressSpaceMapUserPage call.
-        const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
-        const bool reusing = existing != kNullFrame;
-        const PhysAddr frame = reusing ? existing : AllocateFrame().value_or(kNullFrame);
-        if (frame == kNullFrame)
-            return false;
-        auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
-        // AllocateFrame hands out zeroed frames; the bytes we
-        // don't overwrite below stay zero, which serves as
-        // both the PE "BSS" tail and any raw-size < virt-size
-        // padding. On the reuse path, the previous section's
-        // bytes already live there — leave them alone.
-
-        // Intersect this page with the section's mapped raw (file)
-        // bytes (`copy_bytes = min(raw_size, in_mem)`). Only the intersection is copied.
+        // into the next section's first page). Probe via O(1) page-table
+        // walk and route overlapping-page writes through mutation-locked
+        // `loader::ImageDirectWriteBytes`.
+        const bool reusing = AddressSpaceProbePte(as, page_va) != kNullFrame;
         const u64 page_end = page_va + kPageSize;
         const u64 raw_mem_end = seg_va + copy_bytes;
         const u64 copy_lo = (seg_va > page_va) ? seg_va : page_va;
         const u64 copy_hi = (raw_mem_end < page_end) ? raw_mem_end : page_end;
-        if (copy_hi > copy_lo)
-        {
-            const u64 page_off = copy_lo - page_va;
-            const u64 file_off = raw_off + (copy_lo - seg_va);
-            const u64 n = copy_hi - copy_lo;
-            for (u64 i = 0; i < n; ++i)
-                frame_direct[page_off + i] = file[file_off + i];
-        }
         if (!reusing)
         {
+            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            if (frame == kNullFrame)
+                return false;
+            auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
+            // AllocateFrame hands out zeroed frames; the bytes we don't
+            // overwrite stay zero (PE BSS tail / raw < virt padding).
+            // The frame is private and unpublished until MapUserPage.
+            if (copy_hi > copy_lo)
+            {
+                const u64 page_off = copy_lo - page_va;
+                const u64 file_off = raw_off + (copy_lo - seg_va);
+                const u64 n = copy_hi - copy_lo;
+                for (u64 i = 0; i < n; ++i)
+                    frame_direct[page_off + i] = file[file_off + i];
+            }
             (void)AddressSpaceMapUserPage(as, page_va, frame, flags);
             // Probe the leaf PTE as a defensive invariant check: absent
             // means the map was refused, so FreeFrame and fail the load.
@@ -594,6 +588,13 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
         }
         else
         {
+            if (copy_hi > copy_lo)
+            {
+                const u64 file_off = raw_off + (copy_lo - seg_va);
+                const u64 n = copy_hi - copy_lo;
+                if (!loader::ImageDirectWriteBytes(as, copy_lo, file + file_off, n))
+                    return false;
+            }
             // GS-03 (loader-3, CWE-281): two PE sections sharing this
             // 4 KiB page would otherwise keep only the FIRST section's
             // protection — the later section's bytes could land in an
@@ -650,20 +651,20 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
     {
         // Headers and the first section can share a page when the
         // optional header's SizeOfHeaders + sections fit in fewer
-        // bytes than SectionAlignment. Reuse the existing mapping.
-        const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
-        const bool reusing = existing != kNullFrame;
-        const PhysAddr frame = reusing ? existing : AllocateFrame().value_or(kNullFrame);
-        if (frame == kNullFrame)
-            return false;
-        auto* direct = static_cast<u8*>(PhysToVirt(frame));
+        // bytes than SectionAlignment. Probe via O(1) page-table walk
+        // and write reused pages via mutation-locked ImageDirectWriteBytes.
+        const bool reusing = AddressSpaceProbePte(as, page_va) != kNullFrame;
         const u64 file_off = page_va - image_base;
         const u64 remain = (file_off < sizeof_headers) ? (sizeof_headers - file_off) : 0;
         const u64 n = remain < kPageSize ? remain : kPageSize;
-        for (u64 i = 0; i < n; ++i)
-            direct[i] = file[file_off + i];
         if (!reusing)
         {
+            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            if (frame == kNullFrame)
+                return false;
+            auto* direct = static_cast<u8*>(PhysToVirt(frame));
+            for (u64 i = 0; i < n; ++i)
+                direct[i] = file[file_off + i];
             AddressSpaceMapUserPage(as, page_va, frame, kPagePresent | kPageUser | kPageNoExecute);
             if ((AddressSpaceProbePteRaw(as, page_va) & kPagePresent) == 0)
             {
@@ -674,6 +675,11 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
                 return false;
             }
             if (!guard.Track(page_va))
+                return false;
+        }
+        else if (n > 0)
+        {
+            if (!loader::ImageDirectWriteBytes(as, page_va, file + file_off, n))
                 return false;
         }
     }
@@ -1785,20 +1791,12 @@ bool SeedSecurityCookie(const u8* file, u64 file_len, const PeHeaders& h, duetos
     // Only the low 48 bits are kept on x64 (MSVC zeroes the high
     // 16 to keep the cookie usable as a SEH key) — match that.
     cookie &= 0x0000FFFFFFFFFFFFULL;
-    // Write the cookie 8 bytes via the same per-page lookup the
-    // relocation walker uses, so a page-straddle works correctly.
-    for (u64 b = 0; b < 8; ++b)
+    // Write the 8-byte cookie through mutation-locked, page-straddle-safe
+    // ImageDirectWriteLe (failure-atomic preflight, matching SeedSecurityCookieStream).
+    if (!loader::ImageDirectWriteLe(as, cookie_va, 8, cookie))
     {
-        const u64 va = cookie_va + b;
-        const u64 page_va = va & ~0xFFFULL;
-        const mm::PhysAddr frame = mm::AddressSpaceLookupUserFrame(as, page_va);
-        if (frame == mm::kNullFrame)
-        {
-            SerialWrite("[pe-load] /GS cookie va unmapped — skipping seed\n");
-            return true; // best-effort; keep loading.
-        }
-        auto* direct = static_cast<u8*>(mm::PhysToVirt(frame));
-        direct[va & 0xFFFULL] = u8((cookie >> (b * 8)) & 0xFF);
+        SerialWrite("[pe-load] /GS cookie va unmapped — skipping seed\n");
+        return true; // best-effort; keep loading.
     }
     SerialWrite("[pe-load] step3c /GS cookie seeded va=");
     SerialWriteHex(cookie_va);
@@ -3339,7 +3337,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
 
         for (u64 page_va = start; page_va < end; page_va += kPageSize)
         {
-            const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
+            const PhysAddr existing = AddressSpaceProbePte(as, page_va);
             if (existing == kNullFrame)
             {
                 const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
@@ -3417,7 +3415,12 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
                 u64 take = kPageSize - page_off;
                 if (take > hi - off)
                     take = hi - off;
-                const PhysAddr frame = AddressSpaceLookupUserFrame(c->as, page_va);
+                // Category A (Pre-Publication Exclusive): PeLoadInternal
+                // already asserted AddressSpaceIsExclusivePrePublication(as)
+                // (`refcount == 1 && active_cpu_mask == 0`), so no concurrent
+                // task can unmap or observe this AS and O(1) PTE walk avoids
+                // an O(N^2) linear scan across large streamed images.
+                const PhysAddr frame = AddressSpaceProbePte(c->as, page_va);
                 if (frame == kNullFrame)
                 {
                     c->error = true;
@@ -4213,6 +4216,12 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     r.ok = false;
     if (as == nullptr || file == nullptr || file_len == 0 || total_file_len < file_len)
         return r;
+    // Category A (Pre-Publication Exclusive): PeLoad / PeLoadStream populate
+    // a newly created AddressSpace before ProcessCreate publishes it. Assert
+    // exclusive ownership (`refcount == 1 && active_cpu_mask == 0`) up front
+    // so streaming direct-map copies cannot race any concurrent task.
+    KASSERT(duetos::mm::AddressSpaceIsExclusivePrePublication(as), "loader/pe",
+            "PeLoad requires an exclusive pre-publication AddressSpace");
     // Reject preloaded_dlls inconsistencies: a non-zero count with a
     // null table would deref garbage when the import resolver
     // chases forwarders. Either both populated or both empty.

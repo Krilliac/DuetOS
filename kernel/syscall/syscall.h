@@ -1957,17 +1957,19 @@ enum SyscallNumber : u64
     SYS_HEAPEX_REALLOC = 197,
 
     // SYS_AUDIO_DEVICE_INFO — query the audio backend for
-    // playback-device presence + capabilities. Backs Win32
-    // winmm `waveOutGetNumDevs` / `waveOutOpen`.
+    // playback-device presence + capabilities, capture capabilities,
+    // and live HDA stream DMA byte positions.
     //   rdi = u64 op
-    //         0 = number of HDA-class output devices (typically
-    //             0 on a non-audio host or 1 with HDA brought up)
-    //         1 = first device's preferred sample rate (Hz),
-    //             0 if no device. v0 returns 48000.
-    //         2 = first device's preferred channel count, 0 if
-    //             no device. v0 returns 2 (stereo).
-    //         3 = first device's preferred bit depth, 0 if no
-    //             device. v0 returns 16.
+    //         0 = number of HDA-class output devices
+    //         1 = playback sample rate (Hz), 48000 if active
+    //         2 = playback channels (2)
+    //         3 = playback bit depth (16)
+    //         4 = number of HDA-class capture devices (0 or 1)
+    //         5 = capture sample rate (Hz), 48000 if capture active
+    //         6 = capture channels (2 if capture active)
+    //         7 = capture bit depth (16 if capture active)
+    //         8 = current playback DMA StreamPos() in bytes
+    //         9 = current capture DMA CaptureStreamPos() in bytes
     // Returns the queried value, or 0 on bad op / no device.
     SYS_AUDIO_DEVICE_INFO = 198,
 
@@ -2454,6 +2456,13 @@ enum SyscallNumber : u64
     // Gated on kCapInput (cap_table.def) like SYS_GAMEPAD_STATE; the
     // handler re-checks the capability as a belt-and-braces layer.
     SYS_GAMEPAD_RUMBLE = 234,
+
+    // SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames
+    // from the in-kernel HDA capture ring.
+    //   rdi = i16* user destination buffer
+    //   rsi = u64 byte capacity of destination buffer
+    // Returns frames copied, or 0 if capture inactive / empty / fault.
+    SYS_AUDIO_READ = 235,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL
