@@ -23,9 +23,11 @@
  * probe result (dispatch not yet wired -> -ENOSYS) degrades to the
  * old already-drained-only behaviour instead of failing the call.
  *
- * // GAP: single-threaded model — no lock around the record queue /
- * byte carry, matching the anonymous-pipe ring precedent in
- * kernel32_io.c. Revisit with real multi-threaded console readers.
+ * Thread safety: an atomic spinlock (`g_console_input_lock`) protects
+ * both the byte-carry ring and the INPUT_RECORD ring (`head`/`tail` and
+ * ring storage). Blocking syscalls (`SYS_STDIN_READ` / `SYS_STDIN_PEEK`)
+ * always execute outside the lock so concurrent peekers/flushers never
+ * stall behind a blocking reader.
  */
 
 #include "kernel32_console_input.h"
@@ -83,11 +85,29 @@ static void console_echo(const char* buf, unsigned len)
  * next ReadConsole / ReadConsoleInput call sees it first.
  * ------------------------------------------------------------------ */
 
+static volatile int g_console_input_lock = 0;
+
+static void console_input_lock(void)
+{
+    for (;;)
+    {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_console_input_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+        syscall_yield();
+    }
+}
+
+static void console_input_unlock(void)
+{
+    __atomic_store_n(&g_console_input_lock, 0, __ATOMIC_RELEASE);
+}
+
 static unsigned char g_carry[128];
 static unsigned g_carry_head = 0;
 static unsigned g_carry_tail = 0;
 
-static int carry_pop(unsigned char* c)
+static int carry_pop_locked(unsigned char* c)
 {
     if (g_carry_head == g_carry_tail)
         return 0;
@@ -96,12 +116,20 @@ static int carry_pop(unsigned char* c)
     return 1;
 }
 
-static void carry_push(unsigned char c)
+static void carry_push_locked(unsigned char c)
 {
     if (g_carry_head - g_carry_tail >= 128u)
         ++g_carry_tail; /* drop oldest — matches the stdin-ring policy */
     g_carry[g_carry_head & 127u] = c;
     ++g_carry_head;
+}
+
+static int carry_pop(unsigned char* c)
+{
+    console_input_lock();
+    const int ok = carry_pop_locked(c);
+    console_input_unlock();
+    return ok;
 }
 
 /* Fetch one cooked byte: carry first, else block on the kernel
@@ -114,8 +142,13 @@ static int stdin_next_byte(unsigned char* c)
     const long long got = stdin_read_blocking(raw, sizeof raw);
     if (got <= 0)
         return 0;
-    for (long long i = 1; i < got; ++i)
-        carry_push(raw[i]);
+    if (got > 1)
+    {
+        console_input_lock();
+        for (long long i = 1; i < got; ++i)
+            carry_push_locked(raw[i]);
+        console_input_unlock();
+    }
     *c = raw[0];
     return 1;
 }
@@ -150,16 +183,24 @@ static DUETOS_INPUT_RECORD g_rec[kRecCap];
 static unsigned g_rec_head = 0;
 static unsigned g_rec_tail = 0;
 
-static unsigned rec_count(void)
+static unsigned rec_count_locked(void)
 {
     return g_rec_head - g_rec_tail;
 }
 
-static void rec_push_stroke(const duetos_key_stroke* ks)
+static unsigned rec_count(void)
+{
+    console_input_lock();
+    const unsigned n = rec_count_locked();
+    console_input_unlock();
+    return n;
+}
+
+static void rec_push_stroke_locked(const duetos_key_stroke* ks)
 {
     /* Down + up pair per byte, dropping the oldest pair on
      * overflow so the ring never splits a pair. */
-    if (rec_count() + 2u > (unsigned)kRecCap)
+    if (rec_count_locked() + 2u > (unsigned)kRecCap)
         g_rec_tail += 2;
     DUETOS_INPUT_RECORD r;
     r.event_type = DUETOS_KEY_EVENT;
@@ -181,26 +222,35 @@ static void rec_push_stroke(const duetos_key_stroke* ks)
  * is queued. Carry bytes (type-ahead) translate without blocking. */
 static int rec_fill_blocking(void)
 {
+    console_input_lock();
     unsigned char c;
-    while (carry_pop(&c))
+    while (carry_pop_locked(&c))
     {
         duetos_key_stroke ks;
         duetos_console_byte_to_stroke(c, &ks);
-        rec_push_stroke(&ks);
+        rec_push_stroke_locked(&ks);
     }
-    if (rec_count() != 0)
+    if (rec_count_locked() != 0)
+    {
+        console_input_unlock();
         return 1;
+    }
+    console_input_unlock();
+
     unsigned char raw[24]; /* 24 bytes -> up to 48 records, < kRecCap */
     const long long got = stdin_read_blocking(raw, sizeof raw);
     if (got <= 0)
         return 0;
+    console_input_lock();
     for (long long i = 0; i < got; ++i)
     {
         duetos_key_stroke ks;
         duetos_console_byte_to_stroke(raw[i], &ks);
-        rec_push_stroke(&ks);
+        rec_push_stroke_locked(&ks);
     }
-    return rec_count() != 0;
+    const int have = rec_count_locked() != 0;
+    console_input_unlock();
+    return have;
 }
 
 /* Move input toward the record queue WITHOUT ever blocking: first
@@ -216,30 +266,36 @@ static int rec_fill_blocking(void)
  * unavailable). */
 static long long rec_fill_nonblocking(void)
 {
+    console_input_lock();
     unsigned char c;
-    while (carry_pop(&c))
+    while (carry_pop_locked(&c))
     {
         duetos_key_stroke ks;
         duetos_console_byte_to_stroke(c, &ks);
-        rec_push_stroke(&ks);
+        rec_push_stroke_locked(&ks);
     }
+    console_input_unlock();
 
     long long avail = stdin_peek((void*)0, 0);
     while (avail > 0)
     {
         unsigned char raw[32];
-        const unsigned want = duetos_console_drain_chunk((unsigned)kRecCap - rec_count(), avail, (unsigned)sizeof raw);
+        const unsigned cur_rec = rec_count();
+        const unsigned free_slots = cur_rec < (unsigned)kRecCap ? ((unsigned)kRecCap - cur_rec) : 0u;
+        const unsigned want = duetos_console_drain_chunk(free_slots, avail, (unsigned)sizeof raw);
         if (want == 0)
             break; /* record ring full — leave the rest in the kernel ring */
         const long long got = stdin_read_blocking(raw, want);
         if (got <= 0)
             break;
+        console_input_lock();
         for (long long i = 0; i < got; ++i)
         {
             duetos_key_stroke ks;
             duetos_console_byte_to_stroke(raw[i], &ks);
-            rec_push_stroke(&ks);
+            rec_push_stroke_locked(&ks);
         }
+        console_input_unlock();
         avail -= got;
     }
     return avail > 0 ? avail : 0;
@@ -247,6 +303,7 @@ static long long rec_fill_nonblocking(void)
 
 static void rec_copy_out(DUETOS_INPUT_RECORD* dst, DWORD max, DWORD* copied, int consume)
 {
+    console_input_lock();
     DWORD n = 0;
     unsigned tail = g_rec_tail;
     while (n < max && tail != g_rec_head)
@@ -256,6 +313,7 @@ static void rec_copy_out(DUETOS_INPUT_RECORD* dst, DWORD max, DWORD* copied, int
     }
     if (consume)
         g_rec_tail = tail;
+    console_input_unlock();
     *copied = n;
 }
 
@@ -364,8 +422,10 @@ __declspec(dllexport) BOOL FlushConsoleInputBuffer(HANDLE hConsoleInput)
         SetLastError(6 /* ERROR_INVALID_HANDLE */);
         return 0;
     }
+    console_input_lock();
     g_rec_tail = g_rec_head;
     g_carry_tail = g_carry_head;
+    console_input_unlock();
     /* Discard bytes already parked in the kernel stdin ring: snapshot
      * the available count once, then drain exactly that many bytes
      * through the blocking read (which cannot block for bytes the

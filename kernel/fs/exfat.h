@@ -49,14 +49,19 @@
  *     exact SetChecksum and NameHash.
  *   - Offset-aware file read (`ExfatReadAt`), mirroring
  *     `fat32::Fat32ReadAt`. This is the read-dispatch entry point the
- *     VFS mount tier (`VfsBackend::Exfat`, fs/vfs.h) drives; a volume
- *     only reaches that tier if it passed the ownership gate below.
+ *     VFS mount tier (`VfsBackend::Exfat`, fs/vfs.h) drives. Both
+ *     DuetOS-owned volumes (adopted via `ExfatProbe`) and explicit
+ *     opt-in foreign read-only volumes (`ExfatMountForeignReadOnly` /
+ *     `VfsMountForeignExfatReadOnly`, marked `read_only = true` with
+ *     all mutating APIs rejected fail-closed and no `BlockOwnedRegionAdd`)
+ *     are supported.
+ *   - On-disk Up-case Table (dirent type `0x82`) parsing, checksum
+ *     validation, and sparse BMP storage (supporting both uncompressed
+ *     and `0xFFFF` run-length compressed tables per exFAT spec §7.2),
+ *     consulted for Unicode case-insensitive lookup and `ExfatComputeNameHash`
+ *     with clean ASCII-folding fallback when absent or corrupt.
  *
  * Not in scope (precise GAPs annotated at the call sites):
- *   - Up-case-table-aware name hashing — v0 up-cases ASCII
- *     a-z → A-Z only; the on-disk Up-case Table dirent is not
- *     parsed, so names with non-ASCII letters hash with their raw
- *     code units (still self-consistent on our own volumes).
  *   - Defragmentation / contiguous (NoFatChain) creation — every new
  *     file or subdirectory we create is FAT-chained (pre-existing
  *     NoFatChain=1 streams are read natively and materialized into the
@@ -159,9 +164,212 @@ inline constexpr u64 ExfatSpanSectorCount(u64 start_slot, u32 slot_count, u32 by
     return (last_sec - first_sec) + 1u;
 }
 
-/// exFAT NameHash over `count` UTF-16 code units (ASCII a-z up-cased,
-/// byte-wise 16-bit rotate-right-and-add over LE bytes, per spec §7.4.1).
-inline u16 ExfatComputeNameHash(const u16* units, u32 count)
+/// Sparse non-identity entry in a parsed exFAT Up-case Table (code point `from`
+/// folds to `to`; code points absent from the table map to themselves).
+struct ExfatUpcaseEntry
+{
+    u16 from;
+    u16 to;
+};
+
+/// Maximum non-identity BMP mappings retained from an on-disk Up-case Table.
+/// Microsoft's full BMP Up-case Table has ~1032 non-identity entries; 2048
+/// holds it completely in ~8 KiB of static storage with generous headroom.
+inline constexpr u32 kExfatMaxUpcaseEntries = 2048;
+
+/// Compact, sorted representation of an on-disk exFAT Up-case Table (spec §7.2).
+/// Entries are strictly sorted by `from` for O(log N) lookup.
+struct ExfatUpcaseTable
+{
+    bool valid;
+    u32 checksum;
+    u32 entry_count;
+    ExfatUpcaseEntry entries[kExfatMaxUpcaseEntries];
+};
+
+/// Fold one UTF-16 code unit using `tbl` when valid, or fall back to ASCII
+/// `a..z` -> `A..Z` when `tbl == nullptr || !tbl->valid`.
+inline u16 ExfatUpcaseCodeUnit(const ExfatUpcaseTable* tbl, u16 cp)
+{
+    if (tbl == nullptr || !tbl->valid)
+    {
+        if (cp >= static_cast<u16>('a') && cp <= static_cast<u16>('z'))
+        {
+            return static_cast<u16>(cp - 32u);
+        }
+        return cp;
+    }
+    u32 lo = 0;
+    u32 hi = tbl->entry_count;
+    while (lo < hi)
+    {
+        const u32 mid = lo + ((hi - lo) / 2u);
+        const u16 key = tbl->entries[mid].from;
+        if (key == cp)
+        {
+            return tbl->entries[mid].to;
+        }
+        if (key < cp)
+        {
+            lo = mid + 1u;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return cp;
+}
+
+/// Case-insensitive comparison of two UTF-16LE code-unit sequences using
+/// `tbl` (falling back to ASCII folding when `tbl` is absent/invalid).
+inline bool ExfatUtf16EqualWithUpcase(const ExfatUpcaseTable* tbl, const u16* a, u32 a_len, const u16* b, u32 b_len)
+{
+    if (a_len != b_len)
+    {
+        return false;
+    }
+    if (a_len == 0)
+    {
+        return true;
+    }
+    if (a == nullptr || b == nullptr)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < a_len; ++i)
+    {
+        if (ExfatUpcaseCodeUnit(tbl, a[i]) != ExfatUpcaseCodeUnit(tbl, b[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Incremental state for streaming an on-disk exFAT Up-case Table (spec §7.2),
+/// supporting both uncompressed 16-bit entries and `0xFFFF` + run-length
+/// compressed identity spans across arbitrary sector/cluster chunks.
+struct ExfatUpcaseDecoder
+{
+    u32 next_cp;
+    u32 checksum;
+    bool pending_run;
+    bool overflow;
+    bool bad_format;
+};
+
+inline void ExfatUpcaseDecoderInit(ExfatUpcaseDecoder* dec, ExfatUpcaseTable* out)
+{
+    if (dec != nullptr)
+    {
+        dec->next_cp = 0;
+        dec->checksum = 0;
+        dec->pending_run = false;
+        dec->overflow = false;
+        dec->bad_format = false;
+    }
+    if (out != nullptr)
+    {
+        out->valid = false;
+        out->checksum = 0;
+        out->entry_count = 0;
+    }
+}
+
+/// Feed an even-length byte chunk `buf[0..len)` of an on-disk Up-case Table
+/// into `dec` and populate `out`. Returns false on malformed compression or
+/// table overflow (> 65536 BMP code points or > `kExfatMaxUpcaseEntries`
+/// non-identity mappings).
+inline bool ExfatUpcaseDecoderFeed(ExfatUpcaseDecoder* dec, ExfatUpcaseTable* out, const u8* buf, usize len)
+{
+    if (dec == nullptr || out == nullptr || (len & 1u) != 0 || (len > 0 && buf == nullptr))
+    {
+        return false;
+    }
+    if (dec->overflow || dec->bad_format)
+    {
+        return false;
+    }
+    for (usize i = 0; i < len; i += 2u)
+    {
+        const u8 b0 = buf[i];
+        const u8 b1 = buf[i + 1u];
+        dec->checksum = (((dec->checksum & 1u) ? 0x80000000u : 0u) | (dec->checksum >> 1)) + static_cast<u32>(b0);
+        dec->checksum = (((dec->checksum & 1u) ? 0x80000000u : 0u) | (dec->checksum >> 1)) + static_cast<u32>(b1);
+        const u16 word = static_cast<u16>(static_cast<u16>(b0) | (static_cast<u16>(b1) << 8));
+        if (dec->pending_run)
+        {
+            dec->pending_run = false;
+            if (word == 0 || dec->next_cp + static_cast<u32>(word) > 0x10000u)
+            {
+                dec->bad_format = true;
+                return false;
+            }
+            dec->next_cp += static_cast<u32>(word);
+            continue;
+        }
+        if (word == 0xFFFFu)
+        {
+            dec->pending_run = true;
+            continue;
+        }
+        if (dec->next_cp >= 0x10000u)
+        {
+            dec->bad_format = true;
+            return false;
+        }
+        const u16 cp = static_cast<u16>(dec->next_cp);
+        ++dec->next_cp;
+        if (word != cp)
+        {
+            if (out->entry_count >= kExfatMaxUpcaseEntries)
+            {
+                dec->overflow = true;
+                return false;
+            }
+            out->entries[out->entry_count].from = cp;
+            out->entries[out->entry_count].to = word;
+            ++out->entry_count;
+        }
+    }
+    return true;
+}
+
+/// Finalise a streamed Up-case Table decode against `expected_checksum`.
+/// Marks `out->valid = true` iff no errors occurred, no truncated `0xFFFF`
+/// escape remains, and the 32-bit table checksum matches. An uncompressed
+/// 128 KiB table (65536 entries) ends with literal `0xFFFF` at `U+FFFF`,
+/// which is accepted as the final identity entry.
+inline bool ExfatUpcaseDecoderFinish(const ExfatUpcaseDecoder* dec, ExfatUpcaseTable* out, u32 expected_checksum)
+{
+    if (dec == nullptr || out == nullptr)
+    {
+        return false;
+    }
+    const bool literal_final_ffff = dec->pending_run && dec->next_cp == 0xFFFFu;
+    if (dec->overflow || dec->bad_format || (dec->pending_run && !literal_final_ffff) ||
+        (dec->next_cp == 0 && !literal_final_ffff))
+    {
+        out->valid = false;
+        out->entry_count = 0;
+        return false;
+    }
+    if (dec->checksum != expected_checksum)
+    {
+        out->valid = false;
+        out->entry_count = 0;
+        return false;
+    }
+    out->checksum = dec->checksum;
+    out->valid = true;
+    return true;
+}
+
+/// exFAT NameHash over `count` UTF-16 code units using `tbl` (falling back
+/// to ASCII a-z up-casing when `tbl` is null/invalid), byte-wise 16-bit
+/// rotate-right-and-add over LE bytes, per spec §7.4.1.
+inline u16 ExfatComputeNameHash(const u16* units, u32 count, const ExfatUpcaseTable* tbl = nullptr)
 {
     if (units == nullptr)
     {
@@ -170,11 +378,7 @@ inline u16 ExfatComputeNameHash(const u16* units, u32 count)
     u16 hash = 0;
     for (u32 i = 0; i < count; ++i)
     {
-        u16 up = units[i];
-        if (up >= static_cast<u16>('a') && up <= static_cast<u16>('z'))
-        {
-            up = static_cast<u16>(up - 32u);
-        }
+        const u16 up = ExfatUpcaseCodeUnit(tbl, units[i]);
         const u32 lo = static_cast<u32>(up & 0xFFu);
         const u32 hi = static_cast<u32>((up >> 8) & 0xFFu);
         const u32 r1 = ((static_cast<u32>(hash) << 15) | (static_cast<u32>(hash) >> 1)) & 0xFFFFu;
@@ -299,6 +503,7 @@ inline constexpr u32 kDuetOsVolumeSerial = 0xCAFEBABE;
 // "in-use" (1) from "deleted" (0). Primary entry types share the
 // 0x80..0xBF range; secondary (follow-up) entries use 0xC0..0xFF.
 inline constexpr u8 kDirEntryEndOfDir = 0x00;
+inline constexpr u8 kDirEntryUpcaseTable = 0x82;
 inline constexpr u8 kDirEntryFile = 0x85;
 inline constexpr u8 kDirEntryStreamExt = 0xC0;
 inline constexpr u8 kDirEntryFileName = 0xC1;
@@ -322,10 +527,12 @@ struct Volume
     u32 cluster_heap_offset_sectors;
     u32 cluster_count;
     u32 first_cluster_of_root;
-    u32 volume_serial;            // VBR VolumeSerialNumber (offset 0x64)
-    u8 bytes_per_sector_shift;    // log2
-    u8 sectors_per_cluster_shift; // log2
-    u32 root_entry_count;         // count of parsed root entries
+    u32 volume_serial;                    // VBR VolumeSerialNumber (offset 0x64)
+    u8 bytes_per_sector_shift;            // log2
+    u8 sectors_per_cluster_shift;         // log2
+    bool read_only;                       // true for opt-in foreign interop mounts (all writes refused)
+    const ExfatUpcaseTable* upcase_table; // loaded on-disk Up-case Table (nullptr -> ASCII fallback)
+    u32 root_entry_count;                 // count of parsed root entries
     DirEntry root_entries[kMaxDirEntries];
 };
 
@@ -337,12 +544,36 @@ struct Volume
 /// v == nullptr (returns false).
 bool ExfatVolumeIsDuetOsOwned(const Volume* v);
 
+/// True iff `v` is null or was mounted strictly read-only (e.g. via
+/// `ExfatMountForeignReadOnly`). Every mutating exFAT entry point
+/// refuses volumes where this is true.
+bool ExfatVolumeIsReadOnly(const Volume* v);
+
 /// Probe the block device at `handle`. On success returns the
 /// registry slot index; errors as for Ext4Probe. A volume that parses
 /// as exFAT but lacks the DuetOS-ownership marker is recognised and
 /// logged but NOT registered (returns ErrorCode::NotFound) — inert by
 /// default, mirroring the FAT32 adoption gate (commit 7bb94062).
 ::duetos::core::Result<u32> ExfatProbe(u32 block_handle);
+
+/// Explicit, opt-in, strictly READ-ONLY mount for a foreign exFAT
+/// volume (Windows/macOS SD cards, USB media) for interop reading.
+/// Bypasses the DuetOS ownership-marker gate while preserving full
+/// VBR + geometry validation:
+///   - Always registers at a volume slot >= 1 (NEVER slot 0), mirroring
+///     `fat32::Fat32MountForeignReadOnly`.
+///   - Marks `Volume::read_only = true` so every mutating exFAT API
+///     fails closed.
+///   - Loads and checksum-verifies the on-disk Up-case Table (type 0x82).
+///   - NEVER calls `BlockOwnedRegionAdd`, keeping the block-layer
+///     owned-write chokepoint closed on the foreign partition.
+/// Returns true and writes `*out_index` (>= 1) on success.
+bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index = nullptr);
+
+/// Drop a single volume whose `block_handle` matches from the in-memory
+/// registry (and release its up-case table slot). On-disk content is
+/// untouched. Returns true if a matching volume was found and removed.
+bool ExfatForgetVolume(u32 block_handle);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
 void ExfatScanAll();

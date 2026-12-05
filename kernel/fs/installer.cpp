@@ -102,27 +102,45 @@ constexpr char kSystemSentinelPayload[] = "DuetOS installer v0 — system partit
                                           "Layout: /esp (ESP, FAT32), /system (Microsoft Basic Data, FAT32).\n"
                                           "Crash-dump partition reserved with kDuetCrashDumpTypeGuid.\n";
 
-// Write `len` bytes at `path`, replacing any existing file. A
-// same-size replace goes through Fat32WriteInPlace (pure data-
-// cluster overwrite — no FAT mutation, no remove/create window);
-// anything else is delete-then-create through the bounded-write
-// tier.
-// GAP: delete + create is non-atomic — a power cut between the two
-// leaves the path absent until the next persist; FAT32 v0 has no
-// rename-over-existing to close the window.
+// Write `len` bytes at `path`, replacing any existing file via stage-first
+// atomic replacement:
+//   1. Write full payload to sibling `<path>.tmp`.
+//   2. Verify byte-for-byte read-back + length and flush staging to media
+//      before touching the live target.
+//   3. Promote into `path` with post-write verification + flush under
+//      Fat32Guard, then remove the staging copy.
+// On any error before promotion, staging is cleaned up and the existing
+// target remains intact; on a power cut mid-promotion, the verified flushed
+// `.tmp` recovery copy remains on disk for resume on next persist.
 bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* buf, u64 len)
 {
     if (vol == nullptr || path == nullptr || buf == nullptr || len == 0)
         return false;
-    fat32::DirEntry existing;
-    if (fat32::Fat32LookupPath(vol, path, &existing))
+    char staging[260];
+    if (!MakeStagingPath(path, staging, sizeof(staging)))
+        return false;
+
+    // Clear a leftover staging file from an earlier aborted write only when
+    // the live target is still present (if the live target is absent, keep a
+    // matching staging file so Fat32ReplaceAtPathPreservingOld can resume).
+    fat32::DirEntry stale_tmp{};
+    fat32::DirEntry live_target{};
+    if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && fat32::Fat32LookupPath(vol, path, &live_target))
     {
-        if (static_cast<u64>(existing.size_bytes) == len)
-            return fat32::Fat32WriteInPlace(vol, &existing, 0, buf, len) == static_cast<i64>(len);
-        if (!fat32::Fat32DeleteAtPath(vol, path))
-            return false;
+        if ((stale_tmp.attributes & 0x10) == 0)
+            (void)fat32::Fat32DeleteAtPath(vol, staging);
     }
-    return fat32::Fat32CreateAtPath(vol, path, buf, len) == static_cast<i64>(len);
+
+    const fat32::Fat32ReplaceStatus st = fat32::Fat32ReplaceAtPathPreservingOld(vol, path, staging, buf, len);
+    if (st == fat32::Fat32ReplaceStatus::Committed || st == fat32::Fat32ReplaceStatus::CommittedStagingRetained)
+        return true;
+
+    if (st == fat32::Fat32ReplaceStatus::OldPreserved)
+    {
+        if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && (stale_tmp.attributes & 0x10) == 0)
+            (void)fat32::Fat32DeleteAtPath(vol, staging);
+    }
+    return false;
 }
 
 // Stage a kernel image into a slot path on the ESP and validate
@@ -673,7 +691,18 @@ void InstallerSelfTest()
         const Status s = PlanLayout(2097152ULL, nullptr);
         AssertOrPanic(s == Status::InvalidHandle, "selftest: null report must refuse");
     }
-    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: 100 MiB / 1 GiB / 1 TiB / undersized refused)\n");
+    // Stage-first staging-path derivation checks.
+    {
+        char stg[64] = {};
+        AssertOrPanic(MakeStagingPath("/boot/grub/grub.cfg", stg, sizeof(stg)), "selftest: MakeStagingPath valid path");
+        const char expect[] = "/boot/grub/grub.cfg.tmp";
+        for (u32 i = 0; i < sizeof(expect); ++i)
+            AssertOrPanic(stg[i] == expect[i], "selftest: MakeStagingPath mismatch");
+        AssertOrPanic(!MakeStagingPath("/boot/", stg, sizeof(stg)), "selftest: trailing slash must refuse");
+        AssertOrPanic(!MakeStagingPath("/boot/grub/grub.cfg", stg, 10), "selftest: tiny buffer must refuse");
+    }
+    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: 100 MiB / 1 GiB / 1 TiB / undersized refused + "
+                      "stage-first path verified)\n");
 }
 
 } // namespace duetos::fs::installer

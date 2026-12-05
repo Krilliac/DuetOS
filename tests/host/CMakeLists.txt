@@ -2810,3 +2810,21 @@ target_link_libraries(test_win32_iocp_fls_apc PRIVATE Threads::Threads)
 # Wave 10: IPv6 dual-stack sockets + extension headers, RBAC sealed persistence
 # across boots, and Wave 9 polish (exFAT GrowChain/ASCII, HTTP EOF, mq_notify).
 add_host_test(ipv6_rbac_wave10)
+
+# Wave 11: Kernel vmap free-list reclamation, abandoned KMutex task-death
+# handoff, synchronized per-OFD linux_fds offsets, cross-CPU slab drain & kheap coalescing.
+add_host_test(vmap_mutex_ofd_wave11)
+target_link_libraries(test_vmap_mutex_ofd_wave11 PRIVATE Threads::Threads)
+
+# Wave 11: exFAT foreign-RO + on-disk upcase table, DuetFS fast block-0 probe,
+# VFS 255-char components, writable /scratch ramfs unlink, and stage-first installer replace.
+add_host_test(fs_wave11)
+
+# Wave 11: PE/DLL VC6 delay-load + rvaHmod + SxS/manifest version/tilde, PE32
+# VirtualQuery/FormatMessage/%f/cbWndExtra, and Window-DC PatBlt/Ellipse ROP2.
+add_host_test(pe_loader_pe32_gdi_wave11)
+
+# Wave 11: Disassembler SSE integer-SIMD/SSE3/VEX AVX, NtSetInformationThread
+# validation, and 128-bit IPv6 CIDR prefix firewall matching.
+add_host_test(disasm_ntthread_fwv6_wave11)
+target_compile_definitions(test_disasm_ntthread_fwv6_wave11 PRIVATE DUETOS_HOST_TEST=1)

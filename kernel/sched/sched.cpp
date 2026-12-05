@@ -515,10 +515,20 @@ struct Task
         bool in_use;
         u8 _fiber_pad[7];
     };
+    struct RetiredFiberStack
+    {
+        u64 base_va;
+        u64 pages;
+    };
     FiberContext fibers[kFiberCap];
     u32 fiber_count;  // how many fibers have been created (incl. slot 0)
     u32 active_fiber; // index into fibers[] of the currently running fiber
                       // kFiberNone = not a fiber (no ConvertThreadToFiber yet)
+    // CreateFiber'd stacks reverted via ConvertFiberToThread while the thread
+    // was still executing on them; reclaimed safely by ReaperMain once off-CPU.
+    RetiredFiberStack retired_fiber_stacks[kFiberCap];
+    u32 retired_fiber_stack_count;
+    u32 _retired_fiber_pad;
     // Plain-thread FLS fallback storage (used when active_fiber == kFiberNone).
     // Kept separate from win32_tls_slot_value so FLS callbacks never alias TLS.
     u64 fls_fallback_values[kFlsCap];
@@ -6053,7 +6063,15 @@ bool CurrentTaskFiberRevert()
         f.fls_values[i] = 0;
         f.fls_generation[i] = 0;
     }
-    // GAP: a CreateFiber'd stack is not reclaimed (vmap is bump-only in v0), same as CurrentTaskFiberDelete.
+    // If the thread reverted while executing on a CreateFiber'd stack, we
+    // cannot unmap it immediately because the thread is still running on it.
+    // Stash the VA range so ReaperMain unmaps its frames and returns the VA
+    // range to the process vmap free-list once this task exits and is off-CPU.
+    if (f.stack_base_va != 0 && f.stack_pages != 0 && self->retired_fiber_stack_count < Task::kFiberCap)
+    {
+        self->retired_fiber_stacks[self->retired_fiber_stack_count++] =
+            Task::RetiredFiberStack{f.stack_base_va, f.stack_pages};
+    }
     f.stack_base_va = 0;
     f.stack_pages = 0;
     f.in_use = false;
@@ -8812,8 +8830,9 @@ AbandonableOwnershipNode* TaskDetachAbandonableOwnershipLocked(Task* dead)
     return detached;
 }
 
-void RunAbandonableOwnershipCallbacks(AbandonableOwnershipNode* detached)
+u32 RunAbandonableOwnershipCallbacks(AbandonableOwnershipNode* detached)
 {
+    u32 abandoned_count = 0;
     while (detached != nullptr)
     {
         AbandonableOwnershipNode* node = detached;
@@ -8827,7 +8846,9 @@ void RunAbandonableOwnershipCallbacks(AbandonableOwnershipNode* detached)
         KASSERT(node->owner == nullptr, "sched/reaper", "detached abandonable node still has an owner");
         KASSERT(node->abandon != nullptr, "sched/reaper", "abandonable node has no callback");
         (node->abandon)(node);
+        ++abandoned_count;
     }
+    return abandoned_count;
 }
 
 bool DriveServiceRuntimeMaintenance()
@@ -9018,6 +9039,8 @@ bool DriveServiceRuntimeMaintenance()
             bool is_current = false;
             ::duetos::u32 current_cpu = 0;
             AbandonableOwnershipNode* dead_abandonables = nullptr;
+            Task::RetiredFiberStack dead_fiber_stacks[Task::kFiberCap * 2]{};
+            u32 dead_fiber_stack_count = 0;
             const auto detach_and_release_stack = [&]()
             {
                 sync::IrqFlags registry_flags = sync::SpinLockAcquire(g_sched_lock);
@@ -9038,6 +9061,31 @@ bool DriveServiceRuntimeMaintenance()
                 if (!on_runq && !is_current)
                 {
                     dead_abandonables = TaskDetachAbandonableOwnershipLocked(dead);
+                    for (u32 fi = 0; fi < Task::kFiberCap; ++fi)
+                    {
+                        auto& fib = dead->fibers[fi];
+                        if (fib.in_use && fib.stack_base_va != 0 && fib.stack_pages != 0 &&
+                            dead_fiber_stack_count < Task::kFiberCap * 2)
+                        {
+                            dead_fiber_stacks[dead_fiber_stack_count++] =
+                                Task::RetiredFiberStack{fib.stack_base_va, fib.stack_pages};
+                        }
+                        fib.in_use = false;
+                        fib.stack_base_va = 0;
+                        fib.stack_pages = 0;
+                    }
+                    for (u32 ri = 0; ri < dead->retired_fiber_stack_count && ri < Task::kFiberCap; ++ri)
+                    {
+                        const auto& retired = dead->retired_fiber_stacks[ri];
+                        if (retired.base_va != 0 && retired.pages != 0 && dead_fiber_stack_count < Task::kFiberCap * 2)
+                        {
+                            dead_fiber_stacks[dead_fiber_stack_count++] = retired;
+                        }
+                        dead->retired_fiber_stacks[ri] = Task::RetiredFiberStack{};
+                    }
+                    dead->retired_fiber_stack_count = 0;
+                    dead->fiber_count = 0;
+                    dead->active_fiber = Task::kFiberNone;
                     AllTasksUnlink(dead);
                     dead_process = dead->process;
                     dead_as = dead->as;
@@ -9095,6 +9143,19 @@ bool DriveServiceRuntimeMaintenance()
                             "owned user stack missing reservation token");
                     core::UserStackReleaseOwnedMappings(dead_as, dead_user_stack, dead_user_stack_reservation);
                 }
+                if (dead_fiber_stack_count != 0 && dead_as != nullptr && dead_process != nullptr)
+                {
+                    for (u32 i = 0; i < dead_fiber_stack_count; ++i)
+                    {
+                        const u64 base_va = dead_fiber_stacks[i].base_va;
+                        const u64 pages = dead_fiber_stacks[i].pages;
+                        for (u64 p = 0; p < pages; ++p)
+                        {
+                            (void)mm::AddressSpaceUnmapUserPage(dead_as, base_va + p * mm::kPageSize);
+                        }
+                        core::VmapFreePages(dead_process, base_va, pages);
+                    }
+                }
             };
 
             if (vm_process != nullptr)
@@ -9140,7 +9201,7 @@ bool DriveServiceRuntimeMaintenance()
             // them only after g_sched_lock and the Process VM transaction are
             // both gone; each callback saved its embedding object through the
             // holder reference installed at acquisition time.
-            RunAbandonableOwnershipCallbacks(dead_abandonables);
+            (void)RunAbandonableOwnershipCallbacks(dead_abandonables);
 
             // GUI queues and HWND ownership are keyed by immutable {pid,tid},
             // never Task*. Reap only after this Task is unlinked and off-CPU,
@@ -9244,6 +9305,20 @@ void SchedStartReaper()
 {
     SchedCreate(&ReaperMain, nullptr, "reaper");
     core::Log(core::LogLevel::Info, "sched/reaper", "reaper thread online");
+}
+
+u32 SchedAbandonOwnedByTask(Task* task)
+{
+    if (task == nullptr)
+    {
+        return 0;
+    }
+    AbandonableOwnershipNode* detached = nullptr;
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        detached = TaskDetachAbandonableOwnershipLocked(task);
+    }
+    return RunAbandonableOwnershipCallbacks(detached);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,7 @@
 #include "debug/disasm.h"
 
-#include "diag/fix_journal.h"
-#include "util/symbols.h"
 #include "log/klog.h"
+#include "util/symbols.h"
 
 namespace duetos::debug::disasm
 {
@@ -143,6 +142,9 @@ constexpr const char* k8NoRex[8] = {"al", "cl", "dl", "bl", "ah", "ch", "dh", "b
 // SSE/SSE2 XMM register file (REX.R/B-extended 4-bit index).
 constexpr const char* kXmm[16] = {"xmm0", "xmm1", "xmm2",  "xmm3",  "xmm4",  "xmm5",  "xmm6",  "xmm7",
                                   "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"};
+// AVX YMM register file (VEX.R/B/vvvv-extended 4-bit index, VEX.L == 1).
+constexpr const char* kYmm[16] = {"ymm0", "ymm1", "ymm2",  "ymm3",  "ymm4",  "ymm5",  "ymm6",  "ymm7",
+                                  "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15"};
 
 // 16 condition-code mnemonics for Jcc / SETcc / CMOVcc. Indexed by
 // the low nibble of the opcode (0x70..0x7F for short Jcc).
@@ -157,7 +159,8 @@ enum class OpW : u8
     W16,
     D32,
     Q64,
-    X128 // XMM register / 128-bit SSE memory operand
+    X128, // XMM register / 128-bit SSE/AVX memory operand
+    Y256  // YMM register / 256-bit AVX memory operand
 };
 
 const char* RegName(u8 idx, OpW w, bool rex_seen)
@@ -177,6 +180,8 @@ const char* RegName(u8 idx, OpW w, bool rex_seen)
         return k64[idx];
     case OpW::X128:
         return kXmm[idx];
+    case OpW::Y256:
+        return kYmm[idx];
     }
     return "?";
 }
@@ -196,6 +201,8 @@ const char* PtrKeyword(OpW w)
         return "qword ptr ";
     case OpW::X128:
         return "xmmword ptr ";
+    case OpW::Y256:
+        return "ymmword ptr ";
     }
     return "";
 }
@@ -691,7 +698,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             return fail_db(op);
         const i8 rel = static_cast<i8>(bytes[cur]);
         ++cur;
-        const u64 target = va + cur + static_cast<i64>(rel);
+        const u64 target = va + cur + static_cast<u64>(static_cast<i64>(rel));
         char m[8] = {0};
         StrAppend(m, sizeof(m), "j");
         StrAppend(m, sizeof(m), kCc[op & 0xF]);
@@ -866,7 +873,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
     {
         if (cur + 2 > available)
             return fail_db(op);
-        const u16 imm = static_cast<u16>(bytes[cur]) | (static_cast<u16>(bytes[cur + 1]) << 8);
+        const u16 imm = static_cast<u16>(static_cast<u32>(bytes[cur]) | (static_cast<u32>(bytes[cur + 1]) << 8u));
         cur += 2;
         StrCopy(out->mnemonic, kBufMnem, "ret");
         AppendHexU64(out->operands, kBufOpr, static_cast<u64>(imm));
@@ -874,6 +881,465 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
         out->decoded = true;
         record_bytes(cur);
         return cur;
+    }
+
+    // ---- 0xC4 (3-byte VEX) / 0xC5 (2-byte VEX): AVX ----
+    // VEX prefixes cannot combine with legacy 66/F2/F3/F0 or REX prefixes
+    // (those combinations #UD in 64-bit mode). Segment and 0x67 prefixes
+    // remain permitted before VEX. Every byte read is strictly bounds-checked
+    // against `available` and `kMaxInsnLen`.
+    if (op == 0xC4 || op == 0xC5)
+    {
+        if (p.osize || p.rep || p.repne || p.lock || p.rex_seen)
+            return fail_db(bytes[0]);
+
+        u8 mmmmm = 1; // 1=0F, 2=0F38, 3=0F3A
+        u8 pp = 0;    // 0=none, 1=66, 2=F3, 3=F2
+        u8 vvvv = 0;
+        bool vex_l = false;
+        PrefixState vp = p;
+        vp.rex_seen = true; // VEX implies 64-bit extended register encoding
+
+        if (op == 0xC5)
+        {
+            if (cur >= available)
+                return fail_db(bytes[0]);
+            const u8 b1 = bytes[cur++];
+            vp.rex_r = (b1 & 0x80u) == 0;
+            vp.rex_x = false;
+            vp.rex_b = false;
+            vp.rex_w = false;
+            vvvv = static_cast<u8>((~b1 >> 3) & 0x0Fu);
+            vex_l = (b1 & 0x04u) != 0;
+            pp = static_cast<u8>(b1 & 0x03u);
+            mmmmm = 1;
+        }
+        else
+        {
+            if (cur + 2 > available)
+                return fail_db(bytes[0]);
+            const u8 b1 = bytes[cur++];
+            const u8 b2 = bytes[cur++];
+            vp.rex_r = (b1 & 0x80u) == 0;
+            vp.rex_x = (b1 & 0x40u) == 0;
+            vp.rex_b = (b1 & 0x20u) == 0;
+            mmmmm = static_cast<u8>(b1 & 0x1Fu);
+            vp.rex_w = (b2 & 0x80u) != 0;
+            vvvv = static_cast<u8>((~b2 >> 3) & 0x0Fu);
+            vex_l = (b2 & 0x04u) != 0;
+            pp = static_cast<u8>(b2 & 0x03u);
+        }
+
+        if (cur >= available || cur >= kMaxInsnLen)
+            return fail_db(bytes[0]);
+        const u8 vop = bytes[cur++];
+        const OpW vec_w = vex_l ? OpW::Y256 : OpW::X128;
+
+        auto finish_vex = [&](const char* mnem) -> u8
+        {
+            if (cur > kMaxInsnLen)
+                return fail_db(bytes[0]);
+            StrCopy(out->mnemonic, kBufMnem, mnem);
+            out->len = cur;
+            out->decoded = true;
+            record_bytes(cur);
+            return cur;
+        };
+
+        // 0F 77 (pp=0, vvvv=0): VZEROUPPER (L=0) / VZEROALL (L=1), no ModRM.
+        if (mmmmm == 1 && pp == 0 && vop == 0x77)
+        {
+            if (vvvv != 0)
+                return fail_db(bytes[0]);
+            out->operands[0] = 0;
+            return finish_vex(vex_l ? "vzeroall" : "vzeroupper");
+        }
+
+        // Map 1 (0F) instructions with ModRM.
+        if (mmmmm == 1)
+        {
+            // Immediate shifts: VEX.NDD.128/256.66.0F 71/72/73 /N ib (mod == 3)
+            // Operands: dst=vvvv, src=rm, imm8.
+            if (pp == 1 && (vop == 0x71 || vop == 0x72 || vop == 0x73))
+            {
+                if (cur + 2 > available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                if (mr.mod != 3)
+                    return fail_db(bytes[0]);
+                const u8 sub = mr.reg_idx & 0x7u;
+                const char* mnem = nullptr;
+                if (vop == 0x71)
+                    mnem = (sub == 2) ? "vpsrlw" : (sub == 4) ? "vpsraw" : (sub == 6) ? "vpsllw" : nullptr;
+                else if (vop == 0x72)
+                    mnem = (sub == 2) ? "vpsrld" : (sub == 4) ? "vpsrad" : (sub == 6) ? "vpslld" : nullptr;
+                else
+                    mnem = (sub == 2)   ? "vpsrlq"
+                           : (sub == 3) ? "vpsrldq"
+                           : (sub == 6) ? "vpsllq"
+                           : (sub == 7) ? "vpslldq"
+                                        : nullptr;
+                if (mnem == nullptr)
+                    return fail_db(bytes[0]);
+                const u8 imm = bytes[cur++];
+                StrAppend(out->operands, kBufOpr, RegName(vvvv, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, RegName(mr.rm_idx, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                AppendHexU64(out->operands, kBufOpr, imm);
+                return finish_vex(mnem);
+            }
+
+            // Immediate shuffles: VPSHUFD / VPSHUFHW / VPSHUFLW (0F 70 /r ib, vvvv == 0).
+            if (vop == 0x70 && (pp == 1 || pp == 2 || pp == 3))
+            {
+                if (vvvv != 0 || cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, vec_w, vec_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                if (cur >= available)
+                    return fail_db(bytes[0]);
+                const u8 imm = bytes[cur++];
+                const char* mnem = (pp == 1) ? "vpshufd" : (pp == 2) ? "vpshufhw" : "vpshuflw";
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, rm_buf);
+                StrAppend(out->operands, kBufOpr, ", ");
+                AppendHexU64(out->operands, kBufOpr, imm);
+                return finish_vex(mnem);
+            }
+
+            // VPMOVMSKB (66 0F D7) / VMOVMSKPS (0F 50) / VMOVMSKPD (66 0F 50): reg, xmm/ymm (mod == 3, vvvv == 0).
+            if ((vop == 0xD7 && pp == 1) || (vop == 0x50 && (pp == 0 || pp == 1)))
+            {
+                if (vvvv != 0 || cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                if (mr.mod != 3)
+                    return fail_db(bytes[0]);
+                const OpW gw = vp.rex_w ? OpW::Q64 : OpW::D32;
+                const char* mnem = (vop == 0xD7) ? "vpmovmskb" : (pp == 0) ? "vmovmskps" : "vmovmskpd";
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, gw, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, RegName(mr.rm_idx, vec_w, true));
+                return finish_vex(mnem);
+            }
+
+            // VMOVD / VMOVQ (GPR<->XMM and XMM<->m64, L == 0, vvvv == 0).
+            if (!vex_l && vvvv == 0 &&
+                ((vop == 0x6E && pp == 1) || (vop == 0x7E && (pp == 1 || pp == 2)) || (vop == 0xD6 && pp == 1)))
+            {
+                if (cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                const OpW gw = vp.rex_w ? OpW::Q64 : OpW::D32;
+                const bool store = (vop == 0x7E && pp == 1) || (vop == 0xD6);
+                const bool gpr_rm = (vop == 0x6E) || (vop == 0x7E && pp == 1);
+                const OpW rm_reg_w = gpr_rm ? gw : OpW::X128;
+                const OpW rm_mem_w = gpr_rm ? gw : OpW::Q64;
+                const char* mnem = (gpr_rm && !vp.rex_w) ? "vmovd" : "vmovq";
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, rm_reg_w, rm_mem_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                const char* xreg = RegName(mr.reg_idx, OpW::X128, true);
+                if (store)
+                {
+                    StrAppend(out->operands, kBufOpr, rm_buf);
+                    StrAppend(out->operands, kBufOpr, ", ");
+                    StrAppend(out->operands, kBufOpr, xreg);
+                }
+                else
+                {
+                    StrAppend(out->operands, kBufOpr, xreg);
+                    StrAppend(out->operands, kBufOpr, ", ");
+                    StrAppend(out->operands, kBufOpr, rm_buf);
+                }
+                return finish_vex(mnem);
+            }
+
+            // VMOVSS / VMOVSD (0F 10/11 with pp == 2/3): reg-reg is 3-op, mem is 2-op (vvvv == 0).
+            if ((vop == 0x10 || vop == 0x11) && (pp == 2 || pp == 3))
+            {
+                if (cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                const bool store = (vop == 0x11);
+                const OpW mem_w = (pp == 2) ? OpW::D32 : OpW::Q64;
+                if (mr.mod != 3 && vvvv != 0)
+                    return fail_db(bytes[0]);
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, OpW::X128, mem_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                const char* mnem = (pp == 2) ? "vmovss" : "vmovsd";
+                if (mr.mod == 3)
+                {
+                    // reg-reg: 0x10 is dst=reg, src1=vvvv, src2=rm; 0x11 is dst=rm, src1=vvvv, src2=reg.
+                    if (store)
+                    {
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, RegName(vvvv, OpW::X128, true));
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, OpW::X128, true));
+                    }
+                    else
+                    {
+                        StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, OpW::X128, true));
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, RegName(vvvv, OpW::X128, true));
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                    }
+                }
+                else
+                {
+                    const char* xreg = RegName(mr.reg_idx, OpW::X128, true);
+                    if (store)
+                    {
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, xreg);
+                    }
+                    else
+                    {
+                        StrAppend(out->operands, kBufOpr, xreg);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                    }
+                }
+                return finish_vex(mnem);
+            }
+
+            // VEX SSE3-dup moves: VMOVSLDUP (F3 0F 12), VMOVDDUP (F2 0F 12), VMOVSHDUP (F3 0F 16).
+            if ((vop == 0x12 && (pp == 2 || pp == 3)) || (vop == 0x16 && pp == 2))
+            {
+                if (vvvv != 0 || cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                const OpW mem_w = (vop == 0x12 && pp == 3 && !vex_l) ? OpW::Q64 : vec_w;
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, vec_w, mem_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                const char* mnem = (vop == 0x16) ? "vmovshdup" : (pp == 3) ? "vmovddup" : "vmovsldup";
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, rm_buf);
+                return finish_vex(mnem);
+            }
+
+            // General 2-operand and 3-operand VEX map-1 (0F) table.
+            struct VexRow
+            {
+                u8 op;
+                const char* pp0;
+                const char* pp1;
+                const char* pp2;
+                const char* pp3;
+                bool store;
+                bool has_vvvv;
+                bool scalar_pp23;
+            };
+            static constexpr VexRow kVex0F[] = {
+                {0x10, "vmovups", "vmovupd", nullptr, nullptr, false, false, false},
+                {0x11, "vmovups", "vmovupd", nullptr, nullptr, true, false, false},
+                {0x14, "vunpcklps", "vunpcklpd", nullptr, nullptr, false, true, false},
+                {0x15, "vunpckhps", "vunpckhpd", nullptr, nullptr, false, true, false},
+                {0x28, "vmovaps", "vmovapd", nullptr, nullptr, false, false, false},
+                {0x29, "vmovaps", "vmovapd", nullptr, nullptr, true, false, false},
+                {0x2E, "vucomiss", "vucomisd", nullptr, nullptr, false, false, false},
+                {0x2F, "vcomiss", "vcomisd", nullptr, nullptr, false, false, false},
+                {0x51, "vsqrtps", "vsqrtpd", "vsqrtss", "vsqrtsd", false, false, true},
+                {0x54, "vandps", "vandpd", nullptr, nullptr, false, true, false},
+                {0x55, "vandnps", "vandnpd", nullptr, nullptr, false, true, false},
+                {0x56, "vorps", "vorpd", nullptr, nullptr, false, true, false},
+                {0x57, "vxorps", "vxorpd", nullptr, nullptr, false, true, false},
+                {0x58, "vaddps", "vaddpd", "vaddss", "vaddsd", false, true, true},
+                {0x59, "vmulps", "vmulpd", "vmulss", "vmulsd", false, true, true},
+                {0x5C, "vsubps", "vsubpd", "vsubss", "vsubsd", false, true, true},
+                {0x5D, "vminps", "vminpd", "vminss", "vminsd", false, true, true},
+                {0x5E, "vdivps", "vdivpd", "vdivss", "vdivsd", false, true, true},
+                {0x5F, "vmaxps", "vmaxpd", "vmaxss", "vmaxsd", false, true, true},
+                {0x60, nullptr, "vpunpcklbw", nullptr, nullptr, false, true, false},
+                {0x61, nullptr, "vpunpcklwd", nullptr, nullptr, false, true, false},
+                {0x62, nullptr, "vpunpckldq", nullptr, nullptr, false, true, false},
+                {0x63, nullptr, "vpacksswb", nullptr, nullptr, false, true, false},
+                {0x64, nullptr, "vpcmpgtb", nullptr, nullptr, false, true, false},
+                {0x65, nullptr, "vpcmpgtw", nullptr, nullptr, false, true, false},
+                {0x66, nullptr, "vpcmpgtd", nullptr, nullptr, false, true, false},
+                {0x67, nullptr, "vpackuswb", nullptr, nullptr, false, true, false},
+                {0x68, nullptr, "vpunpckhbw", nullptr, nullptr, false, true, false},
+                {0x69, nullptr, "vpunpckhwd", nullptr, nullptr, false, true, false},
+                {0x6A, nullptr, "vpunpckhdq", nullptr, nullptr, false, true, false},
+                {0x6B, nullptr, "vpackssdw", nullptr, nullptr, false, true, false},
+                {0x6C, nullptr, "vpunpcklqdq", nullptr, nullptr, false, true, false},
+                {0x6D, nullptr, "vpunpckhqdq", nullptr, nullptr, false, true, false},
+                {0x6F, nullptr, "vmovdqa", "vmovdqu", nullptr, false, false, false},
+                {0x74, nullptr, "vpcmpeqb", nullptr, nullptr, false, true, false},
+                {0x75, nullptr, "vpcmpeqw", nullptr, nullptr, false, true, false},
+                {0x76, nullptr, "vpcmpeqd", nullptr, nullptr, false, true, false},
+                {0x7F, nullptr, "vmovdqa", "vmovdqu", nullptr, true, false, false},
+                {0xD1, nullptr, "vpsrlw", nullptr, nullptr, false, true, false},
+                {0xD2, nullptr, "vpsrld", nullptr, nullptr, false, true, false},
+                {0xD3, nullptr, "vpsrlq", nullptr, nullptr, false, true, false},
+                {0xD4, nullptr, "vpaddq", nullptr, nullptr, false, true, false},
+                {0xD5, nullptr, "vpmullw", nullptr, nullptr, false, true, false},
+                {0xD8, nullptr, "vpsubusb", nullptr, nullptr, false, true, false},
+                {0xD9, nullptr, "vpsubusw", nullptr, nullptr, false, true, false},
+                {0xDA, nullptr, "vpminub", nullptr, nullptr, false, true, false},
+                {0xDB, nullptr, "vpand", nullptr, nullptr, false, true, false},
+                {0xDC, nullptr, "vpaddusb", nullptr, nullptr, false, true, false},
+                {0xDD, nullptr, "vpaddusw", nullptr, nullptr, false, true, false},
+                {0xDE, nullptr, "vpmaxub", nullptr, nullptr, false, true, false},
+                {0xDF, nullptr, "vpandn", nullptr, nullptr, false, true, false},
+                {0xE0, nullptr, "vpavgb", nullptr, nullptr, false, true, false},
+                {0xE1, nullptr, "vpsraw", nullptr, nullptr, false, true, false},
+                {0xE2, nullptr, "vpsrad", nullptr, nullptr, false, true, false},
+                {0xE3, nullptr, "vpavgw", nullptr, nullptr, false, true, false},
+                {0xE4, nullptr, "vpmulhuw", nullptr, nullptr, false, true, false},
+                {0xE5, nullptr, "vpmulhw", nullptr, nullptr, false, true, false},
+                {0xE8, nullptr, "vpsubsb", nullptr, nullptr, false, true, false},
+                {0xE9, nullptr, "vpsubsw", nullptr, nullptr, false, true, false},
+                {0xEA, nullptr, "vpminsw", nullptr, nullptr, false, true, false},
+                {0xEB, nullptr, "vpor", nullptr, nullptr, false, true, false},
+                {0xEC, nullptr, "vpaddsb", nullptr, nullptr, false, true, false},
+                {0xED, nullptr, "vpaddsw", nullptr, nullptr, false, true, false},
+                {0xEE, nullptr, "vpmaxsw", nullptr, nullptr, false, true, false},
+                {0xEF, nullptr, "vpxor", nullptr, nullptr, false, true, false},
+                {0xF1, nullptr, "vpsllw", nullptr, nullptr, false, true, false},
+                {0xF2, nullptr, "vpslld", nullptr, nullptr, false, true, false},
+                {0xF3, nullptr, "vpsllq", nullptr, nullptr, false, true, false},
+                {0xF4, nullptr, "vpmuludq", nullptr, nullptr, false, true, false},
+                {0xF6, nullptr, "vpsadbw", nullptr, nullptr, false, true, false},
+                {0xF8, nullptr, "vpsubb", nullptr, nullptr, false, true, false},
+                {0xF9, nullptr, "vpsubw", nullptr, nullptr, false, true, false},
+                {0xFA, nullptr, "vpsubd", nullptr, nullptr, false, true, false},
+                {0xFB, nullptr, "vpsubq", nullptr, nullptr, false, true, false},
+                {0xFC, nullptr, "vpaddb", nullptr, nullptr, false, true, false},
+                {0xFD, nullptr, "vpaddw", nullptr, nullptr, false, true, false},
+                {0xFE, nullptr, "vpaddd", nullptr, nullptr, false, true, false},
+            };
+
+            const VexRow* row = nullptr;
+            for (const VexRow& r : kVex0F)
+            {
+                if (r.op == vop)
+                {
+                    row = &r;
+                    break;
+                }
+            }
+            if (row != nullptr)
+            {
+                const char* mnem = (pp == 0) ? row->pp0 : (pp == 1) ? row->pp1 : (pp == 2) ? row->pp2 : row->pp3;
+                if (mnem != nullptr)
+                {
+                    const bool is_scalar = row->scalar_pp23 && (pp == 2 || pp == 3);
+                    const bool is_comi = (vop == 0x2E || vop == 0x2F);
+                    const bool use_vvvv = row->has_vvvv || (vop == 0x51 && is_scalar);
+                    if (!use_vvvv && vvvv != 0)
+                        return fail_db(bytes[0]);
+                    if (cur >= available)
+                        return fail_db(bytes[0]);
+                    const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                    const OpW reg_w = (is_scalar || is_comi) ? OpW::X128 : vec_w;
+                    OpW mem_w = reg_w;
+                    if (is_scalar)
+                        mem_w = (pp == 2) ? OpW::D32 : OpW::Q64;
+                    else if (is_comi)
+                        mem_w = (pp == 0) ? OpW::D32 : OpW::Q64;
+                    char rm_buf[48] = {0};
+                    const u8 rm_extra =
+                        FormatRmOperand(rm_buf, sizeof(rm_buf), mr, reg_w, mem_w, vp, &bytes[cur], available - cur);
+                    if (rm_extra == 0xFF)
+                        return fail_db(bytes[0]);
+                    cur += rm_extra;
+                    const char* dreg = RegName(mr.reg_idx, reg_w, true);
+                    if (row->store)
+                    {
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, dreg);
+                    }
+                    else if (use_vvvv)
+                    {
+                        StrAppend(out->operands, kBufOpr, dreg);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, RegName(vvvv, reg_w, true));
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                    }
+                    else
+                    {
+                        StrAppend(out->operands, kBufOpr, dreg);
+                        StrAppend(out->operands, kBufOpr, ", ");
+                        StrAppend(out->operands, kBufOpr, rm_buf);
+                    }
+                    return finish_vex(mnem);
+                }
+            }
+        }
+        // Map 2 (0F 38): common AVX / AVX2 shuffles & broadcasts.
+        else if (mmmmm == 2 && pp == 1)
+        {
+            if (vop == 0x00)
+            {
+                // VPSHUFB xmm/ymm, xmm/ymm, xmm/ymm/m
+                if (cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, vec_w, vec_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, RegName(vvvv, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, rm_buf);
+                return finish_vex("vpshufb");
+            }
+            if ((vop == 0x18 || vop == 0x19 || vop == 0x58 || vop == 0x59) && vvvv == 0)
+            {
+                if (vop == 0x19 && !vex_l)
+                    return fail_db(bytes[0]);
+                if (cur >= available)
+                    return fail_db(bytes[0]);
+                const ModRm mr = DecodeModRmByte(bytes[cur++], vp);
+                const OpW mem_w = (vop == 0x18 || vop == 0x58) ? OpW::D32 : OpW::Q64;
+                char rm_buf[48] = {0};
+                const u8 rm_extra =
+                    FormatRmOperand(rm_buf, sizeof(rm_buf), mr, OpW::X128, mem_w, vp, &bytes[cur], available - cur);
+                if (rm_extra == 0xFF)
+                    return fail_db(bytes[0]);
+                cur += rm_extra;
+                const char* mnem = (vop == 0x18)   ? "vbroadcastss"
+                                   : (vop == 0x19) ? "vbroadcastsd"
+                                   : (vop == 0x58) ? "vpbroadcastd"
+                                                   : "vpbroadcastq";
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, vec_w, true));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, rm_buf);
+                return finish_vex(mnem);
+            }
+        }
+
+        return fail_db(bytes[0]);
     }
 
     // ---- 0xC6/0xC7: MOV rm, imm (group 11) ----
@@ -960,7 +1426,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             return fail_db(op);
         const i32 rel = static_cast<i32>(ReadImmU(&bytes[cur], 4));
         cur += 4;
-        const u64 target = va + cur + static_cast<i64>(rel);
+        const u64 target = va + cur + static_cast<u64>(static_cast<i64>(rel));
         StrCopy(out->mnemonic, kBufMnem, op == 0xE8 ? "call" : "jmp");
         AppendBranchTarget(out->operands, kBufOpr, target);
         out->len = cur;
@@ -974,7 +1440,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
             return fail_db(op);
         const i8 rel = static_cast<i8>(bytes[cur]);
         ++cur;
-        const u64 target = va + cur + static_cast<i64>(rel);
+        const u64 target = va + cur + static_cast<u64>(static_cast<i64>(rel));
         StrCopy(out->mnemonic, kBufMnem, "jmp");
         AppendBranchTarget(out->operands, kBufOpr, target);
         out->len = cur;
@@ -1139,7 +1605,7 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                 return fail_db(op);
             const i32 rel = static_cast<i32>(ReadImmU(&bytes[cur], 4));
             cur += 4;
-            const u64 target = va + cur + static_cast<i64>(rel);
+            const u64 target = va + cur + static_cast<u64>(static_cast<i64>(rel));
             char m[8] = {0};
             StrAppend(m, sizeof(m), "j");
             StrAppend(m, sizeof(m), kCc[op2 & 0xF]);
@@ -1454,12 +1920,9 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
         // Legacy-encoded (non-VEX) SSE/SSE2 instructions whose reg
         // and r/m operands are both XMM (or xmm + memory). The
         // mandatory prefix selects the mnemonic: none / 0x66 / 0xF3
-        // (scalar single) / 0xF2 (scalar double). `store` = true
-        // means the r/m is the destination (0F11/29/7F store forms),
-        // so operands print r/m-first. This covers the bulk of
-        // compiler-emitted SSE in kernel C++ (scalar double/float
-        // math, 16-byte struct moves, xorps/pxor zeroing). GPR-
-        // mixing forms and integer-SIMD stay GAP below.
+        // (scalar single or movdqu) / 0xF2 (scalar double). `store` =
+        // true means the r/m is the destination (0F11/29/7F store forms),
+        // so operands print r/m-first.
         {
             struct SseRow
             {
@@ -1469,34 +1932,87 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                 const char* pf3;
                 const char* pf2;
                 bool store;
+                bool scalar_f3f2;
             };
             static constexpr SseRow kSse[] = {
-                {0x10, "movups", "movupd", "movss", "movsd", false},
-                {0x11, "movups", "movupd", "movss", "movsd", true},
-                {0x14, "unpcklps", "unpcklpd", nullptr, nullptr, false},
-                {0x15, "unpckhps", "unpckhpd", nullptr, nullptr, false},
-                {0x28, "movaps", "movapd", nullptr, nullptr, false},
-                {0x29, "movaps", "movapd", nullptr, nullptr, true},
-                {0x2E, "ucomiss", "ucomisd", nullptr, nullptr, false},
-                {0x2F, "comiss", "comisd", nullptr, nullptr, false},
-                {0x51, "sqrtps", "sqrtpd", "sqrtss", "sqrtsd", false},
-                {0x54, "andps", "andpd", nullptr, nullptr, false},
-                {0x55, "andnps", "andnpd", nullptr, nullptr, false},
-                {0x56, "orps", "orpd", nullptr, nullptr, false},
-                {0x57, "xorps", "xorpd", nullptr, nullptr, false},
-                {0x58, "addps", "addpd", "addss", "addsd", false},
-                {0x59, "mulps", "mulpd", "mulss", "mulsd", false},
-                {0x5A, "cvtps2pd", "cvtpd2ps", "cvtss2sd", "cvtsd2ss", false},
-                {0x5C, "subps", "subpd", "subss", "subsd", false},
-                {0x5D, "minps", "minpd", "minss", "minsd", false},
-                {0x5E, "divps", "divpd", "divss", "divsd", false},
-                {0x5F, "maxps", "maxpd", "maxss", "maxsd", false},
-                {0x6F, nullptr, "movdqa", "movdqu", nullptr, false},
-                {0x7F, nullptr, "movdqa", "movdqu", nullptr, true},
-                {0xDB, nullptr, "pand", nullptr, nullptr, false},
-                {0xDF, nullptr, "pandn", nullptr, nullptr, false},
-                {0xEB, nullptr, "por", nullptr, nullptr, false},
-                {0xEF, nullptr, "pxor", nullptr, nullptr, false},
+                {0x10, "movups", "movupd", "movss", "movsd", false, true},
+                {0x11, "movups", "movupd", "movss", "movsd", true, true},
+                {0x14, "unpcklps", "unpcklpd", nullptr, nullptr, false, false},
+                {0x15, "unpckhps", "unpckhpd", nullptr, nullptr, false, false},
+                {0x28, "movaps", "movapd", nullptr, nullptr, false, false},
+                {0x29, "movaps", "movapd", nullptr, nullptr, true, false},
+                {0x2E, "ucomiss", "ucomisd", nullptr, nullptr, false, false},
+                {0x2F, "comiss", "comisd", nullptr, nullptr, false, false},
+                {0x51, "sqrtps", "sqrtpd", "sqrtss", "sqrtsd", false, true},
+                {0x54, "andps", "andpd", nullptr, nullptr, false, false},
+                {0x55, "andnps", "andnpd", nullptr, nullptr, false, false},
+                {0x56, "orps", "orpd", nullptr, nullptr, false, false},
+                {0x57, "xorps", "xorpd", nullptr, nullptr, false, false},
+                {0x58, "addps", "addpd", "addss", "addsd", false, true},
+                {0x59, "mulps", "mulpd", "mulss", "mulsd", false, true},
+                {0x5A, "cvtps2pd", "cvtpd2ps", "cvtss2sd", "cvtsd2ss", false, true},
+                {0x5C, "subps", "subpd", "subss", "subsd", false, true},
+                {0x5D, "minps", "minpd", "minss", "minsd", false, true},
+                {0x5E, "divps", "divpd", "divss", "divsd", false, true},
+                {0x5F, "maxps", "maxpd", "maxss", "maxsd", false, true},
+                {0x60, nullptr, "punpcklbw", nullptr, nullptr, false, false},
+                {0x61, nullptr, "punpcklwd", nullptr, nullptr, false, false},
+                {0x62, nullptr, "punpckldq", nullptr, nullptr, false, false},
+                {0x63, nullptr, "packsswb", nullptr, nullptr, false, false},
+                {0x64, nullptr, "pcmpgtb", nullptr, nullptr, false, false},
+                {0x65, nullptr, "pcmpgtw", nullptr, nullptr, false, false},
+                {0x66, nullptr, "pcmpgtd", nullptr, nullptr, false, false},
+                {0x67, nullptr, "packuswb", nullptr, nullptr, false, false},
+                {0x68, nullptr, "punpckhbw", nullptr, nullptr, false, false},
+                {0x69, nullptr, "punpckhwd", nullptr, nullptr, false, false},
+                {0x6A, nullptr, "punpckhdq", nullptr, nullptr, false, false},
+                {0x6B, nullptr, "packssdw", nullptr, nullptr, false, false},
+                {0x6C, nullptr, "punpcklqdq", nullptr, nullptr, false, false},
+                {0x6D, nullptr, "punpckhqdq", nullptr, nullptr, false, false},
+                {0x6F, nullptr, "movdqa", "movdqu", nullptr, false, false},
+                {0x74, nullptr, "pcmpeqb", nullptr, nullptr, false, false},
+                {0x75, nullptr, "pcmpeqw", nullptr, nullptr, false, false},
+                {0x76, nullptr, "pcmpeqd", nullptr, nullptr, false, false},
+                {0x7F, nullptr, "movdqa", "movdqu", nullptr, true, false},
+                {0xD1, nullptr, "psrlw", nullptr, nullptr, false, false},
+                {0xD2, nullptr, "psrld", nullptr, nullptr, false, false},
+                {0xD3, nullptr, "psrlq", nullptr, nullptr, false, false},
+                {0xD4, nullptr, "paddq", nullptr, nullptr, false, false},
+                {0xD5, nullptr, "pmullw", nullptr, nullptr, false, false},
+                {0xD8, nullptr, "psubusb", nullptr, nullptr, false, false},
+                {0xD9, nullptr, "psubusw", nullptr, nullptr, false, false},
+                {0xDA, nullptr, "pminub", nullptr, nullptr, false, false},
+                {0xDB, nullptr, "pand", nullptr, nullptr, false, false},
+                {0xDC, nullptr, "paddusb", nullptr, nullptr, false, false},
+                {0xDD, nullptr, "paddusw", nullptr, nullptr, false, false},
+                {0xDE, nullptr, "pmaxub", nullptr, nullptr, false, false},
+                {0xDF, nullptr, "pandn", nullptr, nullptr, false, false},
+                {0xE0, nullptr, "pavgb", nullptr, nullptr, false, false},
+                {0xE1, nullptr, "psraw", nullptr, nullptr, false, false},
+                {0xE2, nullptr, "psrad", nullptr, nullptr, false, false},
+                {0xE3, nullptr, "pavgw", nullptr, nullptr, false, false},
+                {0xE4, nullptr, "pmulhuw", nullptr, nullptr, false, false},
+                {0xE5, nullptr, "pmulhw", nullptr, nullptr, false, false},
+                {0xE8, nullptr, "psubsb", nullptr, nullptr, false, false},
+                {0xE9, nullptr, "psubsw", nullptr, nullptr, false, false},
+                {0xEA, nullptr, "pminsw", nullptr, nullptr, false, false},
+                {0xEB, nullptr, "por", nullptr, nullptr, false, false},
+                {0xEC, nullptr, "paddsb", nullptr, nullptr, false, false},
+                {0xED, nullptr, "paddsw", nullptr, nullptr, false, false},
+                {0xEE, nullptr, "pmaxsw", nullptr, nullptr, false, false},
+                {0xEF, nullptr, "pxor", nullptr, nullptr, false, false},
+                {0xF1, nullptr, "psllw", nullptr, nullptr, false, false},
+                {0xF2, nullptr, "pslld", nullptr, nullptr, false, false},
+                {0xF3, nullptr, "psllq", nullptr, nullptr, false, false},
+                {0xF4, nullptr, "pmuludq", nullptr, nullptr, false, false},
+                {0xF6, nullptr, "psadbw", nullptr, nullptr, false, false},
+                {0xF8, nullptr, "psubb", nullptr, nullptr, false, false},
+                {0xF9, nullptr, "psubw", nullptr, nullptr, false, false},
+                {0xFA, nullptr, "psubd", nullptr, nullptr, false, false},
+                {0xFB, nullptr, "psubq", nullptr, nullptr, false, false},
+                {0xFC, nullptr, "paddb", nullptr, nullptr, false, false},
+                {0xFD, nullptr, "paddw", nullptr, nullptr, false, false},
+                {0xFE, nullptr, "paddd", nullptr, nullptr, false, false},
             };
             const SseRow* row = nullptr;
             for (const SseRow& r : kSse)
@@ -1526,16 +2042,21 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                     // qword mem, packed / integer → xmmword. A
                     // register r/m always prints as xmm (reg_w).
                     OpW mem_w = OpW::X128;
-                    if (p.rep)
-                        mem_w = OpW::D32;
-                    else if (p.repne)
-                        mem_w = OpW::Q64;
+                    if (row->scalar_f3f2)
+                    {
+                        if (p.rep)
+                            mem_w = OpW::D32;
+                        else if (p.repne)
+                            mem_w = OpW::Q64;
+                    }
                     char rm_buf[48] = {0};
                     const u8 rm_extra =
                         FormatRmOperand(rm_buf, sizeof(rm_buf), mr, OpW::X128, mem_w, p, &bytes[cur], available - cur);
                     if (rm_extra == 0xFF)
                         return fail_db(op);
                     cur += rm_extra;
+                    if (cur > kMaxInsnLen)
+                        return fail_db(bytes[0]);
                     StrCopy(out->mnemonic, kBufMnem, mnem);
                     const char* xreg = RegName(mr.reg_idx, OpW::X128, p.rex_seen);
                     if (row->store)
@@ -1555,6 +2076,96 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                     record_bytes(cur);
                     return cur;
                 }
+            }
+        }
+        // ---- SSE2 PSHUF{D,HW,LW}: 66/F3/F2 0F 70 /r ib ----
+        if (op2 == 0x70 && (p.osize || p.rep || p.repne))
+        {
+            const char* mnem = p.rep ? "pshufhw" : (p.repne ? "pshuflw" : "pshufd");
+            if (cur >= available)
+                return fail_db(op);
+            const ModRm mr = DecodeModRmByte(bytes[cur], p);
+            ++cur;
+            char rm_buf[48] = {0};
+            const u8 rm_extra =
+                FormatRmOperand(rm_buf, sizeof(rm_buf), mr, OpW::X128, OpW::X128, p, &bytes[cur], available - cur);
+            if (rm_extra == 0xFF)
+                return fail_db(op);
+            cur += rm_extra;
+            if (cur >= available)
+                return fail_db(op);
+            const u8 imm = bytes[cur++];
+            if (cur > kMaxInsnLen)
+                return fail_db(bytes[0]);
+            StrCopy(out->mnemonic, kBufMnem, mnem);
+            StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, OpW::X128, p.rex_seen));
+            StrAppend(out->operands, kBufOpr, ", ");
+            StrAppend(out->operands, kBufOpr, rm_buf);
+            StrAppend(out->operands, kBufOpr, ", ");
+            AppendHexU64(out->operands, kBufOpr, imm);
+            out->len = cur;
+            out->decoded = true;
+            record_bytes(cur);
+            return cur;
+        }
+        // ---- SSE2 immediate shifts: 66 0F 71/72/73 /N ib (mod == 3) ----
+        if ((op2 == 0x71 || op2 == 0x72 || op2 == 0x73) && p.osize && !p.rep && !p.repne)
+        {
+            if (cur + 2 > available)
+                return fail_db(op);
+            const ModRm mr = DecodeModRmByte(bytes[cur], p);
+            if (mr.mod == 3)
+            {
+                const u8 sub = mr.reg_idx & 0x7u;
+                const char* mnem = nullptr;
+                if (op2 == 0x71)
+                    mnem = (sub == 2) ? "psrlw" : (sub == 4) ? "psraw" : (sub == 6) ? "psllw" : nullptr;
+                else if (op2 == 0x72)
+                    mnem = (sub == 2) ? "psrld" : (sub == 4) ? "psrad" : (sub == 6) ? "pslld" : nullptr;
+                else
+                    mnem = (sub == 2)   ? "psrlq"
+                           : (sub == 3) ? "psrldq"
+                           : (sub == 6) ? "psllq"
+                           : (sub == 7) ? "pslldq"
+                                        : nullptr;
+                if (mnem != nullptr)
+                {
+                    ++cur;
+                    const u8 imm = bytes[cur++];
+                    if (cur > kMaxInsnLen)
+                        return fail_db(bytes[0]);
+                    StrCopy(out->mnemonic, kBufMnem, mnem);
+                    StrAppend(out->operands, kBufOpr, RegName(mr.rm_idx, OpW::X128, p.rex_seen));
+                    StrAppend(out->operands, kBufOpr, ", ");
+                    AppendHexU64(out->operands, kBufOpr, imm);
+                    out->len = cur;
+                    out->decoded = true;
+                    record_bytes(cur);
+                    return cur;
+                }
+            }
+        }
+        // ---- PMOVMSKB (66 0F D7) / MOVMSKPS (0F 50) / MOVMSKPD (66 0F 50) ----
+        if (((op2 == 0xD7 && p.osize) || (op2 == 0x50)) && !p.rep && !p.repne)
+        {
+            if (cur >= available)
+                return fail_db(op);
+            const ModRm mr = DecodeModRmByte(bytes[cur], p);
+            if (mr.mod == 3)
+            {
+                ++cur;
+                if (cur > kMaxInsnLen)
+                    return fail_db(bytes[0]);
+                const OpW gw = p.rex_w ? OpW::Q64 : OpW::D32;
+                const char* mnem = (op2 == 0xD7) ? "pmovmskb" : (p.osize ? "movmskpd" : "movmskps");
+                StrCopy(out->mnemonic, kBufMnem, mnem);
+                StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, gw, p.rex_seen));
+                StrAppend(out->operands, kBufOpr, ", ");
+                StrAppend(out->operands, kBufOpr, RegName(mr.rm_idx, OpW::X128, p.rex_seen));
+                out->len = cur;
+                out->decoded = true;
+                record_bytes(cur);
+                return cur;
             }
         }
         // ---- SSE/SSE2 GPR-mixing forms ----
@@ -1657,13 +2268,39 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                 return cur;
             }
         }
+        // ---- SSE3 dup moves: MOVDDUP (F2 0F 12), MOVSLDUP (F3 0F 12), MOVSHDUP (F3 0F 16) ----
+        if ((op2 == 0x12 && (p.rep || p.repne)) || (op2 == 0x16 && p.rep))
+        {
+            if (cur >= available)
+                return fail_db(op);
+            const ModRm mr = DecodeModRmByte(bytes[cur], p);
+            ++cur;
+            const bool is_ddup = (op2 == 0x12 && p.repne);
+            const OpW mem_w = is_ddup ? OpW::Q64 : OpW::X128;
+            char rm_buf[48] = {0};
+            const u8 rm_extra =
+                FormatRmOperand(rm_buf, sizeof(rm_buf), mr, OpW::X128, mem_w, p, &bytes[cur], available - cur);
+            if (rm_extra == 0xFF)
+                return fail_db(op);
+            cur += rm_extra;
+            if (cur > kMaxInsnLen)
+                return fail_db(bytes[0]);
+            const char* mnem = is_ddup ? "movddup" : (op2 == 0x12 ? "movsldup" : "movshdup");
+            StrCopy(out->mnemonic, kBufMnem, mnem);
+            StrAppend(out->operands, kBufOpr, RegName(mr.reg_idx, OpW::X128, p.rex_seen));
+            StrAppend(out->operands, kBufOpr, ", ");
+            StrAppend(out->operands, kBufOpr, rm_buf);
+            out->len = cur;
+            out->decoded = true;
+            record_bytes(cur);
+            return cur;
+        }
         // ---- MOVLPS/MOVHPS/MOVLHPS/MOVHLPS ----
         // 0F 12/13/16/17 (np / 0x66). For 0F 12 and 0F 16 the
         // mnemonic depends on ModRM.mod: a register source is the
         // MOVHLPS / MOVLHPS reg-reg shuffle, a memory source is the
         // 64-bit MOVLPS / MOVHPS load. 13/17 are store-only (m64,
-        // xmm). The F2/F3-prefixed SSE3 dup variants (MOVDDUP /
-        // MOVSLDUP / MOVSHDUP) stay GAP.
+        // xmm).
         if ((op2 == 0x12 || op2 == 0x13 || op2 == 0x16 || op2 == 0x17) && !p.rep && !p.repne)
         {
             if (cur >= available)
@@ -1709,13 +2346,6 @@ u8 DecodeOne(const u8* bytes, u64 available, u64 va, DecodedInsn* out)
                 return cur;
             }
         }
-        // GAP: remaining 0x0F SSE space — the integer-SIMD
-        // PUNPCK/PSHUF/PADD/PCMP/PMOVMSKB family, the SSE3 dup
-        // moves (MOVDDUP / MOVS[LH]DUP), and all VEX/EVEX
-        // (AVX/AVX-512) decode as `db` until they earn a slice.
-        // The two-XMM-operand subset, the XMM<->GPR move/conversion
-        // forms, and MOV{L,H}PS/MOV{L,H}LPS are decoded above.
-        FIX_NOTE_GAP("debug/disasm.cpp:0x0F-sse-rest", "decode SSE integer-SIMD + SSE3 dup + AVX");
         return fail_db(op);
     }
 
@@ -1770,62 +2400,256 @@ bool SelfTest()
     // more rows is fine — keep them distinct so a regression in one
     // family produces a focused FAIL line.
     static constexpr u8 kFixture[] = {
-        0xCC,                                     // int3
-        0x90,                                     // nop
-        0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, // mov rax, 0x2a
-        0x48, 0x89, 0xC3,                         // mov rbx, rax
-        0x48, 0x8B, 0x45, 0xF0,                   // mov rax, [rbp-0x10]
-        0x55,                                     // push rbp
-        0x5D,                                     // pop rbp
-        0xC3,                                     // ret
-        0xEB, 0x02,                               // jmp +2 → past two bytes
-        0x90, 0x90,                               // padding for the jmp
-        0xE8, 0x00, 0x00, 0x00, 0x00,             // call rel32 → next insn
-        0x0F, 0x05,                               // syscall
-        0xC9,                                     // leave
+        0xCC, // int3
+        0x90, // nop
+        0x48,
+        0xC7,
+        0xC0,
+        0x2A,
+        0x00,
+        0x00,
+        0x00, // mov rax, 0x2a
+        0x48,
+        0x89,
+        0xC3, // mov rbx, rax
+        0x48,
+        0x8B,
+        0x45,
+        0xF0, // mov rax, [rbp-0x10]
+        0x55, // push rbp
+        0x5D, // pop rbp
+        0xC3, // ret
+        0xEB,
+        0x02, // jmp +2 → past two bytes
+        0x90,
+        0x90, // padding for the jmp
+        0xE8,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // call rel32 → next insn
+        0x0F,
+        0x05, // syscall
+        0xC9, // leave
         // 0x0F-prefix extensions:
-        0x0F, 0xB6, 0xC0,                         // movzx eax, al
-        0x0F, 0xBE, 0xC0,                         // movsx eax, al
-        0x48, 0x0F, 0x44, 0xC3,                   // cmove rax, rbx
-        0x0F, 0x94, 0xC0,                         // sete al
-        0x0F, 0xBC, 0xC0,                         // bsf eax, eax
-        0x48, 0x0F, 0xBD, 0xD8,                   // bsr rbx, rax
-        0x48, 0x0F, 0xC8,                         // bswap rax
-        0x0F, 0xA3, 0xC8,                         // bt eax, ecx
-        0x0F, 0xBA, 0xE0, 0x05,                   // bt eax, 5
-        0x0F, 0xB1, 0xCB,                         // cmpxchg ebx, ecx
-        0x48, 0x0F, 0xC1, 0xCB,                   // xadd rbx, rcx
-        0x0F, 0x18, 0x0D, 0x00, 0x00, 0x00, 0x00, // prefetcht0 [rip+0]
-        0xF3, 0x0F, 0xB8, 0xC1,                   // popcnt eax, ecx
-        0xF3, 0x48, 0x0F, 0xBD, 0xD8,             // lzcnt rbx, rax
+        0x0F,
+        0xB6,
+        0xC0, // movzx eax, al
+        0x0F,
+        0xBE,
+        0xC0, // movsx eax, al
+        0x48,
+        0x0F,
+        0x44,
+        0xC3, // cmove rax, rbx
+        0x0F,
+        0x94,
+        0xC0, // sete al
+        0x0F,
+        0xBC,
+        0xC0, // bsf eax, eax
+        0x48,
+        0x0F,
+        0xBD,
+        0xD8, // bsr rbx, rax
+        0x48,
+        0x0F,
+        0xC8, // bswap rax
+        0x0F,
+        0xA3,
+        0xC8, // bt eax, ecx
+        0x0F,
+        0xBA,
+        0xE0,
+        0x05, // bt eax, 5
+        0x0F,
+        0xB1,
+        0xCB, // cmpxchg ebx, ecx
+        0x48,
+        0x0F,
+        0xC1,
+        0xCB, // xadd rbx, rcx
+        0x0F,
+        0x18,
+        0x0D,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // prefetcht0 [rip+0]
+        0xF3,
+        0x0F,
+        0xB8,
+        0xC1, // popcnt eax, ecx
+        0xF3,
+        0x48,
+        0x0F,
+        0xBD,
+        0xD8, // lzcnt rbx, rax
         // SSE / SSE2 two-XMM-operand subset:
-        0x0F, 0x28, 0xC1,       // movaps xmm0, xmm1
-        0x0F, 0x11, 0x08,       // movups [rax], xmm1 (store)
-        0xF3, 0x0F, 0x10, 0xC1, // movss xmm0, xmm1
-        0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1
-        0x66, 0x0F, 0x6F, 0xC1, // movdqa xmm0, xmm1
-        0x0F, 0x57, 0xC1,       // xorps xmm0, xmm1
-        0x66, 0x0F, 0xEF, 0xC1, // pxor xmm0, xmm1
-        0x66, 0x0F, 0x2E, 0xC1, // ucomisd xmm0, xmm1
-        0x44, 0x0F, 0x28, 0xC1, // movaps xmm8, xmm1 (REX.R)
+        0x0F,
+        0x28,
+        0xC1, // movaps xmm0, xmm1
+        0x0F,
+        0x11,
+        0x08, // movups [rax], xmm1 (store)
+        0xF3,
+        0x0F,
+        0x10,
+        0xC1, // movss xmm0, xmm1
+        0xF2,
+        0x0F,
+        0x58,
+        0xC1, // addsd xmm0, xmm1
+        0x66,
+        0x0F,
+        0x6F,
+        0xC1, // movdqa xmm0, xmm1
+        0x0F,
+        0x57,
+        0xC1, // xorps xmm0, xmm1
+        0x66,
+        0x0F,
+        0xEF,
+        0xC1, // pxor xmm0, xmm1
+        0x66,
+        0x0F,
+        0x2E,
+        0xC1, // ucomisd xmm0, xmm1
+        0x44,
+        0x0F,
+        0x28,
+        0xC1, // movaps xmm8, xmm1 (REX.R)
         // SSE/SSE2 GPR-mixing forms:
-        0x66, 0x0F, 0x6E, 0xC0,       // movd xmm0, eax
-        0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax (REX.W)
-        0x66, 0x0F, 0x7E, 0xC0,       // movd eax, xmm0 (store)
-        0xF3, 0x0F, 0x7E, 0xC1,       // movq xmm0, xmm1
-        0x66, 0x0F, 0xD6, 0xC1,       // movq xmm1, xmm0 (store)
-        0xF2, 0x0F, 0x2A, 0xC0,       // cvtsi2sd xmm0, eax
-        0xF2, 0x0F, 0x2D, 0xC1,       // cvtsd2si eax, xmm1
-        0xF3, 0x0F, 0x2C, 0xC1,       // cvttss2si eax, xmm1
-        0x0F, 0xC3, 0x03,             // movnti [rbx], eax
+        0x66,
+        0x0F,
+        0x6E,
+        0xC0, // movd xmm0, eax
+        0x66,
+        0x48,
+        0x0F,
+        0x6E,
+        0xC0, // movq xmm0, rax (REX.W)
+        0x66,
+        0x0F,
+        0x7E,
+        0xC0, // movd eax, xmm0 (store)
+        0xF3,
+        0x0F,
+        0x7E,
+        0xC1, // movq xmm0, xmm1
+        0x66,
+        0x0F,
+        0xD6,
+        0xC1, // movq xmm1, xmm0 (store)
+        0xF2,
+        0x0F,
+        0x2A,
+        0xC0, // cvtsi2sd xmm0, eax
+        0xF2,
+        0x0F,
+        0x2D,
+        0xC1, // cvtsd2si eax, xmm1
+        0xF3,
+        0x0F,
+        0x2C,
+        0xC1, // cvttss2si eax, xmm1
+        0x0F,
+        0xC3,
+        0x03, // movnti [rbx], eax
         // MOVLPS/MOVHPS/MOVLHPS/MOVHLPS:
-        0x0F, 0x12, 0xC1,                   // movhlps xmm0, xmm1 (reg)
-        0x0F, 0x12, 0x00,                   // movlps xmm0, [rax] (mem)
-        0x0F, 0x16, 0xC1,                   // movlhps xmm0, xmm1 (reg)
-        0x0F, 0x13, 0x08,                   // movlps [rax], xmm1 (store)
-        0x66, 0x0F, 0x16, 0x00,             // movhpd xmm0, [rax]
-        0x0F, 0x17, 0x08,                   // movhps [rax], xmm1 (store)
-        0xC4, 0xE3, 0x71, 0x60, 0xC1, 0x00, // VEX-prefixed → must reject as `db`
+        0x0F,
+        0x12,
+        0xC1, // movhlps xmm0, xmm1 (reg)
+        0x0F,
+        0x12,
+        0x00, // movlps xmm0, [rax] (mem)
+        0x0F,
+        0x16,
+        0xC1, // movlhps xmm0, xmm1 (reg)
+        0x0F,
+        0x13,
+        0x08, // movlps [rax], xmm1 (store)
+        0x66,
+        0x0F,
+        0x16,
+        0x00, // movhpd xmm0, [rax]
+        0x0F,
+        0x17,
+        0x08, // movhps [rax], xmm1 (store)
+        // SSE integer-SIMD & SSE3 dup moves:
+        0x66,
+        0x0F,
+        0x60,
+        0xC1, // punpcklbw xmm0, xmm1
+        0x66,
+        0x0F,
+        0x70,
+        0xC1,
+        0x1B, // pshufd xmm0, xmm1, 0x1b
+        0x66,
+        0x0F,
+        0xFE,
+        0xC1, // paddd xmm0, xmm1
+        0x66,
+        0x0F,
+        0xFA,
+        0xC1, // psubd xmm0, xmm1
+        0x66,
+        0x0F,
+        0x74,
+        0xC1, // pcmpeqb xmm0, xmm1
+        0x66,
+        0x0F,
+        0xD7,
+        0xC1, // pmovmskb eax, xmm1
+        0x66,
+        0x0F,
+        0x72,
+        0xD1,
+        0x04, // psrld xmm1, 0x4
+        0x66,
+        0x0F,
+        0x63,
+        0xC1, // packsswb xmm0, xmm1
+        0xF2,
+        0x0F,
+        0x12,
+        0xC1, // movddup xmm0, xmm1
+        0xF3,
+        0x0F,
+        0x12,
+        0xC1, // movsldup xmm0, xmm1
+        0xF3,
+        0x0F,
+        0x16,
+        0xC1, // movshdup xmm0, xmm1
+        // AVX (2-byte 0xC5 and 3-byte 0xC4 VEX):
+        0xC5,
+        0xF4,
+        0x58,
+        0xC2, // vaddps ymm0, ymm1, ymm2
+        0xC5,
+        0xF5,
+        0xEF,
+        0xC2, // vpxor ymm0, ymm1, ymm2
+        0xC4,
+        0xE1,
+        0x75,
+        0xFE,
+        0xC2, // vpaddd ymm0, ymm1, ymm2
+        0xC5,
+        0xF8,
+        0x77, // vzerouppe
+        0xC5,
+        0xFC,
+        0x77, // vzeroall
+        // Unsupported VEX 0F3A opcode → must reject as `db`:
+        0xC4,
+        0xE3,
+        0x71,
+        0x60,
+        0xC1,
+        0x00,
     };
     struct Expected
     {
@@ -1885,13 +2709,28 @@ bool SelfTest()
         {"movlps", 3},
         {"movhpd", 4},
         {"movhps", 3},
-        // The VEX byte rejects as `db 0xC4`, then the decoder walks
-        // forward one byte at a time through the rest until end.
+        {"punpcklbw", 4},
+        {"pshufd", 5},
+        {"paddd", 4},
+        {"psubd", 4},
+        {"pcmpeqb", 4},
+        {"pmovmskb", 4},
+        {"psrld", 5},
+        {"packsswb", 4},
+        {"movddup", 4},
+        {"movsldup", 4},
+        {"movshdup", 4},
+        {"vaddps", 4},
+        {"vpxor", 4},
+        {"vpaddd", 5},
+        {"vzeroupper", 3},
+        {"vzeroall", 3},
+        // Unsupported VEX 0F3A rejects as `db 0xC4`.
         {"db", 1},
     };
 
-    DecodedInsn rows[64];
-    const u64 n = DecodeStream(kFixture, sizeof(kFixture), 0x140000000ULL, rows, 64);
+    DecodedInsn rows[128];
+    const u64 n = DecodeStream(kFixture, sizeof(kFixture), 0x140000000ULL, rows, 128);
     if (n < sizeof(kExpected) / sizeof(kExpected[0]))
     {
         KLOG_WARN_V("dbg", "[smoke] disasm=FAIL too-few-rows", n);

@@ -1217,6 +1217,7 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         Halt();
     }
 
+#if (defined(DUETOS_DEBUG) || (defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1)) && !defined(NDEBUG)
     Com1Write("[uefi-b2] loaded kernel PT_LOAD segments; slide=");
     Com1WriteHex(kaslr_slide);
     Com1Write(" phys=");
@@ -1224,6 +1225,11 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     Com1Write(" entry_uefi=");
     Com1WriteHex(entry_hdr.entry_uefi_virt);
     Com1Write("\r\n");
+#else
+    Com1Write("[uefi-b2] loaded kernel PT_LOAD segments (kaslr=");
+    Com1Write(kaslr_slide != 0ULL ? "active" : "none");
+    Com1Write(")\r\n");
+#endif
 
     // Capture GOP framebuffer (optional) and ACPI RSDP (optional).
     const GopInfo gop = ProbeGop(bs);
@@ -1256,11 +1262,15 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         Halt();
     }
 
+#if (defined(DUETOS_DEBUG) || (defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1)) && !defined(NDEBUG)
     Com1Write("[uefi-b3] page tables ready; pml4=");
     Com1WriteHex(pml4_phys);
     Com1Write(" boot_info=");
     Com1WriteHex(boot_info_phys);
     Com1Write(" gop=");
+#else
+    Com1Write("[uefi-b3] page tables ready; gop=");
+#endif
     Com1Write(gop.present ? "yes" : "no");
     Com1Write(" acpi=");
     Com1Write(acpi.present ? "yes" : "no");

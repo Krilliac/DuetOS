@@ -31,6 +31,7 @@
  */
 
 #include "user32_32_internal.h"
+#include "user32_32_wndextra.h"
 #include "../user32/user32_wsprintf_core.h"
 
 /* ------------------------------------------------------------------
@@ -52,6 +53,7 @@ struct user32_window_record
     int enabled;
     char cls[USER32_CLASS_NAME_MAX];
     char title[WIN_TITLE_MAX];
+    struct user32_wnd_extra_buf extra;
     int in_use;
 };
 static struct user32_window_record s_windows[USER32_WINDOW_CAP];
@@ -68,7 +70,7 @@ static struct user32_window_record* user32_record_find(HWND hwnd)
     return 0;
 }
 
-void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id)
+void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id, int cb_wnd_extra)
 {
     if (!hwnd)
         return;
@@ -93,6 +95,23 @@ void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND pa
     r->enabled = 1;
     user32_strcpy_ascii(r->cls, USER32_CLASS_NAME_MAX, cls);
     user32_strcpy_ascii(r->title, WIN_TITLE_MAX, title);
+    user32_wnd_extra_init(&r->extra, cb_wnd_extra);
+}
+
+int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val)
+{
+    const struct user32_window_record* r = user32_record_find(hwnd);
+    if (!r)
+        return 0;
+    return user32_wnd_extra_get_long(&r->extra, index, out_val);
+}
+
+int user32_record_set_extra_long(HWND hwnd, int index, unsigned value, unsigned* out_prev)
+{
+    struct user32_window_record* r = user32_record_find(hwnd);
+    if (!r)
+        return 0;
+    return user32_wnd_extra_set_long(&r->extra, index, value, out_prev);
 }
 
 HWND user32_record_child_by_id(HWND parent, int ctrl_id)
@@ -135,6 +154,7 @@ void user32_record_destroy(HWND hwnd)
     r->hwnd = 0;
     r->cls[0] = '\0';
     r->title[0] = '\0';
+    user32_wnd_extra_init(&r->extra, 0);
 }
 
 void user32_record_set_title(HWND hwnd, const char* title)

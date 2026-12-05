@@ -41,7 +41,30 @@ inline constexpr u8 kDirEntryAllocBitmap = 0x81;
 inline constexpr u32 kMaxChainClusters = 65536;
 
 constinit Volume g_volumes[kMaxVolumes] = {};
+constinit bool g_volume_used[kMaxVolumes] = {};
+constinit ExfatUpcaseTable g_upcase_tables[kMaxVolumes] = {};
 u32 g_volume_count = 0;
+
+void RecomputeVolumeHighWater()
+{
+    u32 high = 0;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i])
+            high = i + 1u;
+    }
+    g_volume_count = high;
+}
+
+u32 FindFreeVolumeSlot(u32 min_slot)
+{
+    for (u32 i = min_slot; i < kMaxVolumes; ++i)
+    {
+        if (!g_volume_used[i])
+            return i;
+    }
+    return kMaxVolumes;
+}
 
 // Scratch buffers (all guarded by g_exfat_mutex):
 //   g_scratch       — 512 B VBR sector read during ExfatProbe.
@@ -485,6 +508,90 @@ void DecodeDirentName(const u8* buf, u64 buf_len, const DuetosExfatDirEntry& src
     out_name[write_pos] = '\0';
 }
 
+// Extract the raw UTF-16LE code units of the filename from `buf` (`buf_len`
+// bytes) for Unicode case-folding via the volume's loaded Up-case Table.
+u32 DecodeDirentNameUtf16(const u8* buf, u64 buf_len, const DuetosExfatDirEntry& src, u16* out_units, u32 out_cap)
+{
+    if (out_units == nullptr || out_cap == 0 || src.name_offset < 2u || src.name_units == 0)
+        return 0;
+    u32 decoded_units = 0;
+    u64 slot_off = static_cast<u64>(src.name_offset) - 2u;
+    while (decoded_units < static_cast<u32>(src.name_units) && decoded_units < out_cap && slot_off + 32u <= buf_len)
+    {
+        if ((buf[slot_off] & 0x7Fu) == (kDirEntryFileName & 0x7Fu))
+        {
+            for (u32 u = 0; u < 15u && decoded_units < static_cast<u32>(src.name_units) && decoded_units < out_cap; ++u)
+            {
+                const u64 byte_off = slot_off + 2u + static_cast<u64>(u) * 2u;
+                const u16 cp =
+                    static_cast<u16>(static_cast<u16>(buf[byte_off]) | (static_cast<u16>(buf[byte_off + 1u]) << 8));
+                if (cp == 0)
+                    return decoded_units;
+                out_units[decoded_units++] = cp;
+            }
+        }
+        slot_off += 32u;
+    }
+    return decoded_units;
+}
+
+// Decode a NUL-terminated UTF-8 filename component into BMP UTF-16 code units.
+// Rejects control characters (< 0x20, 0x7F), illegal FAT/exFAT filename chars
+// `"*/:<>?\\|`, malformed/overlong UTF-8, UTF-16 surrogates, non-BMP code
+// points (> 0xFFFF), and names exceeding `cap` UTF-16 code units.
+u32 Utf8ComponentToUtf16(const char* name, u16* out, u32 cap)
+{
+    if (name == nullptr || out == nullptr || cap == 0)
+        return 0;
+    u32 out_n = 0;
+    const auto* s = reinterpret_cast<const u8*>(name);
+    u32 i = 0;
+    while (s[i] != 0)
+    {
+        if (out_n >= cap)
+            return 0;
+        const u8 b0 = s[i];
+        u32 cp = 0;
+        if (b0 < 0x80u)
+        {
+            if (!ExfatIsValidPathChar(b0))
+                return 0;
+            cp = b0;
+            ++i;
+        }
+        else if ((b0 & 0xE0u) == 0xC0u)
+        {
+            const u8 b1 = s[i + 1u];
+            if ((b1 & 0xC0u) != 0x80u)
+                return 0;
+            cp = (static_cast<u32>(b0 & 0x1Fu) << 6) | static_cast<u32>(b1 & 0x3Fu);
+            if (cp < 0x80u)
+                return 0; // overlong
+            i += 2u;
+        }
+        else if ((b0 & 0xF0u) == 0xE0u)
+        {
+            const u8 b1 = s[i + 1u];
+            if ((b1 & 0xC0u) != 0x80u)
+                return 0;
+            const u8 b2 = s[i + 2u];
+            if ((b2 & 0xC0u) != 0x80u)
+                return 0;
+            cp = (static_cast<u32>(b0 & 0x0Fu) << 12) | (static_cast<u32>(b1 & 0x3Fu) << 6) |
+                 static_cast<u32>(b2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))
+                return 0; // overlong or UTF-16 surrogate
+            i += 3u;
+        }
+        else
+        {
+            return 0; // invalid UTF-8 or non-BMP
+        }
+        out[out_n++] = static_cast<u16>(cp);
+    }
+    return out_n;
+}
+
 enum class DirentReadStatus : u8
 {
     Entry,
@@ -643,6 +750,106 @@ void WalkRootDir(Volume& v)
     arch::SerialWrite("[exfat]   parsed ");
     arch::SerialWriteHex(v.root_entry_count);
     arch::SerialWrite(" root-dir entries\n");
+}
+
+// ---- Up-case Table (dirent type 0x82, exFAT spec §7.2) ----
+
+// Locate, stream, checksum-verify, and decode the volume's on-disk Up-case
+// Table into `*out`. Falls back cleanly (leaving `out->valid == false`) if
+// absent, truncated, cyclic, checksum-mismatched, or exceeding our sparse cap.
+bool LoadUpcaseTable(const Volume& v, ExfatUpcaseTable* out)
+{
+    if (out == nullptr)
+        return false;
+    ExfatUpcaseDecoder dec{};
+    ExfatUpcaseDecoderInit(&dec, out);
+
+    DirCursor cur{};
+    if (!CursorInitRoot(&cur, v))
+        return false;
+    DirSectorCache cache{};
+    u8 slot[32];
+    DuetosExfatUpcaseDirent dir_ent{};
+    bool found = false;
+    while (CursorReadSlot(&cur, &cache, slot, nullptr))
+    {
+        if (slot[0] == kDirEntryEndOfDir)
+            break;
+        if (slot[0] == kDirEntryUpcaseTable)
+        {
+            if (duetos_exfat_parse_upcase_dirent(slot, sizeof(slot), &dir_ent) && dir_ent.ok != 0)
+            {
+                found = true;
+            }
+            break;
+        }
+        (void)CursorAdvance(&cur);
+    }
+    if (!found || !IsValidCluster(v, dir_ent.first_cluster))
+        return false;
+
+    const u32 bps = BytesPerSector(v);
+    const u32 spc = SectorsPerCluster(v);
+    const u64 cb = ClusterBytes(v);
+    if (bps < 512u || bps > sizeof(g_write_scratch) || spc == 0 || cb == 0)
+        return false;
+
+    u64 remaining = dir_ent.data_length;
+    u32 cluster = dir_ent.first_cluster;
+    u32 rust_checksum = 0;
+    u32 visited = 0;
+    u32 brent_saved = cluster;
+    u32 brent_power = 1u;
+    u32 brent_steps = 0;
+    const u32 max_clusters = v.cluster_count < kMaxDirClusters ? v.cluster_count : kMaxDirClusters;
+
+    while (remaining > 0)
+    {
+        if (!IsValidCluster(v, cluster) || visited >= max_clusters)
+            return false;
+        ++visited;
+        const u64 base_lba = ClusterToLba(v, cluster);
+        for (u32 sec = 0; sec < spc && remaining > 0; ++sec)
+        {
+            if (drivers::storage::BlockDeviceRead(v.block_handle, base_lba + sec, 1, g_write_scratch) != 0)
+                return false;
+            const u64 take = remaining < bps ? remaining : static_cast<u64>(bps);
+            rust_checksum = duetos_exfat_upcase_checksum_step(rust_checksum, g_write_scratch, static_cast<usize>(take));
+            if (!ExfatUpcaseDecoderFeed(&dec, out, g_write_scratch, static_cast<usize>(take)))
+                return false;
+            remaining -= take;
+        }
+        if (remaining > 0)
+        {
+            u32 next = 0;
+            if (!ReadFatEntry(v, cluster, &next))
+                return false;
+            // Up-case Table dirent (0x82) has no GeneralSecondaryFlags byte;
+            // some formatters leave its FAT entries 0 for contiguous runs.
+            if (next == 0)
+            {
+                next = cluster + 1u;
+            }
+            if (next >= kExfatBadCluster || !IsValidCluster(v, next) || next == brent_saved)
+                return false;
+            ++brent_steps;
+            if (brent_steps == brent_power)
+            {
+                brent_saved = next;
+                brent_power *= 2u;
+                brent_steps = 0;
+            }
+            cluster = next;
+        }
+    }
+
+    if (rust_checksum != dir_ent.table_checksum)
+    {
+        out->valid = false;
+        out->entry_count = 0;
+        return false;
+    }
+    return ExfatUpcaseDecoderFinish(&dec, out, dir_ent.table_checksum);
 }
 
 // ---- Allocation bitmap ----
@@ -1096,15 +1303,24 @@ DirSpec DirSpecFromLoc(const SlotLoc& loc)
 }
 
 // Locate the on-disk dirent set for `name` inside `dir_spec` (handling sets
-// that straddle sector or cluster boundaries). Optionally populates `out_entry`.
+// that straddle sector or cluster boundaries). Uses the volume's loaded
+// Up-case Table (falling back to ASCII folding when absent) over raw UTF-16LE
+// dirent code units so non-ASCII Unicode names match case-insensitively.
 bool FindDirentSetInDir(const Volume& v, const DirSpec& dir_spec, const char* name, SlotLoc* out,
                         DirEntry* out_entry = nullptr)
 {
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    u16 query_units[kMaxNameUnits];
+    const u32 query_len = Utf8ComponentToUtf16(name, query_units, kMaxNameUnits);
+    if (query_len == 0)
+        return false;
+
     DirCursor cur{};
     if (!CursorInit(&cur, v, dir_spec))
         return false;
     DirSectorCache cache{};
-    char decoded[kMaxNameUnits + 1];
+    u16 disk_units[kMaxNameUnits];
 
     for (;;)
     {
@@ -1116,8 +1332,9 @@ bool FindDirentSetInDir(const Volume& v, const DirSpec& dir_spec, const char* na
         if (st != DirentReadStatus::Entry)
             return false;
 
-        DecodeDirentName(g_set_scratch, static_cast<u64>(total_slots) * 32u, parsed, decoded, sizeof(decoded));
-        if (NameEqualCI(decoded, name))
+        const u32 disk_len = DecodeDirentNameUtf16(g_set_scratch, static_cast<u64>(total_slots) * 32u, parsed,
+                                                   disk_units, kMaxNameUnits);
+        if (ExfatUtf16EqualWithUpcase(v.upcase_table, disk_units, disk_len, query_units, query_len))
         {
             if (out != nullptr)
             {
@@ -1137,22 +1354,37 @@ bool FindDirentSetInDir(const Volume& v, const DirSpec& dir_spec, const char* na
     }
 }
 
+// Maximum UTF-8 byte length of a single component holding up to 255 BMP
+// UTF-16 code units (3 UTF-8 bytes per BMP code point = 765 bytes).
+inline constexpr u32 kMaxUtf8ComponentBytes = kMaxNameUnits * 3u;
+
 // Extract the next '/'-delimited component starting at `*cursor`. Rejects
-// empty components, ".", "..", non-ASCII (>= 0x80), control chars (< 0x20 or
-// 0x7F), illegal FAT/exFAT filename chars `"*/:<>?\\|"`, and lengths
-// exceeding `kMaxNameUnits` (255).
-bool NextPathComponent(const char** cursor, char out_comp[kMaxNameUnits + 1], bool* out_is_last)
+// empty components, ".", "..", control chars (< 0x20 or 0x7F), illegal
+// FAT/exFAT filename chars `"*/:<>?\\|"`, and UTF-16 lengths exceeding
+// `kMaxNameUnits` (255). When `allow_utf8` is false (mutating paths), also
+// rejects non-ASCII bytes (>= 0x80).
+bool NextPathComponent(const char** cursor, char* out_comp, u32 out_cap, bool* out_is_last, bool allow_utf8)
 {
     const char* p = *cursor;
-    if (p == nullptr || *p == '\0' || *p == '/')
+    if (p == nullptr || out_comp == nullptr || out_cap < 2u || *p == '\0' || *p == '/')
         return false;
     u32 len = 0;
     while (p[len] != '\0' && p[len] != '/')
     {
         const u8 ch = static_cast<u8>(p[len]);
-        if (!ExfatIsValidPathChar(ch))
-            return false;
-        if (len >= kMaxNameUnits)
+        if (!allow_utf8)
+        {
+            if (!ExfatIsValidPathChar(ch))
+                return false;
+            if (len >= kMaxNameUnits)
+                return false;
+        }
+        else if (ch < 0x80u)
+        {
+            if (!ExfatIsValidPathChar(ch))
+                return false;
+        }
+        if (len + 1u >= out_cap)
             return false;
         out_comp[len] = p[len];
         ++len;
@@ -1162,6 +1394,12 @@ bool NextPathComponent(const char** cursor, char out_comp[kMaxNameUnits + 1], bo
         return false;
     if (out_comp[0] == '.' && (len == 1u || (len == 2u && out_comp[1] == '.')))
         return false;
+    if (allow_utf8)
+    {
+        u16 check_units[kMaxNameUnits];
+        if (Utf8ComponentToUtf16(out_comp, check_units, kMaxNameUnits) == 0)
+            return false;
+    }
     if (p[len] == '/')
     {
         if (p[len + 1u] == '\0' || p[len + 1u] == '/')
@@ -1182,9 +1420,10 @@ bool NextPathComponent(const char** cursor, char out_comp[kMaxNameUnits + 1], bo
 // output the resolved parent directory `out_parent` plus the validated final
 // component name `out_leaf`. Rejects empty paths, `"/"`, invalid components,
 // or paths exceeding `kMaxSubdirDepth` (32) components.
-bool ResolveParentDir(const Volume& v, const char* rel_path, DirTarget* out_parent, char out_leaf[kMaxNameUnits + 1])
+bool ResolveParentDir(const Volume& v, const char* rel_path, DirTarget* out_parent, char* out_leaf, u32 out_leaf_cap,
+                      bool allow_utf8)
 {
-    if (rel_path == nullptr || out_parent == nullptr || out_leaf == nullptr)
+    if (rel_path == nullptr || out_parent == nullptr || out_leaf == nullptr || out_leaf_cap < 2u)
         return false;
     const char* p = rel_path;
     if (*p == '/')
@@ -1198,11 +1437,11 @@ bool ResolveParentDir(const Volume& v, const char* rel_path, DirTarget* out_pare
     visited_clusters[visited_count++] = v.first_cluster_of_root;
 
     u32 depth = 0;
-    char comp[kMaxNameUnits + 1];
+    char comp[kMaxUtf8ComponentBytes + 1];
     for (;;)
     {
         bool is_last = false;
-        if (!NextPathComponent(&p, comp, &is_last))
+        if (!NextPathComponent(&p, comp, sizeof(comp), &is_last, allow_utf8))
             return false;
         ++depth;
         if (depth > kMaxSubdirDepth)
@@ -1211,7 +1450,11 @@ bool ResolveParentDir(const Volume& v, const char* rel_path, DirTarget* out_pare
         {
             u32 i = 0;
             for (; comp[i] != '\0'; ++i)
+            {
+                if (i + 1u >= out_leaf_cap)
+                    return false;
                 out_leaf[i] = comp[i];
+            }
             out_leaf[i] = '\0';
             *out_parent = cur;
             return true;
@@ -1491,7 +1734,7 @@ bool PlantDirentSet(const Volume& v, const DirSlotAddr* slots, u32 total_slots, 
     stream[0] = kDirEntryStreamExt;
     stream[1] = kStreamFlagAllocPossible; // chained (NoFatChain clear)
     stream[3] = static_cast<u8>(name_units);
-    StoreLe16(stream + 0x04, ExfatComputeNameHash(units, name_units));
+    StoreLe16(stream + 0x04, ExfatComputeNameHash(units, name_units, v.upcase_table));
     StoreLe64(stream + 0x08, size);
     StoreLe32(stream + 0x14, first_cluster);
     StoreLe64(stream + 0x18, size);
@@ -1844,33 +2087,14 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     return static_cast<i64>(new_size);
 }
 
-} // namespace
-
-// =====================================================================
-// Public probe + registry API.
-// =====================================================================
-
-bool ExfatVolumeIsDuetOsOwned(const Volume* v)
-{
-    if (v == nullptr)
-        return false;
-    return v->volume_serial == kDuetOsVolumeSerial;
-}
-
-::duetos::core::Result<u32> ExfatProbe(u32 block_handle)
+// Shared VBR read + Rust parse + geometry cross-check for both ExfatProbe
+// and ExfatMountForeignReadOnly. Caller holds ExfatGuard.
+::duetos::core::Result<void> ParseAndValidateVbr(u32 block_handle, Volume& v)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
-    ExfatGuard guard;
-    if (g_volume_count >= kMaxVolumes)
-        return Err{ErrorCode::BadState};
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
-    // BlockDeviceRead's `count` is in DEVICE-NATIVE sectors and block.h makes
-    // buffer sizing the caller's problem. One sector is all we need, but on a
-    // 4Kn NVMe or virtio-blk device one sector is 4096 bytes read into this
-    // 512-byte .bss scratch — a 3.5 KiB overflow of attacker-supplied disk
-    // bytes, at boot, before any of the boot sector is validated.
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     if (sector_size == 0 || sector_size > sizeof(g_scratch))
         return Err{ErrorCode::NotFound};
@@ -1888,18 +2112,12 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
     if (!duetos_exfat_derive_geometry(&bs, &geom) || geom.ok == 0)
         return Err{ErrorCode::Corrupt};
 
-    // Cross-check the VBR's BytesPerSector against both the underlying
-    // block device's native sector size and our 4 KiB scratch buffer
-    // before adopting the volume (prevents mismatched LBA strides or
-    // oversized sector reads).
     if (bs.bytes_per_sector_shift < 9 || bs.bytes_per_sector_shift > 12 ||
         !ExfatValidateProbeSectorSize(1u << bs.bytes_per_sector_shift, sector_size, 4096u))
         return Err{ErrorCode::Corrupt};
 
-    Volume& v = g_volumes[g_volume_count];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
-    // Field-by-field copy from the Rust struct to the C++ Volume.
     v.partition_offset_bytes = bs.partition_offset;
     v.volume_length_sectors = bs.volume_length;
     v.fat_offset_sectors = bs.fat_offset;
@@ -1909,15 +2127,53 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
     v.volume_serial = bs.volume_serial;
     v.bytes_per_sector_shift = bs.bytes_per_sector_shift;
     v.sectors_per_cluster_shift = bs.sectors_per_cluster_shift;
+    v.read_only = false;
+    v.upcase_table = nullptr;
+    return {};
+}
 
-    // Adoption gate: DuetOS only registers exFAT volumes it owns. A
-    // foreign exFAT volume (a Windows / macOS SD card, a USB stick) is
-    // recognised and logged but NOT added to the registry — otherwise
-    // its root-dir write paths (ExfatCreateInRoot / ExfatAppendInRoot /
-    // ExfatTruncateInRoot) could mutate a partition DuetOS does not own
-    // the moment exFAT is wired into the VFS. Inert-by-default: no
-    // DuetOS marker -> not adopted. Mirrors the FAT32 adoption gate
-    // landed in commit 7bb94062.
+} // namespace
+
+// =====================================================================
+// Public probe + registry API.
+// =====================================================================
+
+bool ExfatVolumeIsDuetOsOwned(const Volume* v)
+{
+    if (v == nullptr)
+        return false;
+    return v->volume_serial == kDuetOsVolumeSerial;
+}
+
+bool ExfatVolumeIsReadOnly(const Volume* v)
+{
+    if (v == nullptr)
+        return true;
+    return v->read_only;
+}
+
+::duetos::core::Result<u32> ExfatProbe(u32 block_handle)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    ExfatGuard guard;
+    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/0);
+    if (slot >= kMaxVolumes)
+        return Err{ErrorCode::BadState};
+
+    Volume& v = g_volumes[slot];
+    auto vbr_ok = ParseAndValidateVbr(block_handle, v);
+    if (!vbr_ok)
+    {
+        ByteZero(&v, sizeof(v));
+        return Err{vbr_ok.error()};
+    }
+
+    // Adoption gate: DuetOS only auto-adopts exFAT volumes it owns. A
+    // foreign exFAT volume (Windows/macOS SD card, USB stick) is logged
+    // and NOT auto-adopted at boot — callers that want read-only interop
+    // opt in explicitly via ExfatMountForeignReadOnly /
+    // VfsMountForeignExfatReadOnly.
     if (!ExfatVolumeIsDuetOsOwned(&v))
     {
         arch::SerialWrite("[exfat] foreign exFAT volume (no DuetOS marker) — not adopting; handle=");
@@ -1925,9 +2181,7 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
         arch::SerialWrite(" volume_serial=");
         arch::SerialWriteHex(v.volume_serial);
         arch::SerialWrite("\n");
-        // GAP: foreign-exFAT interop READ (mounting a foreign exFAT
-        // volume read-only) is a deliberate future opt-in mount path,
-        // not a boot auto-adopt — revisit when interop-read lands.
+        ByteZero(&v, sizeof(v));
         return Err{ErrorCode::NotFound};
     }
 
@@ -1943,7 +2197,18 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
     arch::SerialWriteHex(v.first_cluster_of_root);
     arch::SerialWrite("\n");
 
+    if (LoadUpcaseTable(v, &g_upcase_tables[slot]))
+    {
+        v.upcase_table = &g_upcase_tables[slot];
+    }
+    else
+    {
+        v.upcase_table = nullptr;
+    }
+
     WalkRootDir(v);
+    g_volume_used[slot] = true;
+    RecomputeVolumeHighWater();
 
     // Register the adopted (DuetOS-owned) exFAT volume's partition with
     // the block-layer write chokepoint so its bounded writes are allowed
@@ -1952,7 +2217,86 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
     drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
                                           "exfat-owned");
 
-    return g_volume_count++;
+    return slot;
+}
+
+bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
+{
+    KLOG_TRACE_SCOPE("fs/exfat", "ExfatMountForeignReadOnly");
+    ExfatGuard guard;
+
+    // Idempotent reuse if this block handle is already mounted read-only
+    // at an interop slot (>= 1).
+    for (u32 i = 1u; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle && g_volumes[i].read_only)
+        {
+            if (out_index != nullptr)
+                *out_index = i;
+            return true;
+        }
+    }
+
+    // Foreign interop mounts ALWAYS land at slot >= 1 (NEVER slot 0),
+    // mirroring fat32::Fat32MountForeignReadOnly.
+    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/1);
+    if (slot >= kMaxVolumes)
+    {
+        return false;
+    }
+
+    Volume& v = g_volumes[slot];
+    auto vbr_ok = ParseAndValidateVbr(block_handle, v);
+    if (!vbr_ok)
+    {
+        ByteZero(&v, sizeof(v));
+        return false;
+    }
+    v.read_only = true;
+
+    if (LoadUpcaseTable(v, &g_upcase_tables[slot]))
+    {
+        v.upcase_table = &g_upcase_tables[slot];
+    }
+    else
+    {
+        v.upcase_table = nullptr;
+    }
+
+    WalkRootDir(v);
+    g_volume_used[slot] = true;
+    RecomputeVolumeHighWater();
+    if (out_index != nullptr)
+        *out_index = slot;
+
+    // Deliberately NEVER call BlockOwnedRegionAdd: the volume is foreign and
+    // strictly read-only, so both Volume::read_only and the block-layer
+    // owned-write chokepoint refuse any mutation.
+    arch::SerialWrite("[exfat] foreign exFAT volume mounted READ-ONLY: handle=");
+    arch::SerialWriteHex(block_handle);
+    arch::SerialWrite(" slot=");
+    arch::SerialWriteHex(slot);
+    arch::SerialWrite(" volume_serial=");
+    arch::SerialWriteHex(v.volume_serial);
+    arch::SerialWrite("\n");
+    return true;
+}
+
+bool ExfatForgetVolume(u32 block_handle)
+{
+    ExfatGuard guard;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle)
+        {
+            g_volume_used[i] = false;
+            ByteZero(&g_volumes[i], sizeof(g_volumes[i]));
+            ByteZero(&g_upcase_tables[i], sizeof(g_upcase_tables[i]));
+            RecomputeVolumeHighWater();
+            return true;
+        }
+    }
+    return false;
 }
 
 u32 ExfatVolumeCount()
@@ -1962,7 +2306,7 @@ u32 ExfatVolumeCount()
 
 const Volume* ExfatVolumeByIndex(u32 index)
 {
-    if (index >= g_volume_count)
+    if (index >= kMaxVolumes || !g_volume_used[index])
         return nullptr;
     return &g_volumes[index];
 }
@@ -1991,6 +2335,8 @@ void ExfatResetRegistry()
 {
     ExfatGuard guard;
     ByteZero(g_volumes, sizeof(g_volumes));
+    ByteZero(g_volume_used, sizeof(g_volume_used));
+    ByteZero(g_upcase_tables, sizeof(g_upcase_tables));
     g_volume_count = 0;
 }
 #endif
@@ -2016,7 +2362,7 @@ bool ExfatLookupRootEntry(u32 index, const char* name, DirEntry* out)
     if (name == nullptr || out == nullptr)
         return false;
     ExfatGuard guard;
-    if (index >= g_volume_count)
+    if (index >= kMaxVolumes || !g_volume_used[index])
         return false;
     const DirEntry* entry = ExfatFindInRoot(&g_volumes[index], name);
     if (entry == nullptr)
@@ -2031,8 +2377,8 @@ bool ExfatFindByPath(const Volume* v, const char* rel_path, DirEntry* out_entry)
         return false;
     ExfatGuard guard;
     DirTarget parent{};
-    char leaf[kMaxNameUnits + 1];
-    if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+    char leaf[kMaxUtf8ComponentBytes + 1];
+    if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/true))
         return false;
     return FindDirentSetInDir(*v, parent.spec, leaf, nullptr, out_entry);
 }
@@ -2056,8 +2402,8 @@ i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u
     else
     {
         DirTarget parent{};
-        char leaf[kMaxNameUnits + 1];
-        if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+        char leaf[kMaxUtf8ComponentBytes + 1];
+        if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/true))
             return -1;
         SlotLoc loc{};
         if (!FindDirentSetInDir(*v, parent.spec, leaf, &loc))
@@ -2101,7 +2447,7 @@ i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u
 void ExfatRefreshVolume(u32 index)
 {
     ExfatGuard guard;
-    if (index >= g_volume_count)
+    if (index >= kMaxVolumes || !g_volume_used[index])
         return;
     RefreshRootSnapshot(g_volumes[index]);
 }
@@ -2207,7 +2553,7 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
     if ((e->attributes & kAttrDirectory) != 0)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (len == 0)
         return 0;
@@ -2296,7 +2642,7 @@ i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len)
 {
     if (v == nullptr || name == nullptr || buf == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return -1;
@@ -2315,7 +2661,7 @@ i64 ExfatCreateInRoot(Volume* v, const char* name, const void* buf, u64 len)
 {
     if (v == nullptr || name == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (len > 0 && buf == nullptr)
         return -1;
@@ -2331,7 +2677,7 @@ i64 ExfatTruncateInRoot(Volume* v, const char* name, u64 new_size)
 {
     if (v == nullptr || name == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return -1;
@@ -2348,7 +2694,7 @@ bool ExfatMkdir(Volume* v, const char* rel_path)
 {
     if (v == nullptr || rel_path == nullptr)
         return false;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return false;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return false;
@@ -2357,7 +2703,7 @@ bool ExfatMkdir(Volume* v, const char* rel_path)
 
     DirTarget parent{};
     char leaf[kMaxNameUnits + 1];
-    if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+    if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/false))
         return false;
 
     u16 units[kMaxNameUnits];
@@ -2412,7 +2758,7 @@ i64 ExfatCreateAtPath(Volume* v, const char* rel_path, const void* buf, u64 len)
 {
     if (v == nullptr || rel_path == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (len > 0 && buf == nullptr)
         return -1;
@@ -2422,7 +2768,7 @@ i64 ExfatCreateAtPath(Volume* v, const char* rel_path, const void* buf, u64 len)
     ExfatGuard guard;
     DirTarget parent{};
     char leaf[kMaxNameUnits + 1];
-    if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+    if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/false))
         return -1;
     return CreateFileInDir(v, &parent, leaf, buf, len);
 }
@@ -2433,7 +2779,7 @@ i64 ExfatAppendAtPath(Volume* v, const char* rel_path, const void* buf, u64 len)
         return -1;
     if (len > 0 && buf == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return -1;
@@ -2441,7 +2787,7 @@ i64 ExfatAppendAtPath(Volume* v, const char* rel_path, const void* buf, u64 len)
     ExfatGuard guard;
     DirTarget parent{};
     char leaf[kMaxNameUnits + 1];
-    if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+    if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/false))
         return -1;
     SlotLoc loc{};
     if (!FindDirentSetInDir(*v, parent.spec, leaf, &loc))
@@ -2453,7 +2799,7 @@ i64 ExfatTruncateAtPath(Volume* v, const char* rel_path, u64 new_size)
 {
     if (v == nullptr || rel_path == nullptr)
         return -1;
-    if (!ExfatVolumeIsDuetOsOwned(v))
+    if (ExfatVolumeIsReadOnly(v) || !ExfatVolumeIsDuetOsOwned(v))
         return -1;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return -1;
@@ -2461,7 +2807,7 @@ i64 ExfatTruncateAtPath(Volume* v, const char* rel_path, u64 new_size)
     ExfatGuard guard;
     DirTarget parent{};
     char leaf[kMaxNameUnits + 1];
-    if (!ResolveParentDir(*v, rel_path, &parent, leaf))
+    if (!ResolveParentDir(*v, rel_path, &parent, leaf, sizeof(leaf), /*allow_utf8=*/false))
         return -1;
     SlotLoc loc{};
     if (!FindDirentSetInDir(*v, parent.spec, leaf, &loc))

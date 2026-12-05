@@ -168,12 +168,114 @@ void InstallerSelfTest();
 /// Returns nullptr when no FAT32 volume is registered at all.
 const fat32::Volume* FindBootSlotVolume();
 
+/// Build the sibling staging path `<path>.tmp` into `out[0..out_cap)`.
+/// Rejects null/empty inputs, paths ending with `/`, and buffers too small
+/// to hold `<path>.tmp` plus the NUL terminator.
+inline bool MakeStagingPath(const char* path, char* out, u64 out_cap)
+{
+    if (path == nullptr || out == nullptr || out_cap < 6u)
+    {
+        return false;
+    }
+    u64 len = 0;
+    while (path[len] != '\0')
+    {
+        ++len;
+        if (len + 5u > out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    if (len == 0 || path[len - 1u] == '/')
+    {
+        out[0] = '\0';
+        return false;
+    }
+    for (u64 i = 0; i < len; ++i)
+    {
+        out[i] = path[i];
+    }
+    out[len + 0u] = '.';
+    out[len + 1u] = 't';
+    out[len + 2u] = 'm';
+    out[len + 3u] = 'p';
+    out[len + 4u] = '\0';
+    return true;
+}
+
+enum class StageReplaceResult : u8
+{
+    Ok = 0,
+    InvalidArgs = 1,
+    StageWriteFailed = 2,
+    StageVerifyFailed = 3,
+    StageFlushFailed = 4,
+    SwapFailed = 5,
+};
+
+/// Callback table for backend-agnostic stage-first atomic file replacement.
+struct StageReplaceOps
+{
+    bool (*write_stage)(void* ctx, const char* staging_path, const void* buf, u64 len);
+    bool (*verify_stage)(void* ctx, const char* staging_path, const void* buf, u64 len);
+    bool (*flush)(void* ctx);
+    bool (*swap_into_place)(void* ctx, const char* staging_path, const char* target_path);
+    void (*remove_stage)(void* ctx, const char* staging_path);
+};
+
+/// Stage-first atomic replacement state machine:
+///   1. Build sibling `<target_path>.tmp`.
+///   2. Write full payload to staging path.
+///   3. Verify staged size and byte-for-byte contents.
+///   4. Flush staging bytes to durable media.
+///   5. Atomically swap/rename staging path into `target_path` and flush.
+/// On any failure in steps 2-4, cleans up staging via `remove_stage` so the
+/// existing `target_path` is never deleted or left missing.
+inline StageReplaceResult StageFirstAtomicReplace(const StageReplaceOps& ops, void* ctx, const char* target_path,
+                                                  const void* buf, u64 len)
+{
+    if (target_path == nullptr || buf == nullptr || len == 0 || ops.write_stage == nullptr ||
+        ops.verify_stage == nullptr || ops.flush == nullptr || ops.swap_into_place == nullptr ||
+        ops.remove_stage == nullptr)
+    {
+        return StageReplaceResult::InvalidArgs;
+    }
+    char staging[260];
+    if (!MakeStagingPath(target_path, staging, sizeof(staging)))
+    {
+        return StageReplaceResult::InvalidArgs;
+    }
+    if (!ops.write_stage(ctx, staging, buf, len))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageWriteFailed;
+    }
+    if (!ops.verify_stage(ctx, staging, buf, len))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageVerifyFailed;
+    }
+    if (!ops.flush(ctx))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageFlushFailed;
+    }
+    if (!ops.swap_into_place(ctx, staging, target_path))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::SwapFailed;
+    }
+    (void)ops.flush(ctx);
+    return StageReplaceResult::Ok;
+}
+
 /// Persist `state` to `/boot/duetos-slot.cfg` on `vol` via
-/// `boot_slot::SaveVia` + the FAT32 bounded-write tier (same-size
-/// in-place overwrite, else delete + create), then regenerate
-/// `/boot/grub/grub.cfg` from the same state — when the volume has
-/// a `/boot/grub` directory (i.e. it is an ESP) — so GRUB's
-/// `set default` always tracks the state machine. Flushes the
+/// `boot_slot::SaveVia` + stage-first atomic replacement (write to
+/// `.tmp`, verify read-back + size, flush, promote into place, clean up
+/// staging), then regenerate `/boot/grub/grub.cfg` from the same state
+/// — when the volume has a `/boot/grub` directory (i.e. it is an ESP) —
+/// so GRUB's `set default` always tracks the state machine. Flushes the
 /// volume on success. Returns false on any write failure.
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state);
 

@@ -617,12 +617,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // reason in one atomic ticket. SchedExit publishes that winner to the
         // Win32 thread row; the last Task also supplies the Process fallback
         // only when no process-wide close selected a result first.
-        // GAP: DLL_THREAD_DETACH not dispatched — revisit when DLL_PROCESS_ATTACH dispatch lands
-        // (dll_loader.h notes ATTACH as "not in scope yet"; sending DETACH without ATTACH
-        // would violate the DllMain sequencing contract and break correctly-written DLLs).
-        // When ATTACH exists: iterate proc->dll_images[], build a user-mode trampoline
-        // that calls each DllMain(hModule, DLL_THREAD_DETACH, NULL), redirect the trap
-        // frame through it, and have the trampoline re-issue SYS_EXIT on completion.
+        // Win32 DLL_THREAD_ATTACH / DLL_THREAD_DETACH notifications are
+        // dispatched in ring 3 by kernel32 (`CreateThread` trampoline and
+        // `ExitThread`) via `SYS_DLL_LIFECYCLE(QueryThreadNotifyList)`,
+        // strictly gated on `state == Attached && attached_notified &&
+        // !disable_thread_calls`.
 
         frame->rax = 0;
         sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, static_cast<u32>(code));
@@ -798,18 +797,31 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_PROCESS_VM_QUERY:
     {
         Process* caller = CurrentProcess();
-        if (caller == nullptr || !ProcessHasCap(caller, kCapDebug))
+        if (caller == nullptr)
         {
-            RecordSandboxDenial(kCapDebug);
             frame->rax = kStatusAccessDenied;
             return;
         }
-        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, frame->rdi));
-        Process* target = target_ref.Get();
-        if (target == nullptr)
+        const u64 handle = frame->rdi;
+        constexpr u64 kCurrentProcess = static_cast<u64>(-1);
+        const bool is_self = (handle == kCurrentProcess) || (caller->user_is_pe32 && handle == 0xFFFFFFFFULL);
+        ScopedProcessRef target_ref;
+        Process* target = caller;
+        if (!is_self)
         {
-            frame->rax = kStatusInvalidHandle;
-            return;
+            if (!ProcessHasCap(caller, kCapDebug))
+            {
+                RecordSandboxDenial(kCapDebug);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
+            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle));
+            target = target_ref.Get();
+            if (target == nullptr)
+            {
+                frame->rax = kStatusInvalidHandle;
+                return;
+            }
         }
         ScopedProcessRuntimeAccess target_runtime(target);
         if (!target_runtime)
@@ -5928,6 +5940,56 @@ void SyscallDispatch(arch::TrapFrame* frame)
             sched::MutexLock(&proc->dll_load_lock);
             DUETOS_DEFER(sched::MutexUnlock(&proc->dll_load_lock));
             frame->rax = ProcessCompleteDllUnload(proc, arg1, caller_tid) ? 1ULL : 0ULL;
+            return;
+        }
+        case DllLifecycleOp::QueryThreadNotifyList:
+        {
+            const bool reverse_order = (arg1 != 0);
+            const u64 user_out = arg2;
+            const u64 max_entries = arg3;
+            if (user_out == 0 || max_entries == 0 || max_entries > kDllLifecycleMaxBatchEntries)
+            {
+                frame->rax = 0;
+                return;
+            }
+            DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
+            u64 count = 0;
+            {
+                sync::SpinLockGuard guard(proc->dll_image_lock);
+                const u64 total = proc->dll_image_count;
+                for (u64 step = 0; step < total && count < max_entries; ++step)
+                {
+                    const u64 idx = reverse_order ? (total - 1 - step) : step;
+                    const DllImage& img = proc->dll_images[idx];
+                    if (img.state != DllLifecycleState::Attached || !img.attached_notified ||
+                        img.disable_thread_calls || img.base_va == 0 || img.entry_rva == 0)
+                    {
+                        continue;
+                    }
+                    DllLifecycleEntry e{};
+                    e.base_va = img.base_va;
+                    e.entry_va = img.base_va + static_cast<u64>(img.entry_rva);
+                    e.batch_id = 0;
+                    e.flags = kDllEntryFlagAttachCalled | kDllEntryFlagHasThreadCalls;
+                    if (img.pinned)
+                        e.flags |= kDllEntryFlagPinned;
+                    if (img.has_static_tls)
+                        e.flags |= kDllEntryFlagHasStaticTls;
+                    e.tls_cb_count = 0;
+                    entries[count++] = e;
+                }
+            }
+            if (count == 0)
+            {
+                frame->rax = 0;
+                return;
+            }
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), entries, count * sizeof(DllLifecycleEntry)))
+            {
+                frame->rax = 0;
+                return;
+            }
+            frame->rax = count;
             return;
         }
         default:

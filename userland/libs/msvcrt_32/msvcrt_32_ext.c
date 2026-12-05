@@ -11,6 +11,7 @@
 #include <stdarg.h>
 
 #include "../common/duet32_syscall.h"
+#include "msvcrt_32_float_fmt.h"
 #include "msvcrt_32_stdio.h"
 
 int _fltused = 0;
@@ -628,22 +629,30 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
             EMIT32('%');
             continue;
         }
-        int left = 0, zero = 0, width = 0;
+        int left = 0, zero = 0, width = 0, force_sign = 0, space_sign = 0, alt_form = 0;
         while (*p == '-' || *p == '0' || *p == '+' || *p == ' ' || *p == '#')
         {
             if (*p == '-')
                 left = 1;
             else if (*p == '0')
                 zero = 1;
+            else if (*p == '+')
+                force_sign = 1;
+            else if (*p == ' ')
+                space_sign = 1;
+            else if (*p == '#')
+                alt_form = 1;
             ++p;
         }
         while (*p >= '0' && *p <= '9')
             width = width * 10 + (*p++ - '0');
+        int prec = -1;
         if (*p == '.')
         {
             ++p;
+            prec = 0;
             while (*p >= '0' && *p <= '9')
-                ++p;
+                prec = prec * 10 + (*p++ - '0');
         }
         while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'I' || *p == '6' || *p == '4')
             ++p;
@@ -711,6 +720,28 @@ static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
                 EMIT32(tmp[k]);
             if (left)
                 for (int k = total; k < width; ++k)
+                    EMIT32(' ');
+        }
+        else if (sp == 'f' || sp == 'F' || sp == 'e' || sp == 'E' || sp == 'g' || sp == 'G')
+        {
+            const double d = va_arg(ap, double);
+            char fbuf[64];
+            const unsigned int n =
+                msvcrt32_format_double(d, sp, prec, alt_form, force_sign, space_sign, fbuf, (unsigned int)sizeof(fbuf));
+            const char pad = (zero && !left) ? '0' : ' ';
+            unsigned int start_i = 0u;
+            if (pad == '0' && n > 0u && (fbuf[0] == '-' || fbuf[0] == '+' || fbuf[0] == ' '))
+            {
+                EMIT32(fbuf[0]);
+                start_i = 1u;
+            }
+            if (!left)
+                for (int k = (int)n; k < width; ++k)
+                    EMIT32(pad);
+            for (unsigned int k = start_i; k < n; ++k)
+                EMIT32(fbuf[k]);
+            if (left)
+                for (int k = (int)n; k < width; ++k)
                     EMIT32(' ');
         }
     }

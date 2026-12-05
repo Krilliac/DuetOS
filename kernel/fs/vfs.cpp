@@ -108,16 +108,12 @@ bool MountPrefixMatch(const char* path, u32 path_len, const char* mount_point, u
 // linear scan. The FAT32 path cache memoizes negatives for the
 // identical reason; this brings the ramfs layer to parity.
 //
-// CONTRACT — why negatives need no invalidation: the ramfs tree
-// *topology* (the set of child names reachable under any node) is
-// immutable for the kernel's lifetime. `RamfsInit` is a no-op and
-// `RamfsTeardown` only rewinds /proc · /sys snapshot file_size —
-// it never adds, removes, or renames a node. So a negative answer
-// for (parent, name) stays true forever and the cache needs no
-// generation counter. If a future slice makes the ramfs tree
-// mutable at runtime, it MUST flush this cache (add a generation
-// bump here and call it from the mutator) — a stale negative is a
-// correctness bug, not just a perf miss.
+// CONTRACT — cache coherence with mutable ramfs (`/scratch`):
+// `RamfsGeneration()` increments atomically on every `RamfsCreateFile`,
+// `RamfsUnlink`, or `RamfsTeardown`. Before every cache probe or insert
+// under `g_dentry_cache_lock`, we compare `g_dentry_cache_gen` against
+// `RamfsGeneration()` and flush the table when they diverge, so neither
+// stale positive nor stale negative entries can survive a topology change.
 //
 // Size: 128 slots × ~88 B = ~11 KiB. Single-bucket open
 // addressing — on collision the older entry is overwritten,
@@ -149,10 +145,24 @@ struct DentryCacheEntry
 // so concurrent lookups never observe torn (parent, child, neg_name) slots.
 constinit sync::SpinLock g_dentry_cache_lock = {};
 constinit DentryCacheEntry g_dentry_cache[kDentryCacheSize] = {};
+constinit u64 g_dentry_cache_gen = 0;
 // Lifetime cache stats — saturating per class BB. Reported by
 // inspect / shell; never used for modular arithmetic.
 constinit util::SatU64 g_dentry_cache_hits = 0;
 constinit util::SatU64 g_dentry_cache_misses = 0;
+
+void DentryCacheSyncGenLocked()
+{
+    const u64 cur_gen = RamfsGeneration();
+    if (g_dentry_cache_gen != cur_gen)
+    {
+        for (u32 i = 0; i < kDentryCacheSize; ++i)
+        {
+            g_dentry_cache[i] = DentryCacheEntry{};
+        }
+        g_dentry_cache_gen = cur_gen;
+    }
+}
 
 DUETOS_NO_SANITIZE_WRAP inline u32 DentryHash(const RamfsNode* parent, const char* name, u64 name_len)
 {
@@ -180,6 +190,7 @@ DentryProbe DentryCacheProbe(const RamfsNode* parent, const char* name, u64 name
 {
     const u32 hash = DentryHash(parent, name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     const DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     DentryProbe verdict = DentryProbe::Miss;
     if (e.parent == parent && e.name_hash == hash)
@@ -214,6 +225,7 @@ void DentryCacheInsert(const RamfsNode* parent, const RamfsNode* child)
     const u64 name_len = CStrLen(child->name);
     const u32 hash = DentryHash(parent, child->name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = child;
@@ -229,6 +241,7 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
     }
     const u32 hash = DentryHash(parent, name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = nullptr; // negative marker
@@ -241,15 +254,20 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
     sync::SpinLockRelease(g_dentry_cache_lock, flags);
 }
 
-// Locate a child named [name, name+name_len) inside `dir`. Hits the
-// dentry cache first; falls through to an O(children) linear scan
-// on miss and seeds the cache with the result. Returns nullptr if
-// dir is null, not a directory, has no children, or no match.
+// Locate a child named [name, name+name_len) inside `dir`. Mutable `/scratch`
+// lookups bypass `g_dentry_cache` and execute under `g_ramfs_mut_lock` via
+// `RamfsFindWritableChild` (bounded to 32 slots), preventing SMP compaction
+// races and stale positive/negative cache poisoning. Immutable constinit
+// directories hit the dentry cache first, then fall through to linear scan.
 const RamfsNode* FindChild(const RamfsNode* dir, const char* name, u64 name_len)
 {
     if (!RamfsIsDir(dir) || dir->children == nullptr)
     {
         return nullptr;
+    }
+    if (dir == RamfsWritableDir())
+    {
+        return RamfsFindWritableChild(name, name_len);
     }
     const RamfsNode* hit = nullptr;
     switch (DentryCacheProbe(dir, name, name_len, &hit))
@@ -307,6 +325,10 @@ const RamfsNode* VfsLookup(const RamfsNode* root, const char* path, u64 path_max
             ++j;
         }
         const u64 component_len = j - i;
+        if (component_len > kVfsNameMax)
+        {
+            return nullptr;
+        }
 
         // "." — stay. ".." — REJECTED (would escape a jail; see
         // the header comment for rationale).
@@ -698,7 +720,8 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
         max_depth = 8;
     }
 
-    char cur[256];
+    constexpr u32 kSymlinkPathBuf = 512;
+    char cur[kSymlinkPathBuf];
     if (!VfsCanonicalizePath(cwd, raw_path, cur, sizeof(cur)))
     {
         return false;
@@ -707,7 +730,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
     auto probe_symlink = [&](const char* candidate, char* target_out, u64 target_cap) -> bool
     {
         const char* sub = nullptr;
-        const MountEntry* me = VfsMountResolveVisible(root, candidate, 256, &sub);
+        const MountEntry* me = VfsMountResolveVisible(root, candidate, kSymlinkPathBuf, &sub);
         if (me == nullptr || sub == nullptr)
         {
             return false;
@@ -724,7 +747,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 return false;
             }
             u64 sub_len = 0;
-            while (sub[sub_len] != '\0' && sub_len < 256)
+            while (sub[sub_len] != '\0' && sub_len < kSymlinkPathBuf)
             {
                 ++sub_len;
             }
@@ -774,14 +797,18 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
             {
                 break;
             }
-            char prefix[256];
+            if (pos >= kSymlinkPathBuf)
+            {
+                return false;
+            }
+            char prefix[kSymlinkPathBuf];
             for (u64 k = 0; k < pos; ++k)
             {
                 prefix[k] = cur[k];
             }
             prefix[pos] = '\0';
 
-            char target[256];
+            char target[kSymlinkPathBuf];
             if (probe_symlink(prefix, target, sizeof(target)))
             {
                 if (hops >= max_depth)
@@ -795,7 +822,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 ++hops;
 
                 // Determine parent directory of `prefix` for relative symlink targets.
-                char parent[256];
+                char parent[kSymlinkPathBuf];
                 u64 last_slash = 0;
                 for (u64 k = 0; k < pos; ++k)
                 {
@@ -819,7 +846,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 }
 
                 // Combine target + remaining suffix of `cur`.
-                char combined[512];
+                char combined[kSymlinkPathBuf];
                 u64 ci = 0;
                 for (u64 k = 0; target[k] != '\0' && ci + 1 < sizeof(combined); ++k)
                 {
@@ -835,7 +862,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 }
                 combined[ci] = '\0';
 
-                char next[256];
+                char next[kSymlinkPathBuf];
                 if (!VfsCanonicalizePath((target[0] == '/') ? "/" : parent, combined, next, sizeof(next)))
                 {
                     return false;

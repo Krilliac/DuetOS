@@ -148,19 +148,29 @@ typedef struct
 } K32FlsCallbackPair;
 
 /* Drain (callback_va, value) pairs from the kernel via SYS_FLS_FREE (221) and
- * invoke each non-null callback in ring 3 with its non-null lpFlsData. Returns
- * the raw syscall return (>= 0 on success, < 0 on failure). */
+ * invoke each non-null callback in ring 3 with its non-null lpFlsData.
+ * For drain-only selectors (fiber/thread teardown), loops while the kernel
+ * returns a full batch (`rv == K32_FLS_MAX_DRAIN_PAIRS`) so a thread with >64
+ * pending FLS pairs drains every callback before teardown. Returns the total
+ * drained count (>= 0 on success, < 0 on failure). */
 static long long k32_fls_drain_and_invoke(unsigned long long selector)
 {
     K32FlsCallbackPair pairs[K32_FLS_MAX_DRAIN_PAIRS];
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)selector),
-                       "S"((long long)(UINT_PTR)pairs), "d"((long long)K32_FLS_MAX_DRAIN_PAIRS)
-                     : "memory");
-    if (rv > 0)
+    const int is_drain_only = (selector >= K32_FLS_DRAIN_FIBER_BASE);
+    long long total = 0;
+
+    for (unsigned int round = 0; round < 64u; ++round)
     {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)selector),
+                           "S"((long long)(UINT_PTR)pairs), "d"((long long)K32_FLS_MAX_DRAIN_PAIRS)
+                         : "memory");
+        if (rv < 0)
+            return (round == 0u) ? rv : total;
+        if (rv == 0)
+            return total;
         unsigned long long count = (unsigned long long)rv;
         if (count > K32_FLS_MAX_DRAIN_PAIRS)
             count = K32_FLS_MAX_DRAIN_PAIRS;
@@ -172,8 +182,11 @@ static long long k32_fls_drain_and_invoke(unsigned long long selector)
                 cb((void*)(UINT_PTR)pairs[i].value);
             }
         }
+        total += (long long)count;
+        if (!is_drain_only || rv < (long long)K32_FLS_MAX_DRAIN_PAIRS)
+            break;
     }
-    return rv;
+    return total;
 }
 
 /* Internal cross-TU hook called by kernel32_sync.c::ExitThread before issuing
@@ -307,18 +320,28 @@ __declspec(dllexport) void DeleteFiber(void* lpFiber)
      * would silently revert a live fiber and desync the mirror. */
     if (target == K32_FIBER_REVERT_SENTINEL)
         return;
-    /* Invoke FLS cleanup callbacks for the doomed fiber before kernel teardown
-     * (handles both non-active fibers and deleting the currently active fiber
-     * before SYS_FIBER_DELETE exits the thread). */
-    if (target >= 1 && target <= K32_FIBER_CAP)
-        (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_FIBER_BASE + (target - 1u));
+    /* Invoke FLS cleanup callbacks before kernel teardown:
+     * - Deleting the currently active fiber exits the thread (same as
+     *   ExitThread), so drain K32_FLS_DRAIN_CURRENT_THREAD to fire callbacks
+     *   for both the active fiber AND all dormant fibers on the exiting thread
+     *   and release the per-thread fiber-state slot.
+     * - Deleting a non-active fiber drains only that fiber slot. */
     K32FiberThreadState* st = k32_fiber_thread_state(0);
-    if (st && target >= 1 && target <= K32_FIBER_CAP && target != st->active_fiber)
+    if (st != (K32FiberThreadState*)0 && target >= 1 && target <= K32_FIBER_CAP && target == st->active_fiber)
     {
-        st->live_mask &= ~(1u << (target - 1u));
-        st->fiber_data[target - 1u] = (void*)0;
-        if (st->active_fiber == 0 && st->live_mask == 0)
-            __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE);
+        kernel32_fls_drain_current_thread();
+    }
+    else
+    {
+        if (target >= 1 && target <= K32_FIBER_CAP)
+            (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_FIBER_BASE + (target - 1u));
+        if (st && target >= 1 && target <= K32_FIBER_CAP)
+        {
+            st->live_mask &= ~(1u << (target - 1u));
+            st->fiber_data[target - 1u] = (void*)0;
+            if (st->active_fiber == 0 && st->live_mask == 0)
+                __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE);
+        }
     }
     __asm__ volatile("int $0x80" : : "a"((long long)219) /* SYS_FIBER_DELETE */, "D"((long long)target) : "memory");
 }

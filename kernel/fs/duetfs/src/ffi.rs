@@ -23,9 +23,9 @@ use crate::block_dev::{BlockDevice, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
 use crate::crypto;
 use crate::format::{
-    BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, NAME_MAX, NODE_KIND_DIR,
-    NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, XATTR_NAME_MAX,
-    XATTR_VALUE_MAX,
+    BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, MIN_TOTAL_BLOCKS,
+    NAME_MAX, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA,
+    SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
 use crate::fs::{read_validated_superblock, Fs, FsError};
 use crate::journal;
@@ -245,10 +245,17 @@ unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_dev(desc) }) else {
         return 0;
     };
-    Fs::open(&mut dev).is_ok() as c_uint
+    if dev.block_count() < MIN_TOTAL_BLOCKS {
+        return 0;
+    }
+    // Probe inspects ONLY block 0 (superblock magic, version, owner GUID,
+    // DiskLayout consistency, and sb_crc32). Never call Fs::open here:
+    // probing must stay read-only (no journal replay), zero-alloc (no
+    // CrcTable Vec), and small-stack (no inline BitmapAllocator).
+    read_validated_superblock(&dev).is_ok() as c_uint
 }
 
 /// # Safety

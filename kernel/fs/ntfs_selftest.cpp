@@ -22,18 +22,15 @@
 //     $INDEX_ROOT $I30), 24 ("hello.txt"), 25 ("sub"), 26
 //     ("sub/deep.txt"), 27 ("big" — a LARGE directory whose 105
 //     entries live in $INDEX_ALLOCATION INDX blocks, $I30-named
-//     attributes, $BITMAP-gated) and 28 (the shared big-dir target
-//     file). Records the probe walk touches (0..15) that we leave
-//     zeroed simply fail the "FILE" check and are skipped — harmless
-//     for the read path under test.
+//     attributes, $BITMAP-gated), 28 (the shared big-dir target
+//     file), and 29 ("nonres.bin" — a multi-run non-resident $DATA
+//     file spanning two disjoint 2-cluster data runs). Records the
+//     probe walk touches (0..15) that we leave zeroed simply fail
+//     the "FILE" check and are skipped — harmless for the read path
+//     under test.
 //
-// GAP: this image exercises resident $DATA only. The non-resident
-// single-run $DATA decoder is implemented in fs/ntfs.cpp and
-// unit-tested in the ntfs_rust crate, but is not driven by this
-// synthetic image (which would need a multi-cluster data run to be
-// meaningful). B-tree VCN descent, compressed/sparse/encrypted
-// $DATA, ADS, and writes are out of scope — see the GAP markers in
-// fs/ntfs.{h,cpp}.
+// Out of scope for this fixture: compressed/encrypted $DATA and ADS
+// (rejected fail-closed — see fs/ntfs.{h,cpp}).
 
 #include "fs/ntfs.h"
 
@@ -102,6 +99,26 @@ constexpr u32 kBigEntryCount = (kIndxBlockCount - 1) * kIndxEntriesPerBlock; // 
 constexpr u32 kIndxBlocksPerRun = 8;
 constexpr u64 kIndxRun1Lcn = 70; // blocks 0..7  (16 clusters @ LBA 70)
 constexpr u64 kIndxRun2Lcn = 90; // blocks 8..15 (16 clusters @ LBA 90)
+
+// Non-resident multi-run $DATA fixture: "nonres.bin" (record 29) lives
+// in the root directory and stores 1750 bytes across TWO disjoint 2-cluster
+// data runs on the existing 128-sector synthetic volume (zero extra RAM
+// block devices):
+//   Run 1: 2 clusters @ LCN 108 (bytes 0..1023)
+//   Run 2: 2 clusters @ LCN 114 (bytes 1024..2047; logical EOF at 1750)
+constexpr u64 kNonResFileRecordNum = 29;
+constexpr char kNonResFileName[] = "nonres.bin";
+constexpr u8 kNonResFileNameUnits = 10;
+constexpr u64 kNonResRun1Lcn = 108;
+constexpr u64 kNonResRun1Clusters = 2;
+constexpr u64 kNonResRun2Lcn = 114;
+constexpr u64 kNonResRun2Clusters = 2;
+constexpr u32 kNonResFileLen = 1750;
+
+inline u8 NonResPatternByte(u32 offset)
+{
+    return u8(((offset * 37u) + 0x5Au) & 0xFFu);
+}
 
 // Ghost fixture: block 15 holds valid INDX bytes on disk but is
 // marked FREE in $BITMAP — its sole entry must never be found.
@@ -252,13 +269,14 @@ bool PutRootRecord(u32 handle)
     const u32 hdr = value + 0x10;
     const u32 entries_off = 0x10;
 
-    // Three real INDEX_ENTRYs (collation order: big, hello.txt, sub)
+    // Four real INDEX_ENTRYs (collation order: big, hello.txt, nonres.bin, sub)
     // then the last-entry sentinel. `cursor` walks past each entry's
     // 8-byte-aligned length so index_used picks up the exact span the
     // entries occupy.
     u32 cursor = hdr + entries_off;
     PutIndexEntry(rec, &cursor, kBigDirRecordNum, kBigDirName, kBigDirNameUnits, /*is_dir=*/true);
     PutIndexEntry(rec, &cursor, kFileRecordNum, kFileName, kFileNameUnits, /*is_dir=*/false);
+    PutIndexEntry(rec, &cursor, kNonResFileRecordNum, kNonResFileName, kNonResFileNameUnits, /*is_dir=*/false);
     PutIndexEntry(rec, &cursor, kSubDirRecordNum, kSubDirName, kSubDirNameUnits, /*is_dir=*/true);
 
     // Trailing "last entry" sentinel (flags bit 0x02, no key).
@@ -617,11 +635,81 @@ bool PutBigDirIndexBlocks(u32 handle)
     return PutIndxBlock(handle, kIndxBlockCount - 1, 0, 0, kGhostName);
 }
 
+// Build record 29 ("nonres.bin") with a non-resident unnamed $DATA attribute
+// spanning two disjoint 2-cluster runs (LCN 108..109 and LCN 114..115), and
+// populate its 4 data clusters with the deterministic pattern.
+bool PutNonResFileAndData(u32 handle)
+{
+    u8 rec[kRecordSize];
+    Zero(rec, sizeof(rec));
+    StoreLe32(rec + 0, kFileRecordMagic); // "FILE"
+    StoreLe16(rec + 0x16, u16(0x0001));   // flags: in_use, regular file
+    constexpr u16 kFirstAttr = 0x38;
+    StoreLe16(rec + 0x14, kFirstAttr);
+
+    // Non-resident unnamed $DATA (type 0x80): header is 0x40 bytes, runlist at +0x40.
+    const u32 attr = kFirstAttr;
+    constexpr u64 kTotalClusters = kNonResRun1Clusters + kNonResRun2Clusters;
+    constexpr u64 kAllocBytes = kTotalClusters * kBytesPerCluster;
+    StoreLe64(rec + attr + 0x10, 0);                  // lowest VCN
+    StoreLe64(rec + attr + 0x18, kTotalClusters - 1); // highest VCN
+    StoreLe16(rec + attr + 0x20, 0x40);               // mapping-pairs offset
+    StoreLe64(rec + attr + 0x28, kAllocBytes);        // allocated size
+    StoreLe64(rec + attr + 0x30, kNonResFileLen);     // data size
+    StoreLe64(rec + attr + 0x38, kNonResFileLen);     // initialized size
+
+    u32 mp = attr + 0x40;
+    // Run 1: 2 clusters @ LCN 108 (1-byte length, 1-byte signed LCN delta +108).
+    rec[mp++] = 0x11;
+    rec[mp++] = u8(kNonResRun1Clusters);
+    rec[mp++] = u8(kNonResRun1Lcn);
+    // Run 2: 2 clusters @ LCN 114 (delta +6 from LCN 108).
+    rec[mp++] = 0x11;
+    rec[mp++] = u8(kNonResRun2Clusters);
+    rec[mp++] = u8(kNonResRun2Lcn - kNonResRun1Lcn);
+    // Runlist terminator.
+    rec[mp++] = 0x00;
+
+    const u32 attr_len_aligned = ((mp - attr) + 7u) & ~7u;
+    StoreLe32(rec + attr + 0x00, kAttrTypeData);
+    StoreLe32(rec + attr + 0x04, attr_len_aligned);
+    rec[attr + 0x08] = 1; // non-resident
+    rec[attr + 0x09] = 0; // unnamed
+    StoreLe32(rec + attr + attr_len_aligned, kAttrTypeEnd);
+
+    if (!PutRecord(handle, kNonResFileRecordNum, rec))
+        return false;
+
+    // Populate the 4 backing clusters (2 in run 1 + 2 in run 2).
+    const u64 cluster_lcns[4] = {
+        kNonResRun1Lcn + 0,
+        kNonResRun1Lcn + 1,
+        kNonResRun2Lcn + 0,
+        kNonResRun2Lcn + 1,
+    };
+    u8 clus[kBytesPerCluster];
+    for (u32 c = 0; c < 4u; ++c)
+    {
+        Zero(clus, sizeof(clus));
+        const u32 base_off = c * kBytesPerCluster;
+        for (u32 b = 0; b < kBytesPerCluster; ++b)
+        {
+            const u32 off = base_off + b;
+            if (off < kNonResFileLen)
+                clus[b] = NonResPatternByte(off);
+        }
+        if (drivers::storage::BlockDeviceWrite(handle, cluster_lcns[c] * kSectorsPerCluster, kSectorsPerCluster,
+                                               clus) != 0)
+            return false;
+    }
+    return true;
+}
+
 bool BuildSyntheticVolume(u32 handle)
 {
     return PutBootSector(handle) && PutRootRecord(handle) && PutFileRecord(handle) && PutSubDirRecord(handle) &&
            PutDeepFileRecord(handle) && PutBigDirRecord(handle) && PutBigFileRecord(handle) &&
-           PutBigDirIndexBlocks(handle);
+           PutBigDirIndexBlocks(handle) && PutNonResFileAndData(handle);
 }
 
 void Fail(const char* phase)
@@ -966,6 +1054,78 @@ void NtfsSelfTest()
         }
     }
 
+    // ---- Phase 9b: non-resident multi-run $DATA ("nonres.bin") on the
+    // foreign synthetic volume. Exercises extent-list decode across two
+    // disjoint 2-cluster runs (LCN 108..109 + LCN 114..115), cross-run
+    // boundary reads, EOF clamping, past-EOF zero read, and VFS size.
+    {
+        DirEntry nrde{};
+        if (!NtfsFindInRoot(*v, kNonResFileName, &nrde) || nrde.is_directory ||
+            nrde.mft_reference != kNonResFileRecordNum)
+        {
+            Fail("nonres-find");
+            return;
+        }
+        u8 nrrec[kRecordSize];
+        DataLocation nrdata{};
+        if (!NtfsReadMftRecord(*v, nrde.mft_reference, nrrec) || !NtfsResolveData(*v, nrrec, &nrdata) ||
+            !nrdata.valid || nrdata.resident || nrdata.size_bytes != kNonResFileLen ||
+            nrdata.initialized_size != kNonResFileLen || nrdata.run_count != 2 ||
+            nrdata.runs[0].lcn != kNonResRun1Lcn || nrdata.runs[0].clusters != kNonResRun1Clusters ||
+            nrdata.runs[1].lcn != kNonResRun2Lcn || nrdata.runs[1].clusters != kNonResRun2Clusters)
+        {
+            Fail("nonres-resolve-extents");
+            return;
+        }
+        // Read across the disjoint run1->run2 boundary (byte 1024).
+        u8 span[64] = {};
+        u64 nread_span = 0;
+        if (!NtfsReadFile(*v, nrrec, nrdata, 1000, span, sizeof(span), &nread_span) || nread_span != sizeof(span))
+        {
+            Fail("nonres-cross-run-read");
+            return;
+        }
+        for (u32 i = 0; i < sizeof(span); ++i)
+        {
+            if (span[i] != NonResPatternByte(1000u + i))
+            {
+                Fail("nonres-cross-run-content");
+                return;
+            }
+        }
+        // Tail read clamped cleanly at logical EOF (1750 - 1700 = 50 bytes).
+        u8 tail[128] = {};
+        u64 nread_tail = 0;
+        if (!NtfsReadFile(*v, nrrec, nrdata, 1700, tail, sizeof(tail), &nread_tail) || nread_tail != 50)
+        {
+            Fail("nonres-eof-clamp");
+            return;
+        }
+        for (u32 i = 0; i < 50u; ++i)
+        {
+            if (tail[i] != NonResPatternByte(1700u + i))
+            {
+                Fail("nonres-eof-content");
+                return;
+            }
+        }
+        // Past-EOF read must return 0 bytes without error.
+        u64 nread_past = 99;
+        if (!NtfsReadFile(*v, nrrec, nrdata, kNonResFileLen, tail, 16, &nread_past) || nread_past != 0)
+        {
+            Fail("nonres-past-eof");
+            return;
+        }
+        // VFS resolution + size check for the non-resident file.
+        const VfsNode nrnode = VfsResolve(RamfsTrustedRoot(), "/mnt/ntfs-selftest/nonres.bin", 256);
+        if (nrnode.backend != VfsBackend::Ntfs || !VfsNodeIsFile(nrnode) ||
+            nrnode.ntfs_mft_reference != kNonResFileRecordNum || VfsNodeSize(nrnode) != kNonResFileLen)
+        {
+            Fail("nonres-vfs");
+            return;
+        }
+    }
+
     // ---- Phase 8: Foreign NTFS write refusal gate (read-only guarantee).
     Volume* foreign_mut = NtfsVolumeByHandleMutable(handle);
     if (foreign_mut == nullptr || NtfsVolumeIsDuetOsOwned(foreign_mut) || NtfsVolumeIsWritable(foreign_mut))
@@ -1169,8 +1329,9 @@ void NtfsSelfTest()
         return;
     }
 
-    SerialWrite("[ntfs-selftest] PASS (foreign RO + refusal; DuetOS-owned RW: probe+create+write+promote+"
-                "gap-zero+truncate/demote+rename+delete+$I30-INDX-spill+$LogFile+VFS verified)\n");
+    SerialWrite("[ntfs-selftest] PASS (foreign RO + non-resident multi-run $DATA + refusal; DuetOS-owned RW: "
+                "probe+create+write+promote+gap-zero+truncate/demote+rename+delete+$I30-INDX-spill+$LogFile+VFS "
+                "verified)\n");
 }
 
 } // namespace duetos::fs::ntfs

@@ -966,8 +966,39 @@ constinit RamfsNode k_trusted_lib_dir = {
     .file_size = 0,
 };
 
+// Writable ramfs scratch directory (`/scratch`) backed by a bounded `.bss`
+// dynamic-node pool so callers (such as the Files app DELETE gesture) can
+// create and unlink transient ramfs files while boot-critical constinit
+// system entries (`/etc`, `/bin`, `/lib`, `/proc`, `/sys`) remain immutable.
+struct DynamicRamfsSlot
+{
+    bool in_use;
+    char name[kRamfsDynamicNameMax];
+    u8 data[kRamfsDynamicFileMax];
+    RamfsNode node;
+};
+
+constinit sync::SpinLock g_ramfs_mut_lock = {};
+constinit DynamicRamfsSlot g_dyn_slots[kRamfsDynamicCap] = {};
+constinit const RamfsNode* g_scratch_children[kRamfsDynamicCap + 1] = {};
+constinit u64 g_ramfs_generation = 1;
+
+constinit RamfsNode k_trusted_scratch_dir = {
+    .name = "scratch",
+    .type = RamfsNodeType::kDir,
+    .children = g_scratch_children,
+    .file_bytes = nullptr,
+    .file_size = 0,
+};
+
 constinit const RamfsNode* const k_trusted_root_children[] = {
-    &k_trusted_etc_dir, &k_trusted_bin_dir, &k_trusted_lib_dir, &k_proc_dir, &k_sys_dir, nullptr,
+    &k_trusted_etc_dir,
+    &k_trusted_bin_dir,
+    &k_trusted_lib_dir,
+    &k_proc_dir,
+    &k_sys_dir,
+    &k_trusted_scratch_dir,
+    nullptr,
 };
 
 constinit RamfsNode k_trusted_root = {
@@ -1033,6 +1064,22 @@ void RamfsInit()
     }
     g_lib_children[n] = nullptr;
 
+    {
+        sync::SpinLockGuard guard(g_ramfs_mut_lock);
+        for (u32 i = 0; i < kRamfsDynamicCap; ++i)
+        {
+            g_dyn_slots[i].in_use = false;
+            g_dyn_slots[i].name[0] = '\0';
+            g_dyn_slots[i].node.name = g_dyn_slots[i].name;
+            g_dyn_slots[i].node.type = RamfsNodeType::kFile;
+            g_dyn_slots[i].node.children = nullptr;
+            g_dyn_slots[i].node.file_bytes = g_dyn_slots[i].data;
+            g_dyn_slots[i].node.file_size = 0;
+            g_scratch_children[i] = nullptr;
+        }
+        g_scratch_children[kRamfsDynamicCap] = nullptr;
+    }
+
     core::Log(core::LogLevel::Info, "fs/ramfs", "ramfs trees seeded");
 }
 
@@ -1070,7 +1117,276 @@ void RamfsTeardown()
             g_inspect_slots[i].node.file_size = 0;
         }
     }
+    {
+        sync::SpinLockGuard guard(g_ramfs_mut_lock);
+        for (u32 i = 0; i < kRamfsDynamicCap; ++i)
+        {
+            g_dyn_slots[i].in_use = false;
+            g_dyn_slots[i].name[0] = '\0';
+            g_dyn_slots[i].node.name = g_dyn_slots[i].name;
+            g_dyn_slots[i].node.type = RamfsNodeType::kFile;
+            g_dyn_slots[i].node.children = nullptr;
+            g_dyn_slots[i].node.file_bytes = g_dyn_slots[i].data;
+            g_dyn_slots[i].node.file_size = 0;
+            g_scratch_children[i] = nullptr;
+        }
+        g_scratch_children[kRamfsDynamicCap] = nullptr;
+        __atomic_fetch_add(&g_ramfs_generation, 1ULL, __ATOMIC_ACQ_REL);
+    }
     core::Log(core::LogLevel::Info, "fs/ramfs", "snapshot buffers cleared");
+}
+
+namespace
+{
+
+bool RamfsStrEq(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    u32 i = 0;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+bool ValidDynamicName(const char* name, u32* out_len)
+{
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    u32 len = 0;
+    while (name[len] != '\0')
+    {
+        const u8 c = static_cast<u8>(name[len]);
+        if (c == '/' || c < 0x20u || c == 0x7Fu)
+            return false;
+        ++len;
+        if (len >= kRamfsDynamicNameMax)
+            return false;
+    }
+    if (name[0] == '.' && (len == 1u || (len == 2u && name[1] == '.')))
+        return false;
+    if (out_len != nullptr)
+        *out_len = len;
+    return true;
+}
+
+i32 FindDynamicSlotLocked(const RamfsNode* n)
+{
+    if (n == nullptr)
+        return -1;
+    for (u32 i = 0; i < kRamfsDynamicCap; ++i)
+    {
+        if (g_dyn_slots[i].in_use && &g_dyn_slots[i].node == n)
+            return static_cast<i32>(i);
+    }
+    return -1;
+}
+
+bool IsDynamicWritableNode(const RamfsNode* n)
+{
+    if (n == nullptr)
+        return false;
+    for (u32 i = 0; i < kRamfsDynamicCap; ++i)
+    {
+        if (n == &g_dyn_slots[i].node)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+const RamfsNode* RamfsWritableDir()
+{
+    return &k_trusted_scratch_dir;
+}
+
+bool RamfsIsNodeMutable(const RamfsNode* n)
+{
+    if (n == nullptr)
+        return false;
+    sync::SpinLockGuard guard(g_ramfs_mut_lock);
+    return FindDynamicSlotLocked(n) >= 0;
+}
+
+const RamfsNode* RamfsFindWritableChild(const char* name, u64 name_len)
+{
+    if (name == nullptr || name_len == 0 || name_len >= kRamfsDynamicNameMax)
+        return nullptr;
+    sync::SpinLockGuard guard(g_ramfs_mut_lock);
+    for (u32 i = 0; i < kRamfsDynamicCap && g_scratch_children[i] != nullptr; ++i)
+    {
+        const RamfsNode* c = g_scratch_children[i];
+        if (c->name == nullptr)
+            continue;
+        bool match = true;
+        for (u64 k = 0; k < name_len; ++k)
+        {
+            if (c->name[k] == '\0' || c->name[k] != name[k])
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match && c->name[name_len] == '\0')
+            return c;
+    }
+    return nullptr;
+}
+
+bool RamfsSnapshotWritableDir(RamfsDirEntrySnapshot* out, u32 cap, u32* out_count)
+{
+    if (out_count == nullptr || (cap > 0 && out == nullptr))
+        return false;
+    sync::SpinLockGuard guard(g_ramfs_mut_lock);
+    u32 n = 0;
+    for (u32 i = 0; i < kRamfsDynamicCap && n < cap; ++i)
+    {
+        const RamfsNode* c = g_scratch_children[i];
+        if (c == nullptr)
+            break;
+        RamfsDirEntrySnapshot& dst = out[n];
+        for (u32 j = 0; j < kRamfsDynamicNameMax; ++j)
+            dst.name[j] = '\0';
+        const char* cname = c->name;
+        if (cname != nullptr)
+        {
+            u32 ci = 0;
+            while (cname[ci] != '\0' && ci + 1u < kRamfsDynamicNameMax)
+            {
+                dst.name[ci] = cname[ci];
+                ++ci;
+            }
+        }
+        dst.is_dir = (c->type == RamfsNodeType::kDir);
+        dst.file_size = c->file_size;
+        ++n;
+    }
+    *out_count = n;
+    return true;
+}
+
+RamfsStatus RamfsCreateFile(const RamfsNode* dir, const char* name, const void* data, u64 size,
+                            const RamfsNode** out_node)
+{
+    if (out_node != nullptr)
+        *out_node = nullptr;
+    u32 name_len = 0;
+    if (dir == nullptr || !ValidDynamicName(name, &name_len) || (size > 0 && data == nullptr) ||
+        size > kRamfsDynamicFileMax)
+    {
+        return RamfsStatus::InvalidArgument;
+    }
+    if (dir != &k_trusted_scratch_dir)
+    {
+        return RamfsStatus::ReadOnly;
+    }
+
+    sync::SpinLockGuard guard(g_ramfs_mut_lock);
+    u32 child_count = 0;
+    while (child_count < kRamfsDynamicCap && g_scratch_children[child_count] != nullptr)
+    {
+        if (RamfsStrEq(g_scratch_children[child_count]->name, name))
+            return RamfsStatus::AlreadyExists;
+        ++child_count;
+    }
+    if (child_count >= kRamfsDynamicCap)
+        return RamfsStatus::NoSpace;
+
+    u32 slot_idx = kRamfsDynamicCap;
+    for (u32 i = 0; i < kRamfsDynamicCap; ++i)
+    {
+        if (!g_dyn_slots[i].in_use)
+        {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx >= kRamfsDynamicCap)
+        return RamfsStatus::NoSpace;
+
+    DynamicRamfsSlot& slot = g_dyn_slots[slot_idx];
+    for (u32 i = 0; i < name_len; ++i)
+        slot.name[i] = name[i];
+    slot.name[name_len] = '\0';
+    const auto* src = static_cast<const u8*>(data);
+    for (u64 i = 0; i < size; ++i)
+        slot.data[i] = src[i];
+    slot.node.name = slot.name;
+    slot.node.type = RamfsNodeType::kFile;
+    slot.node.children = nullptr;
+    slot.node.file_bytes = slot.data;
+    slot.node.file_size = size;
+    slot.in_use = true;
+
+    g_scratch_children[child_count] = &slot.node;
+    g_scratch_children[child_count + 1u] = nullptr;
+    __atomic_fetch_add(&g_ramfs_generation, 1ULL, __ATOMIC_ACQ_REL);
+    if (out_node != nullptr)
+        *out_node = &slot.node;
+    return RamfsStatus::Ok;
+}
+
+RamfsStatus RamfsUnlink(const RamfsNode* dir, const char* name)
+{
+    if (dir == nullptr || name == nullptr || name[0] == '\0')
+        return RamfsStatus::InvalidArgument;
+    if (dir->type != RamfsNodeType::kDir || dir->children == nullptr)
+        return RamfsStatus::InvalidArgument;
+
+    if (dir != &k_trusted_scratch_dir)
+    {
+        // Protected constinit directory: distinguish missing vs read-only.
+        for (u32 i = 0; dir->children[i] != nullptr; ++i)
+        {
+            if (RamfsStrEq(dir->children[i]->name, name))
+                return RamfsStatus::ReadOnly;
+        }
+        return RamfsStatus::NotFound;
+    }
+
+    sync::SpinLockGuard guard(g_ramfs_mut_lock);
+    u32 found_idx = kRamfsDynamicCap;
+    u32 child_count = 0;
+    while (child_count < kRamfsDynamicCap && g_scratch_children[child_count] != nullptr)
+    {
+        if (found_idx == kRamfsDynamicCap && RamfsStrEq(g_scratch_children[child_count]->name, name))
+            found_idx = child_count;
+        ++child_count;
+    }
+    if (found_idx >= child_count)
+        return RamfsStatus::NotFound;
+
+    const RamfsNode* target = g_scratch_children[found_idx];
+    const i32 slot_idx = FindDynamicSlotLocked(target);
+    if (slot_idx < 0)
+        return RamfsStatus::ReadOnly;
+    if (target->type == RamfsNodeType::kDir && target->children != nullptr && target->children[0] != nullptr)
+        return RamfsStatus::NotEmpty;
+
+    for (u32 i = found_idx; i + 1u < child_count; ++i)
+        g_scratch_children[i] = g_scratch_children[i + 1u];
+    g_scratch_children[child_count - 1u] = nullptr;
+
+    __atomic_fetch_add(&g_ramfs_generation, 1ULL, __ATOMIC_ACQ_REL);
+    DynamicRamfsSlot& slot = g_dyn_slots[static_cast<u32>(slot_idx)];
+    slot.in_use = false;
+    slot.name[0] = '\0';
+    slot.node.name = slot.name;
+    slot.node.type = RamfsNodeType::kFile;
+    slot.node.children = nullptr;
+    slot.node.file_bytes = slot.data;
+    slot.node.file_size = 0;
+    return RamfsStatus::Ok;
+}
+
+u64 RamfsGeneration()
+{
+    return __atomic_load_n(&g_ramfs_generation, __ATOMIC_ACQUIRE);
 }
 
 const RamfsNode* RamfsTrustedRoot()
@@ -1115,7 +1431,16 @@ bool RamfsNodeRequiresDiagCap(const RamfsNode* n)
 
 u64 RamfsFileSize(const RamfsNode* n)
 {
-    if (n == nullptr || n->type != RamfsNodeType::kFile)
+    if (n == nullptr)
+        return 0;
+    if (IsDynamicWritableNode(n))
+    {
+        sync::SpinLockGuard guard(g_ramfs_mut_lock);
+        if (FindDynamicSlotLocked(n) < 0 || n->type != RamfsNodeType::kFile)
+            return 0;
+        return n->file_size;
+    }
+    if (n->type != RamfsNodeType::kFile)
         return 0;
     if (!IsDynamicSnapshotNode(n))
         return n->file_size;
@@ -1125,21 +1450,31 @@ u64 RamfsFileSize(const RamfsNode* n)
 
 u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
 {
-    if (n == nullptr || n->type != RamfsNodeType::kFile || dst == nullptr || len == 0)
+    if (n == nullptr || dst == nullptr || len == 0)
         return 0;
     auto copy_unlocked = [&]() -> u64
     {
+        if (n->type != RamfsNodeType::kFile)
+            return 0;
         const u64 sz = n->file_size;
-        if (offset >= sz || n->file_bytes == nullptr)
+        const u8* bytes = n->file_bytes;
+        if (offset >= sz || bytes == nullptr)
             return 0;
         const u64 rem = sz - offset;
         const u64 take = (len < rem) ? len : rem;
-        const u8* src = n->file_bytes + offset;
+        const u8* src = bytes + offset;
         auto* out = static_cast<u8*>(dst);
         for (u64 i = 0; i < take; ++i)
             out[i] = src[i];
         return take;
     };
+    if (IsDynamicWritableNode(n))
+    {
+        sync::SpinLockGuard guard(g_ramfs_mut_lock);
+        if (FindDynamicSlotLocked(n) < 0)
+            return 0;
+        return copy_unlocked();
+    }
     if (!IsDynamicSnapshotNode(n))
         return copy_unlocked();
     sync::SpinLockGuard guard(g_snapshot_lock);

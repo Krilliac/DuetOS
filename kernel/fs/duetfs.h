@@ -35,8 +35,33 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only);
 /// sector_size divides 4096.
 Device MakeBlockHandleDevice(u32 block_handle);
 
+/// Fast header check on raw block 0 bytes before invoking the full Rust
+/// superblock/layout/CRC validator. Verifies little-endian magic `"DuetFS01"`
+/// at offset 0 and version == `kVersion` at offset 8.
+inline constexpr bool DuetFsSuperblockMagicCheck(const u8* block0, usize len)
+{
+    if (block0 == nullptr || len < 12u)
+    {
+        return false;
+    }
+    u64 magic = 0;
+    for (u32 i = 0; i < 8u; ++i)
+    {
+        magic |= static_cast<u64>(block0[i]) << (i * 8u);
+    }
+    if (magic != kMagic)
+    {
+        return false;
+    }
+    const u32 version = static_cast<u32>(block0[8]) | (static_cast<u32>(block0[9]) << 8) |
+                        (static_cast<u32>(block0[10]) << 16) | (static_cast<u32>(block0[11]) << 24);
+    return version == kVersion;
+}
+
 /// True when `block_handle`'s underlying device holds a valid
-/// DuetFS v1 superblock. Cheap — issues one block read.
+/// DuetFS v9 superblock. Cheap and DMA-safe — reads block 0 into a
+/// page-aligned static bounce buffer, fast-rejects non-DuetFS magic,
+/// and validates layout + owner GUID + CRC32 via Rust `duetfs_probe`.
 bool ProbeBlockHandle(u32 block_handle);
 
 /// Boot-time DuetFS bring-up:

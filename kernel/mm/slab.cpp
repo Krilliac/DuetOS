@@ -69,12 +69,30 @@ struct Slab
 // magazine of operations on this CPU can stay on the fast path.
 inline constexpr u32 kMagazineSize = 16;
 
-struct Magazine
+struct MagazineFields
 {
-    u32 count; ///< 0..kMagazineSize objects currently cached.
+    sync::SpinLock lock; ///< Irqsave spinlock guarding this CPU's magazine against cross-CPU drain.
+    u32 count;           ///< 0..kMagazineSize objects currently cached.
     u32 _pad;
     void* objs[kMagazineSize]; ///< LIFO; pop from objs[--count], push at objs[count++].
 };
+
+constexpr u64 kMagazineCacheLinePadBytes = (64 - (sizeof(MagazineFields) % 64)) % 64;
+
+// Explicitly pad sizeof(Magazine) to a 64-byte cache-line multiple WITHOUT
+// raising alignof(Magazine) / alignof(SlabCache) above KMalloc's 16-byte
+// kHeapAlignment guarantee (avoiding over-aligned UB under UBSan).
+struct Magazine
+{
+    sync::SpinLock lock; ///< Irqsave spinlock guarding this CPU's magazine against cross-CPU drain.
+    u32 count;           ///< 0..kMagazineSize objects currently cached.
+    u32 _pad;
+    void* objs[kMagazineSize]; ///< LIFO; pop from objs[--count], push at objs[count++].
+    u8 _cacheline_pad[kMagazineCacheLinePadBytes > 0 ? kMagazineCacheLinePadBytes : 1];
+};
+
+static_assert(alignof(Magazine) <= kHeapAlignment, "Magazine alignment must not exceed kHeapAlignment");
+static_assert((sizeof(Magazine) % 64) == 0, "Magazine size must be a 64-byte cache-line multiple");
 
 bool IsPowerOfTwo(u32 x)
 {
@@ -143,6 +161,8 @@ struct SlabCache
 
     Magazine magazines[acpi::kMaxCpus];
 };
+
+static_assert(alignof(SlabCache) <= kHeapAlignment, "SlabCache alignment must not exceed KMalloc kHeapAlignment");
 
 namespace
 {
@@ -349,6 +369,23 @@ SlabCache* SlabCacheCreateCommon(const char* name, u32 obj_size, u32 alignment, 
     return c;
 }
 
+// Drain every object from a single per-CPU magazine into `out_head` under
+// that magazine's own irqsave spinlock. Never holds `SlowLockGuard` or any
+// other magazine lock at the same time (acyclic, zero nesting).
+u64 DrainOneMagazine(Magazine& m, SlabFreeNode*& out_head)
+{
+    u64 drained = 0;
+    sync::SpinLockGuard mag_guard(m.lock);
+    while (m.count > 0)
+    {
+        auto* node = static_cast<SlabFreeNode*>(m.objs[--m.count]);
+        node->next = out_head;
+        out_head = node;
+        ++drained;
+    }
+    return drained;
+}
+
 } // namespace
 
 SlabCache* SlabCacheCreate(const char* name, u32 obj_size, u32 alignment)
@@ -367,25 +404,13 @@ void SlabCacheDestroy(SlabCache* c)
     {
         return;
     }
+    // Drain every CPU's magazine back onto the global freelist BEFORE taking
+    // the slow-path lock for destruction (maintains strict zero-nesting order
+    // between per-CPU magazine locks and SlowLockGuard).
+    (void)SlabCacheDrainAllMagazines(c);
+
     {
         SlowLockGuard guard(c);
-
-        // Drain every CPU's magazine back onto the global freelist
-        // BEFORE checking obj_in_use. Magazined objects aren't "in
-        // use" by a caller, so they don't fail the live-allocations
-        // check; but draining is the cleanest way to ensure the
-        // poison invariants hold across destruction and to make the
-        // bookkeeping snapshot below internally consistent.
-        for (u32 cpu = 0; cpu < acpi::kMaxCpus; ++cpu)
-        {
-            Magazine& m = c->magazines[cpu];
-            while (m.count > 0)
-            {
-                auto* node = static_cast<SlabFreeNode*>(m.objs[--m.count]);
-                node->next = c->free_head;
-                c->free_head = node;
-            }
-        }
 
         // Magazines are now empty and the lock is held — a quiescent
         // point where the full invariant set must hold.
@@ -411,12 +436,15 @@ void* SlabAlloc(SlabCache* c)
     void* obj = nullptr;
 
     // ---- Fast path: pop from this CPU's magazine. -----------------
+    // IrqOff pins us to this CPU's cache line; m.lock serialises against
+    // concurrent cross-CPU SlabCacheDrainAllMagazines.
     {
         IrqOff guard;
         const u32 cpu = cpu::CurrentCpuIdOrBsp();
         if (cpu < acpi::kMaxCpus)
         {
             Magazine& m = c->magazines[cpu];
+            sync::SpinLockGuard mag_guard(m.lock);
             if (m.count > 0)
             {
                 obj = m.objs[--m.count];
@@ -486,6 +514,7 @@ void* SlabAlloc(SlabCache* c)
             if (cpu < acpi::kMaxCpus)
             {
                 Magazine& m = c->magazines[cpu];
+                sync::SpinLockGuard mag_guard(m.lock);
                 while (refill != nullptr && m.count < kMagazineSize)
                 {
                     SlabFreeNode* next = refill->next;
@@ -559,6 +588,7 @@ void SlabFree(SlabCache* c, void* obj)
         if (cpu < acpi::kMaxCpus)
         {
             Magazine& m = c->magazines[cpu];
+            sync::SpinLockGuard mag_guard(m.lock);
             if (m.count < kMagazineSize)
             {
                 m.objs[m.count++] = obj;
@@ -583,6 +613,7 @@ void SlabFree(SlabCache* c, void* obj)
         if (cpu < acpi::kMaxCpus)
         {
             Magazine& m = c->magazines[cpu];
+            sync::SpinLockGuard mag_guard(m.lock);
             while (drain_count < kMagazineSize / 2 && m.count > 0)
             {
                 auto* node = static_cast<SlabFreeNode*>(m.objs[--m.count]);
@@ -619,27 +650,13 @@ void SlabCacheDrainLocalMagazine(SlabCache* c)
         return;
     }
 
-    // Pop the CALLING CPU's magazine into a local list under IrqOff —
-    // a magazine is only ever touched IRQs-off on its owning CPU, so
-    // this is the one magazine we can drain without racing a lock-free
-    // fast path. (Cross-CPU drain needs an IPI; see the GAP note in
-    // slab.h.) Then splice onto the global freelist under the
-    // slow-path lock. Counters don't move: the objects were free in
-    // the magazine and stay free on the freelist — only their
-    // location changes, same as the Alloc-side bulk refill.
     SlabFreeNode* head = nullptr;
     {
         IrqOff guard;
         const u32 cpu = cpu::CurrentCpuIdOrBsp();
         if (cpu < acpi::kMaxCpus)
         {
-            Magazine& m = c->magazines[cpu];
-            while (m.count > 0)
-            {
-                auto* node = static_cast<SlabFreeNode*>(m.objs[--m.count]);
-                node->next = head;
-                head = node;
-            }
+            (void)DrainOneMagazine(c->magazines[cpu], head);
         }
     }
     if (head == nullptr)
@@ -655,6 +672,39 @@ void SlabCacheDrainLocalMagazine(SlabCache* c)
         c->free_head = head;
         head = next;
     }
+}
+
+u64 SlabCacheDrainAllMagazines(SlabCache* c)
+{
+    if (c == nullptr)
+    {
+        return 0;
+    }
+
+    // Drain every CPU's magazine into a single private batch, acquiring and
+    // releasing each magazine's own irqsave spinlock in ascending CPU order.
+    // SlowLockGuard is never held across a magazine lock, preventing any
+    // AB-BA inversion with fast-path alloc/free on peer CPUs.
+    SlabFreeNode* head = nullptr;
+    u64 total_drained = 0;
+    for (u32 cpu = 0; cpu < acpi::kMaxCpus; ++cpu)
+    {
+        total_drained += DrainOneMagazine(c->magazines[cpu], head);
+    }
+    if (head == nullptr)
+    {
+        return 0;
+    }
+
+    SlowLockGuard guard(c);
+    while (head != nullptr)
+    {
+        SlabFreeNode* next = head->next;
+        head->next = c->free_head;
+        c->free_head = head;
+        head = next;
+    }
+    return total_drained;
 }
 
 SlabStats SlabCacheStatsRead(const SlabCache* c)
@@ -740,6 +790,34 @@ void SlabSelfTest()
         const auto s = SlabCacheStatsRead(c);
         KASSERT(s.obj_in_use == 0, "slab", "self-test: in_use != 0 after drain");
         KASSERT(s.free_count == kAllocCount + 1, "slab", "self-test: free_count mismatch");
+    }
+
+    // Cross-CPU magazine drain check: move one freed object into a remote CPU's
+    // magazine slot (quiescent boot self-test) and verify SlabCacheDrainAllMagazines
+    // reclaims BOTH local and remote magazines back to the global freelist.
+    {
+        const u32 local_cpu = cpu::CurrentCpuIdOrBsp();
+        const u32 remote_cpu = (local_cpu + 1u) % static_cast<u32>(acpi::kMaxCpus);
+        void* remote_obj = nullptr;
+        {
+            sync::SpinLockGuard local_guard(c->magazines[local_cpu].lock);
+            if (c->magazines[local_cpu].count > 0)
+            {
+                remote_obj = c->magazines[local_cpu].objs[--c->magazines[local_cpu].count];
+            }
+        }
+        if (remote_obj != nullptr)
+        {
+            sync::SpinLockGuard remote_guard(c->magazines[remote_cpu].lock);
+            c->magazines[remote_cpu].objs[c->magazines[remote_cpu].count++] = remote_obj;
+        }
+        const u64 drained = SlabCacheDrainAllMagazines(c);
+        KASSERT(drained > 0, "slab", "self-test: SlabCacheDrainAllMagazines drained 0 objects");
+        for (u32 cpu = 0; cpu < acpi::kMaxCpus; ++cpu)
+        {
+            KASSERT(c->magazines[cpu].count == 0, "slab",
+                    "self-test: magazine still non-empty after SlabCacheDrainAllMagazines");
+        }
     }
 
     // Single-threaded here: take the lock to satisfy the

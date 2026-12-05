@@ -148,11 +148,16 @@ void SlabFree(SlabCache* c, void* obj);
 /// the cache's global freelist. Memory-pressure helper: magazined
 /// objects are already free, this just consolidates them where any
 /// CPU's slow path can reach them. nullptr is a no-op.
-/// GAP: drains only the calling CPU's magazine — a cross-CPU drain
-/// would race the owners' IRQ-off lock-free fast paths and needs an
-/// IPI; revisit if pressure telemetry shows remote magazines pinning
-/// meaningful bytes.
 void SlabCacheDrainLocalMagazine(SlabCache* c);
+
+/// Push every object cached in ALL CPUs' per-CPU magazines back onto
+/// the cache's global freelist. Each CPU's magazine is protected by its
+/// own irqsave spinlock and drained one CPU at a time without nesting
+/// against the cache slow-path lock, then the collected batch is spliced
+/// onto the global freelist under the slow-path lock. Safe on SMP and
+/// from IRQ context for irq-safe caches. Returns total objects drained
+/// (0 on nullptr or already-empty magazines).
+u64 SlabCacheDrainAllMagazines(SlabCache* c);
 
 struct SlabStats
 {

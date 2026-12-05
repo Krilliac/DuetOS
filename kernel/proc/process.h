@@ -569,9 +569,9 @@ struct Process
         // with the source fd. The OFD object is that shared,
         // refcounted description: dup bumps its refcount, close drops
         // it, the last close releases it. `offset` below stays as a
-        // live write-through mirror of the OFD's offset so the
-        // existing syscall TUs that read `linux_fds[fd].offset`
-        // inline keep working unchanged.
+        // lock-maintained write-through mirror of the OFD's offset; all
+        // Linux syscall TUs route offset reads/writes/advances through the
+        // synchronized OFD accessors (`LinuxFdIoGuard*` / `ProcessLinuxFdOffset*`).
         u16 ofd;
         // For regular files these are compatibility mirrors of the shared
         // OFD backing metadata. For non-file states first_cluster remains the
@@ -1429,17 +1429,14 @@ struct Process
     u32 _static_tls_pad;
     TlsModuleDesc tls_modules[kTlsMaxModules];
 
-    // Win32 VirtualAlloc bump arena — backs VirtualAlloc /
-    // VirtualFree / VirtualProtect. Each SYS_VMAP
-    // request rounds the size up to page multiples, allocates
-    // fresh frames via AllocateFrame, maps them RW + NX + User
-    // at the current cursor VA, then bumps the cursor.
-    //
-    // v0 is bump-only — VirtualFree is documented as a leak.
-    // A follow-up adds a free list once a real workload
-    // proves the leak matters. The cap is generous enough for
-    // most CRT startups (heap fallback, TLS slot tables,
-    // __chkstk probe area) to fit without needing reclaim.
+    // Win32 VirtualAlloc arena — backs VirtualAlloc /
+    // VirtualFree / VirtualProtect / SYS_VMAP / fiber stacks.
+    // Protected by `vmap_lock` (never log or sleep while held).
+    // `VmapAllocPages` searches the sorted coalescing free-range list
+    // (`vmap_free_ranges`) first-fit (splitting remainders cleanly) before
+    // advancing `vmap_pages_used` / `vmap_high_pages_used`. `VmapFreePages`
+    // inserts, coalesces adjacent ranges, and shrinks the arena bump cursor
+    // whenever a freed range meets the active tail.
     //
     // vmap_base is 0x40000000 — below the Win32 heap (0x50000000)
     // and distinct from the stubs page (0x60000000), proc-env
@@ -1465,9 +1462,19 @@ struct Process
     static_assert(kWin32VmapHighCapPages <= 0xFFFFFFFFULL, "high VirtualAlloc cap must fit Win32VmapRegion::pages u32");
     static_assert(kWin32VmapHighVa + kWin32VmapHighCapPages * 4096ULL < 0x00007FFF00000000ULL,
                   "high VirtualAlloc arena must stay inside canonical 64-bit user space");
+    struct VmapFreeRange
+    {
+        u64 base_va; // page-aligned start VA (0 = unused)
+        u64 pages;   // contiguous 4 KiB page count
+    };
+    static constexpr u64 kWin32VmapFreeCap = 128;
+    sync::SpinLock vmap_lock;
     u64 vmap_base;            // = kWin32VmapBase after PE load
     u64 vmap_pages_used;      // low-VA bump cursor in pages
     u64 vmap_high_pages_used; // 64-bit high-VA bump cursor in pages (zero-init by ProcessCreate)
+    VmapFreeRange vmap_free_ranges[kWin32VmapFreeCap];
+    u32 vmap_free_count;
+    u32 _vmap_free_pad;
 
     // VirtualAlloc reserve/commit tracking (T5-01). Small regions
     // (<= kWin32VmapRegionPagesMax = 32 pages) use exact per-page
@@ -2919,9 +2926,10 @@ bool LinuxFdGetCloexec(const Process* p, u32 fd);
 /// refcounted object that dup()/dup2()/dup3()/fork make the new
 /// fd SHARE with the source fd — one file offset + one set of
 /// O_* status flags per open, exactly as POSIX requires. These
-/// are the authoritative read/write path for a slot's offset and
-/// status flags; they keep `linux_fds[fd].offset` mirrored so the
-/// existing inline readers still see the live value.
+/// are the authoritative synchronized read/write/advance paths
+/// for a slot's offset and status flags (`linux_fd_lock` -> `g_ofd_lock`);
+/// all Linux syscall TUs route through these or `LinuxFdIoGuard*` with zero
+/// unsynchronized inline writes to `linux_fds[fd].offset`.
 ///
 /// `LinuxFdOpenDescription` allocates a fresh OFD for a slot
 /// (called at open/pipe/socket/etc. creation time when a brand-new
@@ -2930,6 +2938,11 @@ bool LinuxFdGetCloexec(const Process* p, u32 fd);
 bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_flags);
 u64 LinuxFdGetOffset(const Process* p, u32 fd);
 void LinuxFdSetOffset(Process* p, u32 fd, u64 offset);
+bool LinuxFdAdvanceOffset(Process* p, u32 fd, u64 delta, u64* previous_out = nullptr, u64* current_out = nullptr);
+u64 ProcessLinuxFdOffsetGet(const Process* p, u32 fd);
+void ProcessLinuxFdOffsetSet(Process* p, u32 fd, u64 offset);
+bool ProcessLinuxFdOffsetAdvance(Process* p, u32 fd, u64 delta, u64* previous_out = nullptr,
+                                 u64* current_out = nullptr);
 u32 LinuxFdGetStatusFlags(const Process* p, u32 fd);
 void LinuxFdSetStatusFlags(Process* p, u32 fd, u32 status_flags);
 
@@ -2986,6 +2999,21 @@ void LinuxFdCloseOnExec(Process* p);
 /// dup / cloexec-set / inherit / close-on-exec. Panics on any
 /// invariant violation.
 void LinuxFdSelfTest();
+
+/// Allocate `pages` contiguous 4 KiB virtual pages from `proc`'s Win32 vmap
+/// arena (`high_va == false`: low 256 MiB arena; `high_va == true`: 64-bit
+/// high-VA arena, rejected for 32-bit PE32 processes). `alignment_pages` must
+/// be 0 (treated as 1) or a power of two (e.g. 16 for 64 KiB granularity).
+/// Searches the sorted coalescing free-range list first-fit (splitting any
+/// unallocated prefix/suffix cleanly) before bumping the arena cursor.
+/// Synchronised under `proc->vmap_lock`. Returns 0 on failure.
+u64 VmapAllocPages(Process* proc, u64 pages, u64 alignment_pages, bool high_va);
+
+/// Return `[base_va, base_va + pages * 4096)` to `proc`'s vmap free-range list,
+/// coalescing with adjacent free neighbours and shrinking the arena bump cursor
+/// whenever the freed tail meets it. Defensive no-op on invalid/out-of-arena
+/// or overlapping ranges. Synchronised under `proc->vmap_lock`.
+void VmapFreePages(Process* proc, u64 base_va, u64 pages);
 
 } // namespace duetos::core
 

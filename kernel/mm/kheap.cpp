@@ -273,23 +273,35 @@ void FreelistInsertAndCoalesce(ChunkHeader* chunk)
     }
 
     // Address-ordered-freelist invariant, in O(1) local form:
-    // prev < chunk < chunk->next. The entire coalescing scheme
-    // (and the insertion walk itself) assumes strict address
-    // ordering; a mis-ordered insert silently corrupts the heap.
-    // Debug-only — the always-on magic checks below catch the
-    // corruption that ordering breakage usually rides in on.
+    // prev < chunk < chunk->next and non-overlapping. The entire coalescing
+    // scheme (and the insertion walk itself) assumes strict address ordering;
+    // a mis-ordered or overlapping insert silently corrupts the heap.
     DEBUG_ASSERT(prev == nullptr || prev < chunk, "mm/kheap", "freelist not address-ordered (prev >= chunk)");
     DEBUG_ASSERT(chunk->next == nullptr || chunk < chunk->next, "mm/kheap",
                  "freelist not address-ordered (chunk >= next)");
+    if (prev != nullptr && reinterpret_cast<const u8*>(prev) + prev->size > reinterpret_cast<const u8*>(chunk))
+    {
+        PanicHeapCorrupt("Coalesce: backward neighbour overlaps freed chunk", chunk);
+    }
+    if (chunk->next != nullptr &&
+        reinterpret_cast<const u8*>(chunk) + chunk->size > reinterpret_cast<const u8*>(chunk->next))
+    {
+        PanicHeapCorrupt("Coalesce: freed chunk overlaps forward neighbour", chunk);
+    }
 
     // Coalesce forward (chunk + next). Verify magic before folding —
     // if the "free" successor got its magic clobbered we'd silently
-    // absorb corrupt bytes into `chunk`'s size.
+    // absorb corrupt bytes into `chunk`'s size. Invalidate the absorbed
+    // header so a stale pointer to it can never pass a Free-magic check.
     if (chunk->next != nullptr && ChunkAdjacent(chunk, chunk->next))
     {
-        AssertMagic(chunk->next, kHeapMagicFree, "Coalesce: forward neighbour not Free");
-        chunk->size += chunk->next->size;
-        chunk->next = chunk->next->next;
+        ChunkHeader* absorbed = chunk->next;
+        AssertMagic(absorbed, kHeapMagicFree, "Coalesce: forward neighbour not Free");
+        chunk->size += absorbed->size;
+        chunk->next = absorbed->next;
+        absorbed->magic = 0;
+        absorbed->size = 0;
+        absorbed->next = nullptr;
     }
 
     // Coalesce backward (prev + chunk). `prev` was captured during the
@@ -300,7 +312,36 @@ void FreelistInsertAndCoalesce(ChunkHeader* chunk)
         AssertMagic(prev, kHeapMagicFree, "Coalesce: backward neighbour not Free");
         prev->size += chunk->size;
         prev->next = chunk->next;
+        chunk->magic = 0;
+        chunk->size = 0;
+        chunk->next = nullptr;
     }
+}
+
+// Drain every parked chunk from size-class bins back into the address-ordered
+// coalescing freelist. Caller holds `g_kheap_lock`. Returns true if at least
+// one binned chunk was reclaimed.
+bool DrainBinsLocked()
+{
+    bool drained_any = false;
+    for (u32 b = 0; b < kBinCount; ++b)
+    {
+        ChunkHeader* head = g_bins[b];
+        if (head == nullptr)
+        {
+            continue;
+        }
+        drained_any = true;
+        g_bins[b] = nullptr;
+        g_bin_count[b] = 0;
+        while (head != nullptr)
+        {
+            ChunkHeader* next = head->next;
+            FreelistInsertAndCoalesce(head);
+            head = next;
+        }
+    }
+    return drained_any;
 }
 
 } // namespace
@@ -426,77 +467,88 @@ void* KMalloc(u64 bytes)
         }
     }
 
-    ChunkHeader* prev = nullptr;
-    ChunkHeader* cursor = g_freelist;
-    while (cursor != nullptr)
+    for (u32 attempt = 0; attempt < 2; ++attempt)
     {
-        // Every chunk on the freelist MUST have the Free magic. A Live
-        // magic here means a double-free somewhere stitched an allocated
-        // chunk into the freelist; random bytes mean heap header got
-        // overwritten by an OOB write. Either way: heap integrity is
-        // gone — halt loud, don't silently heal.
-        AssertMagic(cursor, kHeapMagicFree, "KMalloc: corrupt magic on freelist chunk");
-        if (cursor->next != nullptr)
+        ChunkHeader* prev = nullptr;
+        ChunkHeader* cursor = g_freelist;
+        while (cursor != nullptr)
         {
-            util::PrefetchReadOnce(cursor->next);
-        }
-
-        if (cursor->size >= needed)
-        {
-            // Split if the remainder can hold another minimum-sized chunk
-            // (header + one alignment unit of payload). Otherwise hand out
-            // the whole chunk and tolerate the small internal fragmentation.
-            constexpr u64 kMinSplit = sizeof(ChunkHeader) + kHeapAlignment;
-            const u64 remainder = cursor->size - needed;
-            if (remainder >= kMinSplit)
+            // Every chunk on the freelist MUST have the Free magic. A Live
+            // magic here means a double-free somewhere stitched an allocated
+            // chunk into the freelist; random bytes mean heap header got
+            // overwritten by an OOB write. Either way: heap integrity is
+            // gone — halt loud, don't silently heal.
+            AssertMagic(cursor, kHeapMagicFree, "KMalloc: corrupt magic on freelist chunk");
+            if (cursor->next != nullptr)
             {
-                auto* split = reinterpret_cast<ChunkHeader*>(reinterpret_cast<u8*>(cursor) + needed);
-                util::PrefetchWriteKeep(split);
-                split->size = remainder;
-                split->magic = kHeapMagicFree;
-                split->next = cursor->next;
-                split->caller_rip = 0;
-                cursor->size = needed;
-                if (prev == nullptr)
+                util::PrefetchReadOnce(cursor->next);
+            }
+
+            if (cursor->size >= needed)
+            {
+                // Split only if the remainder can hold a complete minimum-sized
+                // allocatable chunk (header + one alignment unit + trailer canary),
+                // matching KFree's minimum-chunk-size floor and avoiding
+                // unallocatable runt fragments.
+                constexpr u64 kMinSplit = sizeof(ChunkHeader) + kHeapAlignment + kHeapTrailerCanaryBytes;
+                const u64 remainder = cursor->size - needed;
+                if (remainder >= kMinSplit)
                 {
-                    g_freelist = split;
+                    auto* split = reinterpret_cast<ChunkHeader*>(reinterpret_cast<u8*>(cursor) + needed);
+                    util::PrefetchWriteKeep(split);
+                    split->size = remainder;
+                    split->magic = kHeapMagicFree;
+                    split->next = cursor->next;
+                    split->caller_rip = 0;
+                    cursor->size = needed;
+                    if (prev == nullptr)
+                    {
+                        g_freelist = split;
+                    }
+                    else
+                    {
+                        prev->next = split;
+                    }
                 }
                 else
                 {
-                    prev->next = split;
+                    if (prev == nullptr)
+                    {
+                        g_freelist = cursor->next;
+                    }
+                    else
+                    {
+                        prev->next = cursor->next;
+                    }
                 }
-            }
-            else
-            {
-                if (prev == nullptr)
-                {
-                    g_freelist = cursor->next;
-                }
-                else
-                {
-                    prev->next = cursor->next;
-                }
-            }
 
-            cursor->magic = kHeapMagicLive;
-            cursor->next = nullptr; // not on freelist anymore
-            // Caller-RIP tagging (plan D6). `__builtin_return_address(0)`
-            // captures the address inside KMalloc's caller right after
-            // its `call kheap+offset`. KMalloc is not inlined (external
-            // linkage in a .cpp), so this attribution is stable. The
-            // shell `heap leaks` command aggregates by this RIP.
-            cursor->caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
-            ++g_alloc_count;
-            // Stamp the trailing red zone. Sits at chunk_end -
-            // kHeapTrailerCanaryBytes — i.e. immediately after the
-            // user-visible payload. Any linear overrun by even one
-            // word lands here and is detected on KFree.
-            u8* canary_at = reinterpret_cast<u8*>(cursor) + cursor->size - kHeapTrailerCanaryBytes;
-            WriteHeapTrailerCanary(canary_at);
-            return reinterpret_cast<void*>(reinterpret_cast<u8*>(cursor) + sizeof(ChunkHeader));
+                cursor->magic = kHeapMagicLive;
+                cursor->next = nullptr; // not on freelist anymore
+                // Caller-RIP tagging (plan D6). `__builtin_return_address(0)`
+                // captures the address inside KMalloc's caller right after
+                // its `call kheap+offset`. KMalloc is not inlined (external
+                // linkage in a .cpp), so this attribution is stable. The
+                // shell `heap leaks` command aggregates by this RIP.
+                cursor->caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+                ++g_alloc_count;
+                // Stamp the trailing red zone. Sits at chunk_end -
+                // kHeapTrailerCanaryBytes — i.e. immediately after the
+                // user-visible payload. Any linear overrun by even one
+                // word lands here and is detected on KFree.
+                u8* canary_at = reinterpret_cast<u8*>(cursor) + cursor->size - kHeapTrailerCanaryBytes;
+                WriteHeapTrailerCanary(canary_at);
+                return reinterpret_cast<void*>(reinterpret_cast<u8*>(cursor) + sizeof(ChunkHeader));
+            }
+            prev = cursor;
+            cursor = cursor->next;
         }
-        prev = cursor;
-        cursor = cursor->next;
+        // If parked size-class bin chunks fragmented the freelist, drain and
+        // coalesce them once before declaring pool exhaustion.
+        if (attempt == 0 && DrainBinsLocked())
+        {
+            continue;
+        }
+        break;
     }
 
     // Pool exhausted. Once-per-boot to avoid log floods under sustained
@@ -765,34 +817,20 @@ void KMallocRouteDrain()
     }
     for (u32 i = 0; i < kSlabRouteClassCount; ++i)
     {
-        SlabCacheDrainLocalMagazine(g_route_caches[i]);
+        (void)SlabCacheDrainAllMagazines(g_route_caches[i]);
     }
 }
 
 void KernelHeapDrainBins()
 {
-    // Drain the route caches' local magazines first, and BEFORE the
+    // Drain the route caches' magazines across all CPUs first, and BEFORE the
     // kheap lock (route-cache -> kheap order, same as the alloc path).
     // Existing memory-pressure call sites (env/autonomic MemReclaim)
     // thereby reclaim both layers with their one existing call.
     KMallocRouteDrain();
 
     sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
-    for (u32 b = 0; b < kBinCount; ++b)
-    {
-        ChunkHeader* head = g_bins[b];
-        g_bins[b] = nullptr;
-        g_bin_count[b] = 0;
-        while (head != nullptr)
-        {
-            ChunkHeader* next = head->next;
-            // Magic is already Free; size is exact for the bin. Push
-            // back into the address-ordered freelist so coalescing
-            // restores the pool to one big chunk if the rest is empty.
-            FreelistInsertAndCoalesce(head);
-            head = next;
-        }
-    }
+    (void)DrainBinsLocked();
 }
 
 u32 KernelHeapTopAllocators(HeapLeakEntry* out, u32 out_capacity)
@@ -964,19 +1002,25 @@ void KernelHeapSelfTest()
         PanicHeap("self-test: alloc/free counters drifted");
     }
 
-    // Free the others; the freelist should coalesce back into a single
-    // chunk equal to the original pool.
+    // Free the others and drain size-class bins so every chunk actually
+    // returns to the coalescing freelist; verify the pool coalesced back
+    // into one single contiguous chunk covering the entire pool.
     KFree(a);
     KFree(c);
+    KernelHeapDrainBins();
 
     const KernelHeapStats merged = KernelHeapStatsRead();
-    if (merged.free_bytes != baseline.pool_bytes || merged.free_chunk_count != 1)
+    if (merged.free_bytes != baseline.pool_bytes || merged.free_chunk_count != 1 ||
+        merged.largest_free_run != baseline.pool_bytes || merged.binned_chunk_count != 0)
     {
         SerialWrite("  free_bytes      : ");
         SerialWriteHex(merged.free_bytes);
         SerialWrite("\n");
         SerialWrite("  free_chunk_count: ");
         SerialWriteHex(merged.free_chunk_count);
+        SerialWrite("\n");
+        SerialWrite("  largest_free_run: ");
+        SerialWriteHex(merged.largest_free_run);
         SerialWrite("\n");
         PanicHeap("self-test: freelist did not coalesce back to one chunk");
     }
@@ -985,6 +1029,46 @@ void KernelHeapSelfTest()
     SerialWrite(" chunks=");
     SerialWriteHex(merged.free_chunk_count);
     SerialWrite("\n");
+
+    // Repeated fragmentation + forward/backward/3-way coalesce check using
+    // non-binned chunk sizes (> 192 B): allocate 8 contiguous blocks, free
+    // alternating indices to force maximum fragmentation, then free the
+    // bridges (triggering 3-way prev+curr+next merges) and verify a single
+    // full-pool run is restored.
+    {
+        constexpr u32 kFragCount = 8;
+        void* frag[kFragCount]{};
+        for (u32 i = 0; i < kFragCount; ++i)
+        {
+            frag[i] = KMalloc(512 + static_cast<u64>(i) * 128);
+            if (frag[i] == nullptr)
+            {
+                PanicHeap("self-test: fragmentation alloc failed");
+            }
+        }
+        for (u32 i = 0; i < kFragCount; i += 2)
+        {
+            KFree(frag[i]);
+        }
+        const KernelHeapStats fragmented = KernelHeapStatsRead();
+        if (fragmented.free_chunk_count < 4)
+        {
+            PanicHeap("self-test: expected fragmented freelist before bridge frees");
+        }
+        for (u32 i = kFragCount; i-- > 0;)
+        {
+            if ((i & 1u) != 0)
+            {
+                KFree(frag[i]);
+            }
+        }
+        const KernelHeapStats recoalesced = KernelHeapStatsRead();
+        if (recoalesced.free_bytes != baseline.pool_bytes || recoalesced.free_chunk_count != 1 ||
+            recoalesced.largest_free_run != baseline.pool_bytes)
+        {
+            PanicHeap("self-test: fragmented non-binned chunks did not coalesce back to one chunk");
+        }
+    }
 
     // A large allocation should land in the now-merged region.
     void* big = KMalloc(8192);

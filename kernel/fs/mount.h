@@ -77,6 +77,16 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
 /// validation, BPB, or registry failure without leaking a volume slot.
 MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
+/// Explicit, opt-in, strictly READ-ONLY mount for a foreign exFAT
+/// block device (Windows/macOS SD cards, USB media). Probes the VBR
+/// and loads the on-disk Up-case Table through
+/// `exfat::ExfatMountForeignReadOnly` (placing the volume at slot >= 1
+/// — NEVER slot 0 — with `Volume::read_only = true` and no
+/// `BlockOwnedRegionAdd`), then binds it into the VFS mount registry
+/// at `mount_point` with `MountEntry::read_only = true`. Returns
+/// `kInvalidMountId` on any failure without leaking a volume slot.
+MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
+
 /// Drop a mount. Returns true on success, false if the id is
 /// unknown or already free.
 bool VfsUmount(MountId id);

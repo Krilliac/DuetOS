@@ -56,6 +56,12 @@ constexpr u32 kRootCluster = 3;
 constexpr u32 kClusterCount = 64; // total data clusters
 constexpr u64 kSectorCount = kClusterHeapOffset + kClusterCount;
 
+inline void StoreLe16(u8* p, u16 v)
+{
+    p[0] = u8(v & 0xFF);
+    p[1] = u8((v >> 8) & 0xFF);
+}
+
 inline void StoreLe32(u8* p, u32 v)
 {
     p[0] = u8(v & 0xFF);
@@ -150,6 +156,126 @@ bool BuildSyntheticVolume(u32 handle, u32 volume_serial = kDuetOsVolumeSerial)
         return false;
 
     return true;
+}
+
+// Compute the 32-bit exFAT Up-case Table checksum over `buf[0..len)` per spec §7.2.2.
+u32 ComputeUpcaseChecksum(const u8* buf, u32 len)
+{
+    u32 sum = 0;
+    for (u32 i = 0; i < len; ++i)
+        sum = (((sum & 1u) ? 0x80000000u : 0u) | (sum >> 1)) + u32(buf[i]);
+    return sum;
+}
+
+// Seed a foreign synthetic exFAT volume with:
+//   - cluster 4: compressed Up-case Table (spec §7.2) mapping ASCII a..z -> A..Z,
+//     Latin 'é' (U+00E9) -> 'É' (U+00C9), and Cyrillic 'я' (U+044F) -> 'Я' (U+042F).
+//   - cluster 5: "caf\u00e9.txt" ("latte-ro!\n", 10 bytes)
+//   - cluster 6: "\u044f.txt" ("cyr-ok", 6 bytes)
+bool SeedForeignUpcaseAndUnicodeFiles(u32 handle)
+{
+    constexpr u32 kUpcaseCluster = 4;
+    constexpr u32 kCafeCluster = 5;
+    constexpr u32 kCyrCluster = 6;
+
+    // Update FAT entries for clusters 4, 5, 6 (each single-cluster EOC).
+    u8 sec[kBytesPerSector];
+    if (drivers::storage::BlockDeviceRead(handle, kFatLba, 1, sec) != 0)
+        return false;
+    StoreLe32(sec + kUpcaseCluster * 4, 0xFFFFFFFFu);
+    StoreLe32(sec + kCafeCluster * 4, 0xFFFFFFFFu);
+    StoreLe32(sec + kCyrCluster * 4, 0xFFFFFFFFu);
+    if (!PutSector(handle, kFatLba, sec))
+        return false;
+
+    // Mark clusters 4, 5, 6 used in allocation bitmap (bits 2, 3, 4).
+    if (drivers::storage::BlockDeviceRead(handle, kClusterHeapOffset + (kBitmapCluster - 2), 1, sec) != 0)
+        return false;
+    sec[0] |= u8((1u << 2) | (1u << 3) | (1u << 4));
+    if (!PutSector(handle, kClusterHeapOffset + (kBitmapCluster - 2), sec))
+        return false;
+
+    // Build a run-length compressed Up-case Table covering 0x0000..0x0450:
+    //   [0x0000..0x0060]: 0xFFFF, 0x0061 (97 identity code points)
+    //   [0x0061..0x007A]: 'A'..'Z' (26 entries)
+    //   [0x007B..0x00E8]: 0xFFFF, 0x006E (110 identity code points)
+    //   [0x00E9]:         0x00C9 ('é' -> 'É')
+    //   [0x00EA..0x044E]: 0xFFFF, 0x0365 (869 identity code points)
+    //   [0x044F]:         0x042F (Cyrillic 'я' -> 'Я')
+    Zero(sec, sizeof(sec));
+    u32 w = 0;
+    auto push16 = [&](u16 v)
+    {
+        StoreLe16(sec + w, v);
+        w += 2u;
+    };
+    push16(0xFFFFu);
+    push16(0x0061u);
+    for (u16 c = 0x0061u; c <= 0x007Au; ++c)
+        push16(u16(c - 32u));
+    push16(0xFFFFu);
+    push16(0x006Eu);
+    push16(0x00C9u);
+    push16(0xFFFFu);
+    push16(0x0365u);
+    push16(0x042Fu);
+    const u32 upcase_len = w;
+    const u32 upcase_sum = ComputeUpcaseChecksum(sec, upcase_len);
+    if (!PutSector(handle, kClusterHeapOffset + (kUpcaseCluster - 2), sec))
+        return false;
+
+    // Write file payloads into clusters 5 and 6.
+    Zero(sec, sizeof(sec));
+    const char cafe_body[] = "latte-ro!\n";
+    for (u32 i = 0; i < 10u; ++i)
+        sec[i] = u8(cafe_body[i]);
+    if (!PutSector(handle, kClusterHeapOffset + (kCafeCluster - 2), sec))
+        return false;
+
+    Zero(sec, sizeof(sec));
+    const char cyr_body[] = "cyr-ok";
+    for (u32 i = 0; i < 6u; ++i)
+        sec[i] = u8(cyr_body[i]);
+    if (!PutSector(handle, kClusterHeapOffset + (kCyrCluster - 2), sec))
+        return false;
+
+    // Plant Up-case Table dirent (slot 1) + two Unicode File dirent sets in root.
+    if (drivers::storage::BlockDeviceRead(handle, kClusterHeapOffset + (kRootCluster - 2), 1, sec) != 0)
+        return false;
+
+    u8* up = sec + 32u; // slot 1
+    up[0] = kDirEntryUpcaseTable;
+    StoreLe32(up + 0x04, upcase_sum);
+    StoreLe32(up + 0x14, kUpcaseCluster);
+    StoreLe64(up + 0x18, upcase_len);
+
+    auto plant_utf16 = [&](u32 slot_idx, const u16* units, u32 n_units, u32 cluster, u64 size)
+    {
+        u8* base = sec + slot_idx * 32u;
+        Zero(base, 96u);
+        base[0] = kDirEntryFile;
+        base[1] = 2u; // StreamExt + 1 FileName
+        base[4] = 0x20u;
+        u8* stream = base + 32u;
+        stream[0] = kDirEntryStreamExt;
+        stream[1] = 0x01u; // AllocPossible
+        stream[3] = u8(n_units);
+        StoreLe64(stream + 0x08, size);
+        StoreLe32(stream + 0x14, cluster);
+        StoreLe64(stream + 0x18, size);
+        u8* fn = base + 64u;
+        fn[0] = kDirEntryFileName;
+        for (u32 i = 0; i < n_units && i < 15u; ++i)
+            StoreLe16(fn + 2u + i * 2u, units[i]);
+        StoreLe16(base + 0x02, ExfatComputeSetChecksum(base, 3u));
+    };
+
+    const u16 cafe_u16[] = {'c', 'a', 'f', 0x00E9u, '.', 't', 'x', 't'};
+    plant_utf16(2u, cafe_u16, 8u, kCafeCluster, 10u);
+    const u16 cyr_u16[] = {0x044Fu, '.', 't', 'x', 't'};
+    plant_utf16(5u, cyr_u16, 5u, kCyrCluster, 6u);
+
+    return PutSector(handle, kClusterHeapOffset + (kRootCluster - 2), sec);
 }
 
 // Read the first cluster of `e`'s data into `out` (>= kBytesPerSector).
@@ -270,7 +396,7 @@ void ExfatSelfTest()
             Fail("foreign-ramdisk-create");
             return;
         }
-        if (!BuildSyntheticVolume(foreign, 0x12345678u))
+        if (!BuildSyntheticVolume(foreign, 0x12345678u) || !SeedForeignUpcaseAndUnicodeFiles(foreign))
         {
             Fail("foreign-build");
             return;
@@ -285,6 +411,111 @@ void ExfatSelfTest()
         if (ExfatVolumeCount() != before)
         {
             Fail("foreign-registered");
+            return;
+        }
+
+        // ---- Foreign RO interop mount + on-disk Up-case Table collation:
+        // Explicitly opt in via VfsMountForeignExfatReadOnly (lands at slot >= 1,
+        // read_only == true, loads type 0x82 Up-case Table, NEVER calls
+        // BlockOwnedRegionAdd). Verify full read/list + non-ASCII Unicode case
+        // folding (Latin 'é'/'É' and Cyrillic 'я'/'Я') + fail-closed write refusal.
+        u32 foreign_idx = 0;
+        const MountId fmid = VfsMountForeignExfatReadOnly("/mnt/exfat-foreign-ro", foreign, &foreign_idx);
+        if (fmid == kInvalidMountId || foreign_idx == 0)
+        {
+            Fail("foreign-ro-vfs-mount");
+            return;
+        }
+        const MountEntry* fme = VfsMountFind("/mnt/exfat-foreign-ro");
+        const Volume* fvol = ExfatVolumeByIndex(foreign_idx);
+        if (fme == nullptr || !fme->read_only || fvol == nullptr || !ExfatVolumeIsReadOnly(fvol) ||
+            fvol->upcase_table == nullptr || !fvol->upcase_table->valid)
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-metadata");
+            return;
+        }
+        // Up-case table NameHash consistency for non-ASCII Latin + Cyrillic.
+        const u16 cafe_lo[] = {'c', 'a', 'f', 0x00E9u, '.', 't', 'x', 't'};
+        const u16 cafe_hi[] = {'C', 'A', 'F', 0x00C9u, '.', 'T', 'X', 'T'};
+        if (ExfatComputeNameHash(cafe_lo, 8u, fvol->upcase_table) !=
+            ExfatComputeNameHash(cafe_hi, 8u, fvol->upcase_table))
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("upcase-namehash");
+            return;
+        }
+        // Lookup & read via uppercase UTF-8 paths ("CAFÉ.TXT" and "Я.TXT").
+        static DirEntry fent{};
+        const char kCafeUpperUtf8[] = {'/', 'C', 'A', 'F', char(0xC3), char(0x89), '.', 'T', 'X', 'T', '\0'};
+        const char kCyrUpperUtf8[] = {'/', char(0xD0), char(0xAF), '.', 'T', 'X', 'T', '\0'};
+        u8 fbuf[16] = {};
+        if (!ExfatFindByPath(fvol, kCafeUpperUtf8, &fent) || fent.size_bytes != 10u ||
+            ExfatReadAt(fvol, &fent, 0, fbuf, 10u) != 10 || !BytesMatch(fbuf, "latte-ro!\n", 10u))
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-upcase-latin");
+            return;
+        }
+        if (!ExfatFindByPath(fvol, kCyrUpperUtf8, &fent) || fent.size_bytes != 6u ||
+            ExfatReadAt(fvol, &fent, 0, fbuf, 6u) != 6 || !BytesMatch(fbuf, "cyr-ok", 6u))
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-upcase-cyrillic");
+            return;
+        }
+        static DirEntry flist[8]{};
+        if (ExfatListDir(fvol, "/", flist, 8u) != 2)
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-listdir");
+            return;
+        }
+        // VFS resolve + read through the foreign RO mount.
+        const char kVfsCafe[] = {'/', 'm', 'n', 't',        '/',        'e', 'x', 'f', 'a', 't', '-',
+                                 'f', 'o', 'r', 'e',        'i',        'g', 'n', '-', 'r', 'o', '/',
+                                 'C', 'A', 'F', char(0xC3), char(0x89), '.', 'T', 'X', 'T', '\0'};
+        const VfsNode fnode = VfsResolve(RamfsTrustedRoot(), kVfsCafe, 64);
+        if (fnode.backend != VfsBackend::Exfat || !VfsNodeIsFile(fnode) || VfsNodeSize(fnode) != 10u ||
+            ExfatReadAt(fvol, &fnode.exfat_entry, 0, fbuf, 10u) != 10 || !BytesMatch(fbuf, "latte-ro!\n", 10u))
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-vfs-read");
+            return;
+        }
+        // Every mutating API must fail closed on a read-only foreign volume.
+        static Volume fmut{};
+        fmut = *fvol;
+        const u8 zbyte = 'Z';
+        if (ExfatWriteInPlace(&fmut, &fent, 0, &zbyte, 1) != -1 ||
+            ExfatCreateInRoot(&fmut, "NOPE.TXT", &zbyte, 1) != -1 ||
+            ExfatAppendInRoot(&fmut, "NOPE.TXT", &zbyte, 1) != -1 || ExfatTruncateInRoot(&fmut, "NOPE.TXT", 0) != -1 ||
+            ExfatMkdir(&fmut, "/NOPE") || ExfatCreateAtPath(&fmut, "/NOPE.TXT", &zbyte, 1) != -1 ||
+            ExfatAppendAtPath(&fmut, "/NOPE.TXT", &zbyte, 1) != -1 || ExfatTruncateAtPath(&fmut, "/NOPE.TXT", 0) != -1)
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-write-not-refused");
+            return;
+        }
+        // Also verify read_only=true refuses writes even if volume_serial matches DuetOS.
+        fmut.volume_serial = kDuetOsVolumeSerial;
+        if (ExfatCreateInRoot(&fmut, "NOPE2.TXT", &zbyte, 1) != -1 || ExfatMkdir(&fmut, "/NOPE2"))
+        {
+            (void)VfsUmount(fmid);
+            (void)ExfatForgetVolume(foreign);
+            Fail("foreign-ro-flag-bypassed");
+            return;
+        }
+        if (!VfsUmount(fmid) || !ExfatForgetVolume(foreign))
+        {
+            Fail("foreign-ro-cleanup");
             return;
         }
     }

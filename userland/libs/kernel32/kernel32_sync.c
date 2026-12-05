@@ -1517,21 +1517,75 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
 
 typedef DWORD (*ThreadStartFn)(void*);
 
+extern void kernel32_notify_dll_thread_event(DWORD reason);
+__declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode);
+
+#define K32_THREAD_START_SLOTS 64
+
+typedef struct
+{
+    volatile int in_use;
+    ThreadStartFn start;
+    void* param;
+} K32ThreadStartSlot;
+
+static K32ThreadStartSlot g_thread_start_slots[K32_THREAD_START_SLOTS];
+
+static DWORD k32_thread_trampoline(void* arg)
+{
+    K32ThreadStartSlot* slot = (K32ThreadStartSlot*)arg;
+    ThreadStartFn start = slot->start;
+    void* param = slot->param;
+    slot->start = (ThreadStartFn)0;
+    slot->param = (void*)0;
+    __atomic_store_n(&slot->in_use, 0, __ATOMIC_RELEASE);
+
+    kernel32_notify_dll_thread_event(2u /* DLL_THREAD_ATTACH */);
+    const DWORD rc = start(param);
+    ExitThread(rc);
+}
+
 __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwStackSize, ThreadStartFn lpStartAddress,
                                           void* lpParameter, DWORD dwCreationFlags, DWORD* lpThreadId)
 {
     (void)lpThreadAttributes;
     (void)dwCreationFlags;
+    ThreadStartFn entry = lpStartAddress;
+    void* entry_param = lpParameter;
+    K32ThreadStartSlot* claimed = (K32ThreadStartSlot*)0;
+    if (lpStartAddress != (ThreadStartFn)0)
+    {
+        for (int i = 0; i < K32_THREAD_START_SLOTS; ++i)
+        {
+            int expected = 0;
+            if (__atomic_compare_exchange_n(&g_thread_start_slots[i].in_use, &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED))
+            {
+                g_thread_start_slots[i].start = lpStartAddress;
+                g_thread_start_slots[i].param = lpParameter;
+                claimed = &g_thread_start_slots[i];
+                entry = k32_thread_trampoline;
+                entry_param = (void*)claimed;
+                break;
+            }
+        }
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)lpStartAddress),
-                       "S"((long long)lpParameter), "d"((long long)dwStackSize)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)entry), "S"((long long)entry_param),
+                       "d"((long long)dwStackSize)
                      : "memory");
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */
     if (rv < 0)
     {
+        if (claimed != (K32ThreadStartSlot*)0)
+        {
+            claimed->start = (ThreadStartFn)0;
+            claimed->param = (void*)0;
+            __atomic_store_n(&claimed->in_use, 0, __ATOMIC_RELEASE);
+        }
         if (lpThreadId != (DWORD*)0)
             *lpThreadId = 0;
         return (HANDLE)0;
@@ -1784,11 +1838,64 @@ __declspec(dllexport) BOOL GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)
 
 extern void kernel32_fls_drain_current_thread(void);
 
+#define K32_EXIT_GUARD_SLOTS 64
+static unsigned long long g_exiting_tids[K32_EXIT_GUARD_SLOTS];
+
+static int k32_enter_thread_exit_guard(unsigned long long tid, int* out_slot)
+{
+    *out_slot = -1;
+    if (tid == 0ULL)
+        return 1;
+    for (int i = 0; i < K32_EXIT_GUARD_SLOTS; ++i)
+    {
+        if (__atomic_load_n(&g_exiting_tids[i], __ATOMIC_ACQUIRE) == tid)
+            return 0; /* already exiting on this TID */
+    }
+    for (int i = 0; i < K32_EXIT_GUARD_SLOTS; ++i)
+    {
+        unsigned long long expected = 0ULL;
+        if (__atomic_compare_exchange_n(&g_exiting_tids[i], &expected, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        {
+            *out_slot = i;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+static void k32_clear_thread_exit_guard(unsigned long long tid)
+{
+    if (tid == 0ULL)
+        return;
+    for (int i = 0; i < K32_EXIT_GUARD_SLOTS; ++i)
+    {
+        unsigned long long expected = tid;
+        (void)__atomic_compare_exchange_n(&g_exiting_tids[i], &expected, 0ULL, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+}
+
 __declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode)
 {
-    /* Run FLS cleanup callbacks for this thread (and any remaining fibers on
-     * it) in ring 3 before terminating the task. */
-    kernel32_fls_drain_current_thread();
+    const unsigned long long tid = (unsigned long long)syscall_get_tid();
+    int guard_slot = -1;
+    if (k32_enter_thread_exit_guard(tid, &guard_slot))
+    {
+        /* Notify attached DLLs (reverse load order, skipping any module that
+         * called DisableThreadLibraryCalls) before draining FLS slots. */
+        kernel32_notify_dll_thread_event(3u /* DLL_THREAD_DETACH */);
+        /* Run FLS cleanup callbacks for this thread (and any remaining fibers on
+         * it) in ring 3 before terminating the task. */
+        kernel32_fls_drain_current_thread();
+        if (guard_slot >= 0)
+            __atomic_store_n(&g_exiting_tids[guard_slot], 0ULL, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        /* Recursive ExitThread called from a DLL_THREAD_DETACH / FLS callback:
+         * clear the outer thread's guard slot before terminating so the slot
+         * is never leaked on TID reuse. */
+        k32_clear_thread_exit_guard(tid);
+    }
     /* SYS_EXIT terminates only the current task and records its
      * thread exit code; other tasks in the process continue. */
     __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)dwExitCode));

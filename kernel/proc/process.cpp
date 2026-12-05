@@ -730,10 +730,12 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->win32_handles[i].named_pipe_registry_slot = -1;
         p->win32_handles[i].named_pipe_registry_gen = 0;
     }
-    // Win32 VirtualAlloc arena — bump-only for v0. Starts at
-    // Process::kWin32VmapBase with 0 pages consumed.
+    // Win32 VirtualAlloc arena — coalescing free-list + bump fallback.
+    // Starts at Process::kWin32VmapBase with 0 pages consumed.
     p->vmap_base = Process::kWin32VmapBase;
     p->vmap_pages_used = 0;
+    p->vmap_high_pages_used = 0;
+    p->vmap_free_count = 0;
     // Win32 mutex / event / semaphore storage now lives in
     // `p->kobj_handles` — SYS_MUTEX_* / SYS_EVENT_* / SYS_SEM_*
     // allocate KMutex / KEvent / KSemaphore objects through that
@@ -6430,14 +6432,70 @@ void LinuxFdSetOffset(Process* p, u32 fd, u64 offset)
             return;
         g_ofd_pool[lf.ofd - 1].offset = offset;
     }
-    // Keep the inline mirror in step for the TUs that still read
-    // `linux_fds[fd].offset` directly.
-    // GAP: syscall TUs that WRITE `linux_fds[fd].offset` inline (read,
-    // write, lseek, sendfile, splice) won't propagate to dup siblings
-    // until they migrate to LinuxFdSetOffset — revisit by porting
-    // those write sites to this accessor; the OFD is the source of
-    // truth, the inline field a per-fd cache.
+    // Keep the inline per-fd cache mirrored under `linux_fd_lock`. All Linux
+    // syscall TUs funnel offset reads/writes/advances through `LinuxFdIoGuard*`
+    // or `ProcessLinuxFdOffset*`, so the shared OFD is the single source of truth.
     lf.offset = offset;
+}
+
+bool LinuxFdAdvanceOffset(Process* p, u32 fd, u64 delta, u64* previous_out, u64* current_out)
+{
+    if (previous_out != nullptr)
+        *previous_out = 0;
+    if (current_out != nullptr)
+        *current_out = 0;
+    if (p == nullptr || fd >= 16)
+        return false;
+    sync::SpinLockGuard fd_guard(p->linux_fd_lock);
+    Process::LinuxFd& lf = p->linux_fds[fd];
+    if (lf.state == 0)
+        return false;
+    if (lf.ofd == 0)
+    {
+        if (delta > (~u64(0)) - lf.offset)
+            return false;
+        const u64 prev = lf.offset;
+        lf.offset += delta;
+        if (previous_out != nullptr)
+            *previous_out = prev;
+        if (current_out != nullptr)
+            *current_out = lf.offset;
+        return true;
+    }
+    u64 prev = 0;
+    u64 updated = 0;
+    {
+        sync::SpinLockGuard g(g_ofd_lock);
+        if (lf.ofd > kOfdPoolCap || g_ofd_pool[lf.ofd - 1].refcount == 0)
+            return false;
+        OpenFileDescription& desc = g_ofd_pool[lf.ofd - 1];
+        if (delta > (~u64(0)) - desc.offset)
+            return false;
+        prev = desc.offset;
+        desc.offset += delta;
+        updated = desc.offset;
+    }
+    lf.offset = updated;
+    if (previous_out != nullptr)
+        *previous_out = prev;
+    if (current_out != nullptr)
+        *current_out = updated;
+    return true;
+}
+
+u64 ProcessLinuxFdOffsetGet(const Process* p, u32 fd)
+{
+    return LinuxFdGetOffset(p, fd);
+}
+
+void ProcessLinuxFdOffsetSet(Process* p, u32 fd, u64 offset)
+{
+    LinuxFdSetOffset(p, fd, offset);
+}
+
+bool ProcessLinuxFdOffsetAdvance(Process* p, u32 fd, u64 delta, u64* previous_out, u64* current_out)
+{
+    return LinuxFdAdvanceOffset(p, fd, delta, previous_out, current_out);
 }
 
 u32 LinuxFdGetStatusFlags(const Process* p, u32 fd)
@@ -6606,11 +6664,18 @@ void LinuxFdSelfTest()
         core::Panic("proc/linux-fd", "self-test: Dup did not materialise an OFD on src");
     if (p->linux_fds[4].ofd != p->linux_fds[3].ofd)
         core::Panic("proc/linux-fd", "self-test: dup did not SHARE the open-file description");
-    LinuxFdSetOffset(p, 3, 0x1234);
-    if (LinuxFdGetOffset(p, 4) != 0x1234)
+    ProcessLinuxFdOffsetSet(p, 3, 0x1234);
+    if (ProcessLinuxFdOffsetGet(p, 4) != 0x1234)
         core::Panic("proc/linux-fd", "self-test: seek on fd 3 not visible through dup fd 4");
-    LinuxFdSetOffset(p, 4, 0x5678);
-    if (LinuxFdGetOffset(p, 3) != 0x5678)
+    u64 adv_prev = 0;
+    u64 adv_cur = 0;
+    if (!ProcessLinuxFdOffsetAdvance(p, 3, 0x100, &adv_prev, &adv_cur) || adv_prev != 0x1234 || adv_cur != 0x1334 ||
+        ProcessLinuxFdOffsetGet(p, 4) != 0x1334)
+        core::Panic("proc/linux-fd", "self-test: atomic advance on fd 3 not visible through dup fd 4");
+    if (ProcessLinuxFdOffsetAdvance(p, 3, ~u64(0), &adv_prev, &adv_cur) || ProcessLinuxFdOffsetGet(p, 4) != 0x1334)
+        core::Panic("proc/linux-fd", "self-test: offset advance overflow was not rejected");
+    ProcessLinuxFdOffsetSet(p, 4, 0x5678);
+    if (ProcessLinuxFdOffsetGet(p, 3) != 0x5678)
         core::Panic("proc/linux-fd", "self-test: seek on fd 4 not visible through fd 3");
     // Status flags share too.
     LinuxFdSetStatusFlags(p, 3, 0x0800 /*synthetic O_NONBLOCK-ish*/);
@@ -6663,7 +6728,7 @@ void LinuxFdSelfTest()
     // no-op on the empty slots it walks past.
     p->linux_fds[5].state = 5;
     p->linux_fds[5].first_cluster = 0xBBBB;
-    p->linux_fds[5].offset = 0x99;
+    ProcessLinuxFdOffsetSet(p, 5, 0x99);
     if (!LinuxFdDup(p, 5, 6))
         core::Panic("proc/linux-fd", "self-test: Dup(5, 6) failed");
     const u16 leaked_ofd = p->linux_fds[5].ofd;
@@ -6848,6 +6913,224 @@ void LinuxFdSelfTest()
     mm::KFree(q);
     mm::KFree(p);
     arch::SerialWrite("[proc] linux-fd-table self-test OK\n");
+}
+
+namespace
+{
+
+void VmapShrinkTailLocked(Process* proc, u64 arena_base, u64* bump_pages)
+{
+    sync::SpinLockAssertHeld(proc->vmap_lock);
+    for (;;)
+    {
+        if (*bump_pages == 0 || proc->vmap_free_count == 0)
+            return;
+        const u64 bump_end = arena_base + (*bump_pages) * mm::kPageSize;
+        bool shrunk = false;
+        for (u32 i = proc->vmap_free_count; i > 0; --i)
+        {
+            const u32 idx = i - 1;
+            const Process::VmapFreeRange& r = proc->vmap_free_ranges[idx];
+            if (r.base_va < arena_base || r.base_va >= bump_end)
+                continue;
+            const u64 r_end = r.base_va + r.pages * mm::kPageSize;
+            if (r_end == bump_end)
+            {
+                *bump_pages -= r.pages;
+                for (u32 j = idx; j + 1 < proc->vmap_free_count; ++j)
+                    proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+                --proc->vmap_free_count;
+                proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+                shrunk = true;
+                break;
+            }
+            break;
+        }
+        if (!shrunk)
+            return;
+    }
+}
+
+void VmapFreePagesLocked(Process* proc, u64 base_va, u64 pages)
+{
+    sync::SpinLockAssertHeld(proc->vmap_lock);
+    if (pages == 0 || (base_va & (mm::kPageSize - 1)) != 0 || pages > (~u64(0)) / mm::kPageSize)
+        return;
+    const u64 bytes = pages * mm::kPageSize;
+    if (base_va > (~u64(0)) - bytes)
+        return;
+    const u64 end_va = base_va + bytes;
+
+    const u64 low_base = (proc->vmap_base != 0) ? proc->vmap_base : Process::kWin32VmapBase;
+    const u64 low_end = low_base + proc->vmap_pages_used * mm::kPageSize;
+    const u64 high_base = Process::kWin32VmapHighVa;
+    const u64 high_end = high_base + proc->vmap_high_pages_used * mm::kPageSize;
+
+    u64 arena_base = 0;
+    u64* bump_pages = nullptr;
+    if (base_va >= low_base && end_va <= low_end)
+    {
+        arena_base = low_base;
+        bump_pages = &proc->vmap_pages_used;
+    }
+    else if (base_va >= high_base && end_va <= high_end)
+    {
+        arena_base = high_base;
+        bump_pages = &proc->vmap_high_pages_used;
+    }
+    else
+    {
+        return;
+    }
+
+    u32 pos = 0;
+    while (pos < proc->vmap_free_count && proc->vmap_free_ranges[pos].base_va < base_va)
+        ++pos;
+
+    if (pos > 0)
+    {
+        const auto& prev = proc->vmap_free_ranges[pos - 1];
+        if (prev.base_va + prev.pages * mm::kPageSize > base_va)
+            return; // overlapping / double-free
+    }
+    if (pos < proc->vmap_free_count)
+    {
+        if (end_va > proc->vmap_free_ranges[pos].base_va)
+            return; // overlapping / double-free
+    }
+
+    const u64 bump_end = arena_base + (*bump_pages) * mm::kPageSize;
+    if (end_va == bump_end)
+    {
+        *bump_pages -= pages;
+        VmapShrinkTailLocked(proc, arena_base, bump_pages);
+        return;
+    }
+
+    const bool merge_prev =
+        (pos > 0) &&
+        (proc->vmap_free_ranges[pos - 1].base_va + proc->vmap_free_ranges[pos - 1].pages * mm::kPageSize == base_va);
+    const bool merge_next = (pos < proc->vmap_free_count) && (end_va == proc->vmap_free_ranges[pos].base_va);
+
+    if (merge_prev && merge_next)
+    {
+        proc->vmap_free_ranges[pos - 1].pages += pages + proc->vmap_free_ranges[pos].pages;
+        for (u32 j = pos; j + 1 < proc->vmap_free_count; ++j)
+            proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+        --proc->vmap_free_count;
+        proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+    }
+    else if (merge_prev)
+    {
+        proc->vmap_free_ranges[pos - 1].pages += pages;
+    }
+    else if (merge_next)
+    {
+        proc->vmap_free_ranges[pos].base_va = base_va;
+        proc->vmap_free_ranges[pos].pages += pages;
+    }
+    else
+    {
+        if (proc->vmap_free_count >= Process::kWin32VmapFreeCap)
+            return;
+        for (u32 j = proc->vmap_free_count; j > pos; --j)
+            proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j - 1];
+        proc->vmap_free_ranges[pos] = Process::VmapFreeRange{base_va, pages};
+        ++proc->vmap_free_count;
+    }
+
+    VmapShrinkTailLocked(proc, arena_base, bump_pages);
+}
+
+} // namespace
+
+u64 VmapAllocPages(Process* proc, u64 pages, u64 alignment_pages, bool high_va)
+{
+    if (proc == nullptr || pages == 0)
+        return 0;
+    const u64 align_pages = (alignment_pages == 0) ? 1ULL : alignment_pages;
+    if ((align_pages & (align_pages - 1)) != 0 || align_pages > (~u64(0)) / mm::kPageSize)
+        return 0;
+    const u64 align_bytes = align_pages * mm::kPageSize;
+
+    sync::SpinLockGuard guard(proc->vmap_lock);
+    if (high_va && proc->user_is_pe32)
+        return 0;
+
+    const u64 arena_base =
+        high_va ? Process::kWin32VmapHighVa : ((proc->vmap_base != 0) ? proc->vmap_base : Process::kWin32VmapBase);
+    const u64 arena_cap = high_va ? Process::kWin32VmapHighCapPages : Process::kWin32VmapCapPages;
+    u64* const bump_pages = high_va ? &proc->vmap_high_pages_used : &proc->vmap_pages_used;
+    const u64 arena_end = arena_base + arena_cap * mm::kPageSize;
+    if (pages > arena_cap)
+        return 0;
+
+    // First-fit search through sorted coalesced free ranges in this arena.
+    for (u32 i = 0; i < proc->vmap_free_count; ++i)
+    {
+        Process::VmapFreeRange& r = proc->vmap_free_ranges[i];
+        if (r.base_va < arena_base || r.base_va >= arena_end)
+            continue;
+        if (r.base_va > (~u64(0)) - (align_bytes - 1))
+            continue;
+        const u64 aligned_va = (r.base_va + (align_bytes - 1)) & ~(align_bytes - 1);
+        const u64 prefix_pages = (aligned_va - r.base_va) / mm::kPageSize;
+        if (prefix_pages > r.pages || (r.pages - prefix_pages) < pages)
+            continue;
+        const u64 suffix_pages = r.pages - prefix_pages - pages;
+        if (prefix_pages > 0 && suffix_pages > 0 && proc->vmap_free_count >= Process::kWin32VmapFreeCap)
+            continue; // avoid dropping a split fragment when the table is full
+
+        if (prefix_pages == 0 && suffix_pages == 0)
+        {
+            for (u32 j = i; j + 1 < proc->vmap_free_count; ++j)
+                proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+            --proc->vmap_free_count;
+            proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+        }
+        else if (prefix_pages == 0)
+        {
+            r.base_va = aligned_va + pages * mm::kPageSize;
+            r.pages = suffix_pages;
+        }
+        else if (suffix_pages == 0)
+        {
+            r.pages = prefix_pages;
+        }
+        else
+        {
+            for (u32 j = proc->vmap_free_count; j > i + 1; --j)
+                proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j - 1];
+            ++proc->vmap_free_count;
+            proc->vmap_free_ranges[i].pages = prefix_pages;
+            proc->vmap_free_ranges[i + 1] = Process::VmapFreeRange{aligned_va + pages * mm::kPageSize, suffix_pages};
+        }
+        return aligned_va;
+    }
+
+    // Bump-cursor fallback.
+    const u64 used = *bump_pages;
+    if (used > arena_cap)
+        return 0;
+    const u64 align_rem = align_pages - 1;
+    if (used > (~u64(0)) - align_rem)
+        return 0;
+    const u64 aligned_used = (used + align_rem) & ~align_rem;
+    if (aligned_used > arena_cap || pages > arena_cap - aligned_used)
+        return 0;
+
+    *bump_pages = aligned_used + pages;
+    if (aligned_used > used)
+        VmapFreePagesLocked(proc, arena_base + used * mm::kPageSize, aligned_used - used);
+    return arena_base + aligned_used * mm::kPageSize;
+}
+
+void VmapFreePages(Process* proc, u64 base_va, u64 pages)
+{
+    if (proc == nullptr)
+        return;
+    sync::SpinLockGuard guard(proc->vmap_lock);
+    VmapFreePagesLocked(proc, base_va, pages);
 }
 
 } // namespace duetos::core

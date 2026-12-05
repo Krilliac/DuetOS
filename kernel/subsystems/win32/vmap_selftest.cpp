@@ -42,6 +42,13 @@ void ResetRegions(Process& p)
     }
     p.vmap_base = Process::kWin32VmapBase;
     p.vmap_pages_used = 0;
+    p.vmap_high_pages_used = 0;
+    p.vmap_free_count = 0;
+    for (u64 i = 0; i < Process::kWin32VmapFreeCap; ++i)
+    {
+        p.vmap_free_ranges[i].base_va = 0;
+        p.vmap_free_ranges[i].pages = 0;
+    }
 }
 
 // Find the first free region slot — same algorithm as the
@@ -235,7 +242,56 @@ void Win32VmapSelfTest()
         return;
     }
 
-    arch::SerialWrite("[selftest:vmap] ok; reserve+commit+decommit+release+caps\n");
+    // 7. Coalescing VA free-list reclamation (Wave 11):
+    //    allocate A/B/C, free A and C, free B (3-way coalesce + tail shrink
+    //    all the way back to vmap_pages_used == 0), then verify first-fit
+    //    reuse + splitting + alignment + high-VA arena.
+    ResetRegions(p);
+    const u64 a = ::duetos::core::VmapAllocPages(&p, 4, 1, false);
+    const u64 b = ::duetos::core::VmapAllocPages(&p, 6, 1, false);
+    const u64 c = ::duetos::core::VmapAllocPages(&p, 8, 1, false);
+    if (a == 0 || b != a + 4 * 4096ULL || c != b + 6 * 4096ULL || p.vmap_pages_used != 18)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL free-list initial allocs\n");
+        return;
+    }
+    // Free interior A, reuse a smaller slice (split remainder).
+    ::duetos::core::VmapFreePages(&p, a, 4);
+    if (p.vmap_free_count != 1 || p.vmap_free_ranges[0].base_va != a || p.vmap_free_ranges[0].pages != 4)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL free-list insert\n");
+        return;
+    }
+    const u64 a1 = ::duetos::core::VmapAllocPages(&p, 2, 1, false);
+    const u64 a2 = ::duetos::core::VmapAllocPages(&p, 2, 1, false);
+    if (a1 != a || a2 != a + 2 * 4096ULL || p.vmap_free_count != 0 || p.vmap_pages_used != 18)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL free-list reuse/split\n");
+        return;
+    }
+    // Free a1, c (tail shrinks bump to 10), a2 (coalesces with a1 into [a, 4)),
+    // then free b (meets bump tail -> shrinks bump all the way back to 0).
+    ::duetos::core::VmapFreePages(&p, a1, 2);
+    ::duetos::core::VmapFreePages(&p, c, 8);
+    if (p.vmap_pages_used != 10 || p.vmap_free_count != 1)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL tail shrink\n");
+        return;
+    }
+    ::duetos::core::VmapFreePages(&p, a2, 2);
+    if (p.vmap_free_count != 1 || p.vmap_free_ranges[0].base_va != a || p.vmap_free_ranges[0].pages != 4)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL forward coalesce\n");
+        return;
+    }
+    ::duetos::core::VmapFreePages(&p, b, 6);
+    if (p.vmap_pages_used != 0 || p.vmap_free_count != 0)
+    {
+        arch::SerialWrite("[selftest:vmap] FAIL full coalesce + tail reclaim\n");
+        return;
+    }
+
+    arch::SerialWrite("[selftest:vmap] ok; reserve+commit+decommit+release+caps+freelist\n");
 }
 
 } // namespace duetos::subsystems::win32

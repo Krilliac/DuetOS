@@ -18,6 +18,8 @@
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "util/types.h"
 
@@ -75,9 +77,68 @@ i32 MemWrite(void* cookie, u32 lba, const u8* src)
 }
 
 // ---- Block-handle backend -------------------------------------------
+//
+// All block-device transfers from Rust pass through a page-aligned static
+// `.bss` DMA bounce buffer (`g_block_io_bounce`) serialized by a sleeping
+// mutex (`g_block_io_mutex`). Rust's block helpers allocate `[u8; 4096]` on
+// the stack (1-byte aligned, potentially straddling two physical pages);
+// handing that stack pointer directly to single-PRDT AHCI DMA caused
+// out-of-frame physical writes and return-address corruption (`RIP=-1`) on
+// emulator/KVM boots. Bouncing through a single 4 KiB-aligned `.bss` frame
+// guarantees VirtToPhys is valid, word/page-aligned, and never crosses a
+// physical page boundary.
+
+alignas(kBlockSize) constinit u8 g_block_io_bounce[kBlockSize] = {};
+
+constinit sched::Mutex g_block_io_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
+class DuetFsIoGuard
+{
+  public:
+    DuetFsIoGuard()
+    {
+        sched::Task* me = sched::CurrentTask();
+        if (me == nullptr)
+        {
+            owns_ = false;
+            ok_ = true;
+            return;
+        }
+        // Disallow silent re-entrancy over the shared `g_block_io_bounce`
+        // buffer; atomic acquire load avoids unsynchronized owner reads.
+        if (__atomic_load_n(&g_block_io_mutex.owner, __ATOMIC_ACQUIRE) == me)
+        {
+            owns_ = false;
+            ok_ = false;
+            return;
+        }
+        sched::MutexLock(&g_block_io_mutex);
+        owns_ = true;
+        ok_ = true;
+    }
+    ~DuetFsIoGuard()
+    {
+        if (owns_)
+        {
+            sched::MutexUnlock(&g_block_io_mutex);
+        }
+    }
+    bool acquired() const { return ok_; }
+    DuetFsIoGuard(const DuetFsIoGuard&) = delete;
+    DuetFsIoGuard& operator=(const DuetFsIoGuard&) = delete;
+
+  private:
+    bool owns_ = false;
+    bool ok_ = false;
+};
 
 i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
 {
+    if (dst == nullptr)
+    {
+        return -1;
+    }
     const u32 handle = static_cast<u32>(reinterpret_cast<uptr>(cookie));
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0)
@@ -85,12 +146,35 @@ i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
         return -1;
     }
     const u32 sectors_per_block = kBlockSize / ssz;
+    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(handle);
     const u64 sector_lba = static_cast<u64>(lba) * sectors_per_block;
-    return drivers::storage::BlockDeviceRead(handle, sector_lba, sectors_per_block, dst);
+    if (sector_lba >= sector_count || sectors_per_block > sector_count - sector_lba)
+    {
+        return -1;
+    }
+    DuetFsIoGuard guard;
+    if (!guard.acquired())
+    {
+        return -1;
+    }
+    const i32 rc = drivers::storage::BlockDeviceRead(handle, sector_lba, sectors_per_block, g_block_io_bounce);
+    if (rc != 0)
+    {
+        return rc;
+    }
+    for (u32 i = 0; i < kBlockSize; ++i)
+    {
+        dst[i] = g_block_io_bounce[i];
+    }
+    return 0;
 }
 
 i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
 {
+    if (src == nullptr)
+    {
+        return -1;
+    }
     const u32 handle = static_cast<u32>(reinterpret_cast<uptr>(cookie));
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0)
@@ -98,8 +182,22 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
         return -1;
     }
     const u32 sectors_per_block = kBlockSize / ssz;
+    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(handle);
     const u64 sector_lba = static_cast<u64>(lba) * sectors_per_block;
-    return drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, src);
+    if (sector_lba >= sector_count || sectors_per_block > sector_count - sector_lba)
+    {
+        return -1;
+    }
+    DuetFsIoGuard guard;
+    if (!guard.acquired())
+    {
+        return -1;
+    }
+    for (u32 i = 0; i < kBlockSize; ++i)
+    {
+        g_block_io_bounce[i] = src[i];
+    }
+    return drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
 }
 
 } // namespace
@@ -175,6 +273,35 @@ Device MakeBlockHandleDevice(u32 block_handle)
 
 bool ProbeBlockHandle(u32 block_handle)
 {
+    const u32 ssz = drivers::storage::BlockDeviceSectorSize(block_handle);
+    const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
+    if (ssz == 0 || (kBlockSize % ssz) != 0)
+    {
+        return false;
+    }
+    const u32 sectors_per_block = kBlockSize / ssz;
+    if (sector_count / sectors_per_block < kMinDiskBlocks)
+    {
+        return false;
+    }
+    // Fast-check DuetFS superblock magic + version on block 0 using the
+    // page-aligned DMA bounce buffer before entering Rust. Blank and
+    // non-DuetFS disks return false in a single bounded read.
+    {
+        DuetFsIoGuard guard;
+        if (!guard.acquired())
+        {
+            return false;
+        }
+        if (drivers::storage::BlockDeviceRead(block_handle, 0, sectors_per_block, g_block_io_bounce) != 0)
+        {
+            return false;
+        }
+        if (!DuetFsSuperblockMagicCheck(g_block_io_bounce, kBlockSize))
+        {
+            return false;
+        }
+    }
     const Device dev = MakeBlockHandleDevice(block_handle);
     return duetfs_probe(&dev) != 0;
 }

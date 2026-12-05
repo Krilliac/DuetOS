@@ -4004,6 +4004,61 @@ void FilesSelfTest()
     if (g_state.mode != Mode::Ramfs)
         pass = false;
 
+    // Writable ramfs unlink self-test: verify protected constinit entries
+    // refuse deletion, while a transient writable file under /scratch is
+    // created, unlinked cleanly via context action 47, and selection clamped.
+    {
+        const duetos::fs::RamfsNode* scratch = duetos::fs::RamfsWritableDir();
+        if (scratch == nullptr ||
+            duetos::fs::RamfsUnlink(duetos::fs::RamfsTrustedRoot(), "etc") != duetos::fs::RamfsStatus::ReadOnly)
+        {
+            pass = false;
+        }
+        else
+        {
+            const char tmp_payload[] = "tmp";
+            const auto cr = duetos::fs::RamfsCreateFile(scratch, "selftest_del.txt", tmp_payload, 3);
+            if (cr != duetos::fs::RamfsStatus::Ok)
+            {
+                pass = false;
+            }
+            else
+            {
+                const u32 before_n = CountChildren(scratch);
+                const u32 prev_depth = g_state.ramfs_depth;
+                const duetos::fs::RamfsNode* prev_stack1 = g_state.ramfs_stack[1];
+                const u32 prev_sel = g_state.ramfs_selection;
+                g_state.ramfs_stack[1] = scratch;
+                g_state.ramfs_depth = 2;
+                g_state.ramfs_selection = before_n > 0 ? before_n - 1 : 0;
+                u32 target_row = before_n;
+                for (u32 i = 0; i < before_n; ++i)
+                {
+                    if (scratch->children[i] != nullptr && scratch->children[i]->name != nullptr &&
+                        scratch->children[i]->name[0] == 's' && scratch->children[i]->name[1] == 'e')
+                    {
+                        target_row = i;
+                        break;
+                    }
+                }
+                if (target_row >= before_n)
+                {
+                    (void)duetos::fs::RamfsUnlink(scratch, "selftest_del.txt");
+                    pass = false;
+                }
+                else
+                {
+                    FilesDispatchContextAction(47, target_row);
+                    if (CountChildren(scratch) + 1 != before_n)
+                        pass = false;
+                }
+                g_state.ramfs_stack[1] = prev_stack1;
+                g_state.ramfs_depth = prev_depth;
+                g_state.ramfs_selection = prev_sel;
+            }
+        }
+    }
+
     // Extension-match helper sanity (used by Files->ImageView dispatch
     // and Files->Notes dispatch).
     if (!EndsWithCi("SHOT0001.BMP", ".bmp"))
@@ -4422,13 +4477,10 @@ namespace
 //              46 — DELETE FOREVER (Trash). Unlinks from /TRASH
 //                   permanently; behind the same Y-confirm
 //                   prompt the X keybind already triggers.
-//              47 — DELETE (ramfs). Disabled — the trusted ramfs
-//                   is constinit / .rodata, so there is no
-//                   backing primitive that could unlink a node.
-//                   Shown so the menu shape matches FAT32 /
-//                   Trash, with the disabled flag making the
-//                   read-only invariant visible at the point of
-//                   the gesture (rather than as a silent absence).
+//              47 — DELETE (ramfs). Invokes RamfsUnlink on the
+//                   selected entry (removes writable nodes under
+//                   /scratch and refreshes selection; refuses
+//                   protected constinit system entries cleanly).
 constinit duetos::drivers::video::MenuItem kFilesContextMenuItems[] = {
     {"OPEN", 30, 0, nullptr, 0},       {"RENAME", 31, 0, nullptr, 0},        {"DELETE", 32, 0, nullptr, 0},
     {"PROPERTIES", 33, 0, nullptr, 0}, {"NEW TEXT FILE", 35, 0, nullptr, 0}, {"NEW FOLDER", 36, 0, nullptr, 0},
@@ -4464,16 +4516,13 @@ constinit duetos::drivers::video::MenuItem kFilesTrashMenuItems[] = {
 };
 constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / sizeof(kFilesTrashMenuItems[0]);
 
-// Ramfs view: OPEN / DELETE / PROPERTIES / REFRESH. DELETE is
-// flagged Disabled — the trusted ramfs is constinit storage with
-// no mutation backend; the row exists so the menu shape matches
-// the other modes and the read-only constraint is visible at the
-// gesture point. If a future slice gives ramfs a writable backend,
-// drop the disabled flag and route action 47 through that
-// primitive (see FilesDispatchContextAction).
+// Ramfs view: OPEN / DELETE / PROPERTIES / REFRESH. DELETE routes
+// action 47 through `fs::RamfsUnlink`, removing writable ramfs entries
+// (e.g. under `/scratch`) and clamping selection while refusing
+// protected boot-critical constinit system entries fail-closed.
 constinit duetos::drivers::video::MenuItem kFilesRamfsMenuItems[] = {
     {"OPEN", 37, 0, nullptr, 0},
-    {"DELETE", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
+    {"DELETE", 47, 0, nullptr, 0},
     {"PROPERTIES", 38, 0, nullptr, 0},
     {"REFRESH", 39, 0, nullptr, 0},
 };
@@ -4690,16 +4739,42 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         duetos::arch::SerialWrite("[files] trash perm-delete armed via context menu\n");
         return;
     }
-    // Ramfs DELETE (47) is structurally disabled in the menu
-    // (constinit storage has no unlink primitive), but the
-    // dispatch arm guards in case a future MenuItem flag change
-    // re-enables it without wiring a backend.
+    // Ramfs DELETE (47): unlink writable ramfs entries via RamfsUnlink
+    // and refresh UI/selection; protected constinit system entries return
+    // RamfsStatus::ReadOnly and surface a clear status notification.
     if (action == 47)
     {
-        // GAP: ramfs is read-only (constinit); a future writable
-        // backend would route this to RamfsUnlink + a rescan.
-        FIX_NOTE_GAP("apps/files.cpp:RamfsContextDelete", "writable ramfs backend + RamfsUnlink + rescan");
-        duetos::drivers::video::NotifyShow("ramfs is read-only");
+        if (g_state.mode != Mode::Ramfs)
+            return;
+        const duetos::fs::RamfsNode* cur = RamfsCur();
+        if (cur == nullptr || cur->children == nullptr)
+            return;
+        const u32 raw_n = CountChildren(cur);
+        if (ctx >= raw_n || cur->children[ctx] == nullptr || cur->children[ctx]->name == nullptr)
+            return;
+        const duetos::fs::RamfsStatus st = duetos::fs::RamfsUnlink(cur, cur->children[ctx]->name);
+        if (st == duetos::fs::RamfsStatus::Ok)
+        {
+            const u32 c = ModeCount();
+            if (c == 0)
+                g_state.ramfs_selection = 0;
+            else if (g_state.ramfs_selection >= c)
+                g_state.ramfs_selection = c - 1;
+            duetos::drivers::video::NotifyShow("deleted");
+            duetos::arch::SerialWrite("[files] ramfs unlink OK\n");
+        }
+        else if (st == duetos::fs::RamfsStatus::ReadOnly)
+        {
+            duetos::drivers::video::NotifyShow("protected system entry (read-only)");
+        }
+        else if (st == duetos::fs::RamfsStatus::NotEmpty)
+        {
+            duetos::drivers::video::NotifyShow("directory not empty");
+        }
+        else
+        {
+            duetos::drivers::video::NotifyShow("delete failed");
+        }
         return;
     }
     // Generic non-FAT context actions (37 OPEN / 38 PROPERTIES /

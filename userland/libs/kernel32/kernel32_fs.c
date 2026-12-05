@@ -3352,28 +3352,32 @@ __declspec(dllexport) BOOL GetVolumePathNameW(const wchar_t16* lpszFileName, wch
 /* Owned by kernel32_io.c. */
 __declspec(dllexport) BOOL GetFileSizeEx(HANDLE h, long long* lpFileSize);
 __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, void* write);
+__declspec(dllexport) BOOL GetFileInformationByHandle(HANDLE f, void* info);
+__declspec(dllexport) DWORD GetFinalPathNameByHandleW(HANDLE h, wchar_t16* lpszFilePath, DWORD cchFilePath,
+                                                      DWORD dwFlags);
+__declspec(dllexport) BOOL SetFileTime(HANDLE hFile, const void* lpCreationTime, const void* lpLastAccessTime,
+                                       const void* lpLastWriteTime);
 
 /* FILE_INFO_BY_HANDLE_CLASS values we answer. */
 #define DUETOS_FileBasicInfo 0
 #define DUETOS_FileStandardInfo 1
+#define DUETOS_FileNameInfo 2
+#define DUETOS_FileDispositionInfo 4
 #define DUETOS_FileAllocationInfo 5
 #define DUETOS_FileEndOfFileInfo 6
+#define DUETOS_FileStreamInfo 7
+#define DUETOS_FileCompressionInfo 8
 #define DUETOS_FileAttributeTagInfo 9
+#define DUETOS_FileStorageInfo 16
+#define DUETOS_FileAlignmentInfo 17
+#define DUETOS_FileIdInfo 18
+#define DUETOS_FileDispositionInfoEx 21
 
-/* GetFileInformationByHandleEx — the classes that carry the
- * information DuetOS actually holds about an open handle.
- *
- * FileStandardInfo's sizes come from the real GetFileSizeEx,
- * FileBasicInfo's timestamps and attributes come from the same
- * source GetFileTime / GetFileInformationByHandle use, and
- * FileAttributeTagInfo reports the same file attributes with
- * ReparseTag = 0 (no reparse points). Every other class is refused
- * with ERROR_INVALID_PARAMETER rather than zero-filled, so a caller
- * that needs FileIdInfo or FileStreamInfo finds out instead of
- * consuming zeroes as data. */
-// GAP: only FileBasicInfo, FileStandardInfo, and FileAttributeTagInfo are
-// answered; the remaining FILE_INFO_BY_HANDLE_CLASS values fail loudly — add
-// a class here when the kernel gains a query that can back it.
+/* GetFileInformationByHandleEx — standard Win32 info classes backed by
+ * DuetOS handle metadata: FileBasicInfo, FileStandardInfo, FileNameInfo,
+ * FileStreamInfo, FileCompressionInfo, FileAttributeTagInfo,
+ * FileStorageInfo, FileAlignmentInfo, and FileIdInfo. Remaining
+ * directory/remote classes fail with ERROR_INVALID_PARAMETER. */
 __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                         DWORD dwBufferSize)
 {
@@ -3430,6 +3434,90 @@ __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileIn
         return 1;
     }
 
+    if (FileInformationClass == DUETOS_FileNameInfo)
+    {
+        /* FILE_NAME_INFO: DWORD FileNameLength (in bytes) + WCHAR FileName[1]. */
+        if (dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        wchar_t16 path[260];
+        const DWORD chars = GetFinalPathNameByHandleW(hFile, path, 260u, 0u);
+        if (chars == 0u || chars >= 260u)
+            return 0;
+        /* Strip leading "\\?\" prefix if present to match Win32 FileNameInfo. */
+        const wchar_t16* src = path;
+        DWORD src_chars = chars;
+        if (src_chars >= 6u && src[0] == '\\' && src[1] == '\\' && src[2] == '?' && src[3] == '\\' && src[5] == ':')
+        {
+            src += 6u;
+            src_chars -= 6u;
+        }
+        const DWORD name_bytes = src_chars * 2u;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        *(DWORD*)(b + 0) = name_bytes;
+        if (dwBufferSize < 4u + name_bytes)
+        {
+            SetLastError(234 /* ERROR_MORE_DATA */);
+            return 0;
+        }
+        wchar_t16* dst = (wchar_t16*)(b + 4);
+        for (DWORD i = 0; i < src_chars; ++i)
+            dst[i] = src[i];
+        if (dwBufferSize >= 4u + name_bytes + 2u)
+            dst[src_chars] = 0;
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileStreamInfo)
+    {
+        /* FILE_STREAM_INFO: NextEntryOffset(4) + StreamNameLength(4) +
+         * StreamSize(8) + StreamAllocationSize(8) + StreamName(WCHAR[7] "::$DATA") = 38 bytes (40 aligned). */
+        static const wchar_t16 kDefaultStream[] = {':', ':', '$', 'D', 'A', 'T', 'A', 0};
+        const DWORD name_chars = 7u;
+        const DWORD needed = 24u + name_chars * 2u;
+        if (dwBufferSize < needed)
+        {
+            SetLastError(234 /* ERROR_MORE_DATA */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < needed; ++i)
+            b[i] = 0;
+        *(DWORD*)(b + 0) = 0u;              /* NextEntryOffset = 0 (last entry) */
+        *(DWORD*)(b + 4) = name_chars * 2u; /* StreamNameLength in bytes */
+        *(long long*)(b + 8) = size;        /* StreamSize */
+        *(long long*)(b + 16) = size;       /* StreamAllocationSize */
+        wchar_t16* dst = (wchar_t16*)(b + 24);
+        for (DWORD i = 0; i < name_chars; ++i)
+            dst[i] = kDefaultStream[i];
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileCompressionInfo)
+    {
+        /* FILE_COMPRESSION_INFO: LARGE_INTEGER CompressedFileSize +
+         * WORD CompressionFormat + 3x BYTE shift + 3x BYTE reserved = 16 bytes. */
+        if (dwBufferSize < 16)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < 16; ++i)
+            b[i] = 0;
+        *(long long*)(b + 0) = size; /* CompressedFileSize */
+        /* CompressionFormat = 0 (COMPRESSION_FORMAT_NONE) */
+        return 1;
+    }
+
     if (FileInformationClass == DUETOS_FileAttributeTagInfo)
     {
         /* FILE_ATTRIBUTE_TAG_INFO: DWORD FileAttributes + DWORD ReparseTag = 8 bytes. */
@@ -3450,18 +3538,116 @@ __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileIn
         return 1;
     }
 
+    if (FileInformationClass == DUETOS_FileStorageInfo)
+    {
+        /* FILE_STORAGE_INFO: 7 * ULONG = 28 bytes. */
+        if (dwBufferSize < 28)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        DWORD* d = (DWORD*)lpFileInformation;
+        d[0] = 512u;  /* LogicalBytesPerSector */
+        d[1] = 4096u; /* PhysicalBytesPerSectorForAtomicity */
+        d[2] = 4096u; /* PhysicalBytesPerSectorForPerformance */
+        d[3] = 4096u; /* FileSystemEffectivePhysicalBytesPerSectorForAtomicity */
+        d[4] = 0u;    /* Flags */
+        d[5] = 0u;    /* ByteOffsetForSectorAlignment */
+        d[6] = 0u;    /* ByteOffsetForPartitionAlignment */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileAlignmentInfo)
+    {
+        /* FILE_ALIGNMENT_INFO: ULONG AlignmentRequirement = 4 bytes. */
+        if (dwBufferSize < 4)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        *(DWORD*)lpFileInformation = 0u; /* FILE_BYTE_ALIGNMENT */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileIdInfo)
+    {
+        /* FILE_ID_INFO: ULONGLONG VolumeSerialNumber + FILE_ID_128 FileId = 24 bytes. */
+        if (dwBufferSize < 24)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        unsigned char bhfi[52];
+        if (!GetFileInformationByHandle(hFile, bhfi))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < 24; ++i)
+            b[i] = 0;
+        *(unsigned long long*)(b + 0) = (unsigned long long)(*(DWORD*)(bhfi + 28)); /* VolumeSerialNumber */
+        *(DWORD*)(b + 8) = *(DWORD*)(bhfi + 48);                                    /* nFileIndexLow */
+        *(DWORD*)(b + 12) = *(DWORD*)(bhfi + 44);                                   /* nFileIndexHigh */
+        return 1;
+    }
+
     SetLastError(87 /* ERROR_INVALID_PARAMETER */);
     return 0;
 }
 
-// GAP: only FileAllocationInfo (5) and FileEndOfFileInfo (6) are backed via
-// SYS_FILE_TRUNCATE (232) (so FileAllocationInfo also extends EOF when
-// AllocationSize > current_eof); the remaining FILE_INFO_BY_HANDLE_CLASS
-// values (set-times, rename-by-handle, delete-on-close, etc.) fail with
-// ERROR_NOT_SUPPORTED until their kernel syscalls exist.
 __declspec(dllexport) BOOL SetFileInformationByHandle(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                       DWORD dwBufferSize)
 {
+    if (FileInformationClass == DUETOS_FileBasicInfo)
+    {
+        /* FILE_BASIC_INFO: 40 bytes (CreationTime, LastAccessTime, LastWriteTime,
+         * ChangeTime, FileAttributes). Forward timestamps to SetFileTime. */
+        if (lpFileInformation == (void*)0 || dwBufferSize < 40)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        const unsigned char* b = (const unsigned char*)lpFileInformation;
+        return SetFileTime(hFile, b + 0, b + 8, b + 16);
+    }
+
+    if (FileInformationClass == DUETOS_FileDispositionInfo || FileInformationClass == DUETOS_FileDispositionInfoEx)
+    {
+        const DWORD min_sz = (FileInformationClass == DUETOS_FileDispositionInfo) ? 1u : 4u;
+        if (lpFileInformation == (void*)0 || dwBufferSize < min_sz)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        const DWORD flags = (FileInformationClass == DUETOS_FileDispositionInfo)
+                                ? (DWORD)(*(const unsigned char*)lpFileInformation)
+                                : (*(const DWORD*)lpFileInformation);
+        if ((flags & 1u) == 0u)
+            return 1; /* clearing delete-on-close is a valid no-op */
+        SetLastError(50 /* ERROR_NOT_SUPPORTED */);
+        return 0;
+    }
+
     if (FileInformationClass == DUETOS_FileAllocationInfo || FileInformationClass == DUETOS_FileEndOfFileInfo)
     {
         /* FILE_ALLOCATION_INFO / FILE_END_OF_FILE_INFO: single 8-byte

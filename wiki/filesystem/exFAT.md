@@ -136,9 +136,14 @@ clear.
   and `NoFatChain=1` directories and updating parent Stream-Extension
   sizes/checksums on growth), wired into VFS `ExfatLookup`
   (`exfat_selftest.cpp` Phase 10, `tests/host/test_exfat_subdirs.cpp`).
-- **No upcase-table awareness.** Case-insensitive matching uses
-  raw ASCII; correct exFAT behaviour requires consulting the
-  on-disk upcase table for non-ASCII collation.
+- **Foreign read-only interop & on-disk Up-case Table collation landed (Wave 11).**
+  `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` mount non-DuetOS
+  exFAT volumes strictly read-only (`read_only = true`, zero `BlockOwnedRegionAdd`,
+  all mutating APIs fail closed). The Rust + kernel parser decodes uncompressed
+  and `0xFFFF` run-length compressed Up-case Tables (entry type `0x82`) with
+  32-bit checksum verification for non-ASCII BMP case-insensitive lookup and
+  name hashing, falling back cleanly to ASCII folding when absent or corrupt
+  (`exfat_selftest.cpp`, `tests/host/test_exfat_subdirs.cpp`, `tests/host/test_fs_wave11.cpp`).
 
 ## Threading & Locking Model
 

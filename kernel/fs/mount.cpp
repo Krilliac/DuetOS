@@ -144,6 +144,14 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
                     g_mounts[i].read_only = true;
                 }
             }
+            else if (fs_type == FsType::Exfat)
+            {
+                const exfat::Volume* vol = exfat::ExfatVolumeByIndex(block_handle - 1u);
+                if (vol == nullptr || vol->read_only)
+                {
+                    g_mounts[i].read_only = true;
+                }
+            }
             ++g_mount_count;
             KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
             return i;
@@ -192,6 +200,57 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         if (!already_mounted_ro)
         {
             (void)fat32::Fat32ForgetVolume(block_handle);
+        }
+        return kInvalidMountId;
+    }
+    g_mounts[id].read_only = true;
+    if (out_volume_idx != nullptr)
+    {
+        *out_volume_idx = vol_idx;
+    }
+    return id;
+}
+
+MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx)
+{
+    if (!ValidMountPoint(mount_point) || block_handle == drivers::storage::kBlockHandleInvalid)
+    {
+        return kInvalidMountId;
+    }
+    if (VfsMountFind(mount_point) != nullptr)
+    {
+        return kInvalidMountId;
+    }
+    bool already_mounted_ro = false;
+    for (u32 i = 1u; i < exfat::kMaxVolumes; ++i)
+    {
+        const exfat::Volume* existing = exfat::ExfatVolumeByIndex(i);
+        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        {
+            already_mounted_ro = true;
+            break;
+        }
+    }
+    u32 vol_idx = 0;
+    if (!exfat::ExfatMountForeignReadOnly(block_handle, &vol_idx))
+    {
+        return kInvalidMountId;
+    }
+    // Invariant: foreign exFAT mounts must NEVER occupy slot 0.
+    if (vol_idx == 0)
+    {
+        if (!already_mounted_ro)
+        {
+            (void)exfat::ExfatForgetVolume(block_handle);
+        }
+        return kInvalidMountId;
+    }
+    const MountId id = VfsMount(mount_point, FsType::Exfat, vol_idx + 1u);
+    if (id == kInvalidMountId)
+    {
+        if (!already_mounted_ro)
+        {
+            (void)exfat::ExfatForgetVolume(block_handle);
         }
         return kInvalidMountId;
     }
@@ -485,7 +544,7 @@ bool RamVolLookup(u32 block_handle, const char* subpath, void* out_node)
     {
         return false;
     }
-    char abspath[192];
+    char abspath[sizeof(VfsNode::ramvol_path)];
     const char pfx[] = "/run";
     u32 w = 0;
     for (; pfx[w] != '\0'; ++w)
@@ -537,8 +596,9 @@ constinit VfsBackendOps g_ramvol_ops = {&RamVolLookup};
 // files/directories on ownership-gated writable ext4 volumes are
 // immediately visible.
 //
-// Remaining limits: path components longer than 127 chars cannot match
-// and symlinks are not auto-followed during lookup.
+// Remaining limits: path components up to `kVfsNameMax` (255) bytes are
+// accepted by the VFS mount layer; symlinks are not auto-followed during
+// lookup.
 bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -569,7 +629,7 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         return true;
     }
 
-    // Walk components from the root directory inode.
+    // Walk components from the root directory inode (up to kVfsNameMax = 255 bytes).
     ext4::InodeInfo dir{};
     if (!ext4::Ext4ReadInode(*v, 2, &dir))
     {
@@ -578,26 +638,15 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
     ext4::Ext4DirEntry entry{};
     while (*p != '\0')
     {
-        char comp[128];
+        char comp[kVfsNameMax + 1];
         u32 ci = 0;
-        while (*p != '\0' && *p != '/' && ci + 1 < sizeof(comp))
-        {
-            comp[ci++] = *p++;
-        }
-        comp[ci] = '\0';
-        // A component that overrun the buffer (next char neither '/'
-        // nor end) is longer than any storable dir-entry name — miss.
-        if (*p != '\0' && *p != '/')
+        if (!VfsExtractPathComponent(&p, comp, &ci))
         {
             return false;
         }
-        while (*p == '/')
-        {
-            ++p;
-        }
         if (ci == 0)
         {
-            continue; // collapse "//" / trailing slash
+            break;
         }
         // Reject dot / dot-dot components so mounted ext4 paths can never
         // traverse upward via on-disk `..` directory entries.
@@ -657,11 +706,15 @@ constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup};
 // + `NtfsResolveData` so lookups stay coherent immediately after scoped
 // NTFS writes (`fs/ntfs_write.cpp`) on DuetOS-owned volumes. Foreign
 // NTFS partitions remain strictly read-only (`NtfsVolumeIsWritable`).
-//
-// GAP: path components longer than 127 chars cannot match.
+// Enforces the POSIX `kVfsNameMax` (255-byte) component cap at the VFS
+// mount boundary before delegating to the NTFS path walker.
 bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
+    {
+        return false;
+    }
+    if (!VfsPathComponentsWithinMax(subpath, 4096u))
     {
         return false;
     }

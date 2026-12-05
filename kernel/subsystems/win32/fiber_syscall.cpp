@@ -1,4 +1,5 @@
 #include "subsystems/win32/fiber_syscall.h"
+#include "subsystems/win32/vmap_syscall.h"
 
 #include "arch/x86_64/traps.h"
 #include "log/klog.h"
@@ -87,16 +88,14 @@ void DoFiberCreate(arch::TrapFrame* frame)
         pages = 64; // 256 KiB max per fiber stack
     }
 
-    // Allocate user VA from the process vmap arena.
-    if (proc->vmap_pages_used > core::Process::kWin32VmapCapPages ||
-        pages > core::Process::kWin32VmapCapPages - proc->vmap_pages_used)
+    // Allocate user VA from the process vmap free-list / arena.
+    const u64 stack_base = core::VmapAllocPages(proc, pages, 1, false);
+    if (stack_base == 0)
     {
         KLOG_WARN("win32/fiber", "DoFiberCreate: vmap arena full");
         frame->rax = 0;
         return;
     }
-
-    const u64 stack_base = proc->vmap_base + proc->vmap_pages_used * mm::kPageSize;
 
     // Map physical frames.
     for (u64 i = 0; i < pages; ++i)
@@ -104,8 +103,7 @@ void DoFiberCreate(arch::TrapFrame* frame)
         const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
-            for (u64 j = 0; j < i; ++j)
-                (void)mm::AddressSpaceUnmapUserPage(proc->as, stack_base + j * mm::kPageSize);
+            Win32VmapUnmapAndFreePages(proc, stack_base, pages);
             KLOG_WARN("win32/fiber", "DoFiberCreate: OOM allocating stack frames");
             frame->rax = 0;
             return;
@@ -115,23 +113,19 @@ void DoFiberCreate(arch::TrapFrame* frame)
                                          mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute))
         {
             mm::FreeFrame(f);
-            for (u64 j = 0; j < i; ++j)
-                (void)mm::AddressSpaceUnmapUserPage(proc->as, stack_base + j * mm::kPageSize);
+            Win32VmapUnmapAndFreePages(proc, stack_base, pages);
             KLOG_WARN("win32/fiber", "DoFiberCreate: stack map refused");
             frame->rax = 0;
             return;
         }
     }
-    proc->vmap_pages_used += pages;
 
     // Register the fiber in the task's fiber table.
     const u64 result = sched::CurrentTaskFiberCreate(start_address, fiber_data, pages, stack_base);
     if (result == 0)
     {
         KLOG_WARN("win32/fiber", "DoFiberCreate: fiber table full");
-        for (u64 i = 0; i < pages; ++i)
-            (void)mm::AddressSpaceUnmapUserPage(proc->as, stack_base + i * mm::kPageSize);
-        proc->vmap_pages_used -= pages;
+        Win32VmapUnmapAndFreePages(proc, stack_base, pages);
         frame->rax = 0;
         return;
     }
@@ -206,9 +200,10 @@ void DoFiberDelete(arch::TrapFrame* frame)
         return;
     }
 
-    // GAP: stack frames are not reclaimed (vmap is bump-only in v0) — reclaim when vmap gets a free-list
-    (void)stack_base;
-    (void)stack_pages;
+    if (stack_base != 0 && stack_pages != 0)
+    {
+        Win32VmapUnmapAndFreePages(core::CurrentProcess(), stack_base, stack_pages);
+    }
 
     frame->rax = 0;
 }

@@ -76,10 +76,15 @@ struct PortRange
 struct Rule
 {
     bool active;
+    bool is_ipv6;
     Direction dir;
     Proto proto;
     Ipv4Prefix src;
     Ipv4Prefix dst;
+    Ipv6Address src_ip6;
+    u8 src_prefix6;
+    Ipv6Address dst_ip6;
+    u8 dst_prefix6;
     PortRange src_port;
     PortRange dst_port;
     Action action;
@@ -91,6 +96,23 @@ struct Rule
     /// `security/me_psp_guard.cpp`, say) are re-derived every boot
     /// and must not be persisted, or removing the subsystem would
     /// leave its rules behind forever.
+    bool exception;
+};
+
+/// Explicit IPv6 CIDR/prefix firewall rule descriptor for `FwAddRuleV6`.
+/// Prefix lengths must lie in `0..128` (`0` = wildcard `::/0`,
+/// `128` = exact host match); values `> 128` are rejected.
+struct FwRuleV6
+{
+    Direction dir;
+    Proto proto;
+    Ipv6Address src_ip6;
+    u8 src_prefix6;
+    Ipv6Address dst_ip6;
+    u8 dst_prefix6;
+    PortRange src_port;
+    PortRange dst_port;
+    Action action;
     bool exception;
 };
 
@@ -106,8 +128,21 @@ Action FwDefaultPolicy(Direction dir);
 void FwSetDefaultPolicy(Direction dir, Action action);
 
 /// Add a rule to the table. Returns the rule index on success,
-/// `kFwMaxRules` on capacity exhausted.
+/// `kFwMaxRules` on capacity exhausted (or invalid IPv6 prefix > 128).
 u32 FwAdd(const Rule& rule);
+
+/// Add an explicit IPv6 CIDR/prefix rule (`is_ipv6 = true`). Rejects
+/// `src_prefix6 > 128` or `dst_prefix6 > 128` by returning `kFwMaxRules`.
+/// Returns the allocated rule index on success, or `kFwMaxRules` when full.
+u32 FwAddRuleV6(const FwRuleV6& rule);
+
+/// Mark every active IPv6 rule (`is_ipv6 == true`) inactive while leaving
+/// IPv4 rules intact.
+void FwClearRulesV6();
+
+/// Overflow-safe 128-bit IPv6 CIDR prefix matcher (`0..128` bits).
+/// Returns false whenever `prefix_bits > 128`.
+bool Ipv6PrefixMatch(const Ipv6Address& prefix, u8 prefix_bits, const Ipv6Address& addr);
 
 /// Mark a rule slot inactive. Out-of-range or already-inactive
 /// indices are ignored.
@@ -149,10 +184,11 @@ const char* TcpStateName(TcpState s);
 Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                   u8 tcp_flags, u32* matched_index);
 
-/// Evaluate one native IPv6 packet against wildcard-IP rules, default policy,
-/// and exact 128-bit IPv6 conntrack entries. Native IPv6 conntrack entries
-/// carry `is_ipv6 == true` and 128-bit `local_ip6`/`peer_ip6` so they can
-/// never alias IPv4 `0.0.0.0` or admit off-path peers under default-deny.
+/// Evaluate one native IPv6 packet against explicit IPv6 CIDR/prefix rules
+/// (`is_ipv6 == true`), wildcard-IP port/proto rules, default policy, and
+/// exact 128-bit IPv6 conntrack entries. Native IPv6 rules and conntrack
+/// entries carry `is_ipv6 == true` and 128-bit addresses so they can never
+/// alias IPv4 rules/conntrack or admit off-path peers under default-deny.
 Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u16 src_port,
                     u16 dst_port, u8 tcp_flags = 0, u32* matched_index = nullptr);
 

@@ -490,17 +490,28 @@ DenialRecord LogDenialV6Locked(Direction dir, Proto proto, const Ipv6Address& sr
     return r;
 }
 
-bool RuleMatchesWildcardIpV6(const Rule& r, Direction dir, Proto proto, u16 src_port, u16 dst_port)
+bool RuleMatchesV6(const Rule& r, Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip,
+                   u16 src_port, u16 dst_port)
 {
     if (!r.active || r.dir != dir || !ProtoMatch(r.proto, proto))
     {
         return false;
     }
-    // IPv4-prefix rules never match native IPv6 addresses; only wildcard-IP
-    // (0.0.0.0/0 -> 0.0.0.0/0) port/proto rules apply across families.
-    if (r.src.mask_bits != 0 || r.dst.mask_bits != 0)
+    if (r.is_ipv6)
     {
-        return false;
+        if (!Ipv6PrefixMatch(r.src_ip6, r.src_prefix6, src_ip) || !Ipv6PrefixMatch(r.dst_ip6, r.dst_prefix6, dst_ip))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        // IPv4-prefix rules never match native IPv6 addresses; only wildcard-IP
+        // (0.0.0.0/0 -> 0.0.0.0/0) port/proto rules apply across families.
+        if (r.src.mask_bits != 0 || r.dst.mask_bits != 0)
+        {
+            return false;
+        }
     }
     if (proto == Proto::Tcp || proto == Proto::Udp)
     {
@@ -515,7 +526,7 @@ bool RuleMatchesWildcardIpV6(const Rule& r, Direction dir, Proto proto, u16 src_
 bool RuleMatches(const Rule& r, Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port,
                  u16 dst_port)
 {
-    if (!r.active)
+    if (!r.active || r.is_ipv6)
     {
         return false;
     }
@@ -555,6 +566,10 @@ bool RuleMatches(const Rule& r, Direction dir, Proto proto, Ipv4Address src_ip, 
 
 u32 FwAddLocked(const Rule& rule)
 {
+    if (rule.is_ipv6 && (rule.src_prefix6 > 128u || rule.dst_prefix6 > 128u))
+    {
+        return kFwMaxRules;
+    }
     for (u32 i = 0; i < kFwMaxRules; ++i)
     {
         if (!g_rules[i].active)
@@ -697,12 +712,73 @@ void FwSetDefaultPolicy(Direction dir, Action action)
     sync::SpinLockRelease(g_firewall_lock, flags);
 }
 
+bool Ipv6PrefixMatch(const Ipv6Address& prefix, u8 prefix_bits, const Ipv6Address& addr)
+{
+    if (prefix_bits > 128u)
+    {
+        return false;
+    }
+    const u32 full_bytes = static_cast<u32>(prefix_bits) / 8u;
+    const u32 rem_bits = static_cast<u32>(prefix_bits) % 8u;
+    for (u32 i = 0; i < full_bytes; ++i)
+    {
+        if (prefix.octets[i] != addr.octets[i])
+        {
+            return false;
+        }
+    }
+    if (rem_bits != 0u)
+    {
+        const u8 mask = static_cast<u8>(0xFFu << (8u - rem_bits));
+        if ((prefix.octets[full_bytes] & mask) != (addr.octets[full_bytes] & mask))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 u32 FwAdd(const Rule& rule)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
     const u32 index = FwAddLocked(rule);
     sync::SpinLockRelease(g_firewall_lock, flags);
     return index;
+}
+
+u32 FwAddRuleV6(const FwRuleV6& rule)
+{
+    if (rule.src_prefix6 > 128u || rule.dst_prefix6 > 128u)
+    {
+        return kFwMaxRules;
+    }
+    Rule unified{};
+    unified.active = true;
+    unified.is_ipv6 = true;
+    unified.dir = rule.dir;
+    unified.proto = rule.proto;
+    unified.src_ip6 = rule.src_ip6;
+    unified.src_prefix6 = rule.src_prefix6;
+    unified.dst_ip6 = rule.dst_ip6;
+    unified.dst_prefix6 = rule.dst_prefix6;
+    unified.src_port = rule.src_port;
+    unified.dst_port = rule.dst_port;
+    unified.action = rule.action;
+    unified.exception = rule.exception;
+    return FwAdd(unified);
+}
+
+void FwClearRulesV6()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    for (u32 i = 0; i < kFwMaxRules; ++i)
+    {
+        if (g_rules[i].active && g_rules[i].is_ipv6)
+        {
+            g_rules[i] = Rule{};
+        }
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
 }
 
 void FwRemove(u32 index)
@@ -986,7 +1062,7 @@ Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const
 
     for (u32 i = 0; i < kFwMaxRules; ++i)
     {
-        if (RuleMatchesWildcardIpV6(g_rules[i], dir, proto, src_port, dst_port))
+        if (RuleMatchesV6(g_rules[i], dir, proto, src_ip, dst_ip, src_port, dst_port))
         {
             explicit_match = true;
             matched = i;

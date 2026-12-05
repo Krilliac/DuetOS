@@ -19,9 +19,13 @@
  */
 
 #include "kernel32_32_internal.h"
+#include "kernel32_32_fmtmsg.h"
 #include "../common/duet_seh32.h"
 
 void __stdcall SetLastError(DWORD err);
+BOOL __stdcall IsDebuggerPresent(void);
+__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                    DWORD nNumberOfArguments, const void* lpArguments);
 
 /* ------------------------------------------------------------------
  * Local* heap aliases — SYS_HEAP_ALLOC 11 / SYS_HEAP_FREE 12
@@ -81,14 +85,24 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
     OutputDebugStringA(ascii);
 }
 
-/* DebugBreak deliberately does NOT execute int3. DuetOS has no
- * ring-3 debugger attached during a normal boot, so the trap would be
- * unhandled and terminate the guest — turning a diagnostic hint into
- * a kill. The x86_64 thunk table makes the identical choice
- * (kOffPinVoidNop, "void — no int3 (would kill us)"). */
-// GAP: no breakpoint is raised - a debugger, once one exists, will not
-// stop here. Revisit when a ring-3 debugger can catch #BP.
-__declspec(dllexport) void __stdcall DebugBreak(void) {}
+/* DebugBreak — raise STATUS_BREAKPOINT (0x80000003) through the i386
+ * SEH / UnhandledExceptionFilter chain whenever a debugger, an active
+ * fs:[0] SEH frame, or a top-level unhandled-exception filter is installed.
+ * When none is installed (undebugged diagnostic hint), emit a debug line
+ * and return cleanly rather than killing the guest. */
+__declspec(dllexport) void __stdcall DebugBreak(void)
+{
+    const DUET32_SEH_REGISTRATION* seh_head = duet_seh32_get_chain_head();
+    const int has_seh = (seh_head != (const DUET32_SEH_REGISTRATION*)0 && !duet_seh32_is_end_frame(seh_head));
+    const unsigned* filter_slot = (const unsigned*)(0x65000000u + 0x600u);
+    const int has_filter = (__atomic_load_n(filter_slot, __ATOMIC_ACQUIRE) != 0u);
+    if (IsDebuggerPresent() || has_seh || has_filter)
+    {
+        RaiseException(0x80000003u /* EXCEPTION_BREAKPOINT */, 0u, 0u, (const void*)0);
+        return;
+    }
+    OutputDebugStringA("[debugbreak]\n");
+}
 
 long __stdcall UnhandledExceptionFilter(void* info);
 
@@ -287,61 +301,151 @@ __declspec(dllexport) BOOL __stdcall FindClose(HANDLE hFindFile)
  * Error-message formatting
  * ------------------------------------------------------------------ */
 
-/* FormatMessageW — canned FORMAT_MESSAGE_FROM_SYSTEM text for the
- * codes a startup path is most likely to render. Same three messages
- * the x86_64 sibling carries (kernel32_io.c), so a guest sees the
- * same string whichever bitness it runs at. */
-// GAP: only three system messages and no insert (%1) expansion -
-// FORMAT_MESSAGE_FROM_STRING / _ARGUMENT_ARRAY are ignored. Revisit
-// when a real ntdll message table exists.
+/* FormatMessageW — supports FORMAT_MESSAGE_FROM_STRING,
+ * FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+ * FORMAT_MESSAGE_ARGUMENT_ARRAY, FORMAT_MESSAGE_ALLOCATE_BUFFER, and
+ * `%1..%9` positional insert expansion (with optional `!spec!`). */
+static const duet_fm_uptr* k32_32_fm_args(DWORD dwFlags, void* Arguments, unsigned int* out_count)
+{
+    if (Arguments == (void*)0 || (dwFlags & DUET_FM_IGNORE_INSERTS) != 0u)
+    {
+        *out_count = 0u;
+        return (const duet_fm_uptr*)0;
+    }
+    *out_count = 9u;
+    if ((dwFlags & DUET_FM_ARGUMENT_ARRAY) != 0u)
+        return (const duet_fm_uptr*)Arguments;
+    /* va_list* on i386: *(va_list*)Arguments is a char* to consecutive 4-byte slots. */
+    const duet_fm_uptr* va_slots = *(const duet_fm_uptr* const*)Arguments;
+    if (va_slots == (const duet_fm_uptr*)0)
+        *out_count = 0u;
+    return va_slots;
+}
+
 __declspec(dllexport) DWORD __stdcall FormatMessageW(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, wchar_t16* lpBuffer, DWORD nSize,
                                                      void* Arguments)
 {
-    (void)dwFlags;
-    (void)lpSource;
     (void)dwLanguageId;
-    (void)Arguments;
-    if (lpBuffer == (wchar_t16*)0 || nSize == 0)
-        return 0;
-    static const wchar_t16 kOk[] = {'T', 'h', 'e', ' ', 'o', 'p', 'e', 'r', 'a', 't', 'i', 'o', 'n',
-                                    ' ', 'c', 'o', 'm', 'p', 'l', 'e', 't', 'e', 'd', ' ', 's', 'u',
-                                    'c', 'c', 'e', 's', 's', 'f', 'u', 'l', 'l', 'y', '.', 0};
-    static const wchar_t16 kGen[] = {'G', 'e', 'n', 'e', 'r', 'i', 'c', ' ', 'f', 'a', 'i', 'l', 'u', 'r', 'e', '.', 0};
-    static const wchar_t16 kNotFound[] = {'T', 'h', 'e', ' ', 's', 'y', 's', 't', 'e', 'm', ' ',
-                                          'c', 'a', 'n', 'n', 'o', 't', ' ', 'f', 'i', 'n', 'd',
-                                          ' ', 't', 'h', 'e', ' ', 'p', 'a', 't', 'h', '.', 0};
-    const wchar_t16* msg;
-    if (dwMessageId == 0)
-        msg = kOk;
-    else if (dwMessageId == 3) /* ERROR_PATH_NOT_FOUND */
-        msg = kNotFound;
-    else
-        msg = kGen;
-    DWORD i = 0;
-    while (msg[i] != 0 && i + 1 < nSize)
+    if (lpBuffer == (wchar_t16*)0)
     {
-        lpBuffer[i] = msg[i];
-        ++i;
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
     }
-    lpBuffer[i] = 0;
-    return i;
+
+    wchar_t16 sys_wide[128];
+    const wchar_t16* tmpl = (const wchar_t16*)0;
+    if ((dwFlags & DUET_FM_FROM_STRING) != 0u)
+    {
+        tmpl = (const wchar_t16*)lpSource;
+        if (tmpl == (const wchar_t16*)0)
+        {
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+    }
+    else
+    {
+        const char* sys_a = duet_fm_system_message_a(dwMessageId);
+        unsigned i = 0;
+        for (; sys_a[i] != '\0' && i + 1u < 128u; ++i)
+            sys_wide[i] = (wchar_t16)(unsigned char)sys_a[i];
+        sys_wide[i] = 0u;
+        tmpl = sys_wide;
+    }
+
+    unsigned int arg_count = 0u;
+    const duet_fm_uptr* args = k32_32_fm_args(dwFlags, Arguments, &arg_count);
+
+    if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
+    {
+        const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, (unsigned short*)0, 0u);
+        const unsigned int alloc_chars = (need + 1u > nSize) ? (need + 1u) : nSize;
+        wchar_t16* heap_buf = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, alloc_chars * (unsigned int)sizeof(wchar_t16));
+        if (heap_buf == (wchar_t16*)0)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        (void)duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, heap_buf, alloc_chars);
+        *(wchar_t16**)lpBuffer = heap_buf;
+        return need;
+    }
+
+    if (nSize == 0u)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, lpBuffer, nSize);
+    return (need + 1u <= nSize) ? need : (nSize - 1u);
 }
 
-/* FormatMessageA — the narrow spelling routes through the wide one so
- * the message table is not duplicated. */
+/* FormatMessageA — handles narrow lpSource / narrow %1..%9 string inserts
+ * directly via duet_fm_format_w(default_wide_str=0) so narrow pointers are
+ * never misread as UTF-16. */
 __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, char* lpBuffer, DWORD nSize, void* Arguments)
 {
-    if (lpBuffer == (char*)0 || nSize == 0)
+    (void)dwLanguageId;
+    if (lpBuffer == (char*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    wchar_t16 wide[128];
-    DWORD cap = nSize < 128u ? nSize : 128u;
-    const DWORD n = FormatMessageW(dwFlags, lpSource, dwMessageId, dwLanguageId, wide, cap, Arguments);
-    DWORD i = 0;
-    for (; i < n && i + 1 < nSize; ++i)
-        lpBuffer[i] = (char)(wide[i] & 0xFF);
-    lpBuffer[i] = 0;
+    }
+
+    wchar_t16 tmpl_w[256];
+    const char* src_a = (const char*)0;
+    if ((dwFlags & DUET_FM_FROM_STRING) != 0u)
+    {
+        src_a = (const char*)lpSource;
+        if (src_a == (const char*)0)
+        {
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+    }
+    else
+    {
+        src_a = duet_fm_system_message_a(dwMessageId);
+    }
+    unsigned ti = 0;
+    for (; src_a[ti] != '\0' && ti + 1u < 256u; ++ti)
+        tmpl_w[ti] = (wchar_t16)(unsigned char)src_a[ti];
+    tmpl_w[ti] = 0u;
+
+    unsigned int arg_count = 0u;
+    const duet_fm_uptr* args = k32_32_fm_args(dwFlags, Arguments, &arg_count);
+
+    wchar_t16 out_w[512];
+    const unsigned int need = duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, 512u);
+    const unsigned int produced = (need < 511u) ? need : 511u;
+
+    if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
+    {
+        const unsigned int alloc_chars = (produced + 1u > nSize) ? (produced + 1u) : nSize;
+        char* heap_buf = (char*)LocalAlloc(LMEM_ZEROINIT, alloc_chars);
+        if (heap_buf == (char*)0)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        for (unsigned int i = 0; i < produced; ++i)
+            heap_buf[i] = (char)(out_w[i] & 0xFFu);
+        heap_buf[produced] = '\0';
+        *(char**)lpBuffer = heap_buf;
+        return produced;
+    }
+
+    if (nSize == 0u)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    unsigned int i = 0;
+    for (; i < produced && i + 1u < nSize; ++i)
+        lpBuffer[i] = (char)(out_w[i] & 0xFFu);
+    lpBuffer[i] = '\0';
     return i;
 }
 

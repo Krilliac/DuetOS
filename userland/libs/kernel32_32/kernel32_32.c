@@ -858,26 +858,49 @@ typedef struct
     DWORD Type;
 } DUETOS_MBI32;
 
-/* VirtualQuery — fill a MEMORY_BASIC_INFORMATION for the queried
- * address. v0 reports a synthetic single committed page, mirroring the
- * 64-bit kernel32 VirtualQuery: enough for callers that probe a
- * region's state. */
-// GAP: synthetic region info (single committed page), not backed by the
-// kernel's region ledger — AllocationBase is the page-aligned query
-// address, not the true allocation/module base; revisit with a
-// region-query syscall if a guest relies on the real base.
+/* 48-byte wire layout written by SYS_PROCESS_VM_QUERY (134). */
+typedef struct
+{
+    unsigned long long BaseAddress;
+    unsigned long long AllocationBase;
+    DWORD AllocationProtect;
+    DWORD _pad0;
+    unsigned long long RegionSize;
+    DWORD State;
+    DWORD Protect;
+    DWORD Type;
+    DWORD _pad1;
+} DUETOS_MBI64_WIRE;
+
+/* VirtualQuery — query the calling process's real page-table mapping
+ * state via SYS_PROCESS_VM_QUERY (134) with the self pseudo-handle
+ * (0xFFFFFFFF), unpacking the 48-byte kernel wire struct into the
+ * 28-byte i386 MEMORY_BASIC_INFORMATION. */
 __declspec(dllexport) unsigned __stdcall VirtualQuery(const void* lpAddress, DUETOS_MBI32* lpBuffer, unsigned dwLength)
 {
     if (lpBuffer == (DUETOS_MBI32*)0 || dwLength < sizeof(*lpBuffer))
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return 0;
-    void* base = (void*)((unsigned long)lpAddress & ~0xFFFUL);
-    lpBuffer->BaseAddress = base;
-    lpBuffer->AllocationBase = base;
-    lpBuffer->AllocationProtect = 0x04; /* PAGE_READWRITE */
-    lpBuffer->RegionSize = 0x1000;
-    lpBuffer->State = 0x1000; /* MEM_COMMIT */
-    lpBuffer->Protect = 0x04; /* PAGE_READWRITE */
-    lpBuffer->Type = 0x20000; /* MEM_PRIVATE */
+    }
+    DUETOS_MBI64_WIRE wire;
+    unsigned char* z = (unsigned char*)&wire;
+    for (unsigned i = 0; i < sizeof(wire); ++i)
+        z[i] = 0;
+    const int st = duet_syscall3(134 /* SYS_PROCESS_VM_QUERY */, 0xFFFFFFFFu, (unsigned)(unsigned long)lpAddress,
+                                 (unsigned)(unsigned long)&wire);
+    if (st != 0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    lpBuffer->BaseAddress = (void*)(unsigned long)(unsigned int)wire.BaseAddress;
+    lpBuffer->AllocationBase = (void*)(unsigned long)(unsigned int)wire.AllocationBase;
+    lpBuffer->AllocationProtect = wire.AllocationProtect;
+    lpBuffer->RegionSize = (unsigned)(wire.RegionSize > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (unsigned int)wire.RegionSize);
+    lpBuffer->State = wire.State;
+    lpBuffer->Protect = wire.Protect;
+    lpBuffer->Type = wire.Type;
     return sizeof(*lpBuffer);
 }
 

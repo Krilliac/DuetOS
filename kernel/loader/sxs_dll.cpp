@@ -7,6 +7,7 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/guard.h"
+#include "sync/spinlock.h"
 #include "util/random.h"
 
 namespace duetos::loader
@@ -90,16 +91,20 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 }
 
 // ---------------------------------------------------------------
-// File cache. DllImage BORROWS its `file` bytes for the lifetime of
-// every process that mapped it (the parsed export table points into
-// the buffer), so a side-by-side DLL's bytes can never be freed while
-// any such process lives. Rather than leak one copy per spawn, keep a
-// small never-freed cache keyed by volume + path: a second process
-// launching the same app re-uses the same bytes.
+// Refcounted LRU file cache. DllImage borrows its `file` bytes while
+// a process holds the module mapped, so entries with `ref_count > 0`
+// stay pinned in the cache. Callers drop their reference via
+// `SxsCacheRelease` on failed loads or unload/teardown; once an
+// entry's `ref_count` reaches 0 it stays cached as a warm hit until
+// slot pressure, budget pressure (`kSxsCacheBudgetBytes`), or an
+// explicit `SxsCacheEvictUnused()` reclaims the least-recently-used
+// unused entries.
 //
-// GAP: entries are never evicted - a refcounted cache with an unload
-// path lands with process-teardown DLL unmapping, which does not
-// exist yet. `kSxsCacheBudgetBytes` bounds the damage in the meantime.
+// SMP locking: `g_sxs_cache_lock` serializes all `g_cache[]`,
+// `g_cache_bytes`, and `g_cache_seq` mutations. Lock-order rule:
+// NEVER call `KMalloc`, `KFree`, `Fat32*`, `KLOG_*`, or `SerialWrite`
+// while holding `g_sxs_cache_lock` — evicted buffers are detached
+// into a caller-local array under the lock and freed after unlock.
 // ---------------------------------------------------------------
 constexpr u32 kCacheSlots = 48;
 
@@ -109,12 +114,16 @@ struct CacheEntry
     char path[128];
     u8* bytes;
     u64 len;
+    u32 ref_count;
+    u64 last_used_seq;
 };
 
+constinit sync::SpinLock g_sxs_cache_lock = {};
 CacheEntry g_cache[kCacheSlots];
 u64 g_cache_bytes = 0;
+u64 g_cache_seq = 0;
 
-CacheEntry* CacheFind(u32 volume, const char* path)
+CacheEntry* CacheFindLocked(u32 volume, const char* path)
 {
     for (auto& e : g_cache)
     {
@@ -126,7 +135,57 @@ CacheEntry* CacheFind(u32 volume, const char* path)
     return nullptr;
 }
 
-bool CacheInsert(u32 volume, const char* path, u8* bytes, u64 len)
+bool CacheDetachOneLruUnusedLocked(u8** out_freed)
+{
+    u32 victim = kCacheSlots;
+    u64 oldest = ~u64(0);
+    for (u32 i = 0; i < kCacheSlots; ++i)
+    {
+        if (g_cache[i].bytes == nullptr || g_cache[i].ref_count != 0)
+            continue;
+        if (g_cache[i].last_used_seq < oldest)
+        {
+            oldest = g_cache[i].last_used_seq;
+            victim = i;
+        }
+    }
+    if (victim >= kCacheSlots)
+        return false;
+    *out_freed = g_cache[victim].bytes;
+    if (g_cache_bytes >= g_cache[victim].len)
+        g_cache_bytes -= g_cache[victim].len;
+    else
+        g_cache_bytes = 0;
+    g_cache[victim] = {};
+    return true;
+}
+
+bool CacheDetachRoomLocked(u64 need_bytes, u8* (&to_free)[kCacheSlots], u32& free_count)
+{
+    if (need_bytes > kSxsCacheBudgetBytes)
+        return false;
+    while (g_cache_bytes > kSxsCacheBudgetBytes - need_bytes)
+    {
+        u8* detached = nullptr;
+        if (!CacheDetachOneLruUnusedLocked(&detached))
+            return false;
+        if (detached != nullptr && free_count < kCacheSlots)
+            to_free[free_count++] = detached;
+    }
+    for (const auto& e : g_cache)
+    {
+        if (e.bytes == nullptr)
+            return true;
+    }
+    u8* detached = nullptr;
+    if (!CacheDetachOneLruUnusedLocked(&detached))
+        return false;
+    if (detached != nullptr && free_count < kCacheSlots)
+        to_free[free_count++] = detached;
+    return true;
+}
+
+bool CachePlaceLocked(u32 volume, const char* path, u8* bytes, u64 len)
 {
     for (auto& e : g_cache)
     {
@@ -142,23 +201,40 @@ bool CacheInsert(u32 volume, const char* path, u8* bytes, u64 len)
         e.volume = volume;
         e.bytes = bytes;
         e.len = len;
+        e.ref_count = 1;
+        e.last_used_seq = ++g_cache_seq;
         g_cache_bytes += len;
         return true;
     }
     return false;
 }
 
-// Read `path` off `volume` into a cached, never-freed buffer.
+void FreeDetachedBuffers(u8* const* ptrs, u32 count)
+{
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (ptrs[i] != nullptr)
+            mm::KFree(ptrs[i]);
+    }
+}
+
+// Read `path` off `volume` into the refcounted LRU file cache.
+// On success returns true and holds +1 refcount on the cached entry.
 // Returns false on any of: no such volume, no such file, empty /
 // oversize file, cache full, budget exhausted, short read. Every one
 // of those is a fail-closed outcome — the caller drops the DLL.
 bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len)
 {
-    if (auto* hit = CacheFind(volume, path); hit != nullptr)
     {
-        *out_bytes = hit->bytes;
-        *out_len = hit->len;
-        return true;
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        {
+            ++hit->ref_count;
+            hit->last_used_seq = ++g_cache_seq;
+            *out_bytes = hit->bytes;
+            *out_len = hit->len;
+            return true;
+        }
     }
 
     const fat::Volume* v = fat::Fat32Volume(volume);
@@ -173,11 +249,22 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     // hostile directory entry must not be able to request the heap.
     if (entry.size_bytes == 0 || entry.size_bytes > kSxsMaxDllBytes)
         return false;
-    if (g_cache_bytes + entry.size_bytes > kSxsCacheBudgetBytes)
+
     {
-        KLOG_WARN("sxs", "side-by-side DLL cache budget exhausted; refusing load");
-        KLOG_DEBUG_S("sxs", "  refused", "path", path);
-        return false;
+        u8* pre_free[kCacheSlots] = {};
+        u32 pre_free_count = 0;
+        bool has_room = false;
+        {
+            sync::SpinLockGuard guard(g_sxs_cache_lock);
+            has_room = CacheDetachRoomLocked(entry.size_bytes, pre_free, pre_free_count);
+        }
+        FreeDetachedBuffers(pre_free, pre_free_count);
+        if (!has_room)
+        {
+            KLOG_WARN("sxs", "side-by-side DLL cache budget exhausted; refusing load");
+            KLOG_DEBUG_S("sxs", "  refused", "path", path);
+            return false;
+        }
     }
 
     auto* buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
@@ -195,14 +282,41 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
         mm::KFree(buf);
         return false;
     }
-    if (!CacheInsert(volume, path, buf, entry.size_bytes))
+
+    u8* post_free[kCacheSlots] = {};
+    u32 post_free_count = 0;
+    u8* discard_buf = nullptr;
+    bool inserted_or_hit = false;
     {
-        mm::KFree(buf);
-        return false;
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        // Re-check after unlocked FAT32 I/O: if a concurrent loader already
+        // populated (volume, path), reuse its entry and free our duplicate
+        // buffer after releasing the lock.
+        if (auto* hit = CacheFindLocked(volume, path); hit != nullptr)
+        {
+            ++hit->ref_count;
+            hit->last_used_seq = ++g_cache_seq;
+            *out_bytes = hit->bytes;
+            *out_len = hit->len;
+            discard_buf = buf;
+            inserted_or_hit = true;
+        }
+        else if (CacheDetachRoomLocked(entry.size_bytes, post_free, post_free_count) &&
+                 CachePlaceLocked(volume, path, buf, entry.size_bytes))
+        {
+            *out_bytes = buf;
+            *out_len = entry.size_bytes;
+            inserted_or_hit = true;
+        }
+        else
+        {
+            discard_buf = buf;
+        }
     }
-    *out_bytes = buf;
-    *out_len = entry.size_bytes;
-    return true;
+    FreeDetachedBuffers(post_free, post_free_count);
+    if (discard_buf != nullptr)
+        mm::KFree(discard_buf);
+    return inserted_or_hit;
 }
 
 // Map `bytes` into `as` with a collision-avoiding ASLR roll and
@@ -356,17 +470,79 @@ bool JoinPath(const char* dir, const char* name, char* out, u64 cap)
     return n > 0;
 }
 
-// Derive the DOS 8.3 short name for `name` ("UnityPlayer.dll" ->
-// "UNITYPLA.DLL").
-//
-// GAP: no "~1" tilde disambiguation - the kernel would have to
-// enumerate the directory and count collisions to know which numbered
-// alias Windows would have picked. Revisit when the FAT32 layer grows
-// on-demand directory enumeration; today the image builder writes
-// short names only, so the truncated form is the one on disk.
-void ShortName83(const char* name, char* out, u64 cap)
+constexpr bool IsValidSfnChar(char c)
 {
-    if (cap < 13)
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        return true;
+    switch (c)
+    {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '(':
+    case ')':
+    case '-':
+    case '@':
+    case '^':
+    case '_':
+    case '`':
+    case '{':
+    case '}':
+    case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+char AsciiUpper(char c)
+{
+    return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+}
+
+// Check if a PE image's EAT DLL name matches `want_name` (case-insensitive,
+// ignoring trailing `.dll`). Returns true when there is no EAT name (cannot
+// disprove match) or when the EAT name matches.
+bool CandidateEatMatchesName(const u8* bytes, u64 len, const char* want_name)
+{
+    core::PeExports exp{};
+    if (core::PeParseExports(bytes, len, exp) != core::PeExportStatus::Ok)
+        return true;
+    const char* have = core::PeExportsDllName(exp);
+    if (have == nullptr || have[0] == '\0')
+        return true;
+    auto strip_dll = [](const char* src, char(&dst)[64])
+    {
+        u32 n = 0;
+        while (src[n] != '\0' && n < sizeof(dst) - 1)
+        {
+            dst[n] = src[n];
+            ++n;
+        }
+        dst[n] = '\0';
+        if (n >= 4 && dst[n - 4] == '.' && AsciiLower(dst[n - 3]) == 'd' && AsciiLower(dst[n - 2]) == 'l' &&
+            AsciiLower(dst[n - 1]) == 'l')
+        {
+            dst[n - 4] = '\0';
+        }
+    };
+    char a[64];
+    char b[64];
+    strip_dll(have, a);
+    strip_dll(want_name, b);
+    return NameCiEqual(a, b);
+}
+
+} // namespace
+
+void SxsShortName83(const char* name, char* out, u64 cap)
+{
+    if (out == nullptr || cap == 0)
+        return;
+    if (name == nullptr || cap < 13)
     {
         out[0] = '\0';
         return;
@@ -385,17 +561,85 @@ void ShortName83(const char* name, char* out, u64 cap)
     const u64 base_len = have_dot ? dot : len;
     u64 n = 0;
     for (u64 i = 0; i < base_len && n < 8; ++i)
-        out[n++] = static_cast<char>(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+        out[n++] = AsciiUpper(name[i]);
     if (have_dot)
     {
         out[n++] = '.';
         for (u64 i = dot + 1, e = 0; name[i] != '\0' && e < 3; ++i, ++e)
-            out[n++] = static_cast<char>(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+            out[n++] = AsciiUpper(name[i]);
     }
     out[n] = '\0';
 }
 
-} // namespace
+bool SxsShortName83Tilde(const char* name, u32 numeric_tail, char* out, u64 cap)
+{
+    if (out == nullptr || cap == 0)
+        return false;
+    out[0] = '\0';
+    if (name == nullptr || name[0] == '\0' || numeric_tail == 0 || numeric_tail > 999999u || cap < 13)
+        return false;
+
+    u64 dot = 0;
+    u64 len = 0;
+    bool have_dot = false;
+    for (; name[len] != '\0'; ++len)
+    {
+        if (name[len] == '.')
+        {
+            dot = len;
+            have_dot = true;
+        }
+    }
+    const u64 base_end = have_dot ? dot : len;
+
+    // Format "~<numeric_tail>" (2..7 chars).
+    char tail_digits[8];
+    u32 dcount = 0;
+    u32 t = numeric_tail;
+    while (t > 0 && dcount < 6)
+    {
+        tail_digits[dcount++] = static_cast<char>('0' + (t % 10u));
+        t /= 10u;
+    }
+    const u32 tail_len = 1u + dcount; // '~' + digits
+    const u32 max_stem = 8u - tail_len;
+
+    // Build basis stem: strip spaces/dots, uppercase valid 8.3 chars,
+    // substitute '_' for other non-8.3 characters (VFAT basis rule).
+    u64 n = 0;
+    for (u64 i = 0; i < base_end && n < max_stem; ++i)
+    {
+        const char ch = name[i];
+        if (ch == ' ' || ch == '.')
+            continue;
+        out[n++] = IsValidSfnChar(ch) ? AsciiUpper(ch) : '_';
+    }
+    if (n == 0)
+        return false;
+
+    out[n++] = '~';
+    for (u32 i = dcount; i > 0; --i)
+        out[n++] = tail_digits[i - 1];
+
+    if (have_dot)
+    {
+        u64 ext_start = n;
+        u32 e = 0;
+        for (u64 i = dot + 1; name[i] != '\0' && e < 3; ++i)
+        {
+            const char ch = name[i];
+            if (ch == ' ' || ch == '.')
+                continue;
+            if (e == 0)
+                out[n++] = '.';
+            out[n++] = IsValidSfnChar(ch) ? AsciiUpper(ch) : '_';
+            ++e;
+        }
+        (void)ext_start;
+    }
+    out[n] = '\0';
+    return true;
+}
 
 bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out)
 {
@@ -461,16 +705,46 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
     u64 len = 0;
     if (!ReadCached(src.volume, path, &bytes, &len))
     {
-        // The image builder writes 8.3 short names, so an import
-        // naming "UnityPlayer.dll" will not match the long form.
-        // Retry against the truncated name before giving up.
+        // FAT32 volumes may store either plain 8.3 truncation ("UNITYPLA.DLL")
+        // or VFAT tilde-disambiguated short names ("UNITYP~1.DLL", "UNITYP~2.DLL",
+        // ...). Try plain 8.3 first, then probe ~1..~4 and confirm the PE export
+        // DLL name matches when an export directory is present so colliding
+        // short-name stems disambiguate cleanly.
+        bool found_short = false;
         char sfn[16];
-        ShortName83(dll_name, sfn, sizeof(sfn));
-        if (sfn[0] == '\0' || NameCiEqual(sfn, dll_name))
-            return 0;
-        if (!JoinPath(src.dir, sfn, path, sizeof(path)))
-            return 0;
-        if (!ReadCached(src.volume, path, &bytes, &len))
+        SxsShortName83(dll_name, sfn, sizeof(sfn));
+        if (sfn[0] != '\0' && !NameCiEqual(sfn, dll_name) && JoinPath(src.dir, sfn, path, sizeof(path)) &&
+            ReadCached(src.volume, path, &bytes, &len))
+        {
+            if (CandidateEatMatchesName(bytes, len, dll_name))
+                found_short = true;
+            else
+                SxsCacheRelease(bytes);
+        }
+        if (!found_short)
+        {
+            constexpr u32 kMaxTildeProbes = 4;
+            for (u32 tail = 1; tail <= kMaxTildeProbes; ++tail)
+            {
+                if (!SxsShortName83Tilde(dll_name, tail, sfn, sizeof(sfn)))
+                    break;
+                if (NameCiEqual(sfn, dll_name) || !JoinPath(src.dir, sfn, path, sizeof(path)))
+                    continue;
+                const u8* cand_bytes = nullptr;
+                u64 cand_len = 0;
+                if (!ReadCached(src.volume, path, &cand_bytes, &cand_len))
+                    continue;
+                if (CandidateEatMatchesName(cand_bytes, cand_len, dll_name))
+                {
+                    bytes = cand_bytes;
+                    len = cand_len;
+                    found_short = true;
+                    break;
+                }
+                SxsCacheRelease(cand_bytes);
+            }
+        }
+        if (!found_short)
             return 0;
     }
 
@@ -482,6 +756,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
     const security::ImageDescriptor gd{security::ImageKind::WindowsPE, path, bytes, len};
     if (!security::Gate(gd))
     {
+        SxsCacheRelease(bytes);
         SerialLineGuard guard;
         SerialWrite("[sxs] security guard blocked path=\"");
         SerialWrite(path);
@@ -489,7 +764,10 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
         return 0;
     }
 
-    return MapAndAppend(path, bytes, len, as, set);
+    const u64 mapped = MapAndAppend(path, bytes, len, as, set);
+    if (mapped == 0)
+        SxsCacheRelease(bytes);
+    return mapped;
 }
 
 namespace
@@ -614,7 +892,53 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
 
 u64 SxsCacheBytes()
 {
+    sync::SpinLockGuard guard(g_sxs_cache_lock);
     return g_cache_bytes;
+}
+
+u32 SxsCacheEntryCount()
+{
+    sync::SpinLockGuard guard(g_sxs_cache_lock);
+    u32 count = 0;
+    for (const auto& e : g_cache)
+    {
+        if (e.bytes != nullptr)
+            ++count;
+    }
+    return count;
+}
+
+void SxsCacheRelease(const u8* bytes)
+{
+    if (bytes == nullptr)
+        return;
+    sync::SpinLockGuard guard(g_sxs_cache_lock);
+    for (auto& e : g_cache)
+    {
+        if (e.bytes == bytes)
+        {
+            if (e.ref_count > 0)
+                --e.ref_count;
+            return;
+        }
+    }
+}
+
+u32 SxsCacheEvictUnused()
+{
+    u8* to_free[kCacheSlots] = {};
+    u32 evicted = 0;
+    {
+        sync::SpinLockGuard guard(g_sxs_cache_lock);
+        u8* detached = nullptr;
+        while (evicted < kCacheSlots && CacheDetachOneLruUnusedLocked(&detached))
+        {
+            to_free[evicted++] = detached;
+            detached = nullptr;
+        }
+    }
+    FreeDetachedBuffers(to_free, evicted);
+    return evicted;
 }
 
 void SxsSelfTest()
@@ -635,12 +959,18 @@ void SxsSelfTest()
         fail = "null-path-accepted";
 
     char sfn[16];
-    ShortName83("UnityPlayer.dll", sfn, sizeof(sfn));
+    SxsShortName83("UnityPlayer.dll", sfn, sizeof(sfn));
     if (fail == nullptr && !NameCiEqual(sfn, "UNITYPLA.DLL"))
         fail = "sfn-truncate";
-    ShortName83("sxslib.dll", sfn, sizeof(sfn));
+    SxsShortName83("sxslib.dll", sfn, sizeof(sfn));
     if (fail == nullptr && !NameCiEqual(sfn, "SXSLIB.DLL"))
         fail = "sfn-passthrough";
+    if (fail == nullptr &&
+        (!SxsShortName83Tilde("UnityPlayer.dll", 1, sfn, sizeof(sfn)) || !NameCiEqual(sfn, "UNITYP~1.DLL")))
+        fail = "sfn-tilde-1";
+    if (fail == nullptr &&
+        (!SxsShortName83Tilde("UnityPlayer.dll", 12, sfn, sizeof(sfn)) || !NameCiEqual(sfn, "UNITY~12.DLL")))
+        fail = "sfn-tilde-12";
 
     char joined[128];
     if (fail == nullptr &&
@@ -659,7 +989,7 @@ void SxsSelfTest()
     SerialLineGuard guard;
     if (fail == nullptr)
     {
-        SerialWrite("[sxs-selftest] PASS (path derivation, 8.3 fallback, join bounds, budget)\n");
+        SerialWrite("[sxs-selftest] PASS (path derivation, 8.3 + ~N fallback, join bounds, refcount cache)\n");
     }
     else
     {

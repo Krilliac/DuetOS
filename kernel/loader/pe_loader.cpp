@@ -191,6 +191,7 @@ struct PeHeaders
     u16 section_count;
     u16 opt_header_size;
     u64 image_base;
+    u64 preferred_image_base;
     u64 image_size;
     u64 entry_rva;
     // Bitness picked up from the optional-header magic. PE32 (i386)
@@ -438,6 +439,7 @@ void CopyValidatedPeImage(const ::duetos::loader::exec_meta::DuetosPeImage& imag
     out.image_size = image.image_size;
     out.entry_rva = image.entry_rva;
     out.image_base = image.image_base;
+    out.preferred_image_base = image.image_base;
     out.section_base = image.section_base;
     out.is_pe32 = (image.is_pe32 != 0);
     out.data_dir_offset = image.data_dir_offset;
@@ -2947,6 +2949,39 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
 //     touch, which is the whole point of delay-loading.
 //
 // Returns false only for the malformed cases above.
+// Resolve a DLL name (or its static API-set host) to the mapped base VA of a
+// preloaded/SxS DLL so delay-load `rvaHmod` slots cache the real HMODULE.
+u64 FindPreloadedDllBaseForDelayHmod(const char* dll_name, const DllImage* preloaded_dlls, u64 preloaded_dll_count)
+{
+    if (dll_name == nullptr || preloaded_dlls == nullptr || preloaded_dll_count == 0)
+        return 0;
+    auto find_exact = [&](const char* target) -> u64
+    {
+        for (u64 i = 0; i < preloaded_dll_count; ++i)
+        {
+            const DllImage& img = preloaded_dlls[i];
+            if (!img.has_exports || img.base_va == 0)
+                continue;
+            const char* have = PeExportsDllName(img.exports);
+            if (have != nullptr && DllNameEqCI(have, target))
+                return img.base_va;
+        }
+        return 0;
+    };
+    if (const u64 direct = find_exact(dll_name); direct != 0)
+        return direct;
+    if (IsApiSetContract(dll_name))
+    {
+        const char* host = nullptr;
+        if (::duetos::loader::ApiSetResolveStatic(dll_name, &host) && host != nullptr)
+        {
+            if (const u64 via_host = find_exact(host); via_host != 0)
+                return via_host;
+        }
+    }
+    return 0;
+}
+
 bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
                          const DllImage* preloaded_dlls, u64 preloaded_dll_count)
 {
@@ -2975,7 +3010,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
     for (u32 d = 0; d < kMaxDelayDescriptors && d < dir.size / kDelayDescriptorSize; ++d)
     {
         DelayDescriptor desc{};
-        const DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
+        DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
         if (ds == DelayDescStatus::Terminator || ds == DelayDescStatus::IndexOverflow)
             break;
         if (ds == DelayDescStatus::Incomplete)
@@ -2983,14 +3018,25 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             SerialWrite("[pe-delay] descriptor truncated by end-of-file\n");
             return false;
         }
+        bool is_vc6_abs = false;
+        if (ds == DelayDescStatus::NotRvaForm)
+        {
+            DelayDescriptor normalized{};
+            const DelayDescStatus ns =
+                NormalizeVc6DelayDescriptor(desc, h.preferred_image_base, h.image_size, normalized);
+            if (ns == DelayDescStatus::Ok)
+            {
+                desc = normalized;
+                ds = DelayDescStatus::Ok;
+                is_vc6_abs = true;
+            }
+            else
+            {
+                ds = ns;
+            }
+        }
         if (ds != DelayDescStatus::Ok)
         {
-            // GAP: the VC6 absolute-VA descriptor form (dlattrRva
-            // clear) is not bound — no linker has emitted it since
-            // VC7, and binding it needs a separate VA-vs-RVA fixup
-            // path. Descriptors missing a name/IAT/INT table are
-            // unbindable by construction. Both leave the image's
-            // own helper in charge, so skipping is safe.
             SerialLineGuard guard;
             SerialWrite("[pe-delay] descriptor skipped status=");
             SerialWrite(DelayDescStatusName(ds));
@@ -3023,9 +3069,22 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             const u64 int_ent_off = int_off + u64(fn_idx) * ent_bytes;
             if (int_ent_off + ent_bytes > file_len)
                 break;
-            const u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
+            u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
             if (ent == 0)
                 break;
+            if (is_vc6_abs)
+            {
+                u64 norm_ent = 0;
+                if (!NormalizeVc6DelayThunkEntry(ent, h.is_pe32, h.preferred_image_base, h.image_size, norm_ent))
+                {
+                    SerialLineGuard guard;
+                    SerialWrite("[pe-delay] ");
+                    SerialWrite(dll_name);
+                    SerialWrite(": VC6 INT entry VA out of bounds\n");
+                    return false;
+                }
+                ent = norm_ent;
+            }
 
             u32 import_ordinal = 0;
             const char* fn_name = nullptr;
@@ -3095,6 +3154,32 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
                                 fn_name);
         }
 
+        // Populate the descriptor's `rvaHmod` cache slot with the loaded
+        // module's base VA so delay-load helpers / unload queries observe the
+        // bound HMODULE instead of NULL.
+        if (desc.hmod_rva != 0 && dll_bound > 0)
+        {
+            if (!loader::ImageRangeInBounds(desc.hmod_rva, ent_bytes, h.image_size))
+            {
+                SerialLineGuard guard;
+                SerialWrite("[pe-delay] ");
+                SerialWrite(dll_name);
+                SerialWrite(": rvaHmod outside image\n");
+                return false;
+            }
+            u64 hmod = FindPreloadedDllBaseForDelayHmod(dll_name, preloaded_dlls, preloaded_dll_count);
+            if (hmod == 0 && !h.is_pe32)
+                hmod = win32::kWin32ThunksVa;
+            if (hmod != 0 && !loader::ImageDirectWriteLe(as, h.image_base + u64(desc.hmod_rva), ent_bytes, hmod))
+            {
+                SerialLineGuard guard;
+                SerialWrite("[pe-delay] ");
+                SerialWrite(dll_name);
+                SerialWrite(": rvaHmod VA not mapped\n");
+                return false;
+            }
+        }
+
         SerialLineGuard guard;
         SerialWrite("[pe-delay] ");
         SerialWrite(dll_name);
@@ -3103,11 +3188,6 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
         SerialWrite("\n");
     }
 
-    // GAP: `rvaHmod` is left at zero. It is the helper's HMODULE
-    // cache; nothing reads it once the slots are bound, and
-    // __FUnloadDelayLoadedDLL2 (the only other consumer) is not
-    // implemented. Revisit if a real binary is observed unloading a
-    // delay-loaded DLL.
     core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
     core::CleanroomTraceRecord("pe-loader", "delay-imports-resolved", h.image_base, bound, skipped);
     SerialWrite("[pe-delay] total bound=");
@@ -3635,11 +3715,42 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
         if (!ReadUserSpan(as, h.image_base + u64(dir.rva) + u64(d) * kDelayDescriptorSize, raw_desc, sizeof(raw_desc)))
             return false;
         DelayDescriptor desc{};
-        const DelayDescStatus ds = ReadDelayDescriptor(raw_desc, sizeof(raw_desc), 0, 0, desc);
+        DelayDescStatus ds = ReadDelayDescriptor(raw_desc, sizeof(raw_desc), 0, 0, desc);
         if (ds == DelayDescStatus::Terminator || ds == DelayDescStatus::IndexOverflow)
             break;
         if (ds == DelayDescStatus::Incomplete)
             return false;
+        bool is_vc6_abs = false;
+        u64 vc6_base = h.image_base;
+        if (ds == DelayDescStatus::NotRvaForm)
+        {
+            // ApplyRelocationsFromMappedAs has already patched absolute VAs in
+            // the mapped image to `h.image_base`; normalize against `h.image_base`
+            // first and fall back to `h.preferred_image_base` only if the
+            // descriptor was not relocated.
+            DelayDescriptor normalized{};
+            DelayDescStatus ns = NormalizeVc6DelayDescriptor(desc, h.image_base, h.image_size, normalized);
+            if (ns == DelayDescStatus::Ok)
+            {
+                vc6_base = h.image_base;
+            }
+            else if (h.image_base != h.preferred_image_base)
+            {
+                ns = NormalizeVc6DelayDescriptor(desc, h.preferred_image_base, h.image_size, normalized);
+                if (ns == DelayDescStatus::Ok)
+                    vc6_base = h.preferred_image_base;
+            }
+            if (ns == DelayDescStatus::Ok)
+            {
+                desc = normalized;
+                ds = DelayDescStatus::Ok;
+                is_vc6_abs = true;
+            }
+            else
+            {
+                ds = ns;
+            }
+        }
         if (ds != DelayDescStatus::Ok)
         {
             ++skipped;
@@ -3660,9 +3771,16 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             u8 ent_raw[8] = {};
             if (!ReadUserSpan(as, h.image_base + int_slot_rva, ent_raw, ent_bytes))
                 return false;
-            const u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
+            u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
             if (ent == 0)
                 break;
+            if (is_vc6_abs)
+            {
+                u64 norm_ent = 0;
+                if (!NormalizeVc6DelayThunkEntry(ent, h.is_pe32, vc6_base, h.image_size, norm_ent))
+                    return false;
+                ent = norm_ent;
+            }
 
             u32 import_ordinal = 0;
             const char* fn_name = nullptr;
@@ -3687,6 +3805,16 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
                 return false;
             ++dll_bound;
             ++bound;
+        }
+        if (desc.hmod_rva != 0 && dll_bound > 0)
+        {
+            if (!loader::ImageRangeInBounds(desc.hmod_rva, ent_bytes, h.image_size))
+                return false;
+            u64 hmod = FindPreloadedDllBaseForDelayHmod(dll_name, preloaded_dlls, preloaded_dll_count);
+            if (hmod == 0 && !h.is_pe32)
+                hmod = win32::kWin32ThunksVa;
+            if (hmod != 0 && !loader::ImageDirectWriteLe(as, h.image_base + u64(desc.hmod_rva), ent_bytes, hmod))
+                return false;
         }
         SerialLineGuard guard;
         SerialWrite("[pe-delay] ");
@@ -4588,24 +4716,25 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             constexpr u64 kTeb32OffPeb = 0x30;
             constexpr u64 kTeb32OffStackBase = 0x04;
             constexpr u64 kTeb32OffStackLimit = 0x08;
+            constexpr u64 kTeb32OffDeallocationStack = 0xE0C;
             constexpr u32 kSehSentinel = 0xFFFFFFFFu;
             // ExceptionList = 0xFFFFFFFF
             for (u64 b = 0; b < 4; ++b)
                 teb_direct[0x00 + b] = static_cast<u8>((kSehSentinel >> (b * 8)) & 0xFF);
-            // StackBase / StackLimit (low 32 bits of the user VAs).
-            // GAP: Windows keeps StackLimit at the LIVE lowest committed
-            // page and rewrites it on every stack growth. We publish the
-            // spawn-time commit edge and never update it, so a long-running
-            // 32-bit PE reads a StackLimit that is conservatively high
-            // (it under-reports how much stack is already committed).
-            // Nothing in our CRT surface reads it today — revisit when a
-            // 32-bit PE is observed depending on it.
+            // StackBase / StackLimit / DeallocationStack (low 32 bits of the
+            // user VAs). StackLimit starts at the initial committed bottom
+            // (`plan.commit_lo`) and is updated live by `UserStackServiceFault`
+            // -> `SyncTebStackLimit` (`kernel/proc/user_stack.cpp`) on every
+            // demand-growth page down to `plan.reserve_lo` (above the guard
+            // pages `[plan.guard_lo, plan.reserve_lo)`).
             const u32 stack_top32 = static_cast<u32>(plan.top);
             const u32 stack_va32 = static_cast<u32>(plan.commit_lo);
+            const u32 stack_reserve32 = static_cast<u32>(plan.reserve_lo);
             for (u64 b = 0; b < 4; ++b)
             {
                 teb_direct[kTeb32OffStackBase + b] = static_cast<u8>((stack_top32 >> (b * 8)) & 0xFF);
                 teb_direct[kTeb32OffStackLimit + b] = static_cast<u8>((stack_va32 >> (b * 8)) & 0xFF);
+                teb_direct[kTeb32OffDeallocationStack + b] = static_cast<u8>((stack_reserve32 >> (b * 8)) & 0xFF);
             }
             auto write_u32 = [&](u64 off, u32 val)
             {

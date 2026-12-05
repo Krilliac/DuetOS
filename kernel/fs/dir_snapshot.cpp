@@ -72,7 +72,44 @@ i64 SnapshotRamfs(const RamfsNode* dir, fat32::DirEntry*& out_entries, u32& out_
     if (buf == nullptr)
         return -1;
     u32 n = 0;
-    if (!PopulateRamfsEntries(dir, buf, static_cast<u32>(kCap), n))
+    if (dir == RamfsWritableDir())
+    {
+        const u32 cap = (kCap < kRamfsDynamicCap) ? static_cast<u32>(kCap) : kRamfsDynamicCap;
+        auto* snap = static_cast<RamfsDirEntrySnapshot*>(mm::KMalloc(sizeof(RamfsDirEntrySnapshot) * cap));
+        if (snap == nullptr)
+        {
+            mm::KFree(buf);
+            return -1;
+        }
+        u32 snap_count = 0;
+        const bool ok = RamfsSnapshotWritableDir(snap, cap, &snap_count);
+        if (!ok)
+        {
+            mm::KFree(snap);
+            mm::KFree(buf);
+            return -1;
+        }
+        for (u32 i = 0; i < snap_count; ++i)
+        {
+            DirEntry& slot = buf[i];
+            for (u32 j = 0; j < sizeof(slot.name); ++j)
+                slot.name[j] = 0;
+            u32 ci = 0;
+            while (snap[i].name[ci] != '\0' && ci + 1u < sizeof(slot.name))
+            {
+                slot.name[ci] = snap[i].name[ci];
+                ++ci;
+            }
+            slot.attributes = snap[i].is_dir ? 0x10u : 0x20u;
+            slot.first_cluster = 0;
+            slot.size_bytes = (snap[i].file_size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(snap[i].file_size);
+            slot.mtime_date = 0;
+            slot.mtime_time = 0;
+        }
+        mm::KFree(snap);
+        n = snap_count;
+    }
+    else if (!PopulateRamfsEntries(dir, buf, static_cast<u32>(kCap), n))
     {
         mm::KFree(buf);
         return -1;
@@ -270,7 +307,7 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
     }
     else
     {
-        const RamfsNode* node = RamfsResolvePath(proc->root, path);
+        const RamfsNode* node = VfsLookup(proc->root, path, 256);
         if (SnapshotRamfs(node, entries, count) < 0)
         {
             AbortDirSlot(proc, static_cast<u32>(slot));

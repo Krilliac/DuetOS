@@ -31,7 +31,7 @@ using duetos::u8;
 
 u16 Le16(const u8* p)
 {
-    return u16(p[0]) | (u16(p[1]) << 8);
+    return static_cast<u16>(u32(p[0]) | (u32(p[1]) << 8));
 }
 u32 Le32(const u8* p)
 {
@@ -299,7 +299,8 @@ ManifestInfo ParseManifestXml(const u8* xml, u64 len)
 
     // --- SxS dependencies ---
     // Each <dependentAssembly> contains an <assemblyIdentity> with
-    // a `name` attribute. Collect up to kMaxSxsDeps of them.
+    // `name` plus optional `version`, `publicKeyToken`, and
+    // `processorArchitecture` attributes. Collect up to kMaxSxsDeps.
     {
         u64 search = 0;
         while (info.sxs_dep_count < ManifestInfo::kMaxSxsDeps)
@@ -318,12 +319,38 @@ ManifestInfo ParseManifestXml(const u8* xml, u64 len)
                 u64 name_len = 0;
                 if (ExtractAttr(xml, len, id_pos, "name", &name_val, &name_len))
                 {
+                    const u32 slot = info.sxs_dep_count;
                     const u64 copy_len =
                         name_len < ManifestInfo::kSxsNameMax - 1 ? name_len : ManifestInfo::kSxsNameMax - 1;
-                    char* dst = info.sxs_deps[info.sxs_dep_count];
+                    char* dst = info.sxs_deps[slot];
                     for (u64 j = 0; j < copy_len; ++j)
                         dst[j] = static_cast<char>(name_val[j]);
                     dst[copy_len] = '\0';
+
+                    ManifestInfo::SxsDepMeta& meta = info.sxs_dep_meta[slot];
+                    const u8* attr_val = nullptr;
+                    u64 attr_len = 0;
+                    if (ExtractAttr(xml, len, id_pos, "version", &attr_val, &attr_len))
+                    {
+                        (void)ParseSxsVersion(attr_val, attr_len, &meta.version);
+                    }
+                    if (ExtractAttr(xml, len, id_pos, "publicKeyToken", &attr_val, &attr_len))
+                    {
+                        const u64 cap = sizeof(meta.public_key_token) - 1;
+                        const u64 n = attr_len < cap ? attr_len : cap;
+                        for (u64 j = 0; j < n; ++j)
+                            meta.public_key_token[j] = static_cast<char>(ToLower(attr_val[j]));
+                        meta.public_key_token[n] = '\0';
+                    }
+                    if (ExtractAttr(xml, len, id_pos, "processorArchitecture", &attr_val, &attr_len))
+                    {
+                        const u64 cap = sizeof(meta.processor_arch) - 1;
+                        const u64 n = attr_len < cap ? attr_len : cap;
+                        for (u64 j = 0; j < n; ++j)
+                            meta.processor_arch[j] = static_cast<char>(ToLower(attr_val[j]));
+                        meta.processor_arch[n] = '\0';
+                    }
+
                     ++info.sxs_dep_count;
                 }
             }
@@ -332,6 +359,102 @@ ManifestInfo ParseManifestXml(const u8* xml, u64 len)
     }
 
     return info;
+}
+
+bool ParseSxsVersion(const u8* buf, u64 len, ManifestInfo::SxsVersion* out)
+{
+    if (out != nullptr)
+        *out = {};
+    if (buf == nullptr || len == 0 || out == nullptr)
+        return false;
+
+    u16 parts[4] = {};
+    u32 part_idx = 0;
+    u64 i = 0;
+    while (part_idx < 4)
+    {
+        if (i >= len || buf[i] < '0' || buf[i] > '9')
+            return false;
+        u32 val = 0;
+        while (i < len && buf[i] >= '0' && buf[i] <= '9')
+        {
+            val = val * 10u + static_cast<u32>(buf[i] - '0');
+            if (val > 0xFFFFu)
+                return false;
+            ++i;
+        }
+        parts[part_idx++] = static_cast<u16>(val);
+        if (part_idx < 4)
+        {
+            if (i >= len || buf[i] != '.')
+                return false;
+            ++i;
+        }
+    }
+    if (i != len)
+        return false;
+
+    out->major = parts[0];
+    out->minor = parts[1];
+    out->build = parts[2];
+    out->revision = parts[3];
+    out->valid = true;
+    return true;
+}
+
+int CompareSxsVersion(const ManifestInfo::SxsVersion& a, const ManifestInfo::SxsVersion& b)
+{
+    if (a.major != b.major)
+        return (a.major < b.major) ? -1 : 1;
+    if (a.minor != b.minor)
+        return (a.minor < b.minor) ? -1 : 1;
+    if (a.build != b.build)
+        return (a.build < b.build) ? -1 : 1;
+    if (a.revision != b.revision)
+        return (a.revision < b.revision) ? -1 : 1;
+    return 0;
+}
+
+bool SxsArchMatches(const char* dep_arch, bool target_is_pe32)
+{
+    if (dep_arch == nullptr || dep_arch[0] == '\0')
+        return true;
+    const u64 len = StrLen(dep_arch);
+    const auto* raw = reinterpret_cast<const u8*>(dep_arch);
+    if (CiEq(raw, len, "*") || CiEq(raw, len, "msil"))
+        return true;
+    if (target_is_pe32)
+        return CiEq(raw, len, "x86") || CiEq(raw, len, "wow64");
+    return CiEq(raw, len, "amd64") || CiEq(raw, len, "x64");
+}
+
+bool SxsDepMatches(const ManifestInfo& info, u32 dep_idx, const char* name, const ManifestInfo::SxsVersion* min_version,
+                   const char* public_key_token, bool target_is_pe32)
+{
+    if (dep_idx >= info.sxs_dep_count || dep_idx >= ManifestInfo::kMaxSxsDeps || name == nullptr)
+        return false;
+    const u64 dep_len = StrLen(info.sxs_deps[dep_idx]);
+    if (!CiEq(reinterpret_cast<const u8*>(info.sxs_deps[dep_idx]), dep_len, name))
+        return false;
+
+    const ManifestInfo::SxsDepMeta& meta = info.sxs_dep_meta[dep_idx];
+    if (!SxsArchMatches(meta.processor_arch, target_is_pe32))
+        return false;
+
+    if (min_version != nullptr && min_version->valid)
+    {
+        if (!meta.version.valid || CompareSxsVersion(meta.version, *min_version) < 0)
+            return false;
+    }
+
+    if (public_key_token != nullptr && public_key_token[0] != '\0')
+    {
+        const u64 tok_len = StrLen(meta.public_key_token);
+        if (tok_len == 0 || !CiEq(reinterpret_cast<const u8*>(meta.public_key_token), tok_len, public_key_token))
+            return false;
+    }
+
+    return true;
 }
 
 // ---------------------------------------------------------------

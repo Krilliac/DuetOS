@@ -14,7 +14,6 @@
 #include "util/build_config.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "diag/fix_journal.h"
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -205,24 +204,12 @@ u32 DuetFsBoot()
     KLOG_INFO("duetfs/boot", "OK — /duetfs mounted (256 KiB RAM, /etc/version seeded)");
 
     // Probe every registered kernel block device. Anything that
-    // already holds a v2 DuetFS superblock gets mounted; blank
-    // devices are left alone (auto-mkfs of a real disk is too
-    // destructive to do silently). Skip partition-view handles —
-    // they show up as their own entries and we'd double-count.
-    //
-    // GAP: skipped under an emulator while the v5+ probe path is
-    // diagnosed — KVM hosts have wedged the boot tail right after
-    // the OK line above when iterating real devices through
-    // duetfs_probe (Rust). The boot mount itself is up; only the
-    // auto-mount of on-disk DuetFS volumes is gated. Re-enable
-    // once a runtime probe localises the wedge.
-    FIX_NOTE_GAP("fs/duetfs.cpp:EmulatorProbeSkip", "localise Rust duetfs_probe emulator boot-tail wedge");
-    KLOG_ONCE_WARN("fs", "fix-journal hot: localise Rust duetfs_probe emulator boo");
-    if (arch::IsEmulator())
-    {
-        arch::SerialWrite("[duetfs/boot] emulator detected — skipping on-disk probe loop\n");
-        return g_boot_handle;
-    }
+    // already holds a valid v9 DuetFS superblock (magic, version,
+    // DuetOS owner GUID, DiskLayout, CRC32) gets mounted; blank or
+    // non-DuetFS devices fast-reject on block 0 via the page-aligned
+    // DMA bounce buffer in ProbeBlockHandle (auto-mkfs of a real disk
+    // is too destructive to do silently). Skip partition-view handles
+    // — they show up as their own entries and we'd double-count.
     const u32 dev_count = drivers::storage::BlockDeviceCount();
     u32 mounted = 0;
     for (u32 h = 0; h < dev_count; ++h)
@@ -231,7 +218,13 @@ u32 DuetFsBoot()
         {
             continue;
         }
-        if (drivers::storage::BlockDeviceSectorCount(h) < kMinDiskBlocks)
+        const u32 ssz = drivers::storage::BlockDeviceSectorSize(h);
+        if (ssz == 0 || (kBlockSize % ssz) != 0)
+        {
+            continue;
+        }
+        const u64 block_count = drivers::storage::BlockDeviceSectorCount(h) / (kBlockSize / ssz);
+        if (block_count < kMinDiskBlocks)
         {
             continue;
         }

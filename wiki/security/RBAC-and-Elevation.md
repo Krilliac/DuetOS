@@ -321,12 +321,15 @@ struct PasswordHashRecordV2 {
 
 ## Known Limits / GAPs
 
-- **RBAC persistence backend scope:** `RbacInit` loads and verifies a sealed
-  `DuetSecretsFile` snapshot at `/system/secrets/rbac.duet` (falling back to
-  seeded built-in roles + sealing an initial snapshot if absent/tampered), and
-  role/membership mutations auto-persist. Persistent across-reboot disk backing
-  above RamVol/Ramfs mounts onto `/system/secrets/` once root-pivot mounts a
-  writable DuetFS system volume.
+- **RBAC persistence backend & SMP locking:** `RbacInit` loads and verifies a sealed
+  `DuetSecretsFile` snapshot at `/system/secrets/rbac.duet` (failing closed to
+  seeded built-in roles + sealing an initial snapshot if absent/tampered/corrupt),
+  and role/membership mutations auto-persist. As of Wave 11, all role/membership
+  table operations are serialized under `g_rbac_lock` with zero heap/crypto/VFS/log
+  calls inside the spinlock, verified by real-TU tamper + reboot tests in
+  `tests/host/test_security_pentest_hardening.cpp`. Persistent across-reboot disk
+  backing above RamVol/Ramfs mounts onto `/system/secrets/` once root-pivot mounts
+  a writable DuetFS system volume.
 - **Hardware key sealing:** TPM NV/seal wrapping for the snapshot key awaits
   the hardware TPM CRB/PCR sealing slice.
 

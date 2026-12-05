@@ -48,8 +48,9 @@ namespace duetos::loader::delayimp
 inline constexpr u64 kDelayDescriptorSize = 32;
 
 /// `dlattrRva` — set by every linker since VC7. When clear, the
-/// descriptor's fields are absolute virtual addresses (the VC6
-/// form), which needs a different fixup path we do not implement.
+/// descriptor's fields are absolute virtual addresses relative to the
+/// image's preferred `ImageBase` (the VC6 form), which
+/// `NormalizeVc6DelayDescriptor` translates into RVA form.
 inline constexpr u32 kDelayAttrRva = 0x1;
 
 /// Descriptor-walk cap. Mirrors ResolveImports' `kMaxDll` so the
@@ -156,6 +157,87 @@ inline DelayDescStatus ReadDelayDescriptor(const u8* file, u64 file_len, u64 tbl
     if (desc.name_rva == 0 || desc.iat_rva == 0 || desc.int_rva == 0)
         return DelayDescStatus::MissingTable;
     return DelayDescStatus::Ok;
+}
+
+/// Convert a VC6 absolute virtual address into an RVA relative to
+/// `preferred_image_base`, bounded by `image_size`.
+///
+/// Written subtractively so no addition can wrap. Returns false if `va`
+/// falls outside `[preferred_image_base, preferred_image_base + image_size)`
+/// or if the resulting offset exceeds 32 bits.
+inline bool DelayVaToRva(u64 va, u64 preferred_image_base, u64 image_size, u32& out_rva)
+{
+    if (va < preferred_image_base || image_size == 0)
+        return false;
+    const u64 rva = va - preferred_image_base;
+    if (rva >= image_size || rva > 0xFFFFFFFFull)
+        return false;
+    out_rva = static_cast<u32>(rva);
+    return true;
+}
+
+/// Normalize a VC6 absolute-VA delay descriptor (`(raw.attributes &
+/// kDelayAttrRva) == 0`) into RVA form by subtracting `preferred_image_base`
+/// from every non-zero address field with bounds checks against `image_size`.
+///
+/// Returns:
+///   - `DelayDescStatus::Ok` when required tables (name, IAT, INT) are all
+///     present and every non-zero VA lies inside the image. `out.attributes`
+///     keeps the original attributes verbatim so callers can detect VC6 INT
+///     thunk entries that also carry absolute VAs.
+///   - `DelayDescStatus::MissingTable` when name, IAT, or INT is zero.
+///   - `DelayDescStatus::NotRvaForm` when any non-zero VA is out of bounds.
+inline DelayDescStatus NormalizeVc6DelayDescriptor(const DelayDescriptor& raw, u64 preferred_image_base, u64 image_size,
+                                                   DelayDescriptor& out)
+{
+    if ((raw.attributes & kDelayAttrRva) != 0)
+    {
+        if (raw.name_rva == 0 || raw.iat_rva == 0 || raw.int_rva == 0)
+            return DelayDescStatus::MissingTable;
+        out = raw;
+        return DelayDescStatus::Ok;
+    }
+
+    if (raw.name_rva == 0 || raw.iat_rva == 0 || raw.int_rva == 0)
+        return DelayDescStatus::MissingTable;
+
+    DelayDescriptor norm = raw;
+    if (!DelayVaToRva(u64(raw.name_rva), preferred_image_base, image_size, norm.name_rva))
+        return DelayDescStatus::NotRvaForm;
+    if (!DelayVaToRva(u64(raw.iat_rva), preferred_image_base, image_size, norm.iat_rva))
+        return DelayDescStatus::NotRvaForm;
+    if (!DelayVaToRva(u64(raw.int_rva), preferred_image_base, image_size, norm.int_rva))
+        return DelayDescStatus::NotRvaForm;
+    if (raw.hmod_rva != 0 && !DelayVaToRva(u64(raw.hmod_rva), preferred_image_base, image_size, norm.hmod_rva))
+        return DelayDescStatus::NotRvaForm;
+    if (raw.bound_iat_rva != 0 &&
+        !DelayVaToRva(u64(raw.bound_iat_rva), preferred_image_base, image_size, norm.bound_iat_rva))
+        return DelayDescStatus::NotRvaForm;
+    if (raw.unload_iat_rva != 0 &&
+        !DelayVaToRva(u64(raw.unload_iat_rva), preferred_image_base, image_size, norm.unload_iat_rva))
+        return DelayDescStatus::NotRvaForm;
+
+    out = norm;
+    return DelayDescStatus::Ok;
+}
+
+/// Normalize one VC6 delay-import INT entry (`IMAGE_THUNK_DATA`).
+/// Ordinal entries pass through untouched; by-name entries in VC6 tables
+/// store an absolute VA to `IMAGE_IMPORT_BY_NAME` (instead of an RVA),
+/// which is converted by subtracting `preferred_image_base`.
+inline bool NormalizeVc6DelayThunkEntry(u64 ent, bool is_pe32, u64 preferred_image_base, u64 image_size, u64& out_ent)
+{
+    const u64 ordinal_flag = is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
+    if ((ent & ordinal_flag) != 0)
+    {
+        out_ent = ent;
+        return true;
+    }
+    u32 rva = 0;
+    if (!DelayVaToRva(ent, preferred_image_base, image_size, rva))
+        return false;
+    out_ent = u64(rva);
+    return true;
 }
 
 /// Grep-able name for a walk status. Used by the loader's boot-log

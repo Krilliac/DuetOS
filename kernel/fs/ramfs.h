@@ -84,6 +84,73 @@ const RamfsNode* RamfsSandboxRoot();
 /// sentinel check used by the VFS walker.
 bool RamfsIsDir(const RamfsNode* n);
 
+/// Status codes returned by mutable ramfs operations (`RamfsCreateFile`,
+/// `RamfsUnlink`). Protected boot-critical constinit entries fail closed
+/// with `ReadOnly`.
+enum class RamfsStatus : u8
+{
+    Ok = 0,
+    InvalidArgument = 1,
+    NotFound = 2,
+    ReadOnly = 3,
+    NotEmpty = 4,
+    NoSpace = 5,
+    AlreadyExists = 6,
+};
+
+inline constexpr u32 kRamfsDynamicCap = 32;
+inline constexpr u32 kRamfsDynamicNameMax = 64;
+inline constexpr u32 kRamfsDynamicFileMax = 512;
+
+/// Writable scratch directory (`/scratch`) exposed under `RamfsTrustedRoot()`.
+/// Dynamically created files live here and may be removed via `RamfsUnlink`;
+/// constinit system trees (`/etc`, `/bin`, `/lib`, `/proc`, `/sys`) remain
+/// immutable and refuse unlink with `RamfsStatus::ReadOnly`.
+const RamfsNode* RamfsWritableDir();
+
+/// True iff `n` is a dynamically allocated writable ramfs node (eligible for
+/// `RamfsUnlink`), false for constinit / system nodes.
+bool RamfsIsNodeMutable(const RamfsNode* n);
+
+/// Synchronised lookup of a child named `[name, name + name_len)` directly
+/// under `RamfsWritableDir()` (`/scratch`). Holds `g_ramfs_mut_lock` so SMP
+/// lookups never race `RamfsUnlink` compaction or slot zeroing.
+const RamfsNode* RamfsFindWritableChild(const char* name, u64 name_len);
+
+/// Fixed-size directory entry snapshot produced under `g_ramfs_mut_lock` by
+/// `RamfsSnapshotWritableDir`. Keeps `ramfs.h` free of backend header deps
+/// while letting `dir_snapshot.cpp` snapshot `/scratch` without racing
+/// concurrent `RamfsCreateFile`/`RamfsUnlink`/`RamfsTeardown`.
+struct RamfsDirEntrySnapshot
+{
+    char name[kRamfsDynamicNameMax];
+    bool is_dir;
+    u64 file_size;
+};
+
+/// Synchronised snapshot of the children directly under `RamfsWritableDir()`
+/// (`/scratch`). Holds `g_ramfs_mut_lock` (zero allocations or logging under
+/// lock) and copies up to `cap` entries into `out`.
+bool RamfsSnapshotWritableDir(RamfsDirEntrySnapshot* out, u32 cap, u32* out_count);
+
+/// Create a writable file named `name` with `size` bytes of `data` inside
+/// `dir` (must be `RamfsWritableDir()`). Rejects invalid names, duplicates,
+/// oversized payloads (> `kRamfsDynamicFileMax`), read-only directories, and
+/// pool exhaustion. Bumps `RamfsGeneration()` on success.
+RamfsStatus RamfsCreateFile(const RamfsNode* dir, const char* name, const void* data, u64 size,
+                            const RamfsNode** out_node = nullptr);
+
+/// Remove `name` from `dir`. Dynamically created nodes under writable ramfs
+/// directories are unlinked and their slots recycled (bumping
+/// `RamfsGeneration()` so VFS dentry caches invalidate immediately). Protected
+/// constinit system entries return `RamfsStatus::ReadOnly` fail-closed.
+RamfsStatus RamfsUnlink(const RamfsNode* dir, const char* name);
+
+/// Monotonic topology generation counter incremented on every ramfs create,
+/// unlink, or teardown so the VFS dentry cache invalidates stale positive and
+/// negative entries.
+u64 RamfsGeneration();
+
 /// True when `path` names a sensitive kernel diagnostic `/proc/*` node
 /// (`/proc/dumps`, `/proc/boottrace`, `/proc/fixjournal`, `/proc/kstat`)
 /// that exposes kernel pointers / trap frames / klog / diagnostic rings

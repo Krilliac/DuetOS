@@ -668,9 +668,18 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     {
         if (uefi_handoff_valid)
         {
-            SerialWrite("[boot] UEFI handoff verified (kaslr_slide=");
-            SerialWriteHex(duetos::security::KaslrGetKernelSlide());
-            SerialWrite(").\n");
+            if constexpr (duetos::core::kIsDebugBuild)
+            {
+                SerialWrite("[boot] UEFI handoff verified (kaslr_slide=");
+                SerialWriteHex(duetos::security::KaslrGetKernelSlide());
+                SerialWrite(").\n");
+            }
+            else
+            {
+                SerialWrite("[boot] UEFI handoff verified (kaslr=");
+                SerialWrite(duetos::security::KaslrGetKernelSlide() != 0ULL ? "active" : "none");
+                SerialWrite(").\n");
+            }
         }
         else
         {

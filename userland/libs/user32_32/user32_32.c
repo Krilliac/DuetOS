@@ -128,6 +128,7 @@ struct user32_wndclass_entry
 {
     char name[USER32_CLASS_NAME_MAX];
     WNDPROC wndproc;
+    int cb_wnd_extra;
     int in_use;
 };
 static struct user32_wndclass_entry s_classes[USER32_CLASS_CAP];
@@ -147,7 +148,7 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src)
  * as the ATOM (non-zero == success), matching Win32's contract that
  * the atom is an opaque non-zero token that UnregisterClass and the
  * CreateWindowEx class-name argument can both be resolved against. */
-static ATOM user32_class_register(const char* name, WNDPROC proc)
+static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_extra)
 {
     if (!name || !name[0])
         return 0;
@@ -156,6 +157,7 @@ static ATOM user32_class_register(const char* name, WNDPROC proc)
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, USER32_CLASS_NAME_MAX))
         {
             s_classes[i].wndproc = proc;
+            s_classes[i].cb_wnd_extra = cb_wnd_extra;
             return (ATOM)(i + 1);
         }
     }
@@ -165,6 +167,7 @@ static ATOM user32_class_register(const char* name, WNDPROC proc)
         {
             user32_strcpy_ascii(s_classes[i].name, USER32_CLASS_NAME_MAX, name);
             s_classes[i].wndproc = proc;
+            s_classes[i].cb_wnd_extra = cb_wnd_extra;
             s_classes[i].in_use = 1;
             return (ATOM)(i + 1);
         }
@@ -172,7 +175,7 @@ static ATOM user32_class_register(const char* name, WNDPROC proc)
     return 0; /* table full */
 }
 
-static WNDPROC user32_class_lookup(const char* name)
+static const struct user32_wndclass_entry* user32_class_find(const char* name)
 {
     if (!name)
         return 0;
@@ -186,13 +189,13 @@ static WNDPROC user32_class_lookup(const char* name)
         const unsigned idx = raw - 1u;
         if (raw == 0 || idx >= USER32_CLASS_CAP || !s_classes[idx].in_use)
             return 0;
-        return s_classes[idx].wndproc;
+        return &s_classes[idx];
     }
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, USER32_CLASS_NAME_MAX))
         {
-            return s_classes[i].wndproc;
+            return &s_classes[i];
         }
     }
     return 0;
@@ -256,7 +259,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassA(const void* wc)
     if (!wc)
         return 0;
     const struct user32_wndclass32* c = (const struct user32_wndclass32*)wc;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc);
+    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassW(const void* wc)
@@ -266,7 +269,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassW(const void* wc)
     const struct user32_wndclass32* c = (const struct user32_wndclass32*)wc;
     char name[USER32_CLASS_NAME_MAX];
     user32_class_name_from_wide((const wchar_t16*)c->lpszClassName, c->lpfnWndProc, name, USER32_CLASS_NAME_MAX);
-    return user32_class_register(name, c->lpfnWndProc);
+    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassExA(const void* wcex)
@@ -274,7 +277,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassExA(const void* wcex)
     if (!wcex)
         return 0;
     const struct user32_wndclassex32* c = (const struct user32_wndclassex32*)wcex;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc);
+    return user32_class_register(c->lpszClassName, c->lpfnWndProc, c->cbWndExtra);
 }
 
 __declspec(dllexport) ATOM __stdcall RegisterClassExW(const void* wcex)
@@ -284,7 +287,7 @@ __declspec(dllexport) ATOM __stdcall RegisterClassExW(const void* wcex)
     const struct user32_wndclassex32* c = (const struct user32_wndclassex32*)wcex;
     char name[USER32_CLASS_NAME_MAX];
     user32_class_name_from_wide((const wchar_t16*)c->lpszClassName, c->lpfnWndProc, name, USER32_CLASS_NAME_MAX);
-    return user32_class_register(name, c->lpfnWndProc);
+    return user32_class_register(name, c->lpfnWndProc, c->cbWndExtra);
 }
 
 static BOOL user32_class_unregister(const char* name)
@@ -347,7 +350,9 @@ static void user32_install_create_state(HWND hwnd, const char* cls, const char* 
 {
     if (!hwnd)
         return;
-    WNDPROC proc = user32_class_lookup(cls);
+    const struct user32_wndclass_entry* ce = user32_class_find(cls);
+    WNDPROC proc = ce ? ce->wndproc : 0;
+    const int cb_wnd_extra = ce ? ce->cb_wnd_extra : 0;
     if (proc)
     {
         (void)user32_set_long(hwnd, GWLP_WNDPROC, (unsigned)(unsigned long)proc);
@@ -362,7 +367,7 @@ static void user32_install_create_state(HWND hwnd, const char* cls, const char* 
      * string rather than dereferencing it. */
     const unsigned cls_raw = (unsigned)(unsigned long)cls;
     const int ctrl_id = (style & WS_CHILD) ? (int)(unsigned)(unsigned long)menu : 0;
-    user32_record_create(hwnd, (cls_raw >= 0x10000u) ? cls : "", title, parent, ctrl_id);
+    user32_record_create(hwnd, (cls_raw >= 0x10000u) ? cls : "", title, parent, ctrl_id, cb_wnd_extra);
 }
 
 __declspec(dllexport) HWND __stdcall CreateWindowExA(DWORD ex, const char* cls, const char* name, DWORD style, int x,
@@ -607,9 +612,10 @@ __declspec(dllexport) LRESULT __stdcall DefWindowProcW(HWND h, UINT msg, WPARAM 
  * Window long slots
  * ------------------------------------------------------------------ */
 
-/* Win32 addresses style / ex-style with negative indices. Map those
- * onto the kernel's slot numbers; a non-negative index is a
- * cbWndExtra offset, which the kernel exposes as slots 0..3 only. */
+/* Win32 addresses style / ex-style / WNDPROC / USERDATA with negative
+ * indices (mapped onto the kernel's 4 long slots). Non-negative byte
+ * offsets address the window's per-window `cbWndExtra` byte buffer
+ * (up to USER32_WND_EXTRA_MAX = 256 bytes, supporting cbWndExtra > 4). */
 static int user32_long_slot(int index)
 {
     switch (index)
@@ -623,20 +629,25 @@ static int user32_long_slot(int index)
     case -20: /* GWL_EXSTYLE */
         return USER32_LONG_EXSTYLE;
     default:
-        break;
+        return -1;
     }
-    // GAP: cbWndExtra byte offsets beyond the four kernel long slots
-    // are unbacked — revisit when a PE is seen using SetWindowLong
-    // with a positive index.
-    if (index >= 0 && index < 4)
-        return index;
-    return -1;
 }
 
 __declspec(dllexport) LONG __stdcall GetWindowLongA(HWND h, int index)
 {
+    if (!h)
+        return 0;
+    if (index >= 0)
+    {
+        unsigned val = 0u;
+        if (user32_record_get_extra_long(h, index, &val))
+            return (LONG)val;
+        return 0;
+    }
+    if (index == -12) /* GWL_ID */
+        return (LONG)user32_record_ctrl_id(h);
     const int slot = user32_long_slot(index);
-    if (!h || slot < 0)
+    if (slot < 0)
         return 0;
     return (LONG)user32_get_long(h, slot);
 }
@@ -648,8 +659,17 @@ __declspec(dllexport) LONG __stdcall GetWindowLongW(HWND h, int index)
 
 __declspec(dllexport) LONG __stdcall SetWindowLongA(HWND h, int index, LONG value)
 {
+    if (!h)
+        return 0;
+    if (index >= 0)
+    {
+        unsigned prev = 0u;
+        if (user32_record_set_extra_long(h, index, (unsigned)value, &prev))
+            return (LONG)prev;
+        return 0;
+    }
     const int slot = user32_long_slot(index);
-    if (!h || slot < 0)
+    if (slot < 0)
         return 0;
     return (LONG)user32_set_long(h, slot, (unsigned)value);
 }

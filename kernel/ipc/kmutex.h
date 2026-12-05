@@ -148,6 +148,13 @@ bool KMutexRelease(KMutex* m);
 bool KMutexHeld(const KMutex* m);
 u64 KMutexOwnerTid(const KMutex* m);
 
+/// Force-abandon every KMutex (and any sibling abandonable waitable) owned by
+/// `task`, publishing `abandoned_pending = true` and performing FIFO hand-off
+/// to the next waiter so waiting threads wake with `KMutexWaitResult::Abandoned`.
+/// Delegates to the scheduler's atomic ledger detach/callback path so KMutex
+/// never dereferences a raw `Task*`. Returns the number of abandoned objects.
+u32 KMutexAbandonOwnedByTask(sched::Task* task);
+
 /// Boot-time self-test. Allocates a KMutex on the heap, inserts
 /// it into a synthetic `HandleTable`, looks it up by handle (with
 /// type check), drives recursion/timed acquire, proves public cancellation

@@ -190,6 +190,87 @@ bool VfsNodeIsFile(const VfsNode& n);
 /// Size of a file-backed node, 0 for directories / invalid nodes.
 u64 VfsNodeSize(const VfsNode& n);
 
+/// Standard POSIX `NAME_MAX`: maximum length in bytes of a single VFS path
+/// component (excluding the terminating NUL).
+inline constexpr u32 kVfsNameMax = 255;
+
+/// Extract the next `/`-delimited path component starting at `*cursor` into
+/// `out_comp[0..kVfsNameMax]` (always NUL-terminated). Skips redundant `/`
+/// separators. On end-of-string, writes `out_comp[0] = '\0'`, sets
+/// `*out_len = 0`, and returns true. Rejects null pointers or any component
+/// longer than `kVfsNameMax` (255) bytes by returning false without silently
+/// truncating.
+inline bool VfsExtractPathComponent(const char** cursor, char out_comp[kVfsNameMax + 1], u32* out_len)
+{
+    if (cursor == nullptr || *cursor == nullptr || out_comp == nullptr || out_len == nullptr)
+    {
+        return false;
+    }
+    const char* p = *cursor;
+    while (*p == '/')
+    {
+        ++p;
+    }
+    if (*p == '\0')
+    {
+        out_comp[0] = '\0';
+        *out_len = 0;
+        *cursor = p;
+        return true;
+    }
+    u32 ci = 0;
+    while (*p != '\0' && *p != '/')
+    {
+        if (ci >= kVfsNameMax)
+        {
+            out_comp[0] = '\0';
+            *out_len = 0;
+            return false;
+        }
+        out_comp[ci++] = *p++;
+    }
+    out_comp[ci] = '\0';
+    while (*p == '/')
+    {
+        ++p;
+    }
+    *cursor = p;
+    *out_len = ci;
+    return true;
+}
+
+/// True iff every `/`-delimited component in `path` (bounded by `path_max`)
+/// has length <= `kVfsNameMax` (255) bytes.
+inline bool VfsPathComponentsWithinMax(const char* path, u64 path_max)
+{
+    if (path == nullptr || path_max == 0)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (i < path_max && path[i] != '\0')
+    {
+        while (i < path_max && path[i] == '/')
+        {
+            ++i;
+        }
+        if (i >= path_max || path[i] == '\0')
+        {
+            break;
+        }
+        const u64 start = i;
+        while (i < path_max && path[i] != '\0' && path[i] != '/')
+        {
+            ++i;
+        }
+        if (i - start > kVfsNameMax)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// True when `path` (bounded by `path_max`) contains any `".."` path
 /// component (leading `../`, middle `/../`, trailing `/..`, or bare `..`).
 /// Shared by `VfsMountResolveVisible`, `VfsResolve`, and hosted tests so

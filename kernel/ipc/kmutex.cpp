@@ -71,6 +71,7 @@ void KMutexDestroy(KObject* obj)
 struct KMutexAbandonSelfTestContext
 {
     KMutex* mutex;
+    KMutex* orphan_mutex;
     sched::WaitQueue release_waiters;
     u64 release_sequence;
     bool release_owner;
@@ -82,17 +83,27 @@ struct KMutexAbandonSelfTestContext
     auto* context = static_cast<KMutexAbandonSelfTestContext*>(opaque);
     KASSERT(context != nullptr && context->mutex != nullptr, "ipc/kmutex", "self-test owner context invalid");
 
-    const KMutexWaitResult result = KMutexAcquire(context->mutex);
-    __atomic_store_n(&context->owner_state, result == KMutexWaitResult::Acquired ? 1u : 2u, __ATOMIC_RELEASE);
-    if (result != KMutexWaitResult::Acquired)
+    // Acquire primary mutex recursively (depth = 2) and optional orphan mutex
+    // (whose caller-side handle reference will be dropped while held, proving
+    // holder-ref lifetime safety on abandonment).
+    const KMutexWaitResult r1 = KMutexAcquire(context->mutex);
+    const KMutexWaitResult r2 = (r1 == KMutexWaitResult::Acquired) ? KMutexAcquire(context->mutex) : r1;
+    const KMutexWaitResult r3 = (r2 == KMutexWaitResult::Acquired && context->orphan_mutex != nullptr)
+                                    ? KMutexAcquire(context->orphan_mutex)
+                                    : r2;
+    const bool ok =
+        (r1 == KMutexWaitResult::Acquired && r2 == KMutexWaitResult::Acquired && r3 == KMutexWaitResult::Acquired);
+    __atomic_store_n(&context->owner_state, ok ? 1u : 2u, __ATOMIC_RELEASE);
+    if (!ok)
     {
         sched::SchedExit();
     }
 
-    // Keep a live kernel Task owning the KMutex long enough for the
-    // coordinator to prove process-null public cancellation is rejected.
-    // Exit deliberately omits KMutexRelease: the reaper must publish exactly
-    // one abandoned result and hand the inner FIFO mutex to the waiter.
+    // Keep a live kernel Task owning both KMutexes long enough for the
+    // coordinator to prove process-null public cancellation is rejected and
+    // drop the last external reference to orphan_mutex. Exit deliberately omits
+    // KMutexRelease: the reaper must abandon both, destroy orphan_mutex safely
+    // without UAF, and hand the primary FIFO mutex to the waiter as Abandoned.
     while (!__atomic_load_n(&context->release_owner, __ATOMIC_ACQUIRE))
     {
         const u64 observed = __atomic_load_n(&context->release_sequence, __ATOMIC_ACQUIRE);
@@ -244,6 +255,11 @@ u64 KMutexOwnerTid(const KMutex* m)
     return m != nullptr ? __atomic_load_n(&m->owner_tid, __ATOMIC_ACQUIRE) : 0;
 }
 
+u32 KMutexAbandonOwnedByTask(sched::Task* task)
+{
+    return sched::SchedAbandonOwnedByTask(task);
+}
+
 void KMutexSelfTest()
 {
     arch::SerialWrite("[ipc] kmutex self-test: HandleTable + recursion + cancellation + abandonment\n");
@@ -303,8 +319,16 @@ void KMutexSelfTest()
         core::Panic("ipc/kmutex", "self-test: timed acquire release failed");
     }
 
+    auto orphan_r = KMutexCreate();
+    if (!orphan_r.has_value())
+    {
+        core::Panic("ipc/kmutex", "self-test: orphan KMutexCreate failed");
+    }
+    KMutex* orphan_km = orphan_r.value();
+
     KMutexAbandonSelfTestContext abandon_context{};
     abandon_context.mutex = km;
+    abandon_context.orphan_mutex = orphan_km;
     const sched::TaskCreateResult owner =
         sched::SchedCreate(&KMutexAbandonSelfTestOwner, &abandon_context, "kmutex-abandon-owner");
     if (!owner.created)
@@ -321,6 +345,10 @@ void KMutexSelfTest()
     {
         core::Panic("ipc/kmutex", "self-test: abandonment owner did not acquire");
     }
+    // Drop the sole external reference to orphan_km while the owner task still
+    // holds it (refcount drops 2 -> 1, kept alive strictly by the holder ref
+    // until abandonment releases and destroys it).
+    KObjectRelease(&orphan_km->base);
     if (sched::SchedKillByPid(owner.tid) != sched::KillResult::Protected)
     {
         core::Panic("ipc/kmutex", "self-test: public kill accepted a kernel Task");

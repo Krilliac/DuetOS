@@ -162,6 +162,7 @@ __declspec(dllexport) errno_t memmove_s(void* dst, size_t dstsz, const void* src
  * stdio table accessor
  * ------------------------------------------------------------------ */
 
+#include "msvcrt_32_float_fmt.h"
 #include "msvcrt_32_stdio.h"
 
 /* __iob_func returns the base of the FILE array that stdin / stdout /
@@ -208,21 +209,17 @@ static int msvcrt32_fmt_uint(char* tmp, unsigned v, int base, int upper)
  * `cap` code units, NUL-terminates only if the result fits strictly
  * inside `cap`, and returns -1 when it does not.
  *
- * Supports %s (narrow, MSVC's meaning for the wide printf family is
- * actually wide - see the note below), %S, %ls, %hs, %c, %d/%i, %u,
- * %x/%X, %p and %%, with a width field and '0'/'-' flags.
+ * Supports %s (wide by default in the wide printf family), %S, %ls, %hs,
+ * %c, %d/%i, %u, %x/%X, %p, %f/%F/%e/%E/%g/%G (with .precision via the
+ * pure-integer IEEE-754 formatter in msvcrt_32_float_fmt.h), and %%,
+ * with width, precision, and '-', '+', ' ', '#', '0' flags.
  */
-// GAP: %f / %e / %g consume their double argument (so the varargs walk
-// stays in sync) but render a fixed "0.000000" - no float formatting
-// without a double->integer conversion, which on i386 would pull in a
-// compiler-rt helper this freestanding DLL cannot link. Precision
-// fields (".N") are parsed and ignored.
 __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t16* fmt, msvcrt32_va_list ap)
 {
     if (fmt == (const wchar_t16*)0)
         return -1;
     size_t pos = 0;
-    char tmp[32];
+    char tmp[64];
 
     for (size_t fi = 0; fmt[fi] != 0; ++fi)
     {
@@ -237,23 +234,34 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
 
         int left = 0;
         int zero_pad = 0;
+        int force_sign = 0;
+        int space_sign = 0;
+        int alt_form = 0;
         for (;; ++fi)
         {
             if (fmt[fi] == '-')
                 left = 1;
             else if (fmt[fi] == '0')
                 zero_pad = 1;
+            else if (fmt[fi] == '+')
+                force_sign = 1;
+            else if (fmt[fi] == ' ')
+                space_sign = 1;
+            else if (fmt[fi] == '#')
+                alt_form = 1;
             else
                 break;
         }
         int width = 0;
         while (fmt[fi] >= '0' && fmt[fi] <= '9')
             width = width * 10 + (int)(fmt[fi++] - '0');
+        int prec = -1;
         if (fmt[fi] == '.')
         {
-            ++fi; /* precision parsed and discarded — see the GAP note */
+            ++fi;
+            prec = 0;
             while (fmt[fi] >= '0' && fmt[fi] <= '9')
-                ++fi;
+                prec = prec * 10 + (int)(fmt[fi++] - '0');
         }
         /* Length modifiers: l / h / ll / I64 all map onto the single
          * 32-bit integer slot the i386 ABI passes, except ll/I64 which
@@ -294,7 +302,7 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
         const wchar_t16 spec = fmt[fi];
         const wchar_t16* wsrc = (const wchar_t16*)0;
         const char* asrc = (const char*)0;
-        wchar_t16 field[40];
+        wchar_t16 field[64];
         size_t flen = 0;
 
         switch (spec)
@@ -372,14 +380,17 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             break;
         }
         case 'f':
+        case 'F':
         case 'e':
+        case 'E':
         case 'g':
+        case 'G':
         {
-            /* Consume the double so every later conversion still reads
-             * the right varargs slot; render a fixed placeholder. */
-            (void)__builtin_va_arg(ap, double);
-            asrc = "0.000000";
-            flen = 8;
+            const double d = __builtin_va_arg(ap, double);
+            const unsigned int n = msvcrt32_format_double(d, (char)spec, prec, alt_form, force_sign, space_sign, tmp,
+                                                          (unsigned int)sizeof(tmp));
+            for (unsigned int i = 0; i < n && flen < sizeof(field) / sizeof(field[0]); ++i)
+                field[flen++] = (wchar_t16)(unsigned char)tmp[i];
             break;
         }
         case '%':

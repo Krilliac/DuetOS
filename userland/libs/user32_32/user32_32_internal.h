@@ -210,10 +210,12 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src);
  * set-then-get sequence — which is what these two APIs are for —
  * is exact.
  * ------------------------------------------------------------------ */
-void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id);
+void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id, int cb_wnd_extra);
 void user32_record_destroy(HWND hwnd);
 void user32_dialog_on_destroy(HWND hwnd);
 void user32_record_set_title(HWND hwnd, const char* title);
+int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val);
+int user32_record_set_extra_long(HWND hwnd, int index, unsigned value, unsigned* out_prev);
 
 /* Dialog-item plumbing. A control is a child window whose creator
  * passed its id in CreateWindowEx's `hMenu` slot (the Win32

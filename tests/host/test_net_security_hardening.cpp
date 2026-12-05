@@ -1800,9 +1800,9 @@ void TestDhcpAckArpSeedingAndSpoofRejection()
         dhcp[5] = static_cast<u8>(reply_xid >> 16);
         dhcp[6] = static_cast<u8>(reply_xid >> 8);
         dhcp[7] = static_cast<u8>(reply_xid & 0xFFu);
-        std::memcpy(dhcp + 16, lease_ip.octets, 4); // yiaddr
-        std::memcpy(dhcp + 20, src_ip.octets, 4);   // siaddr
-        std::memcpy(dhcp + 28, kHostMac.octets, 6); // chaddr
+        std::memcpy(dhcp + 16, lease_ip.octets, 4); // yiadd
+        std::memcpy(dhcp + 20, src_ip.octets, 4);   // siadd
+        std::memcpy(dhcp + 28, kHostMac.octets, 6); // chadd
         dhcp[236] = 0x63;
         dhcp[237] = 0x82;
         dhcp[238] = 0x53;
@@ -1994,6 +1994,148 @@ void TestWave10Ipv6ConntrackAndLoopbackIsolation()
     SocketRelease(static_cast<u32>(l6));
 }
 
+// -----------------------------------------------------------------
+// Wave 11: Explicit IPv6 CIDR/Prefix Firewall Rules (FwAddRuleV6)
+// -----------------------------------------------------------------
+void TestWave11Ipv6PrefixFirewallRules()
+{
+    firewall::FwInit();
+    firewall::ConntrackReset();
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Egress, firewall::Action::Allow);
+
+    const Ipv6Address prefix64{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0}};
+    const Ipv6Address host_a{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0x01}};
+    const Ipv6Address host_b{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0x02}};
+    const Ipv6Address other64{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x79, 0, 0, 0, 0, 0, 0, 0, 0x01}};
+    const Ipv6Address local6{{0xfd, 0x00, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x10}};
+
+    // 1. Invalid prefix > 128 rejected cleanly.
+    {
+        firewall::FwRuleV6 bad_src{};
+        bad_src.dir = firewall::Direction::Ingress;
+        bad_src.proto = firewall::Proto::Tcp;
+        bad_src.src_ip6 = host_a;
+        bad_src.src_prefix6 = 129;
+        bad_src.dst_ip6 = Ipv6Address{};
+        bad_src.dst_prefix6 = 0;
+        bad_src.src_port = {0, 0xFFFFu};
+        bad_src.dst_port = {443, 443};
+        bad_src.action = firewall::Action::Allow;
+        EXPECT_EQ(firewall::FwAddRuleV6(bad_src), firewall::kFwMaxRules);
+
+        firewall::FwRuleV6 bad_dst = bad_src;
+        bad_dst.src_prefix6 = 64;
+        bad_dst.dst_prefix6 = 255;
+        EXPECT_EQ(firewall::FwAddRuleV6(bad_dst), firewall::kFwMaxRules);
+
+        EXPECT_FALSE(firewall::Ipv6PrefixMatch(host_a, 129, host_a));
+    }
+
+    // 2. First-match-wins Allow/Deny priority: /128 Deny for host_a BEFORE /64 Allow for prefix64.
+    firewall::FwRuleV6 deny_host_a{};
+    deny_host_a.dir = firewall::Direction::Ingress;
+    deny_host_a.proto = firewall::Proto::Tcp;
+    deny_host_a.src_ip6 = host_a;
+    deny_host_a.src_prefix6 = 128;
+    deny_host_a.dst_ip6 = local6;
+    deny_host_a.dst_prefix6 = 128;
+    deny_host_a.src_port = {0, 0xFFFFu};
+    deny_host_a.dst_port = {443, 443};
+    deny_host_a.action = firewall::Action::Deny;
+    const u32 idx_deny_a = firewall::FwAddRuleV6(deny_host_a);
+    EXPECT_TRUE(idx_deny_a < firewall::kFwMaxRules);
+
+    firewall::FwRuleV6 allow_sub64{};
+    allow_sub64.dir = firewall::Direction::Ingress;
+    allow_sub64.proto = firewall::Proto::Tcp;
+    allow_sub64.src_ip6 = prefix64;
+    allow_sub64.src_prefix6 = 64;
+    allow_sub64.dst_ip6 = local6;
+    allow_sub64.dst_prefix6 = 64;
+    allow_sub64.src_port = {0, 0xFFFFu};
+    allow_sub64.dst_port = {443, 443};
+    allow_sub64.action = firewall::Action::Allow;
+    const u32 idx_allow64 = firewall::FwAddRuleV6(allow_sub64);
+    EXPECT_TRUE(idx_allow64 < firewall::kFwMaxRules);
+
+    u32 matched = firewall::kFwMaxRules;
+    // host_a hits the earlier /128 Deny rule.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, host_a, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_deny_a);
+
+    // host_b in same /64 misses /128 Deny and hits /64 Allow.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, host_b, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, idx_allow64);
+
+    // other64 outside /64 misses both rules and hits default Deny.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, other64, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // 3. /0 wildcard IPv6 rule matches any IPv6 peer, and NEVER aliases IPv4 FwEvaluate.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    firewall::FwRuleV6 deny_all_v6{};
+    deny_all_v6.dir = firewall::Direction::Ingress;
+    deny_all_v6.proto = firewall::Proto::Udp;
+    deny_all_v6.src_ip6 = Ipv6Address{};
+    deny_all_v6.src_prefix6 = 0;
+    deny_all_v6.dst_ip6 = Ipv6Address{};
+    deny_all_v6.dst_prefix6 = 0;
+    deny_all_v6.src_port = {0, 0xFFFFu};
+    deny_all_v6.dst_port = {5353, 5353};
+    deny_all_v6.action = firewall::Action::Deny;
+    const u32 idx_v6_any = firewall::FwAddRuleV6(deny_all_v6);
+    EXPECT_TRUE(idx_v6_any < firewall::kFwMaxRules);
+
+    // IPv6 UDP :5353 denied by ::/0 rule.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 5353,
+                                     0, &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_v6_any);
+
+    // IPv4 UDP :5353 (even 0.0.0.0 -> 0.0.0.0) MUST NOT match the IPv6 ::/0 rule.
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{{0, 0, 0, 0}},
+                                   Ipv4Address{{0, 0, 0, 0}}, 40000, 5353, 0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // 4. IPv4 CIDR rule NEVER aliases IPv6 FwEvaluateV6, and FwClearRulesV6 preserves IPv4 rules.
+    firewall::Rule deny_v4_cidr{};
+    deny_v4_cidr.active = true;
+    deny_v4_cidr.dir = firewall::Direction::Ingress;
+    deny_v4_cidr.proto = firewall::Proto::Udp;
+    deny_v4_cidr.src = {Ipv4Address{{10, 0, 0, 0}}, 8};
+    deny_v4_cidr.dst = {Ipv4Address{{0, 0, 0, 0}}, 0};
+    deny_v4_cidr.src_port = {0, 0xFFFFu};
+    deny_v4_cidr.dst_port = {8080, 8080};
+    deny_v4_cidr.action = firewall::Action::Deny;
+    const u32 idx_v4 = firewall::FwAdd(deny_v4_cidr);
+    EXPECT_TRUE(idx_v4 < firewall::kFwMaxRules);
+
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 8080,
+                                     0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // FwClearRulesV6 removes IPv6 rules while keeping IPv4 rules active.
+    firewall::FwClearRulesV6();
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 5353,
+                                     0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{{10, 1, 2, 3}},
+                                   kHostIp, 40000, 8080, 0, &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_v4);
+
+    firewall::FwInit();
+}
+
 } // namespace
 
 int main()
@@ -2013,5 +2155,6 @@ int main()
     TestL1Icmpv6AndDhcpXid();
     TestDhcpAckArpSeedingAndSpoofRejection();
     TestWave10Ipv6ConntrackAndLoopbackIsolation();
+    TestWave11Ipv6PrefixFirewallRules();
     return duetos_host_test::finish_main("net_security_hardening");
 }

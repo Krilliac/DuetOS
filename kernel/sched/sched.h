@@ -424,6 +424,11 @@ u64 CurrentTaskId();
 bool SchedTrackCurrentAbandonableOwnership(AbandonableOwnershipNode* node);
 bool SchedUntrackCurrentAbandonableOwnership(AbandonableOwnershipNode* node);
 
+/// Force-abandon every abandonable object currently owned by `task`, detaching
+/// the ledger under `g_sched_lock` and running each abandonment callback
+/// outside the lock. Returns the number of abandoned objects.
+u32 SchedAbandonOwnedByTask(Task* task);
+
 /// Win32 last-error slot for the currently-running task. Windows stores
 /// LastError in the TEB, making it thread-local; DuetOS keeps the slot
 /// on Task until the full per-thread TEB/TLS model lands. Kernel-only

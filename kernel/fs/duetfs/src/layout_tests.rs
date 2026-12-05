@@ -662,3 +662,75 @@ fn ffi_journal_helpers_use_superblock_layout() {
         );
     }
 }
+
+#[test]
+fn ffi_probe_reads_only_block_zero_and_fast_rejects_blank() {
+    struct CountingDev {
+        blocks: Vec<[u8; BLOCK_SIZE]>,
+        reads: Vec<u32>,
+        writes: u32,
+    }
+    unsafe extern "C" fn counting_read(cookie: *mut core::ffi::c_void, lba: u32, dst: *mut u8) -> i32 {
+        let dev = unsafe { &mut *(cookie as *mut CountingDev) };
+        dev.reads.push(lba);
+        if (lba as usize) >= dev.blocks.len() {
+            return -1;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(dev.blocks[lba as usize].as_ptr(), dst, BLOCK_SIZE) };
+        0
+    }
+    unsafe extern "C" fn counting_write(cookie: *mut core::ffi::c_void, lba: u32, src: *const u8) -> i32 {
+        let dev = unsafe { &mut *(cookie as *mut CountingDev) };
+        dev.writes += 1;
+        if (lba as usize) >= dev.blocks.len() {
+            return -1;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(src, dev.blocks[lba as usize].as_mut_ptr(), BLOCK_SIZE) };
+        0
+    }
+
+    // 1. Blank 64-block disk: probe reads ONLY block 0, writes nothing, returns 0.
+    let mut blank = CountingDev {
+        blocks: vec![[0u8; BLOCK_SIZE]; 64],
+        reads: Vec::new(),
+        writes: 0,
+    };
+    let desc_blank = crate::ffi::DuetFsDevice {
+        cookie: (&mut blank as *mut CountingDev).cast(),
+        block_count: 64,
+        read_only: 0,
+        read: Some(counting_read),
+        write: Some(counting_write),
+    };
+    unsafe {
+        assert_eq!(crate::ffi::duetfs_probe(&desc_blank), 0);
+    }
+    assert_eq!(blank.reads, vec![0]);
+    assert_eq!(blank.writes, 0);
+
+    // 2. Undersized disk (< MIN_TOTAL_BLOCKS): probe returns 0 with ZERO reads.
+    blank.reads.clear();
+    let desc_tiny = crate::ffi::DuetFsDevice {
+        cookie: (&mut blank as *mut CountingDev).cast(),
+        block_count: 8,
+        read_only: 0,
+        read: Some(counting_read),
+        write: Some(counting_write),
+    };
+    unsafe {
+        assert_eq!(crate::ffi::duetfs_probe(&desc_tiny), 0);
+    }
+    assert!(blank.reads.is_empty());
+
+    // 3. Formatted DuetFS disk: probe returns 1 and reads ONLY block 0 (never writes).
+    unsafe {
+        assert_eq!(crate::ffi::duetfs_mkfs(&desc_blank), 0);
+    }
+    blank.reads.clear();
+    blank.writes = 0;
+    unsafe {
+        assert_eq!(crate::ffi::duetfs_probe(&desc_blank), 1);
+    }
+    assert_eq!(blank.reads, vec![0]);
+    assert_eq!(blank.writes, 0);
+}

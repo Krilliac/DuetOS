@@ -21,10 +21,10 @@
  *
  * See wiki/security/RBAC-and-Elevation.md for the design.
  *
- * Context: kernel. Mutated only from shell commands (admin-gated) and
- * from RbacInit() at boot. Read from the broker and shell on every
- * elevation request — read paths are lock-free; the table is fixed
- * size and seeded once.
+ * Context: kernel. All public role/membership queries, mutations, and
+ * table commits are serialized by an internal SMP-safe IRQ-save
+ * spinlock (`g_rbac_lock`). Allocation, Argon2id/AEAD sealing, VFS/backend
+ * I/O, and logging always run outside `g_rbac_lock`.
  */
 
 namespace duetos::security
@@ -152,6 +152,9 @@ bool RbacResolveElevation(const char* username, duetos::core::Cap cap, RoleId* o
 
 /// Total live role count.
 u32 RbacRoleCount();
+
+/// Total live account-membership count.
+u32 RbacMembershipCount();
 
 /// Iteration support for the `roles` shell command.
 bool RbacRoleAt(u32 idx, Role* out);

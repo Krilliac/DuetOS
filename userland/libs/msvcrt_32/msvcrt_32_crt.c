@@ -46,6 +46,11 @@ typedef unsigned int size_t;
 
 /* Defined in msvcrt_32.c. */
 void abort(void);
+void* malloc(size_t n);
+void* realloc(void* ptr, size_t n);
+
+#define MSVCRT32_PROCENV_VA 0x65000000u
+#define MSVCRT32_UEF_SLOT_OFF 0x600u
 
 /* ------------------------------------------------------------------
  * CRT internal locks — _lock(locknum) / _unlock(locknum)
@@ -169,20 +174,57 @@ __declspec(dllexport) int atexit(Msvcrt32AtexitFn fn)
     return _onexit(fn) != (Msvcrt32AtexitFn)0 ? 0 : -1;
 }
 
-/* __dllonexit(fn, pbegin, pend) is the DLL-scoped registrar. Its real
- * signature threads the caller's own table through pbegin/pend so
- * each DLL owns its list; we register into the single process table
- * instead, which is equivalent for an image set that is never
- * unloaded (FreeLibrary is a no-op in kernel32_32). */
-// GAP: the caller's per-DLL table (pbegin/pend) is not threaded - a
-// handler registered here runs at process exit rather than at
-// FreeLibrary time. Revisit if DLL unload ever becomes real.
+/* __dllonexit(fn, pbegin, pend) — per-DLL atexit/onexit table registrar.
+ * Threads the caller DLL's own heap-backed [pbegin, pend) pointer array so
+ * each DLL owns its LIFO teardown list independently (walked by the DLL's
+ * CRT on DLL_PROCESS_DETACH). Falls back to the process-wide table when
+ * pbegin/pend are NULL. */
 __declspec(dllexport) Msvcrt32AtexitFn __dllonexit(Msvcrt32AtexitFn fn, Msvcrt32AtexitFn** pbegin,
                                                    Msvcrt32AtexitFn** pend)
 {
-    (void)pbegin;
-    (void)pend;
-    return _onexit(fn);
+    if (fn == (Msvcrt32AtexitFn)0)
+        return (Msvcrt32AtexitFn)0;
+    if (pbegin == (Msvcrt32AtexitFn**)0 || pend == (Msvcrt32AtexitFn**)0)
+        return _onexit(fn);
+
+    msvcrt32_atexit_lock();
+    Msvcrt32AtexitFn* begin = *pbegin;
+    Msvcrt32AtexitFn* end = *pend;
+    if (begin == (Msvcrt32AtexitFn*)0 || end == (Msvcrt32AtexitFn*)0 || end < begin)
+    {
+        const size_t init_cap = 32u;
+        Msvcrt32AtexitFn* table = (Msvcrt32AtexitFn*)malloc(init_cap * sizeof(Msvcrt32AtexitFn));
+        if (table == (Msvcrt32AtexitFn*)0)
+        {
+            msvcrt32_atexit_unlock();
+            return (Msvcrt32AtexitFn)0;
+        }
+        table[0] = fn;
+        *pbegin = table;
+        *pend = table + 1;
+        msvcrt32_atexit_unlock();
+        return fn;
+    }
+
+    const size_t count = (size_t)(end - begin);
+    /* Grow whenever count reaches a 32-entry chunk boundary (keeping at least
+     * one extra slot for the appended entry without requiring _msize). */
+    if (count == 0u || (count & 31u) == 0u)
+    {
+        const size_t next_cap = count + 32u;
+        Msvcrt32AtexitFn* grown = (Msvcrt32AtexitFn*)realloc(begin, next_cap * sizeof(Msvcrt32AtexitFn));
+        if (grown == (Msvcrt32AtexitFn*)0)
+        {
+            msvcrt32_atexit_unlock();
+            return (Msvcrt32AtexitFn)0;
+        }
+        begin = grown;
+        *pbegin = begin;
+    }
+    begin[count] = fn;
+    *pend = begin + count + 1u;
+    msvcrt32_atexit_unlock();
+    return fn;
 }
 
 /* _cexit runs every registered handler in LIFO order and returns
@@ -254,19 +296,25 @@ __declspec(dllexport) int _callnewh(size_t size)
  * ------------------------------------------------------------------ */
 
 /* _XcptFilter(code, ptrs) is the __except filter MSVC wraps main() in.
- * On Windows it runs the unhandled-exception path and then reports a
- * disposition. Returning EXCEPTION_EXECUTE_HANDLER (0) makes the
- * generated __except block run, which calls _exit(code) — i.e. an
- * unhandled exception terminates, which is the behaviour we can
- * actually deliver. Matches the x86_64 thunk row (kOffPinReturn0). */
-// GAP: no unhandled-exception reporting - the filter neither invokes
-// SetUnhandledExceptionFilter's callback nor writes a dump; it only
-// selects the caller's terminate path.
+ * Consults the process-wide SetUnhandledExceptionFilter callback stored in
+ * the shared proc-env slot (DUET32_PROCENV_VA + 0x600) so CRT unhandled
+ * exceptions invoke user/app crash filters and propagate their disposition
+ * (EXCEPTION_CONTINUE_EXECUTION = -1, EXCEPTION_CONTINUE_SEARCH = 0,
+ * EXCEPTION_EXECUTE_HANDLER = 1). When no filter is installed, returns
+ * EXCEPTION_CONTINUE_SEARCH (0) / fallback disposition cleanly. */
+typedef long(__stdcall* Msvcrt32TopLevelFilterFn)(void*);
+
 __declspec(dllexport) int _XcptFilter(unsigned long xcptnum, void* pxcptinfoptrs)
 {
     (void)xcptnum;
-    (void)pxcptinfoptrs;
-    return 0; /* EXCEPTION_EXECUTE_HANDLER */
+    const unsigned* slot = (const unsigned*)(MSVCRT32_PROCENV_VA + MSVCRT32_UEF_SLOT_OFF);
+    const unsigned filter_va = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (filter_va != 0u && pxcptinfoptrs != (void*)0)
+    {
+        Msvcrt32TopLevelFilterFn fn = (Msvcrt32TopLevelFilterFn)(unsigned long)filter_va;
+        return (int)fn(pxcptinfoptrs);
+    }
+    return 0;
 }
 
 /* _except_handler4_common is the SEH4 (/GS-hardened) frame handler

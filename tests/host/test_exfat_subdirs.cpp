@@ -40,6 +40,7 @@ struct RamDisk
 constexpr duetos::u32 kMaxTestDisks = 4;
 RamDisk g_disks[kMaxTestDisks];
 duetos::u32 g_disk_count = 0;
+duetos::u32 g_owned_region_adds = 0;
 
 void ResetDisks()
 {
@@ -52,6 +53,7 @@ void ResetDisks()
         g_disks[i].flush_count = 0;
     }
     g_disk_count = 0;
+    g_owned_region_adds = 0;
     duetos::fs::exfat::ExfatResetRegistry();
 }
 
@@ -139,7 +141,10 @@ i32 BlockDeviceFlush(u32 handle)
     return 0;
 }
 
-void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+void BlockOwnedRegionAdd(u32, u64, u64, const char*)
+{
+    ++g_owned_region_adds;
+}
 
 } // namespace duetos::drivers::storage
 
@@ -1165,6 +1170,157 @@ void TestHostileCasesAndRollback()
     }
 }
 
+void TestForeignReadOnlyAndUpcaseCollation()
+{
+    using namespace duetos;
+    using namespace duetos::fs::exfat;
+
+    ResetDisks();
+    // Build a foreign exFAT disk (non-DuetOS serial) with a compressed Up-case
+    // Table (dirent 0x82) and non-ASCII UTF-16LE filenames.
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+    auto& img = g_disks[lay.handle].bytes;
+    // Stamp foreign VolumeSerialNumber at VBR offset 0x64.
+    img[0x64] = 0x78;
+    img[0x65] = 0x56;
+    img[0x66] = 0x34;
+    img[0x67] = 0x12;
+
+    // ExfatProbe must refuse foreign volume.
+    auto refused = ExfatProbe(lay.handle);
+    EXPECT_FALSE(static_cast<bool>(refused));
+    EXPECT_EQ(g_owned_region_adds, 0u);
+
+    // Plant compressed Up-case Table in cluster 4 (a..z -> A..Z, é -> É, я -> Я),
+    // "café.txt" in cluster 5, "я.txt" in cluster 6.
+    constexpr u32 kUpc = 4;
+    constexpr u32 kCafe = 5;
+    constexpr u32 kCyr = 6;
+    auto write_le16 = [&](std::size_t off, u16 v)
+    {
+        img[off] = static_cast<u8>(v & 0xFFu);
+        img[off + 1] = static_cast<u8>((v >> 8) & 0xFFu);
+    };
+    auto write_le32 = [&](std::size_t off, u32 v)
+    {
+        for (u32 i = 0; i < 4; ++i)
+            img[off + i] = static_cast<u8>((v >> (i * 8)) & 0xFFu);
+    };
+    auto write_le64 = [&](std::size_t off, u64 v)
+    {
+        for (u32 i = 0; i < 8; ++i)
+            img[off + i] = static_cast<u8>((v >> (i * 8)) & 0xFFu);
+    };
+
+    const std::size_t fat_off = static_cast<std::size_t>(lay.fat_lba) * lay.bps;
+    write_le32(fat_off + kUpc * 4u, 0xFFFFFFFFu);
+    write_le32(fat_off + kCafe * 4u, 0xFFFFFFFFu);
+    write_le32(fat_off + kCyr * 4u, 0xFFFFFFFFu);
+
+    const std::size_t upc_off = ClusterByteOffset(lay, kUpc);
+    std::size_t w = 0;
+    auto push16 = [&](u16 v)
+    {
+        write_le16(upc_off + w, v);
+        w += 2;
+    };
+    push16(0xFFFFu);
+    push16(0x0061u);
+    for (u16 c = 0x0061u; c <= 0x007Au; ++c)
+        push16(static_cast<u16>(c - 32u));
+    push16(0xFFFFu);
+    push16(0x006Eu);
+    push16(0x00C9u); // é -> É
+    push16(0xFFFFu);
+    push16(0x0365u);
+    push16(0x042Fu); // я -> Я
+    u32 upc_sum = 0;
+    for (std::size_t i = 0; i < w; ++i)
+        upc_sum = (((upc_sum & 1u) ? 0x80000000u : 0u) | (upc_sum >> 1)) + static_cast<u32>(img[upc_off + i]);
+
+    const char* cafe_payload = "foreign-cafe!";
+    std::memcpy(img.data() + ClusterByteOffset(lay, kCafe), cafe_payload, 13);
+    const char* cyr_payload = "cyrillic!";
+    std::memcpy(img.data() + ClusterByteOffset(lay, kCyr), cyr_payload, 9);
+
+    const std::size_t root_off = ClusterByteOffset(lay, lay.root_cluster);
+    // Slot 1: 0x82 Up-case Table dirent
+    img[root_off + 32u] = kDirEntryUpcaseTable;
+    write_le32(root_off + 32u + 0x04u, upc_sum);
+    write_le32(root_off + 32u + 0x14u, kUpc);
+    write_le64(root_off + 32u + 0x18u, static_cast<u64>(w));
+
+    auto plant_u16 = [&](u32 slot_idx, const std::vector<u16>& units, u32 cluster, u64 size)
+    {
+        const std::size_t base = root_off + static_cast<std::size_t>(slot_idx) * 32u;
+        std::memset(img.data() + base, 0, 96);
+        img[base + 0] = kDirEntryFile;
+        img[base + 1] = 2u;
+        img[base + 4] = 0x20u;
+        img[base + 32 + 0] = kDirEntryStreamExt;
+        img[base + 32 + 1] = 0x01u;
+        img[base + 32 + 3] = static_cast<u8>(units.size());
+        write_le64(base + 32 + 0x08u, size);
+        write_le32(base + 32 + 0x14u, cluster);
+        write_le64(base + 32 + 0x18u, size);
+        img[base + 64 + 0] = kDirEntryFileName;
+        for (std::size_t i = 0; i < units.size(); ++i)
+            write_le16(base + 64 + 2 + i * 2, units[i]);
+        write_le16(base + 2, ExfatComputeSetChecksum(img.data() + base, 3u));
+    };
+    plant_u16(2, {'c', 'a', 'f', 0x00E9u, '.', 't', 'x', 't'}, kCafe, 13);
+    plant_u16(5, {0x044Fu, '.', 't', 'x', 't'}, kCyr, 9);
+
+    u32 ro_idx = 0;
+    REQUIRE(ExfatMountForeignReadOnly(lay.handle, &ro_idx));
+    EXPECT_TRUE(ro_idx >= 1u); // NEVER slot 0!
+    EXPECT_EQ(g_owned_region_adds, 0u);
+    const Volume* fvol = ExfatVolumeByIndex(ro_idx);
+    REQUIRE(fvol != nullptr);
+    EXPECT_TRUE(ExfatVolumeIsReadOnly(fvol));
+    EXPECT_TRUE(fvol->upcase_table != nullptr && fvol->upcase_table->valid);
+
+    // Non-ASCII case-insensitive lookups using loaded Up-case Table:
+    DirEntry de{};
+    EXPECT_TRUE(ExfatFindByPath(fvol, "/CAF\xC3\x89.TXT", &de));
+    EXPECT_EQ(de.size_bytes, 13u);
+    u8 buf[32] = {};
+    EXPECT_EQ(ExfatReadAt(fvol, &de, 0, buf, 13), 13);
+    EXPECT_EQ(std::memcmp(buf, cafe_payload, 13), 0);
+
+    EXPECT_TRUE(ExfatFindByPath(fvol, "/\xD0\xAF.TXT", &de));
+    EXPECT_EQ(de.size_bytes, 9u);
+    EXPECT_EQ(ExfatReadAt(fvol, &de, 0, buf, 9), 9);
+    EXPECT_EQ(std::memcmp(buf, cyr_payload, 9), 0);
+
+    // Listing works on foreign RO volume.
+    DirEntry list[8]{};
+    EXPECT_EQ(ExfatListDir(fvol, "/", list, 8), 2);
+
+    // All mutating APIs fail closed on foreign RO volume.
+    Volume fmut = *fvol;
+    EXPECT_EQ(ExfatWriteInPlace(&fmut, &de, 0, "X", 1), -1);
+    EXPECT_EQ(ExfatCreateInRoot(&fmut, "W.TXT", "a", 1), -1);
+    EXPECT_EQ(ExfatAppendInRoot(&fmut, "W.TXT", "a", 1), -1);
+    EXPECT_EQ(ExfatTruncateInRoot(&fmut, "W.TXT", 0), -1);
+    EXPECT_FALSE(ExfatMkdir(&fmut, "/DIR"));
+    EXPECT_EQ(ExfatCreateAtPath(&fmut, "/W.TXT", "a", 1), -1);
+    EXPECT_EQ(ExfatAppendAtPath(&fmut, "/W.TXT", "a", 1), -1);
+    EXPECT_EQ(ExfatTruncateAtPath(&fmut, "/W.TXT", 0), -1);
+
+    // Corrupt upcase checksum must fall back cleanly to ASCII folding (non-ASCII
+    // uppercase query misses, ASCII query still works).
+    EXPECT_TRUE(ExfatForgetVolume(lay.handle));
+    write_le32(root_off + 32u + 0x04u, upc_sum ^ 0xDEADBEEFu);
+    u32 ro_idx2 = 0;
+    REQUIRE(ExfatMountForeignReadOnly(lay.handle, &ro_idx2));
+    const Volume* fvol2 = ExfatVolumeByIndex(ro_idx2);
+    REQUIRE(fvol2 != nullptr);
+    EXPECT_TRUE(fvol2->upcase_table == nullptr);
+    EXPECT_FALSE(ExfatFindByPath(fvol2, "/CAF\xC3\x89.TXT", &de));
+    EXPECT_TRUE(ExfatFindByPath(fvol2, "/CAF\xC3\xA9.TXT", &de));
+}
+
 } // namespace
 
 int main()
@@ -1175,5 +1331,6 @@ int main()
     TestPreExistingNoFatChainSubdirReadAndGrow();
     TestListDirBehavior();
     TestHostileCasesAndRollback();
+    TestForeignReadOnlyAndUpcaseCollation();
     return ::duetos_host_test::finish_main("exfat_subdirs");
 }
