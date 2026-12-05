@@ -27,6 +27,7 @@
 #include "drivers/video/console.h"
 #include "fs/boot_slot.h"
 #include "fs/installer.h"
+#include "fs/updater.h"
 #include "power/reboot.h"
 
 namespace duetos::core::shell::internal
@@ -85,6 +86,12 @@ void CmdSlotinfo()
     PrintSlot("  last_healthy ", st.last_healthy);
     ConsoleWrite("  tries_remaining=");
     WriteU64Dec(static_cast<u64>(st.tries_remaining));
+    ConsoleWriteln("");
+    ConsoleWrite("  epoch        =");
+    WriteU64Dec(st.installed_epoch);
+    ConsoleWriteln("");
+    ConsoleWrite("  pending_epoch=");
+    WriteU64Dec(st.pending_epoch);
     ConsoleWriteln("");
     ConsoleWrite("  valid        =");
     ConsoleWriteln(st.valid ? "true" : "false");
@@ -179,6 +186,123 @@ void CmdBootslot(u32 argc, char** argv)
     ConsoleWrite("BOOTSLOT: unknown subcommand '");
     ConsoleWrite(sub);
     ConsoleWriteln("'");
+}
+
+void CmdUpdate(u32 argc, char** argv)
+{
+    namespace upd = ::duetos::fs::updater;
+
+    if (argc < 2)
+    {
+        ConsoleWriteln("UPDATE: USAGE: UPDATE { status | commit | rollback | selftest }");
+        return;
+    }
+    const char* sub = argv[1];
+
+    if (StrEq(sub, "status"))
+    {
+        const auto mem_st = bs::CurrentState();
+        const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
+        ConsoleWriteln("system updater status:");
+        PrintSlot("  active        ", mem_st.active);
+        PrintSlot("  pending       ", mem_st.pending);
+        PrintSlot("  last_healthy  ", mem_st.last_healthy);
+        ConsoleWrite("  tries_left    =");
+        WriteU64Dec(static_cast<u64>(mem_st.tries_remaining));
+        ConsoleWriteln("");
+        ConsoleWrite("  epoch         =");
+        WriteU64Dec(mem_st.installed_epoch);
+        ConsoleWriteln("");
+        ConsoleWrite("  pending_epoch =");
+        WriteU64Dec(mem_st.pending_epoch);
+        ConsoleWriteln("");
+        if (vol == nullptr)
+        {
+            ConsoleWriteln("  esp_volume    =(none)");
+            return;
+        }
+        bs::State disk_st{};
+        if (upd::UpdaterLoadEspState(vol, &disk_st) && disk_st.valid)
+        {
+            ConsoleWrite("  esp_on_disk   =active:");
+            ConsoleWrite(bs::Name(disk_st.active));
+            ConsoleWrite(" pending:");
+            ConsoleWrite(bs::Name(disk_st.pending));
+            ConsoleWrite(" epoch:");
+            WriteU64Dec(disk_st.installed_epoch);
+            ConsoleWriteln("");
+        }
+        else
+        {
+            ConsoleWriteln("  esp_on_disk   =(no state file yet)");
+        }
+        return;
+    }
+
+    if (StrEq(sub, "commit"))
+    {
+        if (!RequireAdmin("UPDATE"))
+            return;
+        const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
+        if (vol == nullptr)
+        {
+            ConsoleWriteln("UPDATE COMMIT: no writable FAT32 ESP volume found");
+            return;
+        }
+        bs::State next{};
+        const upd::UpdateStatus st = upd::UpdaterConfirmHealthy(vol, &next);
+        if (st != upd::UpdateStatus::Ok)
+        {
+            ConsoleWrite("UPDATE COMMIT: failed — ");
+            ConsoleWriteln(upd::UpdateStatusName(st));
+            return;
+        }
+        ConsoleWrite("UPDATE COMMIT: confirmed healthy. active=");
+        ConsoleWrite(bs::Name(next.active));
+        ConsoleWrite(" epoch=");
+        WriteU64Dec(next.installed_epoch);
+        ConsoleWriteln("");
+        return;
+    }
+
+    if (StrEq(sub, "rollback"))
+    {
+        if (!RequireAdmin("UPDATE"))
+            return;
+        const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
+        if (vol == nullptr)
+        {
+            ConsoleWriteln("UPDATE ROLLBACK: no writable FAT32 ESP volume found");
+            return;
+        }
+        bs::State next{};
+        const upd::UpdateStatus st = upd::UpdaterRollback(vol, &next);
+        if (st != upd::UpdateStatus::Ok)
+        {
+            ConsoleWrite("UPDATE ROLLBACK: failed — ");
+            ConsoleWriteln(upd::UpdateStatusName(st));
+            return;
+        }
+        ConsoleWrite("UPDATE ROLLBACK: restored active=");
+        ConsoleWrite(bs::Name(next.active));
+        ConsoleWrite(" epoch=");
+        WriteU64Dec(next.installed_epoch);
+        ConsoleWriteln("");
+        return;
+    }
+
+    if (StrEq(sub, "selftest"))
+    {
+        if (!RequireAdmin("UPDATE"))
+            return;
+        upd::UpdaterSelfTest();
+        ConsoleWriteln("UPDATE: selftest PASS");
+        return;
+    }
+
+    ConsoleWrite("UPDATE: unknown subcommand '");
+    ConsoleWrite(sub);
+    ConsoleWriteln("' (expected: status | commit | rollback | selftest)");
 }
 
 } // namespace duetos::core::shell::internal

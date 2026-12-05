@@ -655,10 +655,12 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassNetTcb, "net-tcb", LockKind::Spin);
     LockdepRegisterClass(kLockClassNetInterface, "net-interface", LockKind::Spin);
     LockdepRegisterClass(kLockClassNetArp, "net-arp", LockKind::Spin);
+    LockdepRegisterClass(kLockClassPaging, "paging", LockKind::Spin);
     // sched::Mutex-backed classes — may yield, may be held across
     // context switches; tagged as Sleep so the cross-kind rule
     // permits acquiring a Spin lock while one is held but not the
     // reverse.
+    LockdepRegisterClass(kLockClassFat32Mount, "fat32-mount", LockKind::Sleep);
     LockdepRegisterClass(kLockClassFat32, "fat32", LockKind::Sleep);
     LockdepRegisterClass(kLockClassExfat, "exfat", LockKind::Sleep);
     LockdepRegisterClass(kLockClassCompositor, "compositor", LockKind::Sleep);

@@ -40,8 +40,9 @@ namespace internal_write
 // the on-disk mirror stays in sync. Returns true on success.
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
 {
-    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
         return false;
+    u8* const scratch = VolumeScratch(&v);
     // Reject reserved clusters (< 2), clusters beyond the volume's data
     // region, and FAT entries past fat_size_sectors so a corrupt chain link
     // can never overwrite FAT[0]/FAT[1] or sectors outside the FAT table.
@@ -55,53 +56,45 @@ bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
     for (u32 copy = 0; copy < v.num_fats; ++copy)
     {
         const u64 lba = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors) + sec_off;
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
             return false;
-        const u32 existing = LeU32(g_scratch + byte_in_sec);
+        const u32 existing = LeU32(scratch + byte_in_sec);
         const u32 merged = (existing & 0xF0000000u) | (value & 0x0FFFFFFFu);
-        g_scratch[byte_in_sec + 0] = static_cast<u8>(merged & 0xFF);
-        g_scratch[byte_in_sec + 1] = static_cast<u8>((merged >> 8) & 0xFF);
-        g_scratch[byte_in_sec + 2] = static_cast<u8>((merged >> 16) & 0xFF);
-        g_scratch[byte_in_sec + 3] = static_cast<u8>((merged >> 24) & 0xFF);
-        if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_scratch) != 0)
+        scratch[byte_in_sec + 0] = static_cast<u8>(merged & 0xFF);
+        scratch[byte_in_sec + 1] = static_cast<u8>((merged >> 8) & 0xFF);
+        scratch[byte_in_sec + 2] = static_cast<u8>((merged >> 16) & 0xFF);
+        scratch[byte_in_sec + 3] = static_cast<u8>((merged >> 24) & 0xFF);
+        if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
             return false;
     }
-    // The on-disk FAT sector just changed under us. The reader cache
-    // could be holding a pre-write snapshot of the same LBA — drop
-    // it so the next ReadFatEntry refills with the new bits.
-    Fat32InvalidateFatCache();
+    // The on-disk FAT sector just changed under us. Drop this volume's FAT
+    // sector cache so the next ReadFatEntry refills with the new bits.
+    Fat32InvalidateFatCache(&v);
     return true;
 }
-
-// Search hint for AllocateFreeCluster — the cluster after the last
-// successful allocation. Purely advisory (see the wrap logic below);
-// a stale or wrong value costs at most one extra wrapped pass and
-// never changes which clusters are considered free. Deliberately not
-// per-volume: the hint is self-correcting on the next call.
-constinit u32 g_alloc_rover = 2;
 
 // Find a free cluster (FAT entry == 0), mark it as EOC in BOTH FAT
 // copies, and return its number. Returns 0 on full-disk or I/O error.
 // Capped at 1,000,000 clusters scanned so a pathological volume can't
-// spin forever. The search starts from a rover hint and wraps, so it
-// still covers the whole FAT before declaring the volume full.
+// spin forever. The search starts from this volume's per-volume rover hint
+// and wraps, so it still covers the whole FAT before declaring the volume full.
 u32 AllocateFreeCluster(const Volume& v)
 {
-    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
         return 0;
+    u8* const scratch = VolumeScratch(&v);
+    u32& alloc_rover = *VolumeAllocRover(&v);
     const u32 entries_per_sector = v.bytes_per_sector / 4;
     const u32 hard_cap = internal::CheckedAllocClusterCap(v.bytes_per_sector, v.fat_size_sectors, v.total_sectors,
                                                           v.data_start_sector, v.sectors_per_cluster);
     if (hard_cap <= 2)
         return 0;
 
-    // Scan a FAT sector at a time from a rover hint instead of restarting
-    // at cluster 2 and re-reading the same sector 128 times per sector.
-    // The rover is only a hint: the search still wraps and covers [2, hard_cap)
-    // in full before declaring the volume full.
-    if (g_alloc_rover < 2 || g_alloc_rover >= hard_cap)
-        g_alloc_rover = 2;
-    const u32 start = g_alloc_rover;
+    // Scan a FAT sector at a time from the per-volume rover hint instead of
+    // restarting at cluster 2 and re-reading the same sector 128 times per sector.
+    if (alloc_rover < 2 || alloc_rover >= hard_cap)
+        alloc_rover = 2;
+    const u32 start = alloc_rover;
     bool wrapped = false;
     u32 cluster = start;
     while (true)
@@ -122,7 +115,7 @@ u32 AllocateFreeCluster(const Volume& v)
         const u64 byte_off = u64(cluster) * 4;
         const u64 sec_off = byte_off / v.bytes_per_sector;
         const u64 lba = u64(v.reserved_sectors) + sec_off;
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
             return 0;
 
         // Walk every entry that lives in the sector just read.
@@ -141,14 +134,14 @@ u32 AllocateFreeCluster(const Volume& v)
                 continue;
             // ML-06: 64-bit FAT byte-offset arithmetic (see WriteFatEntry / exfat.cpp).
             const u32 byte_in_sec = static_cast<u32>((u64(cluster) * 4) % v.bytes_per_sector);
-            const u32 entry = LeU32(g_scratch + byte_in_sec) & 0x0FFFFFFFu;
+            const u32 entry = LeU32(scratch + byte_in_sec) & 0x0FFFFFFFu;
             if (entry == 0)
             {
-                // WriteFatEntry reuses g_scratch, so the cached sector is
-                // dead after this call — returning immediately is required.
+                // WriteFatEntry reuses this volume's scratch, so the cached
+                // sector is dead after this call — returning immediately is required.
                 if (!WriteFatEntry(v, cluster, 0x0FFFFFFFu))
                     return 0;
-                g_alloc_rover = cluster + 1;
+                alloc_rover = cluster + 1;
                 return cluster;
             }
         }
@@ -163,11 +156,12 @@ u32 AllocateFreeCluster(const Volume& v)
 // region don't leak whatever was left on disk.
 bool ZeroCluster(const Volume& v, u32 cluster)
 {
-    if (v.read_only || cluster < 2 || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    if (v.read_only || cluster < 2 || !ValidateGeometry(v, kScratchBytes))
         return false;
+    u8* const scratch = VolumeScratch(&v);
     const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
-    VZero(g_scratch, u64(v.sectors_per_cluster) * u64(v.bytes_per_sector));
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
+    VZero(scratch, u64(v.sectors_per_cluster) * u64(v.bytes_per_sector));
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, v.sectors_per_cluster, scratch) == 0;
 }
 
 // Walk every in-use SFN slot in the root and invoke `visit`.
@@ -214,6 +208,7 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
     bool pending_checksum_consistent = true;
     VZero(pending_long, sizeof(pending_long));
 
+    u8* const scratch = VolumeScratch(&v);
     u32 cluster = first_cluster;
     for (u32 step = 0; step < 64; ++step)
     {
@@ -222,11 +217,11 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
                 return false;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
-                const u8* e = g_scratch + off;
+                const u8* e = scratch + off;
                 if (e[0] == 0x00)
                     return true;
                 if (e[0] == 0xE5)
@@ -323,6 +318,7 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
 // Returns true + fills sector/off when a slot is found.
 bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* out_off)
 {
+    u8* const scratch = VolumeScratch(&v);
     u32 cluster = first_cluster;
     for (u32 step = 0; step < 64; ++step)
     {
@@ -331,11 +327,11 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
                 return false;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
-                const u8* e = g_scratch + off;
+                const u8* e = scratch + off;
                 if (e[0] == 0x00 || e[0] == 0xE5)
                 {
                     *out_lba = lba;
@@ -435,9 +431,6 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
         return true;
     }
     flush_run();
-    core::LogWithValue(core::LogLevel::Warn, "fs/fat32",
-                       "cluster-chain walk exceeded volume cluster population (corrupt chain?) first_cluster",
-                       first_cluster);
     return false;
 }
 
@@ -570,6 +563,7 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
 {
     if (count == 0u || !internal::DirRunFitsInSector(0u, count, v.bytes_per_sector))
         return false;
+    u8* const scratch = VolumeScratch(&v);
     u32 cluster = dir_cluster;
     for (u32 step = 0; step < 64; ++step)
     {
@@ -578,14 +572,14 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
                 return false;
             u32 first_zero = 0xFFFFFFFFu;
             u32 run_start = 0xFFFFFFFFu;
             u32 run_slots = 0;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
-                if (g_scratch[off] == 0xE5)
+                if (scratch[off] == 0xE5)
                 {
                     if (run_slots == 0)
                         run_start = off;
@@ -598,7 +592,7 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                     }
                     continue;
                 }
-                if (g_scratch[off] == 0x00)
+                if (scratch[off] == 0x00)
                 {
                     if (first_zero == 0xFFFFFFFFu)
                         first_zero = off;
@@ -618,27 +612,20 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                 run_start = 0xFFFFFFFFu;
                 run_slots = 0;
             }
-            // Reached end-of-sector without placing the run, but
-            // there WAS a 0x00 slot in this sector. Walker treats
-            // 0x00 at first-byte as "no more entries" — orphaning
-            // everything we place in later sectors. Convert the
-            // 0x00 tail to 0xE5 ("deleted, but valid entries may
-            // follow") so the walker continues past. RMW the
-            // sector in place.
             if (first_zero != 0xFFFFFFFFu)
             {
                 bool dirtied = false;
                 for (u32 off = first_zero; off + 32 <= v.bytes_per_sector; off += 32)
                 {
-                    if (g_scratch[off] != 0xE5)
+                    if (scratch[off] != 0xE5)
                     {
-                        g_scratch[off] = 0xE5;
+                        scratch[off] = 0xE5;
                         dirtied = true;
                     }
                 }
                 if (dirtied)
                 {
-                    if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_scratch) != 0)
+                    if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
                         return false;
                 }
             }
@@ -648,16 +635,9 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
     return false;
 }
 
-// Find-or-grow: if the directory has no contiguous run of
-// `count` free slots, allocate a new cluster, chain it to the
-// directory's FAT chain, and return a slot at byte 0 of the new
-// cluster. Cap: `count` must fit in one cluster — caller checks.
-// Used by PlantDirEntry for LFN-sequence reservations; pure-SFN
-// path still uses FindFreeSlotInDir (single-slot find never
-// overflows).
 bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
 {
-    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    if (v.read_only || !ValidateGeometry(v, kScratchBytes))
         return false;
     // Single-sector constraint (overflow-safe): the write path RMWs one
     // sector, so a run cannot straddle two.
@@ -730,16 +710,17 @@ bool UpdateEntrySizeInDir(const Volume& v, u32 first_cluster, const char* want, 
         return false;
     }
 
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
+    u8* const scratch = VolumeScratch(&v);
+    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
     {
         return false;
     }
 
-    g_scratch[off + 28] = static_cast<u8>(new_size & 0xFF);
-    g_scratch[off + 29] = static_cast<u8>((new_size >> 8) & 0xFF);
-    g_scratch[off + 30] = static_cast<u8>((new_size >> 16) & 0xFF);
-    g_scratch[off + 31] = static_cast<u8>((new_size >> 24) & 0xFF);
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_scratch) == 0;
+    scratch[off + 28] = static_cast<u8>(new_size & 0xFF);
+    scratch[off + 29] = static_cast<u8>((new_size >> 8) & 0xFF);
+    scratch[off + 30] = static_cast<u8>((new_size >> 16) & 0xFF);
+    scratch[off + 31] = static_cast<u8>((new_size >> 24) & 0xFF);
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) == 0;
 }
 
 // Find the sector LBA + offset of the root-dir SFN entry whose
@@ -788,11 +769,12 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 {
     if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (len == 0)
         return 0;
 
+    u8* const scratch = VolumeScratch(v);
     KDBG_2V(Fat32Append, "fs/fat32", "AppendInDir enter", "dir_cluster", dir_cluster, "len", len);
     DirEntry e_val;
     if (!FindInDirByName(*v, dir_cluster, name, &e_val))
@@ -814,14 +796,12 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     const u32 new_size = static_cast<u32>(new_size_u64);
 
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > sizeof(g_scratch) / 512)
+    if (v->sectors_per_cluster > kScratchBytes / 512)
         return -1;
 
     // Handle zero-size files: allocate a first cluster and patch
     // the on-disk directory entry's first_cluster field before
-    // the normal append path runs. This unlocks the streaming
-    // write pattern (create empty → append chunks) that the
-    // browser download path needs for multi-MB files.
+    // the normal append path runs.
     if (e->first_cluster < 2)
     {
         const u32 first = AllocateFreeCluster(*v);
@@ -832,44 +812,30 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
             (void)FreeClusterChain(*v, first);
             return -1;
         }
-        // Patch the on-disk dir entry's first_cluster. RMW the
-        // sector containing the SFN record.
         u64 flba = 0;
         u32 foff = 0;
         if (!FindEntryLbaInDir(*v, dir_cluster, name, &flba, &foff))
         {
-            // Roll back the allocation — the entry vanished between
-            // the lookup above and this one. Should not happen in
-            // practice (single-writer), but handle it cleanly.
             FreeClusterChain(*v, first);
             return -1;
         }
-        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, g_scratch) != 0)
+        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, scratch) != 0)
         {
             FreeClusterChain(*v, first);
             return -1;
         }
-        // SFN offset 26-27: first_cluster low 16 bits
-        // SFN offset 20-21: first_cluster high 16 bits
-        g_scratch[foff + 26] = static_cast<u8>(first & 0xFF);
-        g_scratch[foff + 27] = static_cast<u8>((first >> 8) & 0xFF);
-        g_scratch[foff + 20] = static_cast<u8>((first >> 16) & 0xFF);
-        g_scratch[foff + 21] = static_cast<u8>((first >> 24) & 0xFF);
-        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, g_scratch) != 0)
+        scratch[foff + 26] = static_cast<u8>(first & 0xFF);
+        scratch[foff + 27] = static_cast<u8>((first >> 8) & 0xFF);
+        scratch[foff + 20] = static_cast<u8>((first >> 16) & 0xFF);
+        scratch[foff + 21] = static_cast<u8>((first >> 24) & 0xFF);
+        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, scratch) != 0)
         {
             FreeClusterChain(*v, first);
             return -1;
         }
         e_val.first_cluster = first;
-        KLOG_DEBUG_V("fs/fat32", "append: allocated first cluster for zero-size file", first);
     }
 
-    // Walk the existing chain to the tail cluster so we know
-    // where to append and whether the tail has slack bytes. Bound the
-    // hop count like every read-path chain walk (fat32_read.cpp): a
-    // corrupted/self-looping FAT chain (fat[N]=N) would otherwise spin
-    // this write path forever — the read paths were capped, this one
-    // had been missed.
     u32 tail = e->first_cluster;
     bool found_tail = false;
     for (u32 step = 0; step < 65536; ++step)
@@ -883,16 +849,10 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         tail = next;
     }
     if (!found_tail)
-        return -1; // corrupt or over-limit chain; never mutate an arbitrary node
-    // Byte offset within the tail cluster where the NEXT byte of
-    // file content would land. If the file ends exactly on a
-    // cluster boundary, tail_off == 0 and we must allocate a new
-    // cluster immediately.
+        return -1;
     u64 tail_off = old_size % cluster_bytes;
     if (tail_off == 0 && old_size > 0)
     {
-        // File ended on a cluster boundary — the "tail" cluster
-        // has no slack; grab a fresh one before the write loop.
         const u32 fresh = AllocateFreeCluster(*v);
         if (fresh == 0)
             return -1;
@@ -921,29 +881,24 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 
         if (tail_off == 0 && chunk == cluster_bytes)
         {
-            // Full-cluster append, no read-modify-write.
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            // Partial append: read cluster, patch tail portion,
-            // write back. Covers both the first-cluster-with-slack
-            // case and the final-cluster-partial case.
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[tail_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[tail_off + i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         written += chunk;
         tail_off += chunk;
         if (written == len)
             break;
-        // Need another cluster. Allocate, zero, and chain.
         const u32 fresh = AllocateFreeCluster(*v);
         if (fresh == 0)
             return -1;
@@ -961,36 +916,23 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         tail_off = 0;
     }
 
-    // Patch the on-disk directory entry's size field. Without this
-    // the appended bytes exist on disk but readers stop at the old
-    // size and never see them. Failure here is dangerous — the
-    // file's on-disk cluster chain is longer than its declared
-    // size. Log + fail hard; caller should treat the volume as
-    // potentially inconsistent (v0 has no journal to roll back).
     if (!UpdateEntrySizeInDir(*v, dir_cluster, name, new_size))
     {
-        core::Log(core::LogLevel::Error, "fs/fat32", "append: cluster chain extended but dir entry size update failed");
-        // Forensic dump of the dir cluster's first sector — only
-        // emitted when Fat32Append channel is on, so the normal
-        // boot log isn't polluted on every flake.
         if (KDBG_ON(Fat32Append))
         {
             const u64 lba0 = u64(v->data_start_sector) + u64(dir_cluster - 2) * u64(v->sectors_per_cluster);
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba0, 1, g_scratch) == 0)
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba0, 1, scratch) == 0)
             {
                 for (u32 slot = 0; slot < 16; ++slot)
                 {
-                    core::DbgEmit3V(core::DbgChannel::Fat32Append, "fs/fat32", "dump-slot", "off", slot * 32u, "first",
-                                    static_cast<u64>(g_scratch[slot * 32]), "attr",
-                                    static_cast<u64>(g_scratch[slot * 32 + 11]));
+                    KDBG_3V(Fat32Append, "fs/fat32", "dump-slot", "off", slot * 32u, "first",
+                            static_cast<u64>(scratch[slot * 32]), "attr", static_cast<u64>(scratch[slot * 32 + 11]));
                 }
             }
         }
         return -1;
     }
 
-    // Refresh the cached root snapshot when the target IS the root
-    // — subdirs don't have a cache, so no-op there.
     if (dir_cluster == v->root_cluster)
     {
         Volume* vm = const_cast<Volume*>(v);
@@ -1004,11 +946,12 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (new_size > 0xFFFFFFFFu)
         return -1;
 
+    u8* const scratch = VolumeScratch(v);
     DirEntry e_val;
     if (!FindInDirByName(*v, dir_cluster, name, &e_val))
         return -1;
@@ -1021,18 +964,15 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
 
     if (new_size > old_size)
     {
-        // Growth: append zero bytes. Simplest, matches spec (FAT32
-        // has no sparse semantics, so the tail is materialised).
+        // Growth: append zero bytes from an immutable .rodata buffer so
+        // concurrent volumes never race on a mutable static scratch array.
         const u64 grow = new_size - old_size;
-        // Budget our zero buffer at 1 KiB chunks — cluster_bytes
-        // is never more than 4 KiB in our test image, fits fine.
-        static u8 zeros[1024];
-        VZero(zeros, sizeof(zeros));
+        static constexpr u8 kZeros[1024] = {};
         u64 remain = grow;
         while (remain > 0)
         {
-            const u64 chunk = (remain < sizeof(zeros)) ? remain : sizeof(zeros);
-            const i64 a = AppendInDir(v, dir_cluster, name, zeros, chunk);
+            const u64 chunk = (remain < sizeof(kZeros)) ? remain : sizeof(kZeros);
+            const i64 a = AppendInDir(v, dir_cluster, name, kZeros, chunk);
             if (a != static_cast<i64>(chunk))
                 return -1;
             remain -= chunk;
@@ -1040,14 +980,9 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
         return static_cast<i64>(new_size);
     }
 
-    // Shrink: walk to the cluster containing byte (new_size - 1),
-    // mark it EOC, free the rest. Special case new_size == 0:
-    // release first_cluster too and zero it in the dir entry.
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
     if (new_size == 0)
     {
-        // Free the whole chain, then patch the dir entry to
-        // size=0, first_cluster=0.
         if (e->first_cluster >= 2)
         {
             if (!FreeClusterChain(*v, e->first_cluster))
@@ -1057,17 +992,17 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
         u32 foff = 0;
         if (!FindEntryLbaInDir(*v, dir_cluster, name, &flba, &foff))
             return -1;
-        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, g_scratch) != 0)
+        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, scratch) != 0)
             return -1;
-        g_scratch[foff + 20] = 0;
-        g_scratch[foff + 21] = 0;
-        g_scratch[foff + 26] = 0;
-        g_scratch[foff + 27] = 0;
-        g_scratch[foff + 28] = 0;
-        g_scratch[foff + 29] = 0;
-        g_scratch[foff + 30] = 0;
-        g_scratch[foff + 31] = 0;
-        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, g_scratch) != 0)
+        scratch[foff + 20] = 0;
+        scratch[foff + 21] = 0;
+        scratch[foff + 26] = 0;
+        scratch[foff + 27] = 0;
+        scratch[foff + 28] = 0;
+        scratch[foff + 29] = 0;
+        scratch[foff + 30] = 0;
+        scratch[foff + 31] = 0;
+        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, scratch) != 0)
             return -1;
         if (dir_cluster == v->root_cluster)
         {
@@ -1115,12 +1050,12 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
 
 i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || e == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     if (len == 0)
         return 0;
     u64 write_end = 0;
@@ -1130,8 +1065,9 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
 
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > sizeof(g_scratch) / 512)
+    if (v->sectors_per_cluster > kScratchBytes / 512)
         return -1; // cluster wider than scratch page
+    u8* const scratch = VolumeScratch(v);
     const auto* src = static_cast<const u8*>(buf);
 
     // Phase 1: walk to the cluster containing `offset`, bounded by volume
@@ -1153,9 +1089,6 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     u64 in_cluster_off = offset - cluster_idx * cluster_bytes;
     u64 clusters_touched = cluster_idx;
 
-    // Phase 2: write one cluster at a time. Three cases:
-    //   (a) full cluster — write without read-modify-write
-    //   (b) partial cluster head / tail — read-modify-write via g_scratch
     while (written < len)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u || clusters_touched >= data_clusters)
@@ -1168,35 +1101,24 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 
         if (in_cluster_off == 0 && chunk == cluster_bytes)
         {
-            // Case (a): full-cluster overwrite. Stage through
-            // scratch (the caller's buffer may not be contiguous
-            // in physical memory — block layer wants a direct-map
-            // alias, which g_scratch always is).
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            // Case (b): read-modify-write. Read cluster, patch the
-            // in-range bytes, write back. Only touches [in_cluster_off,
-            // in_cluster_off+chunk) — the rest stays whatever the
-            // filesystem already had.
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[in_cluster_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[in_cluster_off + i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
 
         written += chunk;
         if (written == len)
             break;
-        // Advance to the next cluster. g_scratch gets clobbered by
-        // ReadFatEntry, which is fine — we've already issued the
-        // write for this cluster.
         cluster = ReadFatEntry(*v, cluster);
         in_cluster_off = 0;
     }
@@ -1204,25 +1126,15 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     return static_cast<i64>(written);
 }
 
-// Write `len` bytes of `buf` at `offset` into the named entry in
-// `dir_cluster`, growing the cluster chain (and the on-disk size
-// field) when the write extends past the current EOF. Mirrors
-// `AppendInDir` for the chain-extension + dir-entry update, and
-// mirrors `Fat32WriteInPlace` for the in-bounds write loop.
-//
-// Sparse writes (offset > current size) are rejected — FAT32 has
-// no sparse file mode and silently zero-filling the gap would let
-// callers create gigabyte-sized files by writing one byte at a
-// huge offset. A caller that wants to grow a file with zeros can
-// do that explicitly via `Fat32TruncateAtPath`.
 i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, const void* buf, u64 len)
 {
     if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (len == 0)
         return 0;
+    u8* const scratch = VolumeScratch(v);
     DirEntry e_val;
     if (!FindInDirByName(*v, dir_cluster, name, &e_val))
         return -1;
@@ -1235,17 +1147,13 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         return -1;
     if (e->first_cluster < 2)
     {
-        // A valid empty FAT32 file has no cluster yet. At offset zero this is
-        // exactly an append, whose existing path allocates/zeros the first
-        // cluster and patches both the cluster and size fields under the
-        // caller's serialized FAT32 write guard.
         if (old_size != 0 || offset != 0)
             return -1;
         return AppendInDir(v, dir_cluster, name, buf, len);
     }
 
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > sizeof(g_scratch) / 512)
+    if (v->sectors_per_cluster > kScratchBytes / 512)
         return -1;
 
     u64 write_end = 0;
@@ -1254,8 +1162,6 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
     const u64 new_size_u64 = (write_end > old_size) ? write_end : old_size;
     const u32 new_size = static_cast<u32>(new_size_u64);
 
-    // Walk the chain to the cluster containing `offset`, bounded by the
-    // volume's data cluster count so cyclic chains fail fast.
     const u32 data_clusters =
         internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     u32 cluster = e->first_cluster;
@@ -1268,7 +1174,7 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         prev = cluster;
         const u32 next = ReadFatEntry(*v, cluster);
         if (next < 2 || next >= 0x0FFFFFF8u)
-            return -1; // chain ended early — corrupt
+            return -1;
         cluster = next;
     }
 
@@ -1289,20 +1195,18 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
 
         if (in_cluster_off == 0 && chunk == cluster_bytes)
         {
-            // Full-cluster overwrite — no read-modify-write.
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            // Partial cluster: read-modify-write.
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
-                g_scratch[in_cluster_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+                scratch[in_cluster_off + i] = src[written + i];
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
 
@@ -1311,10 +1215,6 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         if (written == len)
             break;
 
-        // Advance to the next cluster. If we're past the end of the
-        // existing chain (ReadFatEntry returns the EOC marker),
-        // allocate + chain a fresh one. Mirrors the AllocateFreeCluster
-        // + ZeroCluster + WriteFatEntry sequence in AppendInDir.
         prev = cluster;
         const u32 next = ReadFatEntry(*v, cluster);
         if (next >= 2 && next < 0x0FFFFFF8u)
@@ -1341,15 +1241,10 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         in_cluster_off = 0;
     }
 
-    // Patch the on-disk dir entry's size if we grew the file.
     if (new_size != old_size)
     {
         if (!UpdateEntrySizeInDir(*v, dir_cluster, name, new_size))
-        {
-            core::Log(core::LogLevel::Error, "fs/fat32",
-                      "write: cluster chain extended but dir entry size update failed");
             return -1;
-        }
         if (dir_cluster == v->root_cluster)
         {
             Volume* vm = const_cast<Volume*>(v);
@@ -1362,62 +1257,58 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
 
 i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     const i64 rc = AppendInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
     return rc;
 }
 
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
     const i64 rc = AppendInDir(v, parent_cluster, basename, buf, len);
     if (rc >= 0)
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
     return rc;
 }
 
-// Public path-resolved write that grows the cluster chain when the
-// write extends past EOF. Distinct from Fat32WriteInPlace, which
-// strictly bounds writes to the existing size — this one is the
-// API a shell `echo > foo` flow eventually wires through.
 i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
     const i64 rc = WriteInDir(v, parent_cluster, basename, offset, buf, len);
     if (rc >= 0)
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
     return rc;
 }
 
 i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     const i64 rc = TruncateInDir(v, v->root_cluster, name, new_size);
     if (rc >= 0)
     {
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
         (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     }
     return rc;
@@ -1425,10 +1316,10 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
 
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
@@ -1436,7 +1327,7 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
     const i64 rc = TruncateInDir(v, parent_cluster, basename, new_size);
     if (rc >= 0)
     {
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
         (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     }
     return rc;
@@ -1451,15 +1342,12 @@ bool Fat32Sync(const Volume* v)
 
 i64 Fat32Trim(const Volume* v)
 {
-    if (v == nullptr || v->read_only || !ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (v == nullptr || v->read_only || !ValidateGeometry(*v, kScratchBytes))
         return -1;
-    // Backend can't honour the hint — return 0 hinted, not an
-    // error. fstrim on a spinning HDD or an AHCI HDD that doesn't
-    // implement TRIM is legitimately a no-op.
     if (!drivers::storage::BlockDeviceSupportsDiscard(v->block_handle))
         return 0;
 
-    Fat32Guard guard;
+    Fat32VolumeGuard guard(v);
     // Walk the FAT. Coalesce contiguous runs of free clusters
     // (entry == 0) into one BlockDeviceDiscard per run. The
     // FAT is read via ReadFatEntry (which reuses g_scratch under

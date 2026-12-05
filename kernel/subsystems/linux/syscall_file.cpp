@@ -28,10 +28,13 @@
 #include "fs/dir_snapshot.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
+#include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
 #include "fs/mount.h"
+#include "fs/ntfs.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -39,6 +42,7 @@
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "security/canary.h"
@@ -243,7 +247,8 @@ static inline bool RequireFsRead(core::Process* p)
 
 static inline bool LinuxFat32MountVisible(const core::Process* p)
 {
-    return p != nullptr && fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
+    return p != nullptr && !core::ProcessHasCustomVfsRoot(p) && !fs::VfsHasGlobalRootOverride() &&
+           fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
 }
 
 void DirfdReleaseOwnerAware(::duetos::core::Process* owner, u32 pool_index)
@@ -537,22 +542,6 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
 }
 
-bool FindFat32VolumeIndexByBlockHandle(u32 block_handle, u8* out_vol_idx)
-{
-    const u32 count = fs::fat32::Fat32VolumeCount();
-    for (u32 i = 0; i < count && i < 255u; ++i)
-    {
-        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(i);
-        if (v != nullptr && v->block_handle == block_handle)
-        {
-            if (out_vol_idx != nullptr)
-                *out_vol_idx = static_cast<u8>(i);
-            return true;
-        }
-    }
-    return false;
-}
-
 i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
 {
     const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_snapshot_path);
@@ -665,6 +654,8 @@ i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char
         const u64 acc = flags & kO_ACCMODE;
         if (acc == kO_WRONLY || acc == kO_RDWR)
             return kEISDIR;
+        if (core::ProcessHasCustomVfsRoot(p) || fs::VfsHasGlobalRootOverride())
+            return OpenDirSnapshotFd(p, canon, canon, flags);
         char dir_path[256];
         BuildFat32DirSnapshotPath(vol_idx, is_vol_root ? "" : leaf, dir_path, sizeof(dir_path));
         return OpenDirSnapshotFd(p, dir_path, canon, flags);
@@ -837,41 +828,42 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
         return static_cast<i64>(sb.Finish());
     }
 
-    // 5. Mounted RamVol (/tmp, /run) and DuetFS symlinks.
-    const char* sub = nullptr;
-    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
-    if (me != nullptr && me->fs_type == fs::FsType::RamVol)
+    // 5. Mounted or custom-rooted RamVol and DuetFS symlinks.
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, sizeof(canon), &mapped))
     {
-        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point) || fs::routing::IsKernelPrivateRamVolPath(canon))
-            return kEACCES;
-        if (fs::RamVolIsSymlink(canon))
+        if (mapped.backend == fs::VfsBackend::RamVol)
         {
-            const i64 n = fs::RamVolReadlink(canon, out, cap);
-            return (n >= 0) ? n : kEIO;
+            if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
+                fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
+                return kEACCES;
+            if (fs::RamVolIsSymlink(mapped.backend_path))
+            {
+                const i64 n = fs::RamVolReadlink(mapped.backend_path, out, cap);
+                return (n >= 0) ? n : kEIO;
+            }
+            u64 sz = 0;
+            bool is_dir = false;
+            bool sealed = false;
+            return fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed) ? kEINVAL : kENOENT;
         }
-        u64 sz = 0;
-        bool is_dir = false;
-        bool sealed = false;
-        return fs::RamVolStat(canon, &sz, &is_dir, &sealed) ? kEINVAL : kENOENT;
-    }
-    if (me != nullptr && me->fs_type == fs::FsType::DuetFs)
-    {
-        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
-            return kENOENT;
-        const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
-        if (vnode.backend != fs::VfsBackend::DuetFs)
-            return kENOENT;
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-        usize copied = 0;
-        const u32 st = fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, out, cap > 1 ? cap - 1 : 0, &copied);
-        if (st == fs::duetfs::kStatusOk)
+        if (mapped.backend == fs::VfsBackend::DuetFs)
         {
-            out[copied] = '\0';
-            return static_cast<i64>(copied);
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, sizeof(canon));
+            if (vnode.backend != fs::VfsBackend::DuetFs)
+                return kENOENT;
+            fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+            usize copied = 0;
+            const u32 st = fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, out, cap > 1 ? cap - 1 : 0, &copied);
+            if (st == fs::duetfs::kStatusOk)
+            {
+                out[copied] = '\0';
+                return static_cast<i64>(copied);
+            }
+            if (st == fs::duetfs::kStatusNotASymlink)
+                return kEINVAL;
+            return kENOENT;
         }
-        if (st == fs::duetfs::kStatusNotASymlink)
-            return kEINVAL;
-        return kENOENT;
     }
 
     // Check if target exists as a non-symlink (Linux returns -EINVAL).
@@ -939,7 +931,8 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
     {
         if (p == nullptr)
             return kEIO;
-        const fs::RamfsNode* rn = fs::VfsLookup(p->root, snap.path, sizeof(snap.path));
+        const fs::VfsNode vn = fs::VfsResolveForProcess(p, snap.path, sizeof(snap.path));
+        const fs::RamfsNode* rn = (vn.backend == fs::VfsBackend::Ramfs) ? vn.ramfs : nullptr;
         if (rn == nullptr || fs::RamfsIsDir(rn))
             return kEIO;
         if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
@@ -953,17 +946,72 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
 
     case core::Process::kLinuxFdBackingDuetFs:
     {
-        const char* sub = nullptr;
-        const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
-        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-            return kEIO;
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+        if (dev.read == nullptr)
+        {
+            const char* sub = nullptr;
+            const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
+            if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
+                return kEIO;
+            dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+            if (dev.read == nullptr)
+                return kEIO;
+        }
         usize copied = 0;
         const u32 st = fs::duetfs::duetfs_read_file(&dev, snap.first_cluster, static_cast<u32>(offset), kernel_dst,
                                                     static_cast<usize>(len), &copied);
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
         return static_cast<i64>(copied);
+    }
+
+    case core::Process::kLinuxFdBackingExt4:
+    {
+        const fs::ext4::Volume* vol = fs::ext4::Ext4VolumeByHandle(snap.vfs_volume);
+        if (vol == nullptr)
+            return kEIO;
+        fs::ext4::InodeInfo info{};
+        if (!fs::ext4::Ext4ReadInode(*vol, snap.first_cluster, &info))
+            return kEIO;
+        u64 got = 0;
+        if (!fs::ext4::Ext4ReadFile(*vol, info, offset, kernel_dst, len, &got))
+            return kEIO;
+        return static_cast<i64>(got);
+    }
+
+    case core::Process::kLinuxFdBackingNtfs:
+    {
+        const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(snap.vfs_volume);
+        if (vol == nullptr || vol->mft_record_size == 0 || vol->mft_record_size > fs::ntfs::kMaxMftRecordSize)
+            return kEIO;
+        auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
+        if (rec == nullptr)
+            return kENOMEM;
+        i64 rv = kEIO;
+        if (fs::ntfs::NtfsReadMftRecord(*vol, snap.first_cluster, rec))
+        {
+            fs::ntfs::DataLocation data{};
+            u64 got = 0;
+            if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
+                fs::ntfs::NtfsReadFile(*vol, rec, data, offset, kernel_dst, len, &got))
+            {
+                rv = static_cast<i64>(got);
+            }
+        }
+        mm::KFree(rec);
+        return rv;
+    }
+
+    case core::Process::kLinuxFdBackingExfat:
+    {
+        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(snap.vfs_volume);
+        if (vol == nullptr)
+            return kEIO;
+        fs::exfat::DirEntry entry{};
+        if (!fs::exfat::ExfatFindByPath(vol, snap.path, &entry))
+            return kEIO;
+        const i64 got = fs::exfat::ExfatReadAt(vol, &entry, offset, kernel_dst, len);
+        return (got < 0) ? kEIO : got;
     }
 
     case core::Process::kLinuxFdBackingFat32:
@@ -1038,6 +1086,15 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
             return true;
         case core::Process::kLinuxFdBackingDuetFs:
             FillStatRaw(out_stat_144, snap.first_cluster, 0x81A4u, snap.size, 0, 5);
+            return true;
+        case core::Process::kLinuxFdBackingExt4:
+            FillStatRaw(out_stat_144, snap.first_cluster, 0x8124u, snap.size, 0, 6);
+            return true;
+        case core::Process::kLinuxFdBackingNtfs:
+            FillStatRaw(out_stat_144, snap.first_cluster, 0x8124u, snap.size, 0, 7);
+            return true;
+        case core::Process::kLinuxFdBackingExfat:
+            FillStatRaw(out_stat_144, snap.first_cluster, 0x8124u, snap.size, 0, 8);
             return true;
         case core::Process::kLinuxFdBackingFat32:
         default:
@@ -1150,22 +1207,20 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     if (!RequireFsRead(p))
         return kEACCES;
 
-    // 3. Explicit VFS mounts (RamVol /tmp & /run, Fat32 /disk/N, DuetFS).
-    const char* sub = nullptr;
-    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
-    if (me != nullptr)
+    // 3. Process-root-aware VFS dispatch (custom VfsNode roots, pivoted global
+    //    root, and visible mounts across RamVol, FAT32, DuetFS, ext4, NTFS, exFAT).
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend != fs::VfsBackend::Ramfs)
     {
-        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
-            return kENOENT;
-
-        if (me->fs_type == fs::FsType::RamVol)
+        if (mapped.backend == fs::VfsBackend::RamVol)
         {
-            if (fs::routing::IsKernelPrivateRamVolPath(canon))
+            if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
+                fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
                 return kEACCES;
-            if (!follow_final_symlink && fs::RamVolIsSymlink(canon))
+            if (!follow_final_symlink && fs::RamVolIsSymlink(mapped.backend_path))
             {
                 char target[256];
-                const i64 tlen = fs::RamVolReadlink(canon, target, sizeof(target));
+                const i64 tlen = fs::RamVolReadlink(mapped.backend_path, target, sizeof(target));
                 FillStatRaw(out_stat_144, 0x310ull, 0xA1FFu /* S_IFLNK | 0777 */, tlen > 0 ? static_cast<u64>(tlen) : 0,
                             0, 3);
                 return 0;
@@ -1173,64 +1228,93 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
             u64 sz = 0;
             bool is_dir = false;
             bool sealed = false;
-            if (!fs::RamVolStat(canon, &sz, &is_dir, &sealed))
+            if (!fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed))
                 return kENOENT;
             FillStatRaw(out_stat_144, 0x300ull, is_dir ? 0x41EDu : 0x81A4u, sz, 0, 3);
             return 0;
         }
-        if (me->fs_type == fs::FsType::Fat32)
+        if (mapped.backend == fs::VfsBackend::Fat32)
         {
-            u8 vol_idx = 0;
-            if (!FindFat32VolumeIndexByBlockHandle(me->block_handle, &vol_idx))
-                return kENOENT;
-            const char* leaf = (sub != nullptr && sub[0] == '/') ? (sub + 1) : sub;
-            return StatFat32Path(vol_idx, leaf, out_stat_144);
+            const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            return StatFat32Path(static_cast<u8>(mapped.handle), leaf, out_stat_144);
         }
-        if (me->fs_type == fs::FsType::DuetFs)
+        if (mapped.backend == fs::VfsBackend::DuetFs)
         {
-            const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
-            if (vnode.backend != fs::VfsBackend::DuetFs)
-                return kENOENT;
-            const u32 mode = (vnode.duetfs_kind == fs::duetfs::kKindDir) ? 0x41EDu : 0x81A4u;
-            if (!follow_final_symlink)
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (vnode.backend == fs::VfsBackend::DuetFs)
             {
-                fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-                char target[256];
-                usize copied = 0;
-                if (fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, target, sizeof(target) - 1, &copied) ==
-                    fs::duetfs::kStatusOk)
+                const u32 mode = (vnode.duetfs_kind == fs::duetfs::kKindDir) ? 0x41EDu : 0x81A4u;
+                if (!follow_final_symlink && vnode.duetfs_kind == fs::duetfs::kKindSymlink)
                 {
-                    FillStatRaw(out_stat_144, vnode.duetfs_node_id, 0xA1FFu, copied, 0, 5);
-                    return 0;
+                    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                    char target[256];
+                    usize copied = 0;
+                    if (fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, target, sizeof(target) - 1, &copied) ==
+                        fs::duetfs::kStatusOk)
+                    {
+                        FillStatRaw(out_stat_144, vnode.duetfs_node_id, 0xA1FFu, copied, 0, 5);
+                        return 0;
+                    }
                 }
+                FillStatRaw(out_stat_144, vnode.duetfs_node_id, mode, vnode.duetfs_size_bytes, 0, 5);
+                return 0;
             }
-            FillStatRaw(out_stat_144, vnode.duetfs_node_id, mode, vnode.duetfs_size_bytes, 0, 5);
+            if (vnode.backend != fs::VfsBackend::Ramfs)
+                return kENOENT;
+            // Explicit embedded-fallback on pivoted global root falls through to Step 4.
+        }
+        else if (mapped.backend == fs::VfsBackend::Ext4 || mapped.backend == fs::VfsBackend::Ntfs ||
+                 mapped.backend == fs::VfsBackend::Exfat)
+        {
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (!fs::VfsNodeIsValid(vnode))
+                return kENOENT;
+            const bool is_dir = fs::VfsNodeIsDir(vnode);
+            const u64 sz = fs::VfsNodeSize(vnode);
+            u64 ino = 1;
+            u64 dev_id = 6;
+            if (vnode.backend == fs::VfsBackend::Ext4)
+            {
+                ino = vnode.ext4_inode;
+                dev_id = 6;
+            }
+            else if (vnode.backend == fs::VfsBackend::Ntfs)
+            {
+                ino = vnode.ntfs_mft_reference;
+                dev_id = 7;
+            }
+            else if (vnode.backend == fs::VfsBackend::Exfat)
+            {
+                ino = vnode.exfat_entry.first_cluster;
+                dev_id = 8;
+            }
+            FillStatRaw(out_stat_144, ino, is_dir ? 0x41EDu : 0x8124u, is_dir ? 0 : sz, 0, dev_id);
             return 0;
         }
     }
 
     // 4. Embedded Ramfs (enforce kCapDiag on diagnostic /proc/* nodes).
-    if (const fs::RamfsNode* rn = fs::VfsLookup(p->root, canon, 256); rn != nullptr)
+    const fs::VfsNode rnode = fs::VfsResolveForProcess(p, canon, 256);
+    if (rnode.backend == fs::VfsBackend::Ramfs && rnode.ramfs != nullptr)
     {
+        const fs::RamfsNode* rn = rnode.ramfs;
         if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
         {
             core::RecordSandboxDenial(core::kCapDiag);
             return kEACCES;
         }
         const bool is_dir = fs::RamfsIsDir(rn);
-        // For non-root directories, also check FAT32 vol 0 if present; for
-        // regular Ramfs files, report immediately.
         if (!is_dir || !LinuxFat32MountVisible(p))
         {
             FillStatRaw(out_stat_144, 0x400ull, is_dir ? 0x41EDu : 0x816Du, is_dir ? 0 : fs::RamfsFileSize(rn), 0, 4);
             return 0;
         }
-        // Check if FAT32 vol 0 has the directory too; either way it is a dir.
         FillStatRaw(out_stat_144, 0x400ull, 0x41EDu, 0, 0, 4);
         return 0;
     }
 
-    // 5. Fallback: FAT32 volume 0 (preserving legacy /HELLO.TXT and /fat/... paths).
+    // 5. Fallback: FAT32 volume 0 (preserving legacy /HELLO.TXT and /fat/... paths;
+    //    disabled when process has a custom VfsNode root or global root pivot).
     if (!LinuxFat32MountVisible(p))
         return kENOENT;
     return StatFat32Path(0, StripFatPrefix(canon), out_stat_144);
@@ -1310,25 +1394,23 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
     if (!RequireFsRead(p))
         return kEACCES;
 
-    // 5. Mounted VFS backends (RamVol /tmp & /run, Fat32 /disk/N, DuetFS).
-    const char* sub = nullptr;
-    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
-    if (me != nullptr)
+    // 5. Process-root-aware VFS backends (custom VfsNode roots, global pivot,
+    //    and visible global mounts: RamVol, Fat32, DuetFS, ext4, NTFS, exFAT).
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend != fs::VfsBackend::Ramfs)
     {
-        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
-            return kENOENT;
-
-        if (me->fs_type == fs::FsType::RamVol)
+        if (mapped.backend == fs::VfsBackend::RamVol)
         {
-            if (fs::routing::IsKernelPrivateRamVolPath(canon))
+            if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
+                fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
                 return kEACCES;
-            if (!follow_final && fs::RamVolIsSymlink(canon))
+            if (!follow_final && fs::RamVolIsSymlink(mapped.backend_path))
                 return kELOOP;
 
             u64 sz = 0;
             bool is_dir = false;
             bool sealed = false;
-            bool exists = fs::RamVolStat(canon, &sz, &is_dir, &sealed);
+            bool exists = fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed);
             if (!exists)
             {
                 if ((flags & kO_CREAT) == 0)
@@ -1340,16 +1422,16 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                     core::RecordSandboxDenial(core::kCapFsWrite);
                     return kEACCES;
                 }
-                if (::duetos::security::CanaryCheck(canon, "open-O_CREAT"))
+                if (::duetos::security::CanaryCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
-                if (::duetos::security::PersistenceCheck(canon, "open-O_CREAT"))
+                if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
-                if (!fs::RamVolCreate(canon))
+                if (!fs::RamVolCreate(mapped.backend_path))
                     return kEIO;
                 sz = 0;
                 is_dir = false;
                 sealed = false;
-                fs::FsWatchPublish(canon, fs::FsWatchMask::kCreate);
+                fs::FsWatchPublish(mapped.backend_path, fs::FsWatchMask::kCreate);
             }
             else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
             {
@@ -1366,12 +1448,12 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
 
-            const bool open_canary = ::duetos::security::CanaryMatchesPath(canon);
+            const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
             if ((flags & kO_TRUNC) != 0)
             {
                 if (open_canary)
                 {
-                    ::duetos::security::CanaryTrip(canon, "open-O_TRUNC");
+                    ::duetos::security::CanaryTrip(mapped.backend_path, "open-O_TRUNC");
                     return kEACCES;
                 }
                 if (!core::ProcessHasCap(p, core::kCapFsWrite))
@@ -1379,9 +1461,9 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                     core::RecordSandboxDenial(core::kCapFsWrite);
                     return kEACCES;
                 }
-                if (::duetos::security::PersistenceCheck(canon, "open-O_TRUNC"))
+                if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                     return kEACCES;
-                if (!fs::RamVolTruncate(canon, 0))
+                if (!fs::RamVolTruncate(mapped.backend_path, 0))
                     return kEIO;
                 sz = 0;
             }
@@ -1392,25 +1474,116 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
             if (open_canary)
                 payload.flags = core::Process::kLinuxFdFlagCanary;
             payload.size = static_cast<u32>(sz);
-            CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+            CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             return BindSimpleRegularFd(p, payload, flags);
         }
 
-        if (me->fs_type == fs::FsType::Fat32)
+        if (mapped.backend == fs::VfsBackend::Fat32)
         {
-            u8 vol_idx = 0;
-            if (!FindFat32VolumeIndexByBlockHandle(me->block_handle, &vol_idx))
-                return kENOENT;
-            const char* leaf = (sub != nullptr && sub[0] == '/') ? (sub + 1) : sub;
-            return OpenOnFat32Volume(p, vol_idx, leaf, canon, flags);
+            const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            return OpenOnFat32Volume(p, static_cast<u8>(mapped.handle), leaf, canon, flags);
         }
 
-        if (me->fs_type == fs::FsType::DuetFs)
+        if (mapped.backend == fs::VfsBackend::DuetFs)
         {
-            const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
-            if (vnode.backend != fs::VfsBackend::DuetFs)
-                return kENOENT;
-            if (vnode.duetfs_kind == fs::duetfs::kKindDir)
+            fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (vnode.backend == fs::VfsBackend::Ramfs)
+            {
+                // Explicit embedded-fallback on pivoted global root falls through to Step 6.
+            }
+            else
+            {
+                if (vnode.backend != fs::VfsBackend::DuetFs)
+                {
+                    if ((flags & kO_CREAT) == 0)
+                        return kENOENT;
+                    if ((flags & kO_DIRECTORY) != 0)
+                        return kENOTDIR;
+                    if (!core::ProcessHasCap(p, core::kCapFsWrite))
+                    {
+                        core::RecordSandboxDenial(core::kCapFsWrite);
+                        return kEACCES;
+                    }
+                    if (::duetos::security::CanaryCheck(mapped.backend_path, "open-O_CREAT"))
+                        return kEACCES;
+                    if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
+                        return kEACCES;
+                    const auto dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+                    if (dev.read == nullptr)
+                        return kEIO;
+                    u32 new_id = 0;
+                    const u64 blen = StrLen(mapped.backend_path);
+                    if (fs::duetfs::duetfs_create_path(&dev, reinterpret_cast<const u8*>(mapped.backend_path),
+                                                       static_cast<usize>(blen + 1), fs::duetfs::kKindFile,
+                                                       &new_id) != fs::duetfs::kStatusOk)
+                    {
+                        return kEIO;
+                    }
+                    vnode.backend = fs::VfsBackend::DuetFs;
+                    vnode.duetfs_block_handle = mapped.handle;
+                    vnode.duetfs_node_id = new_id;
+                    vnode.duetfs_kind = fs::duetfs::kKindFile;
+                    vnode.duetfs_size_bytes = 0;
+                    fs::FsWatchPublish(mapped.backend_path, fs::FsWatchMask::kCreate);
+                }
+                else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                {
+                    return kEEXIST;
+                }
+
+                if (vnode.duetfs_kind == fs::duetfs::kKindDir)
+                {
+                    const u64 acc = flags & kO_ACCMODE;
+                    if (acc == kO_WRONLY || acc == kO_RDWR)
+                        return kEISDIR;
+                    return OpenDirSnapshotFd(p, canon, canon, flags);
+                }
+                if ((flags & kO_DIRECTORY) != 0)
+                    return kENOTDIR;
+                const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
+                if ((flags & kO_TRUNC) != 0)
+                {
+                    if (open_canary)
+                    {
+                        ::duetos::security::CanaryTrip(mapped.backend_path, "open-O_TRUNC");
+                        return kEACCES;
+                    }
+                    if (!core::ProcessHasCap(p, core::kCapFsWrite))
+                    {
+                        core::RecordSandboxDenial(core::kCapFsWrite);
+                        return kEACCES;
+                    }
+                    if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
+                        return kEACCES;
+                    const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                    if (dev.read == nullptr ||
+                        fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0) != fs::duetfs::kStatusOk)
+                        return kEIO;
+                    vnode.duetfs_size_bytes = 0;
+                }
+                core::Process::LinuxFd payload{};
+                payload.state = 2;
+                payload.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
+                payload.vfs_volume = vnode.duetfs_block_handle;
+                if (open_canary)
+                    payload.flags = core::Process::kLinuxFdFlagCanary;
+                payload.first_cluster = vnode.duetfs_node_id;
+                payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
+                CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+                return BindSimpleRegularFd(p, payload, flags);
+            }
+        }
+        else if (mapped.backend == fs::VfsBackend::Ext4 || mapped.backend == fs::VfsBackend::Ntfs ||
+                 mapped.backend == fs::VfsBackend::Exfat)
+        {
+            const fs::VfsNode vnode = fs::VfsResolveForProcess(p, canon, 256);
+            if (!fs::VfsNodeIsValid(vnode))
+            {
+                return ((flags & kO_CREAT) != 0) ? kEROFS : kENOENT;
+            }
+            if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                return kEEXIST;
+            if (fs::VfsNodeIsDir(vnode))
             {
                 const u64 acc = flags & kO_ACCMODE;
                 if (acc == kO_WRONLY || acc == kO_RDWR)
@@ -1419,20 +1592,42 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
+            const u64 acc = flags & kO_ACCMODE;
+            if (acc == kO_WRONLY || acc == kO_RDWR || (flags & kO_TRUNC) != 0)
+                return kEROFS;
             core::Process::LinuxFd payload{};
             payload.state = 2;
-            payload.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
-            payload.first_cluster = vnode.duetfs_node_id;
-            payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
-            CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+            const u64 sz = fs::VfsNodeSize(vnode);
+            payload.size = (sz > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(sz);
+            if (vnode.backend == fs::VfsBackend::Ext4)
+            {
+                payload.vfs_backing = core::Process::kLinuxFdBackingExt4;
+                payload.vfs_volume = vnode.ext4_block_handle;
+                payload.first_cluster = vnode.ext4_inode;
+            }
+            else if (vnode.backend == fs::VfsBackend::Ntfs)
+            {
+                payload.vfs_backing = core::Process::kLinuxFdBackingNtfs;
+                payload.vfs_volume = vnode.ntfs_block_handle;
+                payload.first_cluster = static_cast<u32>(vnode.ntfs_mft_reference & 0xFFFFFFFFull);
+            }
+            else
+            {
+                payload.vfs_backing = core::Process::kLinuxFdBackingExfat;
+                payload.vfs_volume = vnode.exfat_volume_idx;
+                payload.first_cluster = vnode.exfat_entry.first_cluster;
+            }
+            CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             return BindSimpleRegularFd(p, payload, flags);
         }
     }
 
     // 6. Embedded Ramfs (non-directory files take precedence; directories fall
     //    back to FAT32 volume 0 if FAT32 also has that directory, e.g. "/" or "/bin").
-    if (const fs::RamfsNode* rn = fs::VfsLookup(p->root, canon, 256); rn != nullptr)
+    const fs::VfsNode rnode = fs::VfsResolveForProcess(p, canon, 256);
+    if (rnode.backend == fs::VfsBackend::Ramfs && rnode.ramfs != nullptr)
     {
+        const fs::RamfsNode* rn = rnode.ramfs;
         if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
         {
             core::RecordSandboxDenial(core::kCapDiag);

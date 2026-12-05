@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
     blocks_for_bytes, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS,
@@ -728,10 +728,12 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
 
         // Scratch buffer holds the path we're currently walking.
+        // Heap-allocated fallibly to keep debug kernel stack frames small.
         // On a symlink follow we rewrite it to (target + remaining)
         // and reset the cursor to 0 (absolute targets also reset
         // the current node to root).
-        let mut buf = [0u8; PATH_SCRATCH_BYTES];
+        let mut buf = try_vec_with_capacity::<u8>(PATH_SCRATCH_BYTES)?;
+        buf.resize(PATH_SCRATCH_BYTES, 0);
         buf[..path.len()].copy_from_slice(path);
         let mut buf_len = path.len();
         let mut cursor: usize = 0;
@@ -796,7 +798,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 // Read the target. SYMLINK_TARGET_MAX caps the on-disk
                 // payload at 1024 bytes; using that as the read buffer
                 // captures everything stored there.
-                let mut tgt = [0u8; SYMLINK_TARGET_MAX as usize];
+                let mut tgt = try_vec_with_capacity::<u8>(SYMLINK_TARGET_MAX as usize)?;
+                tgt.resize(SYMLINK_TARGET_MAX as usize, 0);
                 let n = self.read_at(found.node_id, 0, &mut tgt[..])? as usize;
                 if n == 0 {
                     return Err(FsError::Corrupt);
@@ -809,7 +812,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 if tgt_bytes.len() > PATH_SCRATCH_BYTES {
                     return Err(FsError::SymlinkLoop);
                 }
-                let mut new_buf = [0u8; PATH_SCRATCH_BYTES];
+                let mut new_buf = try_vec_with_capacity::<u8>(PATH_SCRATCH_BYTES)?;
+                new_buf.resize(PATH_SCRATCH_BYTES, 0);
                 new_buf[..tgt_bytes.len()].copy_from_slice(tgt_bytes);
                 let mut new_len: usize = tgt_bytes.len();
                 let remaining = &buf[cursor..buf_len];
@@ -871,13 +875,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             &node.extents[..n]
         };
         let mut copied: u32 = 0;
-        let mut block_buf = [0u8; BLOCK_SIZE];
+        let mut block_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         while copied < want {
             let cur = offset + copied;
             let (ext_idx, in_ext) = locate_in_extents(extents, cur).ok_or(FsError::Corrupt)?;
             let lba = extents[ext_idx].block + in_ext / (BLOCK_SIZE as u32);
             let in_block = (in_ext as usize) % BLOCK_SIZE;
-            self.read_data_block(lba, &mut block_buf)?;
+            self.read_data_block(lba, &mut *block_buf)?;
             let chunk = ((BLOCK_SIZE - in_block) as u32).min(want - copied);
             let dst_off = copied as usize;
             dst[dst_off..dst_off + chunk as usize].copy_from_slice(&block_buf[in_block..in_block + chunk as usize]);
@@ -947,9 +951,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // create_child set up one block of headroom; write the target in place.
         let mut node = self.read_node(id)?;
         let lba = node.extents[0].block;
-        let mut buf = [0u8; BLOCK_SIZE];
+        let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         buf[..target.len()].copy_from_slice(target);
-        self.write_data_block(lba, &buf)?;
+        self.write_data_block(lba, &*buf)?;
         node.size_bytes = target.len() as u32;
         self.write_node(id, &node)?;
         Ok(id)
@@ -1272,7 +1276,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
         let (plan, new_indirect_lba, allocated_indirect) = {
             let pinned_buf = self.read_pinned_bitmap_opt()?;
-            let pinned = pinned_buf.as_ref();
+            let pinned = pinned_buf.as_deref();
             let plan = match plan_cow_extents(
                 old_exts,
                 m.target_blocks,
@@ -1338,7 +1342,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let zero_end = m.zero_end as u64;
 
         let phase2: FsResult<()> = (|| {
-            let mut block_buf = [0u8; BLOCK_SIZE];
+            let mut block_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             let mut old_cur = ExtentCursor::new(old_exts);
             let mut new_cur = ExtentCursor::new(new_exts);
             for lb in 0..m.target_blocks {
@@ -1369,7 +1373,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
                 if let Some(src_lba) = old_lba {
                     if !full_overwrite {
-                        self.read_data_block(src_lba, &mut block_buf)?;
+                        self.read_data_block(src_lba, &mut *block_buf)?;
                     } else {
                         block_buf.fill(0);
                     }
@@ -1390,8 +1394,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     block_buf[off0..off1].copy_from_slice(&m.write_data[src0..src1]);
                 }
 
-                self.dev.write_block(new_lba, &block_buf).map_err(|_| FsError::Io)?;
-                self.crc_table.set(new_lba, crc32(&block_buf));
+                self.dev.write_block(new_lba, &*block_buf).map_err(|_| FsError::Io)?;
+                self.crc_table.set(new_lba, crc32(&*block_buf));
             }
 
             if allocated_indirect {
@@ -1399,9 +1403,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     return Err(FsError::NoSpaceExtents);
                 }
                 self.dev
-                    .write_block(new_indirect_lba, &block_buf)
+                    .write_block(new_indirect_lba, &*block_buf)
                     .map_err(|_| FsError::Io)?;
-                self.crc_table.set(new_indirect_lba, crc32(&block_buf));
+                self.crc_table.set(new_indirect_lba, crc32(&*block_buf));
             }
 
             Ok(())

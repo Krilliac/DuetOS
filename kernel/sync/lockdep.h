@@ -267,6 +267,20 @@ inline constexpr LockClass kLockClassNetSocket = 0x11;
 inline constexpr LockClass kLockClassNetTcb = 0x12;
 inline constexpr LockClass kLockClassNetInterface = 0x13;
 inline constexpr LockClass kLockClassNetArp = 0x14;
+/// FAT32 mount-table mutex (`fs/fat32.cpp::g_mount_lock.mutex`). Serialises
+/// volume slot allocation, BPB probe, unmount (`Fat32ForgetVolume`), shutdown
+/// (`Fat32Shutdown`), and unmounted formatting (`Fat32Format`).
+/// Acquire ordering: strictly ABOVE `kLockClassFat32` (`fat32-mount -> fat32`
+/// when draining/initializing/retracting a volume slot; never reverse — no
+/// code holding a per-volume `kLockClassFat32` lock ever acquires
+/// `Fat32MountGuard`).
+inline constexpr LockClass kLockClassFat32Mount = 0x15;
+/// Kernel page-table / MMIO arena spinlock (`mm/paging.cpp::g_paging_lock`).
+/// Serialises intermediate table creation (`WalkToPte`), leaf installs/unmaps,
+/// PS-page splits, and `g_mmio_cursor`. Acquire ordering: strictly ABOVE
+/// `g_frame_lock`, NEVER held across `KernelTlbReclaimBarrier`, `KLOG_*`, or
+/// `MePspGuardIsForbiddenMmio`.
+inline constexpr LockClass kLockClassPaging = 0x16;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
@@ -276,6 +290,9 @@ static_assert(kLockClassNetSocket != kLockClassUnclassified);
 static_assert(kLockClassNetTcb != kLockClassUnclassified);
 static_assert(kLockClassNetInterface != kLockClassUnclassified);
 static_assert(kLockClassNetArp != kLockClassUnclassified);
+static_assert(kLockClassFat32Mount != kLockClassUnclassified);
+static_assert(kLockClassFat32Mount != kLockClassFat32);
+static_assert(kLockClassPaging != kLockClassUnclassified);
 static_assert(kLockClassNetSocket != kLockClassNetTcb);
 static_assert(kLockClassNetTcb != kLockClassNetInterface);
 static_assert(kLockClassNetInterface != kLockClassNetArp);

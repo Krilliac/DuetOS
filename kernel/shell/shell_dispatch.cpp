@@ -201,6 +201,8 @@ void CmdHelp()
     ConsoleWriteln("  TRUE / FALSE NO-OP SUCCESS / FAILURE");
     ConsoleWriteln("  MOUNT        LIST FS MOUNTS");
     ConsoleWriteln("  LSMOD        LIST ACTIVE KERNEL SUBSYSTEMS");
+    ConsoleWriteln("  INSTALL H INSTALL [--duetfs]  PARTITION + STAGE ESP & SYSTEM DISK (ADMIN)");
+    ConsoleWriteln("  UPDATE {STATUS|COMMIT|ROLLBACK|SELFTEST}  SIGNED A/B SYSTEM UPDATER");
     ConsoleWriteln("  LSBLK        LIST REGISTERED BLOCK DEVICES");
     ConsoleWriteln("  LSGPT        LIST PARTITIONS FROM GPT-PROBED DISKS");
     ConsoleWriteln("  METRICS      LOG RESOURCE SNAPSHOT (HEAP / FRAMES / TASKS)");
@@ -1453,7 +1455,7 @@ constinit const char* const kCommandSet[] = {
     "roles",       "terminate",
     "tracer",      "unlock",
     "vpro",        "exploit-selftest",
-    ".",
+    "update",      ".",
 };
 constinit const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
 
@@ -2854,6 +2856,13 @@ void Dispatch(char* line)
         // can print usage without forcing a login. The state-
         // changing subcommands gate themselves.
         CmdBootslot(argc, argv);
+        return;
+    }
+    if (StrEq(cmd, "update"))
+    {
+        // `update status` is read-only; mutating / selftest subcommands
+        // enforce RequireAdmin inside CmdUpdate.
+        CmdUpdate(argc, argv);
         return;
     }
     if (StrEq(cmd, "translate"))

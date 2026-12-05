@@ -155,16 +155,23 @@ const Volume* Fat32Volume(u32 index);
 /// `qemu_timeout`. A watchdog that the watched subsystem can block is not
 /// a watchdog.
 ///
-/// Acquire the volume lock up front with a bound. On success every nested
-/// Fat32 call inside the scope takes the existing recursive-entry path
-/// (Fat32Guard sees `owner == me`) and does not re-lock, so the whole
-/// sequence is covered by this one bounded acquire. On failure the caller
-/// MUST skip its write — it must not fall through and call Fat32 entries,
-/// which would block exactly as before.
+/// Acquire volume 0's lock up front with a bound. On success every nested
+/// Fat32 call on that volume inside the scope takes the existing recursive-
+/// entry path (Fat32VolumeGuard sees `owner == me`) and does not re-lock, so
+/// the whole sequence is covered by this one bounded acquire. On failure the
+/// caller MUST skip its write — it must not fall through and call Fat32
+/// entries, which would block exactly as before.
 ///
 /// Returns true iff the lock was acquired; pair with Fat32EndBestEffort.
 [[nodiscard]] bool Fat32BeginBestEffort(u64 timeout_ticks);
 void Fat32EndBestEffort();
+
+/// Volume-scoped best-effort lock. Identical contract to
+/// `Fat32BeginBestEffort`, but acquires ONLY `v`'s per-volume mutex so I/O
+/// contention on another volume cannot block this caller. Pair with
+/// `Fat32EndBestEffortForVolume(v)`.
+[[nodiscard]] bool Fat32BeginBestEffortForVolume(const Volume* v, u64 timeout_ticks);
+void Fat32EndBestEffortForVolume(const Volume* v);
 
 /// Ticks a diagnostic writer should wait before giving up. Long enough to
 /// ride out ordinary contention, far short of any harness timeout.
@@ -386,8 +393,9 @@ enum class Fat32ReplaceStatus : u8
 /// `RecoveryStaged` guarantees the verified staging file remains available.
 /// `OldPreserved` means failure occurred before the old final was removed.
 /// `CommittedStagingRetained` means the final is verified but cleanup of the
-/// duplicate staging name failed. The whole sequence holds Fat32Guard, so two
-/// callers cannot interleave their delete/create phases.
+/// duplicate staging name failed. The whole sequence holds the volume's
+/// `Fat32VolumeGuard`, so two callers on the same volume cannot interleave
+/// their delete/create phases while other volumes proceed in parallel.
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len);
 
@@ -441,13 +449,12 @@ void Fat32SelfTest();
 /// guard for the foreign-volume-adoption bug.
 void Fat32OwnershipSelfTest();
 
-/// Report the current holder of the FAT32 driver mutex: the owning task
-/// id and the return address of the site that acquired it. Writes
-/// `~0ull` / 0 when the mutex is free. A task that wedges while holding
-/// this mutex blocks every later filesystem user, so at a stall the
-/// actionable question is who owns it and where they took it — not who
-/// is waiting. Read-only and lock-free; intended for diagnostics
-/// (hung-task reports, panic dumps).
+/// Report an active holder of any FAT32 volume or mount-table mutex: the
+/// owning task id and the return address of the site that acquired it.
+/// Writes `~0ull` / 0 when all FAT32 mutexes are free. Scans every per-volume
+/// lock slot and the mount-table lock via tear-free seqlocks (read-only and
+/// lock-free; intended for diagnostics such as hung-task reports and panic
+/// dumps).
 void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 
 /// Drop the in-memory volume registry. Used by the
@@ -455,8 +462,8 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 /// re-walks the block layer cleanly. The on-disk content is left
 /// alone; only the registry-level snapshots
 /// (`g_volumes` / `Fat32VolumeCount`) are cleared. Any lock state
-/// is unaffected — callers must not be inside a `Fat32Guard` when
-/// they invoke this. Always succeeds.
+/// is unaffected — callers must not hold a `Fat32VolumeGuard` or
+/// `Fat32MountGuard` when they invoke this. Always succeeds.
 ::duetos::core::Result<void> Fat32Shutdown();
 
 /// Drop a single volume — the one whose `block_handle` matches — from

@@ -17,6 +17,8 @@
 
 #include "subsystems/linux/syscall_internal.h"
 
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
@@ -50,52 +52,104 @@ static inline bool RequireFsWrite(core::Process* p)
 
 static inline bool LinuxFat32MountVisible(const core::Process* p)
 {
-    return p != nullptr && fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
+    return p != nullptr && !core::ProcessHasCustomVfsRoot(p) && !fs::VfsHasGlobalRootOverride() &&
+           fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
 }
 
-bool IsMountedRamVolPath(const core::Process* p, const char* canon, bool* out_private_denied)
+u64 MutPathLen(const char* s)
 {
+    if (s == nullptr)
+        return 0;
+    u64 n = 0;
+    while (s[n] != '\0')
+        ++n;
+    return n;
+}
+
+bool CopyMutPath(char (&dst)[256], const char* src)
+{
+    if (src == nullptr)
+    {
+        dst[0] = '\0';
+        return false;
+    }
+    u64 i = 0;
+    while (src[i] != '\0' && i + 1 < sizeof(dst))
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return src[i] == '\0';
+}
+
+bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&out_abs)[256], bool* out_private_denied)
+{
+    out_abs[0] = '\0';
     if (out_private_denied != nullptr)
         *out_private_denied = false;
-    const char* sub = nullptr;
-    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
-    if (me == nullptr || me->fs_type != fs::FsType::RamVol)
+    if (p == nullptr || canon == nullptr)
         return false;
-    if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point) || fs::routing::IsKernelPrivateRamVolPath(canon))
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped) && mapped.backend == fs::VfsBackend::RamVol)
     {
-        if (out_private_denied != nullptr)
-            *out_private_denied = true;
-        return true;
+        if (fs::routing::IsKernelPrivateRamVolPath(canon) ||
+            fs::routing::IsKernelPrivateRamVolPath(mapped.backend_path))
+        {
+            if (out_private_denied != nullptr)
+                *out_private_denied = true;
+            return true;
+        }
+        return CopyMutPath(out_abs, mapped.backend_path);
     }
-    return true;
+    if (!core::ProcessHasCustomVfsRoot(p))
+    {
+        const char* sub = nullptr;
+        const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
+        if (me != nullptr && me->fs_type == fs::FsType::RamVol)
+        {
+            if (out_private_denied != nullptr)
+                *out_private_denied = true;
+            return true;
+        }
+    }
+    return false;
 }
 
-const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, const char** out_leaf)
+bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* out_handle, char (&out_sub)[256])
 {
-    const char* sub = nullptr;
-    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
-    if (me != nullptr && me->fs_type == fs::FsType::Fat32)
-    {
-        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
-            return nullptr;
-        const u32 count = fs::fat32::Fat32VolumeCount();
-        for (u32 i = 0; i < count; ++i)
-        {
-            const fs::fat32::Volume* v = fs::fat32::Fat32Volume(i);
-            if (v != nullptr && v->block_handle == me->block_handle)
-            {
-                if (out_leaf != nullptr)
-                    *out_leaf = (sub != nullptr && sub[0] == '/') ? (sub + 1) : sub;
-                return v;
-            }
-        }
+    out_sub[0] = '\0';
+    if (p == nullptr || canon == nullptr || out_handle == nullptr)
+        return false;
+    fs::VfsBackendTarget mapped{};
+    if (!fs::VfsMapPathForProcess(p, canon, 256, &mapped) || mapped.backend != fs::VfsBackend::DuetFs)
+        return false;
+    *out_handle = mapped.handle;
+    return CopyMutPath(out_sub, mapped.backend_path);
+}
+
+const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256])
+{
+    out_leaf[0] = '\0';
+    if (p == nullptr || canon == nullptr)
         return nullptr;
+    fs::VfsBackendTarget mapped{};
+    if (fs::VfsMapPathForProcess(p, canon, 256, &mapped))
+    {
+        if (mapped.backend == fs::VfsBackend::Fat32)
+        {
+            const fs::fat32::Volume* v = fs::fat32::Fat32Volume(mapped.handle);
+            if (v == nullptr)
+                return nullptr;
+            const char* leaf = (mapped.backend_path[0] == '/') ? (mapped.backend_path + 1) : mapped.backend_path;
+            return CopyMutPath(out_leaf, leaf) ? v : nullptr;
+        }
+        if (mapped.custom_root)
+            return nullptr;
     }
     if (!LinuxFat32MountVisible(p))
         return nullptr;
-    if (out_leaf != nullptr)
-        *out_leaf = StripFatPrefix(canon);
-    return fs::fat32::Fat32Volume(0);
+    return CopyMutPath(out_leaf, StripFatPrefix(canon)) ? fs::fat32::Fat32Volume(0) : nullptr;
 }
 
 // Helper for ftruncate on memfd fds (state 14) so DoFtruncate's regular-file
@@ -119,22 +173,44 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         return kEACCES;
 
     bool denied = false;
-    if (IsMountedRamVolPath(p, canon, &denied))
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
     {
         if (denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(canon, "unlink"))
+        if (::duetos::security::CanaryCheck(rv_abs, "unlink"))
             return kEACCES;
-        if (::duetos::security::PersistenceCheck(canon, "unlink"))
+        if (::duetos::security::PersistenceCheck(rv_abs, "unlink"))
             return kEACCES;
-        if (!fs::RamVolUnlink(canon))
+        if (!fs::RamVolUnlink(rv_abs))
             return kENOENT;
-        fs::FsWatchPublish(canon, fs::FsWatchMask::kDelete);
+        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kDelete);
         return 0;
     }
 
-    const char* leaf = nullptr;
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, &leaf);
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "unlink"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(duet_sub, "unlink"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        if (dev.read == nullptr)
+            return kEIO;
+        const u32 st = fs::duetfs::duetfs_unlink_path(&dev, reinterpret_cast<const u8*>(duet_sub),
+                                                      static_cast<usize>(MutPathLen(duet_sub) + 1));
+        if (st == fs::duetfs::kStatusNotFound)
+            return kENOENT;
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kDelete);
+        return 0;
+    }
+
+    char leaf[256];
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
     if (v == nullptr)
         return kENOENT;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
@@ -155,25 +231,49 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
         return kEACCES;
 
     bool denied = false;
-    if (IsMountedRamVolPath(p, canon, &denied))
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
     {
         if (denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(canon, "mkdir"))
+        if (::duetos::security::CanaryCheck(rv_abs, "mkdir"))
             return kEACCES;
         u64 sz = 0;
         bool is_dir = false;
         bool sealed = false;
-        if (fs::RamVolStat(canon, &sz, &is_dir, &sealed))
+        if (fs::RamVolStat(rv_abs, &sz, &is_dir, &sealed))
             return kEEXIST;
-        if (!fs::RamVolMkdir(canon))
+        if (!fs::RamVolMkdir(rv_abs))
             return kEIO;
-        fs::FsWatchPublish(canon, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
+        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
-    const char* leaf = nullptr;
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, &leaf);
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "mkdir"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        if (dev.read == nullptr)
+            return kEIO;
+        u32 new_id = 0;
+        const u32 st =
+            fs::duetfs::duetfs_create_path(&dev, reinterpret_cast<const u8*>(duet_sub),
+                                           static_cast<usize>(MutPathLen(duet_sub) + 1), fs::duetfs::kKindDir, &new_id);
+        if (st == fs::duetfs::kStatusNameExists)
+            return kEEXIST;
+        if (st == fs::duetfs::kStatusNotFound)
+            return kENOENT;
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
+        return 0;
+    }
+
+    char leaf[256];
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
     if (v == nullptr)
         return kENOENT;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
@@ -195,27 +295,53 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
         return kEACCES;
 
     bool denied = false;
-    if (IsMountedRamVolPath(p, canon, &denied))
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
     {
         if (denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(canon, "rmdir"))
+        if (::duetos::security::CanaryCheck(rv_abs, "rmdir"))
             return kEACCES;
         u64 sz = 0;
         bool is_dir = false;
         bool sealed = false;
-        if (!fs::RamVolStat(canon, &sz, &is_dir, &sealed))
+        if (!fs::RamVolStat(rv_abs, &sz, &is_dir, &sealed))
             return kENOENT;
         if (!is_dir)
             return kENOTDIR;
-        if (!fs::RamVolRmdir(canon))
+        if (!fs::RamVolRmdir(rv_abs))
             return kENOTEMPTY;
-        fs::FsWatchPublish(canon, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
-    const char* leaf = nullptr;
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, &leaf);
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "rmdir"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        if (dev.read == nullptr)
+            return kEIO;
+        fs::duetfs::LookupResult probe{};
+        const usize plen = static_cast<usize>(MutPathLen(duet_sub) + 1);
+        if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub), plen, &probe) !=
+            fs::duetfs::kStatusOk)
+            return kENOENT;
+        if (probe.kind != fs::duetfs::kKindDir)
+            return kENOTDIR;
+        const u32 st = fs::duetfs::duetfs_unlink_path(&dev, reinterpret_cast<const u8*>(duet_sub), plen);
+        if (st == fs::duetfs::kStatusDirNotEmpty)
+            return kENOTEMPTY;
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
+        return 0;
+    }
+
+    char leaf[256];
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
     if (v == nullptr)
         return kENOENT;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
@@ -240,41 +366,84 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 
     bool old_denied = false;
     bool new_denied = false;
-    const bool old_rv = IsMountedRamVolPath(p, old_canon, &old_denied);
-    const bool new_rv = IsMountedRamVolPath(p, new_canon, &new_denied);
+    char old_rv_abs[256];
+    char new_rv_abs[256];
+    const bool old_rv = ResolveRamVolForMutation(p, old_canon, old_rv_abs, &old_denied);
+    const bool new_rv = ResolveRamVolForMutation(p, new_canon, new_rv_abs, &new_denied);
     if (old_rv || new_rv)
     {
         if (!old_rv || !new_rv)
             return kEINVAL; // cross-device rename
         if (old_denied || new_denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(old_canon, "rename-src"))
+        if (::duetos::security::CanaryCheck(old_rv_abs, "rename-src"))
             return kEACCES;
-        if (::duetos::security::CanaryCheck(new_canon, "rename-dst"))
+        if (::duetos::security::CanaryCheck(new_rv_abs, "rename-dst"))
             return kEACCES;
-        if (::duetos::security::PersistenceCheck(old_canon, "rename-src"))
+        if (::duetos::security::PersistenceCheck(old_rv_abs, "rename-src"))
             return kEACCES;
-        if (::duetos::security::PersistenceCheck(new_canon, "rename-dst"))
+        if (::duetos::security::PersistenceCheck(new_rv_abs, "rename-dst"))
             return kEACCES;
         if ((flags & kRenameNoreplace) != 0)
         {
             u64 sz = 0;
             bool is_dir = false;
             bool sealed = false;
-            if (fs::RamVolStat(new_canon, &sz, &is_dir, &sealed))
+            if (fs::RamVolStat(new_rv_abs, &sz, &is_dir, &sealed))
                 return kEEXIST;
         }
-        if (!fs::RamVolRename(old_canon, new_canon))
+        if (!fs::RamVolRename(old_rv_abs, new_rv_abs))
             return kENOENT;
-        fs::FsWatchPublish(old_canon, fs::FsWatchMask::kMovedFrom);
-        fs::FsWatchPublish(new_canon, fs::FsWatchMask::kMovedTo);
+        fs::FsWatchPublish(old_rv_abs, fs::FsWatchMask::kMovedFrom);
+        fs::FsWatchPublish(new_rv_abs, fs::FsWatchMask::kMovedTo);
         return 0;
     }
 
-    const char* old_leaf = nullptr;
-    const char* new_leaf = nullptr;
-    const fs::fat32::Volume* old_v = ResolveFat32ForMutation(p, old_canon, &old_leaf);
-    const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, &new_leaf);
+    u32 old_duet_h = 0;
+    u32 new_duet_h = 0;
+    char old_duet_sub[256];
+    char new_duet_sub[256];
+    const bool old_duet = ResolveDuetFsForMutation(p, old_canon, &old_duet_h, old_duet_sub);
+    const bool new_duet = ResolveDuetFsForMutation(p, new_canon, &new_duet_h, new_duet_sub);
+    if (old_duet || new_duet)
+    {
+        if (!old_duet || !new_duet || old_duet_h != new_duet_h)
+            return kEINVAL;
+        if (::duetos::security::CanaryCheck(old_duet_sub, "rename-src"))
+            return kEACCES;
+        if (::duetos::security::CanaryCheck(new_duet_sub, "rename-dst"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(old_duet_sub, "rename-src"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(new_duet_sub, "rename-dst"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(old_duet_h);
+        if (dev.read == nullptr)
+            return kEIO;
+        if ((flags & kRenameNoreplace) != 0)
+        {
+            fs::duetfs::LookupResult probe{};
+            if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(new_duet_sub),
+                                          static_cast<usize>(MutPathLen(new_duet_sub) + 1),
+                                          &probe) == fs::duetfs::kStatusOk)
+                return kEEXIST;
+        }
+        const u32 st = fs::duetfs::duetfs_rename(
+            &dev, reinterpret_cast<const u8*>(old_duet_sub), static_cast<usize>(MutPathLen(old_duet_sub) + 1),
+            reinterpret_cast<const u8*>(new_duet_sub), static_cast<usize>(MutPathLen(new_duet_sub) + 1));
+        if (st == fs::duetfs::kStatusNotFound)
+            return kENOENT;
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::FsWatchPublish(old_duet_sub, fs::FsWatchMask::kMovedFrom);
+        fs::FsWatchPublish(new_duet_sub, fs::FsWatchMask::kMovedTo);
+        return 0;
+    }
+
+    char old_leaf[256];
+    char new_leaf[256];
+    const fs::fat32::Volume* old_v = ResolveFat32ForMutation(p, old_canon, old_leaf);
+    const fs::fat32::Volume* new_v = ResolveFat32ForMutation(p, new_canon, new_leaf);
     if (old_v == nullptr || new_v == nullptr)
         return kENOENT;
     if (old_v != new_v)
@@ -382,19 +551,42 @@ i64 DoTruncate(u64 user_path, u64 length)
         return prc;
 
     bool denied = false;
-    if (IsMountedRamVolPath(p, canon, &denied))
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, canon, rv_abs, &denied))
     {
         if (denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(canon, "truncate"))
+        if (::duetos::security::CanaryCheck(rv_abs, "truncate"))
             return kEACCES;
-        if (::duetos::security::PersistenceCheck(canon, "truncate"))
+        if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return kEACCES;
-        return fs::RamVolTruncate(canon, length) ? 0 : kEIO;
+        return fs::RamVolTruncate(rv_abs, length) ? 0 : kEIO;
     }
 
-    const char* leaf = nullptr;
-    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, &leaf);
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "truncate"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(duet_sub, "truncate"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        if (dev.read == nullptr)
+            return kEIO;
+        fs::duetfs::LookupResult probe{};
+        if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub),
+                                      static_cast<usize>(MutPathLen(duet_sub) + 1), &probe) != fs::duetfs::kStatusOk)
+            return kENOENT;
+        if (probe.kind != fs::duetfs::kKindFile)
+            return kEISDIR;
+        return fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length)) == fs::duetfs::kStatusOk
+                   ? 0
+                   : kEIO;
+    }
+
+    char leaf[256];
+    const fs::fat32::Volume* v = ResolveFat32ForMutation(p, canon, leaf);
     if (v == nullptr)
         return kENOENT;
     if (fs::fat32::Fat32VolumeIsReadOnly(v))
@@ -458,7 +650,18 @@ i64 DoFtruncate(u64 fd, u64 length)
             return kEIO;
         }
     }
-    else
+    else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        const auto dev = fs::duetfs::DeviceForMountHandle(acquired.snapshot.vfs_volume);
+        if (dev.read == nullptr || fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster,
+                                                               static_cast<u32>(length)) != fs::duetfs::kStatusOk)
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEIO;
+        }
+    }
+    else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
     {
         const auto* v = fs::fat32::Fat32Volume(acquired.snapshot.vfs_volume);
         if (v == nullptr)
@@ -474,6 +677,12 @@ i64 DoFtruncate(u64 fd, u64 length)
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
         }
+    }
+    else
+    {
+        core::LinuxFdIoGuardExit(&guard);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEROFS;
     }
     // Commit the shared OFD size; the exact live slot mirror is refreshed only
     // if close/reuse has not replaced this descriptor generation.
@@ -572,22 +781,48 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
         return lrc;
 
     bool denied = false;
-    if (IsMountedRamVolPath(p, link_canon, &denied))
+    char rv_abs[256];
+    if (ResolveRamVolForMutation(p, link_canon, rv_abs, &denied))
     {
         if (denied)
             return kEACCES;
-        if (::duetos::security::CanaryCheck(link_canon, "symlink"))
+        if (::duetos::security::CanaryCheck(rv_abs, "symlink"))
             return kEACCES;
-        if (::duetos::security::PersistenceCheck(link_canon, "symlink"))
+        if (::duetos::security::PersistenceCheck(rv_abs, "symlink"))
             return kEACCES;
         u64 sz = 0;
         bool is_dir = false;
         bool sealed = false;
-        if (fs::RamVolStat(link_canon, &sz, &is_dir, &sealed))
+        if (fs::RamVolStat(rv_abs, &sz, &is_dir, &sealed))
             return kEEXIST;
-        if (!fs::RamVolSymlink(link_canon, target_buf))
+        if (!fs::RamVolSymlink(rv_abs, target_buf))
             return kEIO;
-        fs::FsWatchPublish(link_canon, fs::FsWatchMask::kCreate);
+        fs::FsWatchPublish(rv_abs, fs::FsWatchMask::kCreate);
+        return 0;
+    }
+
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "symlink"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(duet_sub, "symlink"))
+            return kEACCES;
+        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        if (dev.read == nullptr)
+            return kEIO;
+        u32 new_id = 0;
+        const u32 st = fs::duetfs::duetfs_create_symlink(
+            &dev, reinterpret_cast<const u8*>(duet_sub), static_cast<usize>(MutPathLen(duet_sub) + 1),
+            reinterpret_cast<const u8*>(target_buf), static_cast<usize>(MutPathLen(target_buf) + 1), &new_id);
+        if (st == fs::duetfs::kStatusNameExists)
+            return kEEXIST;
+        if (st == fs::duetfs::kStatusNotFound)
+            return kENOENT;
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::FsWatchPublish(duet_sub, fs::FsWatchMask::kCreate);
         return 0;
     }
 

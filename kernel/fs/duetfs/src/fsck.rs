@@ -12,7 +12,7 @@
 use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
     DirentBlock, IndirectExtentBlock, Node, BITMAP_LBA, BLOCK_SIZE, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
@@ -41,7 +41,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn fsck(&mut self, repair: bool) -> FsResult<FsckReport> {
         let mut report = FsckReport::default();
         let layout = self.layout;
-        let mut want = BitmapAllocator::fresh(self.sb.total_blocks);
+        let mut want = BitmapAllocator::fresh(self.sb.total_blocks).map_err(|_| FsError::Io)?;
+        let mut block0 = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
 
         // Mark fixed regions (positions from the validated layout).
         want.mark_used(SUPERBLOCK_LBA);
@@ -84,8 +86,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             if dir_lbas.is_empty() {
                 continue;
             }
-            let mut block0 = [0u8; BLOCK_SIZE];
-            self.dev.read_block(dir_lbas[0], &mut block0).map_err(|_| FsError::Io)?;
+            self.dev
+                .read_block(dir_lbas[0], &mut *block0)
+                .map_err(|_| FsError::Io)?;
             let single_block = node.extent_count == 1
                 && node.extents[0].blocks == 1
                 && node.indirect_extent_block == 0
@@ -111,12 +114,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     }
                 }
             } else {
-                let mut block = [0u8; BLOCK_SIZE];
                 for (blk_idx, &lba) in dir_lbas.iter().enumerate() {
-                    let blk_ref = if blk_idx == 0 {
+                    let blk_ref: &[u8; BLOCK_SIZE] = if blk_idx == 0 {
                         &block0
                     } else {
-                        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+                        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
                         &block
                     };
                     let Some(entry_count) = DirentBlock::parse_header(blk_ref) else {
@@ -216,12 +218,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                         } else {
                             want.mark_used(ib);
                         }
-                        let mut ib_buf = [0u8; BLOCK_SIZE];
-                        self.dev.read_block(ib, &mut ib_buf).map_err(|_| FsError::Io)?;
-                        match IndirectExtentBlock::parse_header(&ib_buf) {
+                        self.dev.read_block(ib, &mut *block).map_err(|_| FsError::Io)?;
+                        match IndirectExtentBlock::parse_header(&block) {
                             Some(ind_count) if ind_count >= 1 => {
                                 for i in 0..(ind_count as usize) {
-                                    let e = IndirectExtentBlock::read_extent(&ib_buf, i);
+                                    let e = IndirectExtentBlock::read_extent(&block, i);
                                     if e.blocks == 0
                                         || e.block < self.sb.data_lba
                                         || e.block.checked_add(e.blocks).is_none()
@@ -286,8 +287,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     report.bad_extents += 1;
                     continue;
                 }
-                let mut block0 = [0u8; BLOCK_SIZE];
-                self.dev.read_block(dir_lbas[0], &mut block0).map_err(|_| FsError::Io)?;
+                self.dev
+                    .read_block(dir_lbas[0], &mut *block0)
+                    .map_err(|_| FsError::Io)?;
                 let single_block = node.extent_count == 1
                     && node.extents[0].blocks == 1
                     && node.indirect_extent_block == 0
@@ -322,12 +324,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     let mut sum_entries = 0u32;
                     let mut keys: Vec<DirentDupKey> =
                         try_vec_with_capacity((node.child_count as usize).min(DIR_MAX_CHILDREN as usize))?;
-                    let mut block = [0u8; BLOCK_SIZE];
                     for (blk_idx, &lba) in dir_lbas.iter().enumerate() {
-                        let blk_ref = if blk_idx == 0 {
+                        let blk_ref: &[u8; BLOCK_SIZE] = if blk_idx == 0 {
                             &block0
                         } else {
-                            self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+                            self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
                             &block
                         };
                         let Some(entry_count) = DirentBlock::parse_header(blk_ref) else {
@@ -439,7 +440,6 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // doubling the I/O on every write. The journal's own
         // descriptor CRC + payload CRCs cover its integrity instead,
         // so skip the journal range here.
-        let mut buf = [0u8; BLOCK_SIZE];
         for b in 0..self.sb.total_blocks {
             // The CRC table can't cover itself (circular). Its entries
             // for every CRC-table LBA must stay 0 (the v3 sentinel,
@@ -463,9 +463,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             if !want.is_set(b) {
                 continue;
             }
-            self.dev.read_block(b, &mut buf).map_err(|_| FsError::Io)?;
+            self.dev.read_block(b, &mut *block).map_err(|_| FsError::Io)?;
             let want_crc = self.crc_table.get(b).unwrap_or(0);
-            let got_crc = crc32(&buf);
+            let got_crc = crc32(&*block);
             if want_crc != got_crc {
                 report.block_crc_mismatch += 1;
             }
@@ -493,8 +493,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     self.crc_table.set(b, 0);
                     continue;
                 }
-                self.dev.read_block(b, &mut buf).map_err(|_| FsError::Io)?;
-                self.crc_table.set(b, crc32(&buf));
+                self.dev.read_block(b, &mut *block).map_err(|_| FsError::Io)?;
+                self.crc_table.set(b, crc32(&*block));
             }
             self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
             report.repaired = 1;
@@ -531,9 +531,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             && node.indirect_extent_block >= self.sb.data_lba
             && node.indirect_extent_block < self.sb.total_blocks
         {
-            let mut ib_buf = [0u8; BLOCK_SIZE];
+            let mut ib_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             self.dev
-                .read_block(node.indirect_extent_block, &mut ib_buf)
+                .read_block(node.indirect_extent_block, &mut *ib_buf)
                 .map_err(|_| FsError::Io)?;
             if let Some(ind_count) = IndirectExtentBlock::parse_header(&ib_buf) {
                 for i in 0..(ind_count as usize) {

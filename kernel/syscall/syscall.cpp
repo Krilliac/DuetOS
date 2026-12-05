@@ -62,8 +62,10 @@
 #include "debug/bp_syscall.h"
 #include "debug/breakpoints.h"
 #include "debug/probes.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/tmpfs.h"
 #include "ipc/handle_table.h"
 #include "ipc/kevent.h"
 #include "ipc/kobject.h"
@@ -4174,8 +4176,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) ||
+            (vnode.backend == fs::VfsBackend::RamVol && fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path)))
         {
             arch::SerialWrite("[fs] read miss pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4185,7 +4188,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (n->type != fs::RamfsNodeType::kFile)
+        if (!fs::VfsNodeIsFile(vnode))
         {
             arch::SerialWrite("[fs] read not-file pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4200,18 +4203,71 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // buffer capacity or the file size. Short reads are normal
         // — the caller gets the actual bytes-written count back in
         // rax and handles partial reads.
+        const u64 file_sz = fs::VfsNodeSize(vnode);
         const u64 cap_bytes = frame->rdx;
-        const u64 to_copy = (n->file_size < cap_bytes) ? n->file_size : cap_bytes;
+        const u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
         if (to_copy == 0)
         {
             frame->rax = 0;
             return;
         }
 
-        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), n->file_bytes, to_copy))
+        if (vnode.backend == fs::VfsBackend::Ramfs)
         {
-            frame->rax = static_cast<u64>(-1);
-            return;
+            if (vnode.ramfs == nullptr || vnode.ramfs->file_bytes == nullptr ||
+                !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), vnode.ramfs->file_bytes, to_copy))
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+        }
+        else
+        {
+            if (to_copy > 16ull * 1024ull * 1024ull)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            u8* ktmp = static_cast<u8*>(mm::KMalloc(to_copy));
+            if (ktmp == nullptr)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            bool read_ok = false;
+            if (vnode.backend == fs::VfsBackend::Fat32)
+            {
+                const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(vnode.fat32_volume_idx);
+                if (vol != nullptr)
+                {
+                    read_ok =
+                        (fs::fat32::Fat32ReadFile(vol, &vnode.fat32_entry, ktmp, to_copy) == static_cast<i64>(to_copy));
+                }
+            }
+            else if (vnode.backend == fs::VfsBackend::DuetFs)
+            {
+                const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                usize got = 0;
+                if (dev.read != nullptr &&
+                    fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, ktmp, static_cast<usize>(to_copy),
+                                                 &got) == fs::duetfs::kStatusOk &&
+                    got == to_copy)
+                {
+                    read_ok = true;
+                }
+            }
+            else if (vnode.backend == fs::VfsBackend::RamVol)
+            {
+                read_ok = (!fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path) &&
+                           fs::RamVolRead(vnode.ramvol_path, 0, ktmp, to_copy) == static_cast<i64>(to_copy));
+            }
+            if (!read_ok || !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), ktmp, to_copy))
+            {
+                mm::KFree(ktmp);
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            mm::KFree(ktmp);
         }
 
         arch::SerialWrite("[fs] read ok pid=");
@@ -4251,8 +4307,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) ||
+            (vnode.backend == fs::VfsBackend::RamVol && fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path)))
         {
             // Lookup miss. Could be: component not found, ".." hit
             // (jail-escape attempt), or a walk-through-file. All
@@ -4271,7 +4328,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Hit. Write the file size back to the user's output slot.
         // Directories report size=0 — the existence alone is the
         // answer the caller needed.
-        const u64 size = (n->type == fs::RamfsNodeType::kFile) ? n->file_size : 0;
+        const u64 size = fs::VfsNodeIsFile(vnode) ? fs::VfsNodeSize(vnode) : 0;
         if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &size, sizeof(size)))
         {
             frame->rax = static_cast<u64>(-1);
@@ -4329,8 +4386,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr || n->type != fs::RamfsNodeType::kFile)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) || !fs::VfsNodeIsFile(vnode))
         {
             arch::SerialWrite("[sys] spawn miss pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4340,11 +4397,60 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        // Inherit caps + root + trusted budgets. Later slices can
-        // differentiate spawn from a sandboxed parent by dropping
-        // caps after SpawnElfFile.
-        const u64 child_pid = SpawnElfFile(kpath, n->file_bytes, n->file_size, child_caps, proc->root,
-                                           mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling);
+        u64 child_pid = 0;
+        auto inherit_root_prepare = [](Process* child, void* ctx) -> bool
+        {
+            const auto* parent = static_cast<const Process*>(ctx);
+            return ProcessInheritRoot(child, parent);
+        };
+        if (vnode.backend == fs::VfsBackend::Ramfs && vnode.ramfs != nullptr)
+        {
+            // Inherit caps + root (including any custom VfsNode subtree root)
+            // + trusted budgets.
+            child_pid = SpawnElfFile(kpath, vnode.ramfs->file_bytes, vnode.ramfs->file_size, child_caps, proc->root,
+                                     mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                     ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
+        }
+        else
+        {
+            const u64 elf_sz = fs::VfsNodeSize(vnode);
+            if (elf_sz > 0 && elf_sz <= 16ull * 1024ull * 1024ull)
+            {
+                u8* elf_buf = static_cast<u8*>(mm::KMalloc(elf_sz));
+                if (elf_buf != nullptr)
+                {
+                    bool loaded = false;
+                    if (vnode.backend == fs::VfsBackend::Fat32)
+                    {
+                        const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(vnode.fat32_volume_idx);
+                        loaded = (vol != nullptr && fs::fat32::Fat32ReadFile(vol, &vnode.fat32_entry, elf_buf,
+                                                                             elf_sz) == static_cast<i64>(elf_sz));
+                    }
+                    else if (vnode.backend == fs::VfsBackend::DuetFs)
+                    {
+                        const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                        usize got = 0;
+                        loaded =
+                            (dev.read != nullptr &&
+                             fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, elf_buf,
+                                                          static_cast<usize>(elf_sz), &got) == fs::duetfs::kStatusOk &&
+                             got == elf_sz);
+                    }
+                    else if (vnode.backend == fs::VfsBackend::RamVol)
+                    {
+                        loaded = (!fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path) &&
+                                  fs::RamVolRead(vnode.ramvol_path, 0, elf_buf, elf_sz) == static_cast<i64>(elf_sz));
+                    }
+                    if (loaded)
+                    {
+                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root,
+                                                 mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                                 ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
+                    }
+                    mm::KFree(elf_buf);
+                }
+            }
+        }
         if (child_pid == 0)
         {
             arch::SerialWrite("[sys] spawn fail pid=");

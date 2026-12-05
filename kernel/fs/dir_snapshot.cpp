@@ -7,6 +7,7 @@
 #include "fs/dir_snapshot.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/mount.h"
@@ -180,20 +181,84 @@ i64 SnapshotRamVol(const char* abs_path, fat32::DirEntry*& out_entries, u32& out
     return 0;
 }
 
-i64 SnapshotNtfs(const ntfs::Volume* v, const char* rel_path, fat32::DirEntry*& out_entries, u32& out_count)
+i64 SnapshotDuetFs(u32 block_handle, u32 dir_node_id, fat32::DirEntry*& out_entries, u32& out_count)
 {
     using fat32::DirEntry;
-    if (v == nullptr || rel_path == nullptr)
+    const auto dev = duetfs::DeviceForMountHandle(block_handle);
+    if (dev.read == nullptr)
         return -1;
-    ntfs::DirEntry probe{};
-    if (!ntfs::NtfsLookupPath(*v, rel_path, &probe) || !probe.is_directory)
+
+    constexpr u64 kCap = core::Process::kWin32DirEntryMax;
+    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
+    if (buf == nullptr)
+        return -1;
+
+    constexpr usize kPageCap = 16;
+    duetfs::DirEntry page[kPageCap] = {};
+    u32 cursor = 0;
+    u32 total = 0;
+    while (total < kCap)
+    {
+        usize got = 0;
+        const usize want = (kCap - total < kPageCap) ? static_cast<usize>(kCap - total) : kPageCap;
+        const u32 st = duetfs::duetfs_readdir(&dev, dir_node_id, cursor, page, want, &got);
+        if (st != duetfs::kStatusOk)
+        {
+            mm::KFree(buf);
+            return -1;
+        }
+        if (got == 0)
+            break;
+        for (usize i = 0; i < got && total < kCap; ++i)
+        {
+            DirEntry& dst = buf[total++];
+            for (u32 k = 0; k < sizeof(dst.name); ++k)
+                dst.name[k] = '\0';
+            usize nlen = static_cast<usize>(page[i].name_len);
+            if (nlen >= sizeof(dst.name))
+                nlen = sizeof(dst.name) - 1u;
+            for (usize k = 0; k < nlen; ++k)
+                dst.name[k] = static_cast<char>(page[i].name[k]);
+            dst.name[nlen] = '\0';
+            dst.attributes = (page[i].kind == duetfs::kKindDir) ? 0x10u : 0x00u;
+            dst.first_cluster = page[i].node_id;
+            dst.size_bytes = page[i].size_bytes;
+            dst.mtime_time = 0;
+            dst.mtime_date = 0;
+        }
+        cursor += static_cast<u32>(got);
+    }
+
+    out_entries = buf;
+    out_count = total;
+    return 0;
+}
+
+i64 SnapshotFat32ByCluster(const fat32::Volume* v, u32 start_cluster, fat32::DirEntry*& out_entries, u32& out_count)
+{
+    using fat32::DirEntry;
+    if (v == nullptr)
+        return -1;
+    constexpr u64 kCap = core::Process::kWin32DirEntryMax;
+    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
+    if (buf == nullptr)
+        return -1;
+    out_count = fat32::Fat32ListDirByCluster(v, start_cluster, buf, static_cast<u32>(kCap));
+    out_entries = buf;
+    return 0;
+}
+
+i64 SnapshotNtfsByRef(const ntfs::Volume* v, u64 mft_ref, fat32::DirEntry*& out_entries, u32& out_count)
+{
+    using fat32::DirEntry;
+    if (v == nullptr)
         return -1;
     constexpr u64 kCap = core::Process::kWin32DirEntryMax;
     auto* raw = static_cast<ntfs::DirEntry*>(mm::KMalloc(sizeof(ntfs::DirEntry) * kCap));
     if (raw == nullptr)
         return -1;
     u32 raw_count = 0;
-    if (!ntfs::NtfsEnumerateDir(*v, probe.mft_reference, raw, static_cast<u32>(kCap), &raw_count))
+    if (!ntfs::NtfsEnumerateDir(*v, mft_ref, raw, static_cast<u32>(kCap), &raw_count))
     {
         mm::KFree(raw);
         return -1;
@@ -253,9 +318,20 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
     bool is_disk = false;
     bool is_ramvol = false;
     u32 volume_idx = 0;
-    const char* rest = StripDiskPrefix(path, volume_idx, is_disk);
-    const char* sub = nullptr;
-    const MountEntry* me = (!is_disk && path[0] == '/') ? VfsMountResolveVisible(proc->root, path, 256, &sub) : nullptr;
+    const bool has_custom_root = core::ProcessHasCustomVfsRoot(proc);
+    const char* rest = (!has_custom_root && !VfsHasGlobalRootOverride() && !VfsPathHasTraversal(path, 256))
+                           ? StripDiskPrefix(path, volume_idx, is_disk)
+                           : nullptr;
+    if (is_disk)
+    {
+        char mount_point[16] = {};
+        if (!VfsFormatDiskMountPoint(volume_idx, mount_point, sizeof(mount_point)) ||
+            !VfsMountVisibleFromRoot(proc->root, mount_point))
+        {
+            is_disk = false;
+            rest = nullptr;
+        }
+    }
     if (is_disk)
     {
         const auto* v = fat32::Fat32Volume(volume_idx);
@@ -272,43 +348,59 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
             return -1;
         }
     }
-    else if (me != nullptr && me->fs_type == FsType::RamVol && sub != nullptr)
-    {
-        char rv_abs[256];
-        u32 w = 0;
-        const char* mp = me->mount_point;
-        while (mp[w] != '\0' && w + 1 < sizeof(rv_abs))
-        {
-            rv_abs[w] = mp[w];
-            ++w;
-        }
-        if (!(sub[0] == '/' && sub[1] == '\0'))
-        {
-            u32 s = 0;
-            while (sub[s] != '\0' && w + 1 < sizeof(rv_abs))
-                rv_abs[w++] = sub[s++];
-        }
-        rv_abs[w] = '\0';
-        if (routing::IsKernelPrivateRamVolPath(rv_abs) || SnapshotRamVol(rv_abs, entries, count) < 0)
-        {
-            AbortDirSlot(proc, static_cast<u32>(slot));
-            return -1;
-        }
-        is_ramvol = true;
-    }
-    else if (me != nullptr && me->fs_type == FsType::Ntfs && sub != nullptr)
-    {
-        const ntfs::Volume* nv = ntfs::NtfsVolumeByHandle(me->block_handle);
-        if (nv == nullptr || SnapshotNtfs(nv, sub, entries, count) < 0)
-        {
-            AbortDirSlot(proc, static_cast<u32>(slot));
-            return -1;
-        }
-    }
     else
     {
-        const RamfsNode* node = VfsLookup(proc->root, path, 256);
-        if (SnapshotRamfs(node, entries, count) < 0)
+        const VfsNode resolved = VfsResolveForProcess(proc, path, 256);
+        if (!VfsNodeIsValid(resolved) || !VfsNodeIsDir(resolved))
+        {
+            AbortDirSlot(proc, static_cast<u32>(slot));
+            return -1;
+        }
+        if (resolved.backend == VfsBackend::Fat32)
+        {
+            const auto* v = fat32::Fat32Volume(resolved.fat32_volume_idx);
+            if (v == nullptr || SnapshotFat32ByCluster(v, resolved.fat32_entry.first_cluster, entries, count) < 0)
+            {
+                AbortDirSlot(proc, static_cast<u32>(slot));
+                return -1;
+            }
+        }
+        else if (resolved.backend == VfsBackend::RamVol)
+        {
+            if (routing::IsKernelPrivateRamVolPath(resolved.ramvol_path) ||
+                SnapshotRamVol(resolved.ramvol_path, entries, count) < 0)
+            {
+                AbortDirSlot(proc, static_cast<u32>(slot));
+                return -1;
+            }
+            is_ramvol = true;
+        }
+        else if (resolved.backend == VfsBackend::Ntfs)
+        {
+            const ntfs::Volume* nv = ntfs::NtfsVolumeByHandle(resolved.ntfs_block_handle);
+            if (nv == nullptr || SnapshotNtfsByRef(nv, resolved.ntfs_mft_reference, entries, count) < 0)
+            {
+                AbortDirSlot(proc, static_cast<u32>(slot));
+                return -1;
+            }
+        }
+        else if (resolved.backend == VfsBackend::DuetFs)
+        {
+            if (SnapshotDuetFs(resolved.duetfs_block_handle, resolved.duetfs_node_id, entries, count) < 0)
+            {
+                AbortDirSlot(proc, static_cast<u32>(slot));
+                return -1;
+            }
+        }
+        else if (resolved.backend == VfsBackend::Ramfs)
+        {
+            if (SnapshotRamfs(resolved.ramfs, entries, count) < 0)
+            {
+                AbortDirSlot(proc, static_cast<u32>(slot));
+                return -1;
+            }
+        }
+        else
         {
             AbortDirSlot(proc, static_cast<u32>(slot));
             return -1;

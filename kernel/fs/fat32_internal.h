@@ -1,21 +1,30 @@
 #pragma once
 
 // Private cross-TU surface for the FAT32 driver. Splits the
-// implementation into two translation units that share the
+// implementation across companion translation units that share the
 // primitives below:
 //
-//   fat32.cpp        — read-only path (probe, list, lookup, read,
-//                      stream) plus the definitions of every symbol
-//                      declared in this header.
-//   fat32_write.cpp  — mutating path (write-in-place, append,
-//                      create, delete, truncate, mkdir, rmdir).
+//   fat32.cpp        — volume registry, per-volume lock & scratch
+//                      storage, mount-table lock, FAT sector cache,
+//                      and BPB/probe primitives.
+//   fat32_dir.cpp    — directory entry decoding & cluster-chain walk.
+//   fat32_lookup.cpp — per-volume seqlock path cache & path resolver.
+//   fat32_read.cpp   — file-content reads & per-volume cluster cursor cache.
+//   fat32_write.cpp  — file-content mutators & FAT allocation helpers.
+//   fat32_create.cpp — directory mutators (create, delete, mkdir, rmdir, rename).
+//   fat32_format.cpp — FAT32 on-disk formatter.
 //
 // Anything in `namespace duetos::fs::fat32::internal` is intended
 // for the driver's own TUs only — never include this header from
 // outside kernel/fs/. The public API lives in fat32.h.
 
-#include "util/types.h"
 #include "fs/fat32.h"
+#include "util/types.h"
+
+#ifdef DUETOS_HOST_TEST
+#include <atomic>
+#include <new>
+#endif
 
 namespace duetos::fs::fat32::internal
 {
@@ -26,14 +35,106 @@ inline constexpr u8 kAttrVolumeId = 0x08;
 inline constexpr u8 kAttrDirectory = 0x10;
 inline constexpr u8 kAttrLongName = 0x0F; // read_only | hidden | system | volume_id
 
-// Shared scratch buffer for any single sector / cluster read. The
-// driver-wide mutex (Fat32Guard) keeps concurrent ring-3 callers
-// from clobbering each other's staging.
+// Size of each per-volume (and mount-table) direct-mapped I/O scratch buffer.
+// Fits one 512 B..4 KiB sector or cluster (<= 4 KiB).
+inline constexpr u32 kScratchBytes = 4096u;
+inline constexpr u32 kInvalidVolumeSlot = kMaxVolumes;
+
+// Portable relaxed / acquire / release atomic primitives.
+// Freestanding kernel & fuzz builds use GCC/Clang atomic builtins directly;
+// hosted test builds (Clang-18 AND MSVC /W4 /WX) use C++20 std::atomic_ref so
+// the same seqlock and generation-counter code compiles cleanly on both.
+template <typename T> inline T AtomicLoadRelaxed(const T* p)
+{
+#ifdef DUETOS_HOST_TEST
+    return std::atomic_ref<T>(*const_cast<T*>(p)).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+template <typename T> inline T AtomicLoadAcquire(const T* p)
+{
+#ifdef DUETOS_HOST_TEST
+    return std::atomic_ref<T>(*const_cast<T*>(p)).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+template <typename T> inline void AtomicStoreRelaxed(T* p, T val)
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_ref<T>(*p).store(val, std::memory_order_relaxed);
+#else
+    __atomic_store_n(p, val, __ATOMIC_RELAXED);
+#endif
+}
+
+template <typename T> inline void AtomicStoreRelease(T* p, T val)
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_ref<T>(*p).store(val, std::memory_order_release);
+#else
+    __atomic_store_n(p, val, __ATOMIC_RELEASE);
+#endif
+}
+
+inline void AtomicFenceAcquire()
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_thread_fence(std::memory_order_acquire);
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void AtomicFenceRelease()
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_thread_fence(std::memory_order_release);
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+inline u64 AtomicBumpNonZeroGen(u64* gen)
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_ref<u64> ref(*gen);
+    u64 cur = ref.load(std::memory_order_relaxed);
+    for (;;)
+    {
+        u64 next = cur + 1;
+        if (next == 0)
+            next = 1;
+        if (ref.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return next;
+    }
+#else
+    u64 cur = __atomic_load_n(gen, __ATOMIC_RELAXED);
+    for (;;)
+    {
+        u64 next = cur + 1;
+        if (next == 0)
+            next = 1;
+        if (__atomic_compare_exchange_n(gen, &cur, next, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return next;
+    }
+#endif
+}
+
+#ifdef DUETOS_HOST_TEST
+
+// Legacy single-lock / single-scratch declarations preserved ONLY under
+// DUETOS_HOST_TEST so standalone host tests that link fat32_{dir,lookup,read,
+// write,create}.cpp without fat32.cpp (such as test_fat32_lfn_mkdir.cpp)
+// continue to compile, link, and assert their DMA-buffer contract unchanged.
+// When fat32.cpp IS linked (e.g. test_fat32_concurrency_wave14.cpp), its static
+// registrar populates `g_host_volume_ops` so every call uses true per-volume
+// mutexes and per-volume scratch buffers with zero cross-volume serialization.
 extern u8 g_scratch[4096];
 
-// RAII recursive lock around every public Fat32 entry. Defined out
-// of line so this header doesn't have to drag sched/sched.h into
-// every consumer.
 class Fat32Guard
 {
   public:
@@ -45,6 +146,152 @@ class Fat32Guard
   private:
     bool owns_ = false;
 };
+
+struct HostVolumeOps
+{
+    bool (*lock)(const Volume* v) = nullptr;
+    void (*unlock)(const Volume* v) = nullptr;
+    u8* (*scratch)(const Volume* v) = nullptr;
+    u32 (*slot_index)(const Volume* v) = nullptr;
+    u32* (*alloc_rover)(const Volume* v) = nullptr;
+    void (*invalidate_fat_cache)(const Volume* v) = nullptr;
+};
+
+inline HostVolumeOps g_host_volume_ops{};
+inline u32 g_host_fallback_rovers[kMaxVolumes] = {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+
+class Fat32VolumeGuard
+{
+  public:
+    explicit Fat32VolumeGuard(const Volume* v) : vol_(v)
+    {
+        if (g_host_volume_ops.lock != nullptr)
+        {
+            if (vol_ != nullptr)
+                owns_ = g_host_volume_ops.lock(vol_);
+        }
+        else
+        {
+            ::new (static_cast<void*>(legacy_storage_)) Fat32Guard();
+            used_legacy_ = true;
+        }
+    }
+
+    ~Fat32VolumeGuard()
+    {
+        if (used_legacy_)
+        {
+            std::launder(reinterpret_cast<Fat32Guard*>(legacy_storage_))->~Fat32Guard();
+        }
+        else if (owns_)
+        {
+            g_host_volume_ops.unlock(vol_);
+        }
+    }
+
+    Fat32VolumeGuard(const Fat32VolumeGuard&) = delete;
+    Fat32VolumeGuard& operator=(const Fat32VolumeGuard&) = delete;
+
+  private:
+    const Volume* vol_ = nullptr;
+    bool owns_ = false;
+    bool used_legacy_ = false;
+    alignas(Fat32Guard) u8 legacy_storage_[sizeof(Fat32Guard)] = {};
+};
+
+inline u32 VolumeSlotIndex(const Volume* v)
+{
+    if (g_host_volume_ops.slot_index != nullptr)
+        return g_host_volume_ops.slot_index(v);
+    return (v != nullptr) ? (v->block_handle % kMaxVolumes) : 0u;
+}
+
+inline u8* VolumeScratch(const Volume* v)
+{
+    if (g_host_volume_ops.scratch != nullptr)
+        return g_host_volume_ops.scratch(v);
+    return g_scratch;
+}
+
+inline u32* VolumeAllocRover(const Volume* v)
+{
+    if (g_host_volume_ops.alloc_rover != nullptr)
+        return g_host_volume_ops.alloc_rover(v);
+    return &g_host_fallback_rovers[VolumeSlotIndex(v)];
+}
+
+bool ReadSector(u32 handle, u64 lba);
+void Fat32InvalidateFatCache();
+
+inline void Fat32InvalidateFatCache(const Volume* v)
+{
+    if (g_host_volume_ops.invalidate_fat_cache != nullptr)
+        g_host_volume_ops.invalidate_fat_cache(v);
+    else
+        Fat32InvalidateFatCache();
+}
+
+#else
+
+// RAII recursive per-volume lock. Acquires ONLY `v`'s per-volume mutex
+// (`VolumeLockState::mutex`, tagged `kLockClassFat32`) so operations on two
+// distinct mounted FAT32 volumes execute completely in parallel without
+// blocking each other. Recursive for re-entrant calls on the SAME volume
+// (`mutex.owner == CurrentTask()`).
+class Fat32VolumeGuard
+{
+  public:
+    explicit Fat32VolumeGuard(const Volume* v);
+    ~Fat32VolumeGuard();
+    Fat32VolumeGuard(const Fat32VolumeGuard&) = delete;
+    Fat32VolumeGuard& operator=(const Fat32VolumeGuard&) = delete;
+
+  private:
+    u32 slot_ = kInvalidVolumeSlot;
+    bool owns_ = false;
+};
+
+// Map `v` to its 1:1 per-volume slot index [0, kMaxVolumes).
+// O(1), lock-free: registry volumes map to their exact slot in `g_volumes[]`;
+// unregistered/stack-allocated test volumes hash deterministically by
+// `block_handle % kMaxVolumes`.
+u32 VolumeSlotIndex(const Volume* v);
+
+// Direct-mapped 4 KiB I/O scratch buffer private to `v`'s volume slot.
+// Caller must hold `Fat32VolumeGuard(v)` (or own an unpublished slot during
+// `Fat32Probe` / `Fat32MountForeignReadOnly`).
+u8* VolumeScratch(const Volume* v);
+
+// Per-volume free-cluster allocation rover hint (protected by `v`'s mutex).
+u32* VolumeAllocRover(const Volume* v);
+
+// Invalidate the FAT sector cache (and the Fat32ReadAt cluster-cursor cache).
+// When `v != nullptr`, invalidates ONLY `v`'s per-volume caches via atomic
+// generation bumps; when `v == nullptr`, invalidates all volume slots.
+void Fat32InvalidateFatCache(const Volume* v = nullptr);
+
+#endif
+
+// Tiny mount-table lock (`g_mount_table_mutex`, tagged `kLockClassFat32`)
+// held ONLY during volume slot allocation / BPB probe / unmount / shutdown /
+// format. NEVER held during read, write, create, delete, or lookup on mounted
+// volumes.
+class Fat32MountGuard
+{
+  public:
+    Fat32MountGuard();
+    ~Fat32MountGuard();
+    Fat32MountGuard(const Fat32MountGuard&) = delete;
+    Fat32MountGuard& operator=(const Fat32MountGuard&) = delete;
+
+  private:
+    bool owns_ = false;
+};
+
+// Direct-mapped 4 KiB staging buffer guarded by `Fat32MountGuard` (used for
+// BPB reads in Fat32Probe / Fat32MountForeignReadOnly and sector writes in
+// Fat32Format). Disjoint from every mounted volume's `VolumeScratch(v)`.
+u8* MountScratch();
 
 // Volatile byte zeroer / DirEntry copier. Routes around clang's
 // memset/memcpy lowering that the freestanding kernel can't link.
@@ -58,46 +305,29 @@ u32 LeU32(const u8* p);
 // Render an 11-byte FAT 8.3 record into "NAME.EXT\0" form.
 void FormatShortName(const u8* name, char* out);
 
-// One-sector / one-cluster reads into g_scratch.
-bool ReadSector(u32 handle, u64 lba);
+// One-sector read into an explicit caller-provided direct-mapped buffer, and
+// one-cluster read into `VolumeScratch(&v)`.
+bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
 bool ReadCluster(const Volume& v, u32 cluster);
 
 // Read the FAT entry for `cluster`. Returns 0x0FFFFFFF on I/O
 // error so the walker terminates cleanly instead of looping.
 //
-// Backed by a single-entry FAT sector cache: a sequential walk
-// over consecutive cluster numbers (the dominant case for file
-// reads) hits the cache for ~1023 of every 1024 calls and pays
-// one block-layer round-trip every 1024 entries instead of one
-// per entry.
+// Backed by a per-volume single-entry FAT sector cache guarded by
+// `v`'s volume mutex.
 u32 ReadFatEntry(const Volume& v, u32 cluster);
 
-// Invalidate the FAT sector cache (and the Fat32ReadAt cluster-cursor
-// cache). Any path that mutates an on-disk FAT sector (WriteFatEntry,
-// format, mount/unmount, shutdown) MUST call this so the next
-// ReadFatEntry / Fat32ReadAt sees the new chain instead of stale state.
-void Fat32InvalidateFatCache();
-
 // Invalidate the Fat32ReadAt sequential cluster-cursor cache. O(1)
-// atomic generation bump — safe even from paths that don't hold
-// Fat32Guard (such as Fat32Format). Called automatically by
-// Fat32InvalidateFatCache() and Fat32InvalidatePathCache().
-void Fat32InvalidateClusterCursorCache();
+// atomic generation bump per volume — safe even from paths that don't
+// hold Fat32VolumeGuard (such as Fat32Format). When `v == nullptr`,
+// invalidates every volume slot.
+void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 
-// Path-lookup result cache. Fat32LookupPath walks a directory's
-// cluster chain per component (uncached sector reads); a boot
-// self-test storm or a polling caller repeats the same lookups
-// hundreds of times between mutations. The cache memoizes both
-// positive and negative resolutions; a single generation counter
-// makes invalidation O(1).
-//
-// CONTRACT: every public Fat32 API that mutates on-disk state
-// (create / delete / truncate / append / write / mkdir / rmdir /
-// rename / format) MUST call Fat32InvalidatePathCache() before it
-// returns. Reads never call it. Over-invalidation only costs a
-// re-walk; a MISSED invalidation returns a stale entry, so when
-// in doubt, invalidate.
-void Fat32InvalidatePathCache();
+// Per-volume path-lookup result cache invalidation. Every public Fat32 API
+// that mutates on-disk state on volume `v` MUST call
+// `Fat32InvalidatePathCache(v)` before returning. When `v == nullptr`,
+// invalidates every volume slot.
+void Fat32InvalidatePathCache(const Volume* v = nullptr);
 
 // Name predicates used by every walker.
 bool IsDotEntry(const char* n);

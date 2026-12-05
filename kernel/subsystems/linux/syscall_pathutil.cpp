@@ -163,7 +163,8 @@ i64 CopyAndCanonicalizeLinuxPathAt(core::Process* p, i64 dirfd, u64 user_path, c
     }
 
     bool loop = false;
-    if (!fs::VfsResolvePathFollowingSymlinks(p->root, base_dir, raw, out, sizeof(out), follow_final_symlink, 8, &loop))
+    if (!fs::VfsResolvePathFollowingSymlinksForProcess(p, base_dir, raw, out, sizeof(out), follow_final_symlink, 8,
+                                                       &loop))
     {
         return loop ? kELOOP : kENAMETOOLONG;
     }

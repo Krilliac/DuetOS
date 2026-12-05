@@ -1931,13 +1931,16 @@ void FrameAllocatorRegisterKernelPt(PhysAddr frame)
 {
     if (frame == kNullFrame)
         return;
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (g_kernel_pt_count >= kMaxKernelPtFrames)
     {
-        // Best-effort: log once and continue. Late-registered tables
-        // aren't covered by the FreeFrame guard, but the kernel still
-        // runs — the guard is a defensive net, not a correctness gate.
-        KLOG_ONCE_WARN("mm/frame_allocator", "kernel PT registry full — late tables unguarded");
+        // Best-effort without logging under spinlock (`paging -> serial` cycle risk).
         return;
+    }
+    for (u32 i = 0; i < g_kernel_pt_count; ++i)
+    {
+        if (g_kernel_pt_frames[i] == frame)
+            return;
     }
     g_kernel_pt_frames[g_kernel_pt_count++] = frame;
 }
@@ -1946,6 +1949,7 @@ bool FrameAllocatorIsRegisteredKernelPt(PhysAddr frame)
 {
     if (frame == kNullFrame)
         return false;
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     for (u32 i = 0; i < g_kernel_pt_count; ++i)
     {
         if (g_kernel_pt_frames[i] == frame)

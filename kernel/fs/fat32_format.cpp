@@ -149,9 +149,6 @@ void BuildFsInfo(u8 sec[kSectorSize], u32 free_count)
 
 bool Fat32Format(u32 block_handle, u64 partition_sector_count)
 {
-    internal::Fat32Guard guard;
-    internal::Fat32InvalidatePathCache(); // every prior path resolution is now void
-    internal::Fat32InvalidateFatCache();
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: handle not writable");
@@ -179,76 +176,92 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
         return false;
     }
 
-    // Stage all sector writes through direct-mapped `g_scratch` (never a
-    // kernel-stack buffer on `k.stack-arena`, which sits outside the 1 GiB
-    // direct map and would panic `mm::VirtToPhys` on AHCI/NVMe DMA).
-    u8* const sec = internal::g_scratch;
-    // ---- Boot sector (LBA 0).
-    BuildBootSector(sec, spc, fat_size, partition_sector_count);
-    if (drivers::storage::BlockDeviceWrite(block_handle, 0, 1, sec) < 0)
+    const char* err_msg = nullptr;
     {
-        core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: boot sector write failed");
-        return false;
-    }
-    // ---- Backup boot sector (LBA 6) — same bytes.
-    if (drivers::storage::BlockDeviceWrite(block_handle, kBackupBootLba, 1, sec) < 0)
-    {
-        core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: backup boot write failed");
-        return false;
-    }
+        internal::Fat32MountGuard guard;
+        internal::Fat32InvalidatePathCache(nullptr); // every prior path resolution is now void
+        internal::Fat32InvalidateFatCache(nullptr);
 
-    // ---- FSInfo (LBA 1).
-    BuildFsInfo(sec, cluster_count - 1); // root cluster consumes one
-    if (drivers::storage::BlockDeviceWrite(block_handle, kFsInfoLba, 1, sec) < 0)
-    {
-        core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: FSInfo write failed");
-        return false;
-    }
+        // Stage all sector writes through direct-mapped `MountScratch()` (never
+        // a kernel-stack buffer on `k.stack-arena`, and disjoint from every
+        // mounted volume's per-volume `io_scratch`).
+        u8* const sec = internal::MountScratch();
 
-    // ---- Both FATs: zero all sectors first, then patch the leading
-    // three entries on FAT #1's first sector.
-    for (u32 i = 0; i < kSectorSize; ++i)
-        sec[i] = 0;
-    for (u32 fat_idx = 0; fat_idx < kNumFats; ++fat_idx)
-    {
-        const u32 fat_start = kReservedSectors + fat_idx * fat_size;
-        for (u32 s = 0; s < fat_size; ++s)
+        // ---- Boot sector (LBA 0).
+        BuildBootSector(sec, spc, fat_size, partition_sector_count);
+        if (drivers::storage::BlockDeviceWrite(block_handle, 0, 1, sec) < 0)
         {
-            if (drivers::storage::BlockDeviceWrite(block_handle, fat_start + s, 1, sec) < 0)
+            err_msg = "Fat32Format: boot sector write failed";
+        }
+        // ---- Backup boot sector (LBA 6) — same bytes.
+        else if (drivers::storage::BlockDeviceWrite(block_handle, kBackupBootLba, 1, sec) < 0)
+        {
+            err_msg = "Fat32Format: backup boot write failed";
+        }
+        else
+        {
+            // ---- FSInfo (LBA 1).
+            BuildFsInfo(sec, cluster_count - 1); // root cluster consumes one
+            if (drivers::storage::BlockDeviceWrite(block_handle, kFsInfoLba, 1, sec) < 0)
+                err_msg = "Fat32Format: FSInfo write failed";
+        }
+
+        // ---- Both FATs: zero all sectors first, then patch the leading
+        // three entries on both FAT copies' first sector.
+        if (err_msg == nullptr)
+        {
+            for (u32 i = 0; i < kSectorSize; ++i)
+                sec[i] = 0;
+            for (u32 fat_idx = 0; fat_idx < kNumFats && err_msg == nullptr; ++fat_idx)
             {
-                core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: FAT zero-fill failed");
-                return false;
+                const u32 fat_start = kReservedSectors + fat_idx * fat_size;
+                for (u32 s = 0; s < fat_size; ++s)
+                {
+                    if (drivers::storage::BlockDeviceWrite(block_handle, fat_start + s, 1, sec) < 0)
+                    {
+                        err_msg = "Fat32Format: FAT zero-fill failed";
+                        break;
+                    }
+                }
+            }
+        }
+        if (err_msg == nullptr)
+        {
+            StoreU32(sec + 0, 0x0FFFFFF8u);
+            StoreU32(sec + 4, 0x0FFFFFFFu);
+            StoreU32(sec + 8, 0x0FFFFFFFu);
+            for (u32 fat_idx = 0; fat_idx < kNumFats; ++fat_idx)
+            {
+                const u32 fat_start = kReservedSectors + fat_idx * fat_size;
+                if (drivers::storage::BlockDeviceWrite(block_handle, fat_start, 1, sec) < 0)
+                {
+                    err_msg = "Fat32Format: FAT entry write failed";
+                    break;
+                }
+            }
+        }
+
+        // ---- Root cluster: zero `spc` sectors at cluster 2.
+        if (err_msg == nullptr)
+        {
+            for (u32 i = 0; i < kSectorSize; ++i)
+                sec[i] = 0;
+            const u32 data_start_lba = kReservedSectors + fats_total_sectors;
+            for (u32 s = 0; s < spc; ++s)
+            {
+                if (drivers::storage::BlockDeviceWrite(block_handle, data_start_lba + s, 1, sec) < 0)
+                {
+                    err_msg = "Fat32Format: root-cluster zero failed";
+                    break;
+                }
             }
         }
     }
-    // Patch FAT entries: [0]=0x0FFFFFF8 (matches media descriptor),
-    // [1]=0x0FFFFFFF (clean shutdown bit set), [2]=0x0FFFFFFF (root
-    // cluster end-of-chain).
-    StoreU32(sec + 0, 0x0FFFFFF8u);
-    StoreU32(sec + 4, 0x0FFFFFFFu);
-    StoreU32(sec + 8, 0x0FFFFFFFu);
-    for (u32 fat_idx = 0; fat_idx < kNumFats; ++fat_idx)
-    {
-        const u32 fat_start = kReservedSectors + fat_idx * fat_size;
-        if (drivers::storage::BlockDeviceWrite(block_handle, fat_start, 1, sec) < 0)
-        {
-            core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: FAT entry write failed");
-            return false;
-        }
-    }
 
-    // ---- Root cluster: zero `spc` sectors at the data area's first
-    // cluster (which is cluster 2).
-    for (u32 i = 0; i < kSectorSize; ++i)
-        sec[i] = 0;
-    const u32 data_start_lba = kReservedSectors + fats_total_sectors;
-    for (u32 s = 0; s < spc; ++s)
+    if (err_msg != nullptr)
     {
-        if (drivers::storage::BlockDeviceWrite(block_handle, data_start_lba + s, 1, sec) < 0)
-        {
-            core::Log(core::LogLevel::Error, "fs/fat32", "Fat32Format: root-cluster zero failed");
-            return false;
-        }
+        core::Log(core::LogLevel::Error, "fs/fat32", err_msg);
+        return false;
     }
 
     core::Log(core::LogLevel::Info, "fs/fat32", "Fat32Format: FAT32 layout written");

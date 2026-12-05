@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
@@ -331,8 +331,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
         let mut node = Node::unused();
         unsafe { core::slice::from_raw_parts_mut((&mut node) as *mut Node as *mut u8, NODE_SIZE) }
             .copy_from_slice(&block[off..off + NODE_SIZE]);
@@ -370,8 +370,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
         block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
         // Atomic via the journal: the node-table block + the matching
@@ -387,13 +387,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // block that covers it (node-table LBAs always sit in CRC
         // block 0), well inside MAX_JOURNAL_OPS.
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
-        let crc = crc32(&block);
+        let crc = crc32(&*block);
         self.crc_table.set(lba, crc);
         let txn_id = self.next_txn_id;
         self.next_txn_id = txn_id.saturating_add(1).max(1);
         let empty: &[u8] = &[];
         let mut ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
-        ops[0] = (lba, &block);
+        ops[0] = (lba, &*block);
         // `None` = more dirty CRC blocks than journal slots: refuse
         // rather than drop a dirty block or overrun the journal.
         let crc_ops = self
@@ -460,14 +460,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut node_block = [0u8; BLOCK_SIZE];
+        let mut node_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         self.dev
-            .read_block(node_lba, &mut node_block)
+            .read_block(node_lba, &mut *node_block)
             .map_err(|_| FsError::Io)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
 
-        self.crc_table.set(node_lba, crc32(&node_block));
+        self.crc_table.set(node_lba, crc32(&*node_block));
         self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
 
         let dev = &mut *self.dev;
@@ -505,7 +505,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         };
 
         let mut final_ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
-        final_ops[0] = (node_lba, &node_block);
+        final_ops[0] = (node_lba, &*node_block);
         final_ops[1] = (BITMAP_LBA, bitmap_bytes);
         let mut op_count = 2usize;
         if let Some(op) = crc0_op {
@@ -578,14 +578,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
         let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut node_block = [0u8; BLOCK_SIZE];
+        let mut node_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         self.dev
-            .read_block(node_lba, &mut node_block)
+            .read_block(node_lba, &mut *node_block)
             .map_err(|_| FsError::Io)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
 
-        self.crc_table.set(node_lba, crc32(&node_block));
+        self.crc_table.set(node_lba, crc32(&*node_block));
         for &(lba, buf) in data_writes {
             self.crc_table.set(lba, crc32(buf.as_slice()));
         }
@@ -597,7 +597,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             ops[op_count] = (lba, buf.as_slice());
             op_count += 1;
         }
-        ops[op_count] = (node_lba, &node_block);
+        ops[op_count] = (node_lba, &*node_block);
         op_count += 1;
         let crc_ops = self
             .crc_table
@@ -619,7 +619,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// after all rollbacks succeed.
     pub(crate) fn rollback_crc_for_runs(&mut self, runs: &[Extent]) -> bool {
         let mut cached_idx: Option<u32> = None;
-        let mut blk = [0u8; BLOCK_SIZE];
+        let Ok(mut blk) = BlockBuf::new_zeroed() else {
+            return false;
+        };
         for ext in runs {
             for k in 0..ext.blocks {
                 let lba = ext.block + k;
@@ -628,7 +630,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     continue;
                 }
                 if cached_idx != Some(idx) {
-                    if self.dev.read_block(CRC_TABLE_LBA + idx, &mut blk).is_err() {
+                    if self.dev.read_block(CRC_TABLE_LBA + idx, &mut *blk).is_err() {
                         return false;
                     }
                     cached_idx = Some(idx);
@@ -642,7 +644,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     /// Read the active snapshot's pinned-block bitmap if a snapshot is present.
-    pub(crate) fn read_pinned_bitmap_opt(&self) -> FsResult<Option<[u8; BLOCK_SIZE]>> {
+    pub(crate) fn read_pinned_bitmap_opt(&self) -> FsResult<Option<BlockBuf>> {
         if self.sb.snapshot_present == SNAPSHOT_PRESENT_YES {
             Ok(Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?))
         } else {
@@ -678,26 +680,25 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // snapshot captured. The read happens once per alloc — the
         // snapshot bitmap doesn't change during normal FS operation,
         // only on snapshot_create / restore.
-        let pinned_buf: Option<[u8; BLOCK_SIZE]> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
+        let pinned_buf: Option<BlockBuf> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
             Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?)
         } else {
             None
         };
-        let lba = match pinned_buf.as_ref() {
+        let lba = match pinned_buf.as_deref() {
             Some(pinned) => self.bitmap.alloc_run_with_pinned(n, Some(pinned)),
             None => self.bitmap.alloc_run(n),
         }
         .ok_or(FsError::NoSpaceData)?;
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
-        // Update bitmap's own CRC entry.
-        let mut bm = [0u8; BLOCK_SIZE];
-        self.dev.read_block(BITMAP_LBA, &mut bm).map_err(|_| FsError::Io)?;
-        self.crc_table.set(BITMAP_LBA, crc32(&bm));
+        // Update bitmap's own CRC entry directly from the flushed in-memory bitmap.
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
         // Zero each newly-allocated data block + checksum.
-        let zero = [0u8; BLOCK_SIZE];
+        let zero = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        let zero_crc = crc32(&*zero);
         for i in 0..n {
-            self.dev.write_block(lba + i, &zero).map_err(|_| FsError::Io)?;
-            self.crc_table.set(lba + i, crc32(&zero));
+            self.dev.write_block(lba + i, &*zero).map_err(|_| FsError::Io)?;
+            self.crc_table.set(lba + i, zero_crc);
         }
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         Ok(lba)
@@ -706,9 +707,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub(crate) fn free_run(&mut self, lba: u32, n: u32) -> FsResult<()> {
         self.bitmap.free_run(lba, n);
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
-        let mut bm = [0u8; BLOCK_SIZE];
-        self.dev.read_block(BITMAP_LBA, &mut bm).map_err(|_| FsError::Io)?;
-        self.crc_table.set(BITMAP_LBA, crc32(&bm));
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
         // Don't bother clearing the freed blocks' CRC entries; the
         // next alloc that takes them will overwrite. Saves one I/O.
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
@@ -778,8 +777,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Corrupt);
         }
 
-        let mut ib_buf = [0u8; BLOCK_SIZE];
-        self.read_data_block(node.indirect_extent_block, &mut ib_buf)?;
+        let mut ib_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(node.indirect_extent_block, &mut *ib_buf)?;
         let ind_count = IndirectExtentBlock::parse_header(&ib_buf).ok_or(FsError::Corrupt)?;
         if ind_count == 0 {
             return Err(FsError::Corrupt);
@@ -1273,5 +1272,19 @@ mod tests {
         assert_eq!(&buf[0..4], &[0xEEu8; 4]);
         assert_eq!(&buf[4..12], &[0u8; 8]);
         assert_eq!(&buf[12..16], b"TAIL");
+    }
+
+    #[test]
+    fn fs_struct_and_bitmap_allocator_stay_small_on_stack() {
+        assert!(
+            core::mem::size_of::<BitmapAllocator>() <= 64,
+            "BitmapAllocator must stay heap-backed (got {} bytes)",
+            core::mem::size_of::<BitmapAllocator>()
+        );
+        assert!(
+            core::mem::size_of::<Fs<'_, VecBlockDev>>() <= 512,
+            "Fs<'_, _> must stay small on the kernel stack (got {} bytes)",
+            core::mem::size_of::<Fs<'_, VecBlockDev>>()
+        );
     }
 }

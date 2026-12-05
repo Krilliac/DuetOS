@@ -19,7 +19,7 @@
 // security.selinux, user.tag) sets. Multi-block xattr lands in a
 // follow-up once a real workload stresses this path.
 
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::format::{Extent, BLOCK_SIZE, XATTR_NAME_MAX, XATTR_VALUE_MAX};
 use crate::fs::{Fs, FsError, FsResult};
 
@@ -39,8 +39,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::NotFound);
         }
         let lba = node.xattr_extent.block;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba, &mut block)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba, &mut *block)?;
         match find_record(&block, name) {
             Some((value_off, value_len)) => {
                 let take = dst.len().min(value_len);
@@ -61,8 +61,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Ok(0);
         }
         let lba = node.xattr_extent.block;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba, &mut block)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba, &mut *block)?;
         let mut needed: usize = 0;
         let mut written: usize = 0;
         for_each_record(&block, |name_off, name_len, _value_off, _value_len| {
@@ -91,19 +91,33 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Invalid);
         }
         let mut node = self.read_node(node_id)?;
-        let mut block = [0u8; BLOCK_SIZE];
-        if node.xattr_extent.blocks == 0 {
-            // No prior xattrs — allocate the block.
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        let mut new_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        if node.xattr_extent.blocks != 0 {
+            self.read_data_block(node.xattr_extent.block, &mut *block)?;
+        }
+        // Strip the existing entry (if any) and encode the new record before
+        // allocating any new block so OOM or NoSpaceData never leaks an extent.
+        if !rewrite_with_set(&block, name, value, &mut new_block) {
+            return Err(FsError::NoSpaceData);
+        }
+        let allocated_new = node.xattr_extent.blocks == 0;
+        if allocated_new {
             let lba = self.alloc_run(1)?;
             node.xattr_extent = Extent { block: lba, blocks: 1 };
-        } else {
-            self.read_data_block(node.xattr_extent.block, &mut block)?;
         }
-        // Strip the existing entry (if any), then append the new
-        // record before the terminator.
-        let new_block = rewrite_with_set(&block, name, value).ok_or(FsError::NoSpaceData)?;
-        self.write_data_block(node.xattr_extent.block, &new_block)?;
-        self.write_node(node_id, &node)?;
+        if let Err(e) = self.write_data_block(node.xattr_extent.block, &*new_block) {
+            if allocated_new {
+                let _ = self.free_run(node.xattr_extent.block, 1);
+            }
+            return Err(e);
+        }
+        if let Err(e) = self.write_node(node_id, &node) {
+            if allocated_new {
+                let _ = self.free_run(node.xattr_extent.block, 1);
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -122,10 +136,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::NotFound);
         }
         let lba = node.xattr_extent.block;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba, &mut block)?;
-        let (new_block, found) = rewrite_with_remove(&block, name);
-        if !found {
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba, &mut *block)?;
+        let mut new_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        if !rewrite_with_remove(&block, name, &mut new_block) {
             return Err(FsError::NotFound);
         }
         // Detect "block now empty" — a fresh block holds only the
@@ -135,7 +149,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             self.free_run(lba, 1)?;
             node.xattr_extent = Extent { block: 0, blocks: 0 };
         } else {
-            self.write_data_block(lba, &new_block)?;
+            self.write_data_block(lba, &*new_block)?;
         }
         self.write_node(node_id, &node)?;
         Ok(())
@@ -175,16 +189,20 @@ fn find_record(block: &[u8; BLOCK_SIZE], name: &[u8]) -> Option<(usize, usize)> 
 }
 
 /// Rebuild the block with `name → value` set (replacing or appending).
-/// Returns None if the resulting record stream wouldn't fit (never silently
+/// Returns false if the resulting record stream wouldn't fit (never silently
 /// evicts existing xattrs).
-fn rewrite_with_set(block: &[u8; BLOCK_SIZE], name: &[u8], value: &[u8]) -> Option<[u8; BLOCK_SIZE]> {
-    let new_record_size = 4usize.checked_add(name.len())?.checked_add(value.len())?;
-    let reserved_tail = new_record_size.checked_add(4)?;
+fn rewrite_with_set(block: &[u8; BLOCK_SIZE], name: &[u8], value: &[u8], out: &mut [u8; BLOCK_SIZE]) -> bool {
+    let Some(new_record_size) = 4usize.checked_add(name.len()).and_then(|n| n.checked_add(value.len())) else {
+        return false;
+    };
+    let Some(reserved_tail) = new_record_size.checked_add(4) else {
+        return false;
+    };
     if reserved_tail > BLOCK_SIZE {
-        return None;
+        return false;
     }
     let existing_budget = BLOCK_SIZE - reserved_tail;
-    let mut out = [0u8; BLOCK_SIZE];
+    out.fill(0);
     let mut cursor: usize = 0;
     let mut overflow = false;
     // Copy existing records, skipping any whose name matches.
@@ -208,7 +226,7 @@ fn rewrite_with_set(block: &[u8; BLOCK_SIZE], name: &[u8], value: &[u8]) -> Opti
         cursor += need;
     });
     if overflow || cursor + new_record_size + 4 > BLOCK_SIZE {
-        return None;
+        return false;
     }
     out[cursor..cursor + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
     out[cursor + 2..cursor + 4].copy_from_slice(&(value.len() as u16).to_le_bytes());
@@ -220,13 +238,13 @@ fn rewrite_with_set(block: &[u8; BLOCK_SIZE], name: &[u8], value: &[u8]) -> Opti
     out[cursor + 1] = 0;
     out[cursor + 2] = 0;
     out[cursor + 3] = 0;
-    Some(out)
+    true
 }
 
-/// Rebuild the block with `name`'s record removed. Returns the new
-/// block + a "found" flag.
-fn rewrite_with_remove(block: &[u8; BLOCK_SIZE], name: &[u8]) -> ([u8; BLOCK_SIZE], bool) {
-    let mut out = [0u8; BLOCK_SIZE];
+/// Rebuild the block with `name`'s record removed into `out`. Returns `true`
+/// if `name` was found.
+fn rewrite_with_remove(block: &[u8; BLOCK_SIZE], name: &[u8], out: &mut [u8; BLOCK_SIZE]) -> bool {
+    out.fill(0);
     let mut cursor: usize = 0;
     let mut found = false;
     for_each_record(block, |name_off, name_len, value_off, value_len| {
@@ -244,5 +262,5 @@ fn rewrite_with_remove(block: &[u8; BLOCK_SIZE], name: &[u8]) -> ([u8; BLOCK_SIZ
             cursor += need;
         }
     });
-    (out, found)
+    found
 }

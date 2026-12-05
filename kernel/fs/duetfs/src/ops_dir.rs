@@ -24,7 +24,7 @@
 
 use alloc::vec::Vec;
 
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
     is_valid_dirent_name, DirentBlock, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, DIRENT_SLOTS_PER_BLOCK,
@@ -79,8 +79,8 @@ where
     keys.sort_unstable_by_key(|k| (k.hash, k.name_len, k.blk_idx, k.slot_idx));
 
     let mut dups = 0u32;
-    let mut blk_a = [0u8; BLOCK_SIZE];
-    let mut blk_b = [0u8; BLOCK_SIZE];
+    let mut blk_a: Option<BlockBuf> = None;
+    let mut blk_b: Option<BlockBuf> = None;
     let mut i = 0usize;
     while i < keys.len() {
         let mut end = i + 1;
@@ -88,17 +88,25 @@ where
             end += 1;
         }
         if end - i >= 2 {
+            if blk_a.is_none() {
+                blk_a = Some(BlockBuf::new_zeroed().map_err(|_| FsError::Io)?);
+            }
+            let buf_a = blk_a.as_mut().expect("blk_a initialized");
             for cur in (i + 1)..end {
                 let k_cur = keys[cur];
-                read_block(k_cur.blk_idx, &mut blk_a)?;
-                let slot_cur = DirentBlock::read_slot(&blk_a, k_cur.slot_idx as usize);
+                read_block(k_cur.blk_idx, buf_a)?;
+                let slot_cur = DirentBlock::read_slot(buf_a, k_cur.slot_idx as usize);
                 let name_cur = slot_cur.name_bytes();
                 for &k_prev in &keys[i..cur] {
                     let name_prev_slot = if k_prev.blk_idx == k_cur.blk_idx {
-                        DirentBlock::read_slot(&blk_a, k_prev.slot_idx as usize)
+                        DirentBlock::read_slot(buf_a, k_prev.slot_idx as usize)
                     } else {
-                        read_block(k_prev.blk_idx, &mut blk_b)?;
-                        DirentBlock::read_slot(&blk_b, k_prev.slot_idx as usize)
+                        if blk_b.is_none() {
+                            blk_b = Some(BlockBuf::new_zeroed().map_err(|_| FsError::Io)?);
+                        }
+                        let buf_b = blk_b.as_mut().expect("blk_b initialized");
+                        read_block(k_prev.blk_idx, buf_b)?;
+                        DirentBlock::read_slot(buf_b, k_prev.slot_idx as usize)
                     };
                     if name_prev_slot.name_bytes() == name_cur {
                         dups = dups.saturating_add(1);
@@ -137,7 +145,7 @@ fn extents_contain_lba(extents: &[Extent], lba: u32) -> bool {
 /// Small in-memory working set of at most 3 modified directory blocks so
 /// same-dir replacement renames handle overlapping block indices cleanly.
 struct DirBlockSet {
-    entries: Vec<(u32, [u8; BLOCK_SIZE])>,
+    entries: Vec<(u32, BlockBuf)>,
 }
 
 impl DirBlockSet {
@@ -157,8 +165,8 @@ impl DirBlockSet {
             return Ok(&mut self.entries[pos].1);
         }
         let lba = extent_lba_at(exts, blk_idx)?;
-        let mut buf = [0u8; BLOCK_SIZE];
-        fs.read_data_block(lba, &mut buf)?;
+        let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        fs.read_data_block(lba, &mut *buf)?;
         try_push(&mut self.entries, (blk_idx, buf))?;
         let last = self.entries.len() - 1;
         Ok(&mut self.entries[last].1)
@@ -170,7 +178,7 @@ impl DirBlockSet {
         }
     }
 
-    fn into_sorted(mut self) -> Vec<(u32, [u8; BLOCK_SIZE])> {
+    fn into_sorted(mut self) -> Vec<(u32, BlockBuf)> {
         self.entries.sort_unstable_by_key(|(b, _)| *b);
         self.entries
     }
@@ -240,8 +248,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Corrupt);
         }
         let lba0 = extent_lba_at(&exts, 0)?;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba0, &mut block)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba0, &mut *block)?;
         match self.detect_dir_format(dir, &exts, &block)? {
             DirFormat::Legacy => {
                 for i in 0..dir.child_count {
@@ -266,7 +274,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 for blk_idx in 0..total_blocks {
                     let lba = cur.next_lba().ok_or(FsError::Corrupt)?;
                     if blk_idx > 0 {
-                        self.read_data_block(lba, &mut block)?;
+                        self.read_data_block(lba, &mut *block)?;
                     }
                     let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
                     total_seen = total_seen.checked_add(count).ok_or(FsError::Corrupt)?;
@@ -319,8 +327,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Corrupt);
         }
         let lba0 = extent_lba_at(&exts, 0)?;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba0, &mut block)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba0, &mut *block)?;
 
         let want = if start_index >= dir.child_count {
             0usize
@@ -362,7 +370,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 for blk_idx in 0..total_blocks {
                     let lba = cur.next_lba().ok_or(FsError::Corrupt)?;
                     if blk_idx > 0 {
-                        self.read_data_block(lba, &mut block)?;
+                        self.read_data_block(lba, &mut *block)?;
                     }
                     let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
                     let blk_u16 = u16::try_from(blk_idx).map_err(|_| FsError::Corrupt)?;
@@ -433,8 +441,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let exts = self.load_node_extents(&dir)?;
         let total_blocks = total_blocks_of(&exts)?;
         let lba0 = extent_lba_at(&exts, 0)?;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba0, &mut block)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba0, &mut *block)?;
         match self.detect_dir_format(&dir, &exts, &block)? {
             DirFormat::Legacy => {
                 for i in 0..dir.child_count {
@@ -451,7 +459,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 for blk_idx in 0..total_blocks {
                     let lba = cur.next_lba().ok_or(FsError::Corrupt)?;
                     if blk_idx > 0 {
-                        self.read_data_block(lba, &mut block)?;
+                        self.read_data_block(lba, &mut *block)?;
                     }
                     let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
                     for s in 0..(count as usize) {
@@ -494,17 +502,17 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let exts = self.load_node_extents(&dir)?;
         let lba0 = extent_lba_at(&exts, 0)?;
-        let mut block0 = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba0, &mut block0)?;
+        let mut block0 = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba0, &mut *block0)?;
         if self.detect_dir_format(&dir, &exts, &block0)? == DirFormat::Ddir {
             return Ok(());
         }
 
         let child_count = dir.child_count;
         let num_blocks = (child_count as usize).div_ceil(DIRENT_SLOTS_PER_BLOCK).max(1);
-        let mut new_blocks: Vec<(u32, [u8; BLOCK_SIZE])> = try_vec_with_capacity(num_blocks)?;
+        let mut new_blocks: Vec<(u32, BlockBuf)> = try_vec_with_capacity(num_blocks)?;
         for b in 0..num_blocks {
-            let mut blk = [0u8; BLOCK_SIZE];
+            let mut blk = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             DirentBlock::init_empty(&mut blk);
             new_blocks.push((b as u32, blk));
         }
@@ -538,7 +546,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             });
         }
         let dups = count_duplicate_dirent_names(&mut keys, |b, dst| {
-            dst.copy_from_slice(&new_blocks[b as usize].1);
+            dst.copy_from_slice(&*new_blocks[b as usize].1);
             Ok(())
         })?;
         if dups > 0 {
@@ -552,12 +560,12 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
     fn locate_ddir_entry(&self, dir: &Node, exts: &[Extent], name: &[u8]) -> FsResult<DirentLocation> {
         let total_blocks = total_blocks_of(exts)?;
-        let mut block = [0u8; BLOCK_SIZE];
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         let mut total_seen = 0u32;
         let mut cur = ExtentCursor::new(exts);
         for blk_idx in 0..total_blocks {
             let lba = cur.next_lba().ok_or(FsError::Corrupt)?;
-            self.read_data_block(lba, &mut block)?;
+            self.read_data_block(lba, &mut *block)?;
             let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
             total_seen = total_seen.checked_add(count).ok_or(FsError::Corrupt)?;
             if total_seen > dir.child_count {
@@ -585,10 +593,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
     /// Find the last non-empty block in a non-empty `DDIR` directory.
     fn find_ddir_tail_nonempty(&self, exts: &[Extent], total_blocks: u32) -> FsResult<(u32, u32)> {
-        let mut block = [0u8; BLOCK_SIZE];
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         for blk_idx in (0..total_blocks).rev() {
             let lba = extent_lba_at(exts, blk_idx)?;
-            self.read_data_block(lba, &mut block)?;
+            self.read_data_block(lba, &mut *block)?;
             let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
             if count > 0 {
                 return Ok((blk_idx, count));
@@ -623,8 +631,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
         let last_idx = total_blocks - 1;
         let last_lba = extent_lba_at(&exts, last_idx)?;
-        let mut last_block = [0u8; BLOCK_SIZE];
-        self.read_data_block(last_lba, &mut last_block)?;
+        let mut last_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(last_lba, &mut *last_block)?;
         let last_count = DirentBlock::parse_header(&last_block).ok_or(FsError::Corrupt)?;
 
         if (last_count as usize) < DIRENT_SLOTS_PER_BLOCK {
@@ -635,7 +643,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             let updates = [(last_idx, last_block)];
             self.commit_dir_updates(dir_id, &dir, &exts, total_blocks, dir.child_count + 1, &updates)
         } else {
-            let mut new_block = [0u8; BLOCK_SIZE];
+            let mut new_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             DirentBlock::init_empty(&mut new_block);
             if !DirentBlock::write_slot(&mut new_block, 0, child_id, name) {
                 return Err(FsError::Invalid);
@@ -720,8 +728,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let total_blocks = total_blocks_of(&exts)?;
         let loc = self.locate_ddir_entry(&dir, &exts, old_name)?;
         let lba = extent_lba_at(&exts, loc.blk_idx)?;
-        let mut blk = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba, &mut blk)?;
+        let mut blk = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba, &mut *blk)?;
         if !DirentBlock::write_slot(&mut blk, loc.slot_idx, loc.node_id, new_name) {
             return Err(FsError::Invalid);
         }
@@ -738,8 +746,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let total_blocks = total_blocks_of(&exts)?;
         let loc = self.locate_ddir_entry(&dir, &exts, name)?;
         let lba = extent_lba_at(&exts, loc.blk_idx)?;
-        let mut blk = [0u8; BLOCK_SIZE];
-        self.read_data_block(lba, &mut blk)?;
+        let mut blk = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(lba, &mut *blk)?;
         if !DirentBlock::write_slot(&mut blk, loc.slot_idx, new_node_id, name) {
             return Err(FsError::Invalid);
         }
@@ -823,20 +831,20 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         old_exts: &[Extent],
         target_blocks: u32,
         new_child_count: u32,
-        updates: &[(u32, [u8; BLOCK_SIZE])],
+        updates: &[(u32, BlockBuf)],
     ) -> FsResult<()> {
         let old_total_blocks = total_blocks_of(old_exts)?;
         let can_in_place = target_blocks == old_total_blocks && updates.len() <= 2 && !updates.is_empty();
         if can_in_place {
             let mut any_pinned = false;
-            let mut phys: [(u32, &[u8; BLOCK_SIZE]); 2] = [(0, &updates[0].1), (0, &updates[0].1)];
+            let mut phys: [(u32, &[u8; BLOCK_SIZE]); 2] = [(0, &*updates[0].1), (0, &*updates[0].1)];
             for (idx, (lb, buf)) in updates.iter().enumerate() {
                 let lba = extent_lba_at(old_exts, *lb)?;
                 if self.is_block_pinned_by_snapshot(lba)? {
                     any_pinned = true;
                     break;
                 }
-                phys[idx] = (lba, buf);
+                phys[idx] = (lba, &**buf);
             }
             if !any_pinned {
                 let mut new_dir = *old_dir;
@@ -860,7 +868,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         old_exts: &[Extent],
         target_blocks: u32,
         new_child_count: u32,
-        updates: &[(u32, [u8; BLOCK_SIZE])],
+        updates: &[(u32, BlockBuf)],
     ) -> FsResult<()> {
         if target_blocks == 0 {
             return Err(FsError::Invalid);
@@ -893,7 +901,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
         let (plan, new_indirect_lba, allocated_indirect) = {
             let pinned_buf = self.read_pinned_bitmap_opt()?;
-            let pinned = pinned_buf.as_ref();
+            let pinned = pinned_buf.as_deref();
 
             let plan = match contiguous_win {
                 Some((win_start, win_end)) => match plan_cow_extents(
@@ -1011,7 +1019,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // indirect extent block) to disk and stage its CRC in memory.
         let new_exts = &plan.new_extents;
         let phase2: FsResult<()> = (|| {
-            let mut block_buf = [0u8; BLOCK_SIZE];
+            let mut block_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             let mut old_cur = ExtentCursor::new(old_exts);
             let mut new_cur = ExtentCursor::new(new_exts);
             for lb in 0..target_blocks {
@@ -1025,13 +1033,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     continue;
                 }
                 if let Some((_, updated_buf)) = updates.iter().find(|(b, _)| *b == lb) {
-                    self.dev.write_block(new_lba, updated_buf).map_err(|_| FsError::Io)?;
-                    self.crc_table.set(new_lba, crc32(updated_buf));
+                    self.dev.write_block(new_lba, &**updated_buf).map_err(|_| FsError::Io)?;
+                    self.crc_table.set(new_lba, crc32(&**updated_buf));
                 } else {
                     let src_lba = old_lba.ok_or(FsError::Corrupt)?;
-                    self.read_data_block(src_lba, &mut block_buf)?;
-                    self.dev.write_block(new_lba, &block_buf).map_err(|_| FsError::Io)?;
-                    self.crc_table.set(new_lba, crc32(&block_buf));
+                    self.read_data_block(src_lba, &mut *block_buf)?;
+                    self.dev.write_block(new_lba, &*block_buf).map_err(|_| FsError::Io)?;
+                    self.crc_table.set(new_lba, crc32(&*block_buf));
                 }
             }
 
@@ -1040,9 +1048,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     return Err(FsError::NoSpaceExtents);
                 }
                 self.dev
-                    .write_block(new_indirect_lba, &block_buf)
+                    .write_block(new_indirect_lba, &*block_buf)
                     .map_err(|_| FsError::Io)?;
-                self.crc_table.set(new_indirect_lba, crc32(&block_buf));
+                self.crc_table.set(new_indirect_lba, crc32(&*block_buf));
             }
             Ok(())
         })();
@@ -1125,9 +1133,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // symlinks (target stored in this block).
         let lba = self.alloc_run(1)?;
         if kind == NODE_KIND_DIR {
-            let mut dir_blk = [0u8; BLOCK_SIZE];
+            let mut dir_blk = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             DirentBlock::init_empty(&mut dir_blk);
-            if let Err(e) = self.write_data_block(lba, &dir_blk) {
+            if let Err(e) = self.write_data_block(lba, &*dir_blk) {
                 let _ = self.free_run(lba, 1);
                 return Err(e);
             }

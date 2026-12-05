@@ -1,143 +1,505 @@
 /*
- * DuetOS — FAT32 filesystem driver: implementation.
+ * DuetOS — FAT32 filesystem driver: volume registry, per-volume locking &
+ * per-volume scratch/FAT-cache primitives.
  *
- * Companion to fat32.h — see there for the public mount/read/
- * write/lookup API and the in-memory mount struct.
+ * Companion to fat32.h — see there for the public mount/read/write/lookup API
+ * and the in-memory Volume struct.
  *
- * WHAT
- *   Mounts a FAT32 partition discovered by the GPT parser
- *   (kernel/fs/gpt.cpp), parses the BPB, and exposes
- *   directory walks + file read/write through the VFS
- *   adapter. Supports long file names (LFN, UTF-16) including
- *   the LFN-checksum sidechannel; short-name fallback when LFN
- *   is missing.
- *
- * HOW
- *   FAT itself is a chained-cluster index; lookups walk the
- *   chain by `next = fat[curr]`. We cache the FAT in
- *   per-mount RAM at v0 — small enough on typical FAT32
- *   volumes (<128 MiB FAT for a 32 GiB volume), big enough
- *   that on-demand FAT-block reads will be needed when we
- *   support larger partitions.
- *
- *   Directory entries are 32-byte structs; LFN entries
- *   precede the 8.3 entry and are stitched together by the
- *   walker. Write paths gate through the security guard
- *   (security/guard.cpp) so a sandboxed Win32 PE can't
- *   silently scribble over the boot partition.
- *
- * WHY THIS FILE IS LARGE
- *   FAT32 has a lot of wire-format ceremony (BPB, FAT, LFN
- *   stitching, 8.3 generation, free-cluster scan, cluster-
- *   chain walk). Each is short but they accumulate. Plus the
- *   shell `fat32` command's pretty-printer.
+ * CONCURRENCY MODEL (Wave 14)
+ *   Each registered FAT32 volume slot [0..kMaxVolumes-1] owns a dedicated
+ *   `VolumeLockState` containing:
+ *     - its own recursive `sched::Mutex` (tagged `kLockClassFat32`),
+ *     - its own tear-free seqlock lock-owner breadcrumb `(tid, acquire_rip)`,
+ *     - its own direct-mapped 4 KiB I/O staging buffer `io_scratch[4096]`,
+ *     - its own single-sector FAT cache with atomic generation invalidation,
+ *     - its own free-cluster allocation rover hint.
+ *   A separate tiny `g_mount_table_mutex` (`Fat32MountGuard`,
+ *   `kLockClassFat32Mount`) and `g_mount_lock.io_scratch[4096]` protect ONLY
+ *   volume slot allocation / BPB probe / unmount / shutdown / format — NEVER
+ *   held during reads, writes, creates, deletes, or lookups on mounted
+ *   volumes. Lock ordering is strictly `kLockClassFat32Mount -> kLockClassFat32`
+ *   (mount/retract paths acquire the target slot's volume lock to drain
+ *   in-flight holders before mutating or zeroing slot state; never reverse). Two threads operating on
+ *   distinct FAT32 volumes execute completely in parallel with zero cross-volume
+ *   serialization and zero shared scratch buffers.
+ *   All diagnostic logging (`KLOG_*` / `core::Log` / `SerialWrite`) is emitted
+ *   strictly OUTSIDE every FAT32 mutex scope.
  */
 
 #include "fs/fat32.h"
 
-#include "arch/x86_64/serial.h"
-#include "core/init.h"
 #include "diag/kdbg.h"
-#include "diag/log_names.h"
 #include "drivers/storage/block.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "log/klog.h"
+
+#ifdef DUETOS_HOST_TEST
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#else
+#include "arch/x86_64/serial.h"
+#include "core/init.h"
+#include "diag/log_names.h"
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "util/string.h"
+#endif
 
 namespace duetos::fs::fat32
 {
 
+namespace
+{
+
+#ifdef DUETOS_HOST_TEST
+inline void HostSerialWrite(const char*) {}
+inline void HostSerialWriteHex(u64) {}
+inline void HostSerialWriteFatAttr(u64) {}
+
+inline u64 HostThreadId()
+{
+    static std::atomic<u64> next_tid{1};
+    thread_local u64 my_tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+    return my_tid;
+}
+
+inline u64 CurrentReturnAddress()
+{
+#ifdef _MSC_VER
+    return reinterpret_cast<u64>(_ReturnAddress());
+#else
+    return reinterpret_cast<u64>(__builtin_return_address(0));
+#endif
+}
+#else
+inline u64 CurrentReturnAddress()
+{
+    return reinterpret_cast<u64>(__builtin_return_address(0));
+}
+#endif
+
+// Volume registry. Flat array, handed out by Fat32Probe (slots 0..N-1)
+// and Fat32MountForeignReadOnly (slots 1..N-1, NEVER slot 0).
+// kMaxVolumes == 16 matches the block layer's cap.
+#ifdef DUETOS_HOST_TEST
+Volume g_volumes[kMaxVolumes] = {};
+bool g_volume_used[kMaxVolumes] = {};
+u32 g_volume_count = 0;
+#else
+constinit Volume g_volumes[kMaxVolumes] = {};
+constinit bool g_volume_used[kMaxVolumes] = {};
+constinit u32 g_volume_count = 0;
+#endif
+
+// Per-volume single-entry FAT sector cache. Protected for writes by that
+// volume's mutex; invalidated in O(1) via an atomic generation counter so
+// mount/format/shutdown paths can drop stale entries without taking the
+// volume mutex.
+struct FatSectorCache
+{
+    u64 gen = 1; // atomic invalidation counter; 0 reserved for invalid
+    u64 cached_gen = 0;
+    u32 block_handle = 0;
+    u64 lba = 0;
+    u32 sector_bytes = 0;
+    u8 data[internal::kScratchBytes] = {};
+};
+
+struct LockOwnerBreadcrumb
+{
+    u64 seq = 0; // odd while updating, even when consistent
+    u64 tid = ~u64{0};
+    u64 acquire_rip = 0;
+};
+
+struct VolumeLockState
+{
+#ifdef DUETOS_HOST_TEST
+    std::mutex mutex;
+    std::atomic<u64> owner_host_tid{0};
+#else
+    sched::Mutex mutex = {.owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassFat32};
+#endif
+    LockOwnerBreadcrumb owner = {};
+    alignas(16) u8 io_scratch[internal::kScratchBytes] = {};
+    FatSectorCache fat_cache = {};
+    u32 alloc_rover = 2;
+};
+
+struct MountLockState
+{
+#ifdef DUETOS_HOST_TEST
+    std::mutex mutex;
+    std::atomic<u64> owner_host_tid{0};
+#else
+    sched::Mutex mutex = {.owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassFat32Mount};
+#endif
+    LockOwnerBreadcrumb owner = {};
+    alignas(16) u8 io_scratch[internal::kScratchBytes] = {};
+};
+
+#ifdef DUETOS_HOST_TEST
+VolumeLockState g_volume_locks[kMaxVolumes] = {};
+MountLockState g_mount_lock = {};
+#else
+constinit VolumeLockState g_volume_locks[kMaxVolumes] = {};
+constinit MountLockState g_mount_lock = {};
+#endif
+
+void PublishLockOwner(LockOwnerBreadcrumb& b, u64 tid, u64 acquire_rip)
+{
+    const u64 seq = internal::AtomicLoadRelaxed(&b.seq);
+    internal::AtomicStoreRelaxed(&b.seq, seq + 1);
+    internal::AtomicFenceRelease();
+    internal::AtomicStoreRelaxed(&b.tid, tid);
+    internal::AtomicStoreRelaxed(&b.acquire_rip, acquire_rip);
+    internal::AtomicStoreRelease(&b.seq, seq + 2);
+}
+
+void ClearLockOwner(LockOwnerBreadcrumb& b)
+{
+    PublishLockOwner(b, ~u64{0}, 0);
+}
+
+bool ReadLockOwnerSeqlock(const LockOwnerBreadcrumb& b, u64* tid_out, u64* rip_out)
+{
+    for (u32 attempt = 0; attempt < 64; ++attempt)
+    {
+        const u64 seq_before = internal::AtomicLoadAcquire(&b.seq);
+        if ((seq_before & 1u) != 0)
+            continue;
+        const u64 cand_tid = internal::AtomicLoadRelaxed(&b.tid);
+        const u64 cand_rip = internal::AtomicLoadRelaxed(&b.acquire_rip);
+        internal::AtomicFenceAcquire();
+        const u64 seq_after = internal::AtomicLoadAcquire(&b.seq);
+        if (seq_before == seq_after)
+        {
+            if (cand_tid != ~u64{0})
+            {
+                *tid_out = cand_tid;
+                *rip_out = cand_rip;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+u32 ResolveVolumeSlot(const Volume* v)
+{
+    if (v == nullptr)
+        return 0u;
+    const usize addr = reinterpret_cast<usize>(v);
+    const usize base = reinterpret_cast<usize>(&g_volumes[0]);
+    const usize end = reinterpret_cast<usize>(&g_volumes[kMaxVolumes]);
+    if (addr >= base && addr < end && ((addr - base) % sizeof(Volume)) == 0)
+    {
+        return static_cast<u32>((addr - base) / sizeof(Volume));
+    }
+    return v->block_handle % kMaxVolumes;
+}
+
+bool LockVolumeSlot(u32 slot, u64 acquire_rip)
+{
+    if (slot >= kMaxVolumes)
+        return false;
+    VolumeLockState& state = g_volume_locks[slot];
+#ifdef DUETOS_HOST_TEST
+    const u64 me = HostThreadId();
+    if (state.owner_host_tid.load(std::memory_order_acquire) == me)
+        return false;
+    state.mutex.lock();
+    state.owner_host_tid.store(me, std::memory_order_release);
+    PublishLockOwner(state.owner, me, acquire_rip);
+    return true;
+#else
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr)
+        return false;
+    if (internal::AtomicLoadAcquire(&state.mutex.owner) == me)
+        return false;
+    sched::MutexLock(&state.mutex);
+    PublishLockOwner(state.owner, sched::CurrentTaskId(), acquire_rip);
+    return true;
+#endif
+}
+
+void UnlockVolumeSlot(u32 slot)
+{
+    if (slot >= kMaxVolumes)
+        return;
+    VolumeLockState& state = g_volume_locks[slot];
+    ClearLockOwner(state.owner);
+#ifdef DUETOS_HOST_TEST
+    state.owner_host_tid.store(0, std::memory_order_release);
+    state.mutex.unlock();
+#else
+    sched::MutexUnlock(&state.mutex);
+#endif
+}
+
+// RAII recursive guard for an explicit volume slot index [0..kMaxVolumes).
+// Safe to nest inside `Fat32MountGuard` (`kLockClassFat32Mount -> kLockClassFat32`)
+// so mount/unmount/shutdown paths can drain any in-flight `Fat32VolumeGuard`
+// holder on slot `slot` before initializing or zeroing `g_volumes[slot]`.
+class VolumeSlotGuard
+{
+  public:
+    explicit VolumeSlotGuard(u32 slot) : slot_(slot), owns_(LockVolumeSlot(slot, CurrentReturnAddress())) {}
+    ~VolumeSlotGuard()
+    {
+        if (owns_)
+            UnlockVolumeSlot(slot_);
+    }
+    VolumeSlotGuard(const VolumeSlotGuard&) = delete;
+    VolumeSlotGuard& operator=(const VolumeSlotGuard&) = delete;
+
+  private:
+    u32 slot_ = kMaxVolumes;
+    bool owns_ = false;
+};
+
+bool BeginBestEffortSlot(u32 slot, u64 timeout_ticks, u64 acquire_rip)
+{
+    if (slot >= kMaxVolumes)
+        return false;
+    VolumeLockState& state = g_volume_locks[slot];
+#ifdef DUETOS_HOST_TEST
+    const u64 me = HostThreadId();
+    if (state.owner_host_tid.load(std::memory_order_acquire) == me)
+        return false;
+    if (state.mutex.try_lock())
+    {
+        state.owner_host_tid.store(me, std::memory_order_release);
+        PublishLockOwner(state.owner, me, acquire_rip);
+        return true;
+    }
+    const u64 max_ms = (timeout_ticks > 50u) ? 50u : timeout_ticks;
+    for (u64 ms = 0; ms < max_ms; ++ms)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (state.mutex.try_lock())
+        {
+            state.owner_host_tid.store(me, std::memory_order_release);
+            PublishLockOwner(state.owner, me, acquire_rip);
+            return true;
+        }
+    }
+    return false;
+#else
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr)
+        return true;
+    if (internal::AtomicLoadAcquire(&state.mutex.owner) == me)
+        return false;
+    if (!sched::MutexLockTimed(&state.mutex, timeout_ticks))
+        return false;
+    PublishLockOwner(state.owner, sched::CurrentTaskId(), acquire_rip);
+    return true;
+#endif
+}
+
+void EndBestEffortSlot(u32 slot)
+{
+    if (slot >= kMaxVolumes)
+        return;
+    VolumeLockState& state = g_volume_locks[slot];
+#ifdef DUETOS_HOST_TEST
+    const u64 me = HostThreadId();
+    if (state.owner_host_tid.load(std::memory_order_acquire) != me)
+        return;
+    ClearLockOwner(state.owner);
+    state.owner_host_tid.store(0, std::memory_order_release);
+    state.mutex.unlock();
+#else
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr || internal::AtomicLoadAcquire(&state.mutex.owner) != me)
+        return;
+    ClearLockOwner(state.owner);
+    sched::MutexUnlock(&state.mutex);
+#endif
+}
+
+void InvalidateFatCacheImpl(const Volume* v)
+{
+    if (v != nullptr)
+    {
+        const u32 slot = ResolveVolumeSlot(v);
+        (void)internal::AtomicBumpNonZeroGen(&g_volume_locks[slot].fat_cache.gen);
+        internal::Fat32InvalidateClusterCursorCache(v);
+        return;
+    }
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        (void)internal::AtomicBumpNonZeroGen(&g_volume_locks[i].fat_cache.gen);
+    internal::Fat32InvalidateClusterCursorCache(nullptr);
+}
+
+#ifdef DUETOS_HOST_TEST
+bool HostLockVolume(const Volume* v)
+{
+    return LockVolumeSlot(ResolveVolumeSlot(v), CurrentReturnAddress());
+}
+
+void HostUnlockVolume(const Volume* v)
+{
+    UnlockVolumeSlot(ResolveVolumeSlot(v));
+}
+
+u8* HostVolumeScratch(const Volume* v)
+{
+    return g_volume_locks[ResolveVolumeSlot(v)].io_scratch;
+}
+
+u32 HostVolumeSlotIndex(const Volume* v)
+{
+    return ResolveVolumeSlot(v);
+}
+
+u32* HostVolumeAllocRover(const Volume* v)
+{
+    return &g_volume_locks[ResolveVolumeSlot(v)].alloc_rover;
+}
+
+void HostInvalidateFatCache(const Volume* v)
+{
+    InvalidateFatCacheImpl(v);
+}
+
+struct HostVolumeOpsRegistrar
+{
+    HostVolumeOpsRegistrar()
+    {
+        internal::g_host_volume_ops.lock = &HostLockVolume;
+        internal::g_host_volume_ops.unlock = &HostUnlockVolume;
+        internal::g_host_volume_ops.scratch = &HostVolumeScratch;
+        internal::g_host_volume_ops.slot_index = &HostVolumeSlotIndex;
+        internal::g_host_volume_ops.alloc_rover = &HostVolumeAllocRover;
+        internal::g_host_volume_ops.invalidate_fat_cache = &HostInvalidateFatCache;
+    }
+};
+
+const HostVolumeOpsRegistrar g_host_volume_ops_registrar{};
+#endif
+
+} // namespace
+
 namespace internal
 {
 
-// Driver-wide mutex protecting the public-API surface. Both fat32.cpp
-// and fat32_write.cpp construct Fat32Guard at every entry point;
-// concurrent ring-3 tasks that both reach for FAT32 (e.g. the
-// windows-side openat smoke + the linux-side write-past-EOF smoke
-// racing during boot) would otherwise stomp on the shared g_scratch
-// buffer. Recursive: a public entry that calls back into another
-// public entry (Fat32CreateAtPath -> Fat32LookupPath, etc.) skips
-// re-locking via the owning-task check.
-// Tagged with `kLockClassFat32` so lockdep records every edge
-// `(some other class) -> fat32` that fires during boot. Helps
-// surface any path that holds a higher-class lock (e.g. sched,
-// kobject) across a FAT32 call — that would invert the
-// canonical "filesystem locks below subsystem locks" order.
-constinit sched::Mutex g_fat32_mutex = {.owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassFat32};
+#ifdef DUETOS_HOST_TEST
+// Unused fallback definitions to satisfy linker references from the legacy
+// branch in fat32_internal.h when fat32.cpp IS linked. At runtime
+// `g_host_volume_ops` is always populated before main(), so per-volume
+// `VolumeLockState` buffers and mutexes are always used instead.
+alignas(16) u8 g_scratch[4096] = {};
 
-// Acquire breadcrumb for the driver mutex. Published with a seqlock
-// counter (odd while mutating, even when consistent) so lock-free
-// diagnostic readers (hung-task reports, panic dumps) observe a
-// tear-free (tid, acquire_rip) pair without a C++ data race.
-constinit u64 g_fat32_owner_seq = 0;
-constinit u64 g_fat32_owner_tid = ~u64{0};
-constinit u64 g_fat32_acquire_rip = 0;
-
-void PublishLockOwner(u64 tid, u64 acquire_rip)
-{
-    const u64 seq = __atomic_load_n(&g_fat32_owner_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_fat32_owner_seq, seq + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&g_fat32_owner_tid, tid, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_fat32_acquire_rip, acquire_rip, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_fat32_owner_seq, seq + 2, __ATOMIC_RELEASE);
-}
-
-void ClearLockOwner()
-{
-    PublishLockOwner(~u64{0}, 0);
-}
-
-// Scratch buffer for the BPB sector + any single cluster read.
-// v0 assumes 512 B sectors and ≤ 4 KiB clusters — fits in one
-// page. A future multi-sector read path (larger clusters, 4 KiB
-// native sectors) will need a bigger buffer or a streamed API.
-alignas(16) constinit u8 g_scratch[4096] = {};
-
-Fat32Guard::Fat32Guard()
-{
-    sched::Task* me = sched::CurrentTask();
-    if (me != nullptr && g_fat32_mutex.owner == me)
-    {
-        // Recursive re-entry: the owning task already holds the
-        // mutex. Skip re-locking; ~Fat32Guard must NOT unlock
-        // (owns_ stays false) so the outermost guard owns the
-        // unlock.
-        owns_ = false;
-        return;
-    }
-    // CurrentTask() can be nullptr during early boot before the
-    // scheduler is online — Fat32Probe runs then. Skip the lock in
-    // that case; preemption isn't possible yet, so the race we're
-    // guarding against can't fire.
-    if (me == nullptr)
-    {
-        owns_ = false;
-        return;
-    }
-    sched::MutexLock(&g_fat32_mutex);
-    owns_ = true;
-    PublishLockOwner(sched::CurrentTaskId(), reinterpret_cast<u64>(__builtin_return_address(0)));
-}
+Fat32Guard::Fat32Guard() : owns_(LockVolumeSlot(0u, CurrentReturnAddress())) {}
 
 Fat32Guard::~Fat32Guard()
 {
-    // Only the guard that actually took the lock unlocks it.
-    // Recursive-entry and early-boot (pre-scheduler) guards set
-    // owns_ = false and have nothing to release.
     if (owns_)
-    {
-        ClearLockOwner();
-        sched::MutexUnlock(&g_fat32_mutex);
-    }
+        UnlockVolumeSlot(0u);
 }
 
-// Volatile-zero / volatile-copy — same rationale as the guard
-// and AHCI drivers: prevent clang from lowering a byte loop into
-// libc memset/memcpy, which the freestanding kernel does not link.
+bool ReadSector(u32 handle, u64 lba)
+{
+    return ReadSectorInto(handle, lba, g_mount_lock.io_scratch);
+}
+
+void Fat32InvalidateFatCache()
+{
+    InvalidateFatCacheImpl(nullptr);
+}
+#else
+Fat32VolumeGuard::Fat32VolumeGuard(const Volume* v)
+{
+    if (v == nullptr)
+        return;
+    slot_ = ResolveVolumeSlot(v);
+    owns_ = LockVolumeSlot(slot_, CurrentReturnAddress());
+}
+
+Fat32VolumeGuard::~Fat32VolumeGuard()
+{
+    if (owns_)
+        UnlockVolumeSlot(slot_);
+}
+
+u32 VolumeSlotIndex(const Volume* v)
+{
+    return ResolveVolumeSlot(v);
+}
+
+u8* VolumeScratch(const Volume* v)
+{
+    return g_volume_locks[ResolveVolumeSlot(v)].io_scratch;
+}
+
+u32* VolumeAllocRover(const Volume* v)
+{
+    return &g_volume_locks[ResolveVolumeSlot(v)].alloc_rover;
+}
+
+void Fat32InvalidateFatCache(const Volume* v)
+{
+    InvalidateFatCacheImpl(v);
+}
+#endif
+
+Fat32MountGuard::Fat32MountGuard()
+{
+#ifdef DUETOS_HOST_TEST
+    const u64 me = HostThreadId();
+    if (g_mount_lock.owner_host_tid.load(std::memory_order_acquire) == me)
+    {
+        owns_ = false;
+        return;
+    }
+    g_mount_lock.mutex.lock();
+    g_mount_lock.owner_host_tid.store(me, std::memory_order_release);
+    owns_ = true;
+    PublishLockOwner(g_mount_lock.owner, me, CurrentReturnAddress());
+#else
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr || AtomicLoadAcquire(&g_mount_lock.mutex.owner) == me)
+    {
+        owns_ = false;
+        return;
+    }
+    sched::MutexLock(&g_mount_lock.mutex);
+    owns_ = true;
+    PublishLockOwner(g_mount_lock.owner, sched::CurrentTaskId(), CurrentReturnAddress());
+#endif
+}
+
+Fat32MountGuard::~Fat32MountGuard()
+{
+    if (!owns_)
+        return;
+    ClearLockOwner(g_mount_lock.owner);
+#ifdef DUETOS_HOST_TEST
+    g_mount_lock.owner_host_tid.store(0, std::memory_order_release);
+    g_mount_lock.mutex.unlock();
+#else
+    sched::MutexUnlock(&g_mount_lock.mutex);
+#endif
+}
+
+u8* MountScratch()
+{
+    return g_mount_lock.io_scratch;
+}
+
+// Volatile-zero / volatile-copy — prevent clang from lowering a byte loop
+// into libc memset/memcpy, which the freestanding kernel does not link.
 void VZero(void* p, u64 n)
 {
     auto* b = reinterpret_cast<volatile u8*>(p);
@@ -145,16 +507,8 @@ void VZero(void* p, u64 n)
         b[i] = 0;
 }
 
-// sizeof(DirEntry) is 144 bytes today; the compiler will lower a
-// plain struct-assignment at this size to a memcpy call against a
-// freestanding kernel with no libc. Route every DirEntry copy
-// through this volatile helper to keep link-time honest.
 void CopyEntry(DirEntry& dst, const DirEntry& src)
 {
-    // 8-byte chunked copy with volatile semantics preserved. The
-    // bulk word loop covers all-but-the-last-7 bytes; the byte
-    // tail picks up the rest. volatile u64 / u8 read/store keeps
-    // the compiler from coalescing or reordering even with LTO.
     constexpr u64 kWords = sizeof(DirEntry) / 8;
     constexpr u64 kTailBytes = sizeof(DirEntry) % 8;
     auto* dw = reinterpret_cast<volatile u64*>(&dst);
@@ -170,76 +524,34 @@ void CopyEntry(DirEntry& dst, const DirEntry& src)
     }
 }
 
-// Little-endian readers straight off a byte buffer.
 u16 LeU16(const u8* p)
 {
     return static_cast<u16>(p[0] | (u16(p[1]) << 8));
 }
+
 u32 LeU32(const u8* p)
 {
     return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
 }
 
-// Read one 512 B sector from the volume's partition block device
-// into g_scratch. Returns false on I/O error.
-bool ReadSector(u32 handle, u64 lba)
+bool ReadSectorInto(u32 handle, u64 lba, u8* dst)
 {
-    return drivers::storage::BlockDeviceRead(handle, lba, 1, g_scratch) == 0;
+    return drivers::storage::BlockDeviceRead(handle, lba, 1, dst) == 0;
 }
 
-// Read `sectors_per_cluster` contiguous sectors for a cluster into
-// g_scratch. Bounded by sizeof(g_scratch) / 512 = 8, which matches
-// our v0 test image's 4 KiB cluster. Larger clusters will need a
-// bigger buffer.
 bool ReadCluster(const Volume& v, u32 cluster)
 {
-    if (cluster < 2 || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    if (cluster < 2 || !ValidateGeometry(v, kScratchBytes))
         return false;
+    u8* const scratch = g_volume_locks[ResolveVolumeSlot(&v)].io_scratch;
     const u64 lba = v.data_start_sector + u64(cluster - 2) * v.sectors_per_cluster;
-    return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
+    return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, scratch) == 0;
 }
 
-// Single-entry FAT sector cache. A FAT32 sector at 512 B holds
-// 128 4-byte entries; at 4096 B it holds 1024 — and a sequential
-// cluster-chain walk hits the same sector ~N consecutive times
-// before crossing a sector boundary. Caching one sector at a time
-// turns the per-entry block-layer round-trip into a per-sector one
-// for the dominant case (file reads, directory walks).
-//
-// The cache is a single slot, not a hash table — adding more
-// associativity only pays off for workloads that interleave reads
-// against multiple FAT regions. The chain walker is naturally
-// sector-local; one slot is enough.
-struct FatSectorCache
-{
-    bool valid;
-    u32 block_handle;
-    u64 lba;
-    u32 sector_bytes;
-    u8 data[4096];
-};
-
-constinit FatSectorCache g_fat_cache = {};
-
-void Fat32InvalidateFatCache()
-{
-    g_fat_cache.valid = false;
-    Fat32InvalidateClusterCursorCache();
-}
-
-// Read the FAT entry for `cluster`. Returns 0x0FFFFFFF on I/O error
-// — caller treats it as EOC and the walk terminates cleanly. The
-// I/O failure is surfaced via a WARN log so an operator can tell
-// transient disk failures from a normal end-of-chain (the latter
-// is silent and frequent). FAT32 uses 4 bytes per entry, top 4
-// bits reserved.
 u32 ReadFatEntry(const Volume& v, u32 cluster)
 {
-    if (!ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
-    {
-        KLOG_WARN("fs/fat32", "ReadFatEntry rejected invalid volume geometry");
+    if (!ValidateGeometry(v, kScratchBytes))
         return 0x0FFFFFFFu;
-    }
     // ML-06: compute the FAT byte offset in 64-bit so a hostile/unmasked
     // cluster (>= 0x40000000) can't wrap the multiply. Mirrors exfat.cpp:346.
     const u64 byte_off = u64(cluster) * 4;
@@ -249,99 +561,80 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
         return 0x0FFFFFFFu;
     const u64 lba = v.reserved_sectors + sec_off;
 
-    // Cache hit — same volume's block handle, same FAT sector LBA,
-    // sector size matches what we cached. Returning out of the
-    // cached buffer skips the block-layer call entirely.
-    if (g_fat_cache.valid && g_fat_cache.block_handle == v.block_handle && g_fat_cache.lba == lba &&
-        g_fat_cache.sector_bytes == v.bytes_per_sector)
+    VolumeLockState& state = g_volume_locks[ResolveVolumeSlot(&v)];
+    FatSectorCache& cache = state.fat_cache;
+    const u64 cur_gen = AtomicLoadAcquire(&cache.gen);
+
+    if (cache.cached_gen == cur_gen && cache.block_handle == v.block_handle && cache.lba == lba &&
+        cache.sector_bytes == v.bytes_per_sector)
     {
-        return LeU32(g_fat_cache.data + byte_in_sec) & 0x0FFFFFFFu;
+        return LeU32(cache.data + byte_in_sec) & 0x0FFFFFFFu;
     }
 
-    // Cache miss — read the sector and refill. ReadSector lands
-    // bytes in g_scratch; copy into g_fat_cache.data so subsequent
-    // cluster reads (or unrelated sector consumers) don't clobber
-    // the cached bytes.
-    if (!ReadSector(v.block_handle, lba))
-    {
-        KLOG_WARN_V("fs/fat32", "ReadFatEntry sector read failed; treating chain as EOC", static_cast<u64>(lba));
+    if (!ReadSectorInto(v.block_handle, lba, state.io_scratch))
         return 0x0FFFFFFFu;
-    }
-    const u32 cache_bytes = v.bytes_per_sector <= sizeof(g_fat_cache.data) ? v.bytes_per_sector
-                                                                           : static_cast<u32>(sizeof(g_fat_cache.data));
-    memcpy(g_fat_cache.data, g_scratch, cache_bytes);
-    g_fat_cache.block_handle = v.block_handle;
-    g_fat_cache.lba = lba;
-    g_fat_cache.sector_bytes = v.bytes_per_sector;
-    g_fat_cache.valid = (cache_bytes == v.bytes_per_sector);
 
-    return LeU32(g_scratch + byte_in_sec) & 0x0FFFFFFFu;
+    const u32 cache_bytes = (v.bytes_per_sector <= kScratchBytes) ? v.bytes_per_sector : kScratchBytes;
+#ifdef DUETOS_HOST_TEST
+    std::memcpy(cache.data, state.io_scratch, cache_bytes);
+#else
+    memcpy(cache.data, state.io_scratch, cache_bytes);
+#endif
+    cache.block_handle = v.block_handle;
+    cache.lba = lba;
+    cache.sector_bytes = v.bytes_per_sector;
+    cache.cached_gen = (cache_bytes == v.bytes_per_sector && AtomicLoadAcquire(&cache.gen) == cur_gen) ? cur_gen : 0u;
+
+    return LeU32(state.io_scratch + byte_in_sec) & 0x0FFFFFFFu;
 }
+
 } // namespace internal
 
 bool Fat32BeginBestEffort(u64 timeout_ticks)
 {
-    sched::Task* me = sched::CurrentTask();
-    if (me == nullptr)
-    {
-        // Pre-scheduler: no preemption, so there is nothing to contend
-        // with and nothing to bound. Report success; EndBestEffort is a
-        // no-op for the same reason.
-        return true;
-    }
-    if (internal::g_fat32_mutex.owner == me)
-    {
-        // Already inside a FAT32 scope on this task. Re-entering would
-        // make the paired End release a lock the outer scope still owns.
-        return false;
-    }
-    if (!sched::MutexLockTimed(&internal::g_fat32_mutex, timeout_ticks))
-    {
-        return false;
-    }
-    internal::PublishLockOwner(sched::CurrentTaskId(), reinterpret_cast<u64>(__builtin_return_address(0)));
-    return true;
+    return BeginBestEffortSlot(0u, timeout_ticks, CurrentReturnAddress());
 }
 
 void Fat32EndBestEffort()
 {
-    sched::Task* me = sched::CurrentTask();
-    if (me == nullptr || internal::g_fat32_mutex.owner != me)
-    {
-        return;
-    }
-    internal::ClearLockOwner();
-    sched::MutexUnlock(&internal::g_fat32_mutex);
+    EndBestEffortSlot(0u);
 }
 
-// Hoist the cross-TU primitives into the driver's outer namespace so
-// the public Fat32* function bodies (and the anonymous-namespace
-// helpers below) can call them unqualified. Internal-only consumers
-// outside this TU pick the names up by including fat32_internal.h.
+bool Fat32BeginBestEffortForVolume(const Volume* v, u64 timeout_ticks)
+{
+    if (v == nullptr)
+        return false;
+    return BeginBestEffortSlot(ResolveVolumeSlot(v), timeout_ticks, CurrentReturnAddress());
+}
+
+void Fat32EndBestEffortForVolume(const Volume* v)
+{
+    if (v == nullptr)
+        return;
+    EndBestEffortSlot(ResolveVolumeSlot(v));
+}
+
 using namespace internal;
 
 void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out)
 {
     u64 tid = ~u64{0};
     u64 rip = 0;
-    // Bounded seqlock read: never spin indefinitely during a panic if a
-    // dying CPU stopped mid-update.
-    for (u32 attempt = 0; attempt < 64; ++attempt)
+
+    bool found = false;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
     {
-        const u64 seq_before = __atomic_load_n(&internal::g_fat32_owner_seq, __ATOMIC_ACQUIRE);
-        if ((seq_before & 1u) != 0)
-            continue;
-        const u64 cand_tid = __atomic_load_n(&internal::g_fat32_owner_tid, __ATOMIC_RELAXED);
-        const u64 cand_rip = __atomic_load_n(&internal::g_fat32_acquire_rip, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        const u64 seq_after = __atomic_load_n(&internal::g_fat32_owner_seq, __ATOMIC_ACQUIRE);
-        if (seq_before == seq_after)
+        if (ReadLockOwnerSeqlock(g_volume_locks[i].owner, &tid, &rip))
         {
-            tid = cand_tid;
-            rip = (cand_tid != ~u64{0}) ? cand_rip : 0;
+            found = true;
             break;
         }
     }
+    if (!found)
+    {
+        (void)ReadLockOwnerSeqlock(g_mount_lock.owner, &tid, &rip);
+    }
+
     if (tid_out != nullptr)
         *tid_out = tid;
     if (acquire_rip_out != nullptr)
@@ -351,24 +644,15 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out)
 namespace
 {
 
-// Volume registry. Flat array, handed-out by Fat32Probe (slots 0..N-1)
-// and Fat32MountForeignReadOnly (slots 1..N-1, NEVER slot 0).
-// kMaxVolumes == 16 matches the block layer's cap. TU-private to
-// fat32.cpp — other TUs reach volumes through Fat32Volume /
-// Fat32VolumeCount.
-constinit Volume g_volumes[kMaxVolumes] = {};
-constinit bool g_volume_used[kMaxVolumes] = {};
-constinit u32 g_volume_count = 0;
-
 void RecomputeVolumeHighWater()
 {
     u32 high = 0;
     for (u32 i = 0; i < kMaxVolumes; ++i)
     {
-        if (g_volume_used[i])
+        if (AtomicLoadRelaxed(&g_volume_used[i]))
             high = i + 1;
     }
-    g_volume_count = high;
+    AtomicStoreRelease(&g_volume_count, high);
 }
 
 // Find the lowest free registry slot in [min_slot, kMaxVolumes).
@@ -378,90 +662,93 @@ u32 FindFreeVolumeSlot(u32 min_slot)
 {
     for (u32 i = min_slot; i < kMaxVolumes; ++i)
     {
-        if (!g_volume_used[i])
+        if (!AtomicLoadRelaxed(&g_volume_used[i]))
             return i;
     }
     return kMaxVolumes;
 }
 
-// Parse LBA 0 of `block_handle` into `v` and validate all BPB geometry
-// invariants through the single `ValidateGeometry` chokepoint. Shared
-// by EVERY Volume-building path (`Fat32Probe` and
-// `Fat32MountForeignReadOnly`) so no volume with zero/non-power-of-two/
-// overflowing geometry can ever reach FAT walkers or writers.
-bool ParseAndValidateBpb(u32 block_handle, Volume& v)
+// Parse LBA 0 of `block_handle` into `v` using caller-supplied direct-mapped
+// `scratch` (`kScratchBytes`), validating all BPB geometry invariants through
+// `ValidateGeometry`. Never emits logs while the mount mutex is held; returns
+// failure details via `fail_msg_out` / `geom_out` for post-unlock logging.
+bool ParseAndValidateBpb(u32 block_handle, Volume& v, u8* scratch, const char** fail_msg_out, GeometryStatus* geom_out)
 {
     VZero(&v, sizeof(v));
+    if (fail_msg_out != nullptr)
+        *fail_msg_out = nullptr;
+    if (geom_out != nullptr)
+        *geom_out = GeometryStatus::Ok;
+
     const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
-    if (dev_sector_size < kMinSectorBytes || dev_sector_size > sizeof(g_scratch) || !IsPowerOfTwo(dev_sector_size))
+    if (dev_sector_size < kMinSectorBytes || dev_sector_size > kScratchBytes || !IsPowerOfTwo(dev_sector_size))
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "probe: unsupported block-device sector size");
+        if (fail_msg_out != nullptr)
+            *fail_msg_out = "probe: unsupported block-device sector size";
         return false;
     }
 
-    // Read LBA 0 of the partition = candidate BPB sector.
-    if (!ReadSector(block_handle, 0))
+    if (!ReadSectorInto(block_handle, 0, scratch))
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "probe: LBA 0 read failed");
+        if (fail_msg_out != nullptr)
+            *fail_msg_out = "probe: LBA 0 read failed";
         return false;
     }
 
-    // Signature at 510/511.
-    if (g_scratch[510] != 0x55 || g_scratch[511] != 0xAA)
-    {
+    if (scratch[510] != 0x55 || scratch[511] != 0xAA)
         return false;
-    }
-    // FAT32-class marker: "FAT32   " at bytes 82..89. Accept the
-    // substring, not the full 8 bytes, so mkfs.fat variants that
-    // pad differently still pass.
-    const u8* ft = g_scratch + 82;
+
+    const u8* ft = scratch + 82;
     if (ft[0] != 'F' || ft[1] != 'A' || ft[2] != 'T' || ft[3] != '3' || ft[4] != '2')
-    {
         return false;
-    }
 
     v.block_handle = block_handle;
-    v.bytes_per_sector = LeU16(g_scratch + 11);
-    v.sectors_per_cluster = g_scratch[13];
-    v.reserved_sectors = LeU16(g_scratch + 14);
-    v.num_fats = g_scratch[16];
-    v.fat_size_sectors = LeU32(g_scratch + 36);
-    v.total_sectors = LeU32(g_scratch + 32);
-    v.root_cluster = LeU32(g_scratch + 44);
+    v.bytes_per_sector = LeU16(scratch + 11);
+    v.sectors_per_cluster = scratch[13];
+    v.reserved_sectors = LeU16(scratch + 14);
+    v.num_fats = scratch[16];
+    v.fat_size_sectors = LeU32(scratch + 36);
+    v.total_sectors = LeU32(scratch + 32);
+    v.root_cluster = LeU32(scratch + 44);
 
     if (!ComputeDataStartSector(v.reserved_sectors, v.num_fats, v.fat_size_sectors, &v.data_start_sector))
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB data_start_sector overflows u32 — refusing volume");
+        if (fail_msg_out != nullptr)
+            *fail_msg_out = "BPB data_start_sector overflows u32 — refusing volume";
         return false;
     }
 
-    const GeometryStatus geom = CheckGeometry(v, static_cast<u32>(sizeof(g_scratch)));
+    const GeometryStatus geom = CheckGeometry(v, kScratchBytes);
     if (geom != GeometryStatus::Ok)
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB failed ValidateGeometry — refusing volume");
-        KLOG_DEBUG_S("fs/fat32", "ValidateGeometry failure", "status", GeometryStatusName(geom));
+        if (fail_msg_out != nullptr)
+            *fail_msg_out = "BPB failed ValidateGeometry — refusing volume";
+        if (geom_out != nullptr)
+            *geom_out = geom;
         return false;
     }
 
-    // Sector-addressing math in ReadSector/ReadCluster issues counts in
-    // units of the underlying block device's native sector size.
     if (v.bytes_per_sector != dev_sector_size)
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB bytes_per_sector mismatches block device — refusing volume");
+        if (fail_msg_out != nullptr)
+            *fail_msg_out = "BPB bytes_per_sector mismatches block device — refusing volume";
         return false;
     }
 
-    // Capture the DuetOS-ownership markers from the BPB (BS_VolID at
-    // offset 67, BS_VolLab at offset 71).
-    v.volume_id = LeU32(g_scratch + 67);
+    v.volume_id = LeU32(scratch + 67);
     for (u32 i = 0; i < 11; ++i)
-        v.volume_label[i] = static_cast<char>(g_scratch[71 + i]);
+        v.volume_label[i] = static_cast<char>(scratch[71 + i]);
     v.volume_label[11] = '\0';
     return true;
 }
 
 void LogEntry(const DirEntry& e)
 {
+#ifdef DUETOS_HOST_TEST
+    HostSerialWrite(e.name);
+    HostSerialWriteHex(static_cast<u64>(e.attributes));
+    HostSerialWriteFatAttr(static_cast<u64>(e.attributes));
+#else
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[fs/fat32]   - ");
@@ -474,6 +761,7 @@ void LogEntry(const DirEntry& e)
     SerialWrite("  size=");
     SerialWriteHex(static_cast<u64>(e.size_bytes));
     SerialWrite("\n");
+#endif
 }
 
 } // namespace
@@ -484,10 +772,6 @@ bool Fat32VolumeIsDuetOsOwned(const Volume* v)
         return false;
     if (v->volume_id != kDuetOsVolumeId)
         return false;
-    // The BPB label is space-padded to 11 bytes; match the
-    // kDuetOsVolumeLabel prefix ("DUETOS") exactly, then require the
-    // remaining characters to be spaces or NUL so a foreign label like
-    // "DUETOSX" can't pass on the prefix alone.
     u32 i = 0;
     for (; kDuetOsVolumeLabel[i] != '\0'; ++i)
     {
@@ -511,92 +795,189 @@ bool Fat32VolumeIsReadOnly(const Volume* v)
 bool Fat32Probe(u32 block_handle, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Probe");
-    using arch::SerialWrite;
 
-    Fat32Guard guard;
-    for (u32 i = 0; i < kMaxVolumes; ++i)
+    enum class Outcome : u8
     {
-        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle && !g_volumes[i].read_only)
+        Adopted,
+        AlreadyMounted,
+        RegistryFull,
+        BpbFailed,
+        Foreign,
+        RootWalkFailed,
+    };
+
+    Outcome outcome = Outcome::BpbFailed;
+    const char* bpb_fail_msg = nullptr;
+    GeometryStatus bpb_geom = GeometryStatus::Ok;
+    u32 adopted_slot = kMaxVolumes;
+    u32 foreign_vol_id = 0;
+    u32 log_bps = 0;
+    u32 log_spc = 0;
+    u32 log_res = 0;
+    u32 log_fat_size = 0;
+    u32 log_root_cluster = 0;
+    u32 log_data_start = 0;
+
+    {
+        Fat32MountGuard guard;
+        for (u32 i = 0; i < kMaxVolumes; ++i)
         {
-            if (out_index != nullptr)
-                *out_index = i;
-            return true;
+            if (AtomicLoadRelaxed(&g_volume_used[i]) && g_volumes[i].block_handle == block_handle &&
+                !g_volumes[i].read_only)
+            {
+                adopted_slot = i;
+                outcome = Outcome::AlreadyMounted;
+                break;
+            }
+        }
+
+        if (outcome != Outcome::AlreadyMounted)
+        {
+            const u32 slot = FindFreeVolumeSlot(/*min_slot=*/0);
+            if (slot >= kMaxVolumes)
+            {
+                outcome = Outcome::RegistryFull;
+            }
+            else
+            {
+                VolumeSlotGuard slot_guard(slot);
+                Volume& v = g_volumes[slot];
+                if (!ParseAndValidateBpb(block_handle, v, MountScratch(), &bpb_fail_msg, &bpb_geom))
+                {
+                    VZero(&v, sizeof(v));
+                    outcome = Outcome::BpbFailed;
+                }
+                else if (!Fat32VolumeIsDuetOsOwned(&v))
+                {
+                    foreign_vol_id = v.volume_id;
+                    VZero(&v, sizeof(v));
+                    outcome = Outcome::Foreign;
+                }
+                else
+                {
+                    v.read_only = false;
+                    g_volume_locks[slot].alloc_rover = 2;
+                    Fat32InvalidateFatCache(&v);
+                    if (!WalkRootIntoSnapshot(v, v.root_cluster))
+                    {
+                        VZero(&v, sizeof(v));
+                        outcome = Outcome::RootWalkFailed;
+                    }
+                    else
+                    {
+                        log_bps = v.bytes_per_sector;
+                        log_spc = v.sectors_per_cluster;
+                        log_res = v.reserved_sectors;
+                        log_fat_size = v.fat_size_sectors;
+                        log_root_cluster = v.root_cluster;
+                        log_data_start = v.data_start_sector;
+                        AtomicStoreRelease(&g_volume_used[slot], true);
+                        RecomputeVolumeHighWater();
+                        Fat32InvalidateFatCache(&v);
+                        Fat32InvalidatePathCache(&v);
+                        adopted_slot = slot;
+                        outcome = Outcome::Adopted;
+                    }
+                }
+            }
         }
     }
 
-    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/0);
-    if (slot >= kMaxVolumes)
+    if (outcome == Outcome::AlreadyMounted)
+    {
+        if (out_index != nullptr)
+            *out_index = adopted_slot;
+        return true;
+    }
+    if (outcome == Outcome::RegistryFull)
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "volume registry full");
         return false;
     }
-
-    Volume& v = g_volumes[slot];
-    if (!ParseAndValidateBpb(block_handle, v))
+    if (outcome == Outcome::BpbFailed)
     {
-        VZero(&v, sizeof(v));
+        if (bpb_fail_msg != nullptr)
+            core::Log(core::LogLevel::Warn, "fs/fat32", bpb_fail_msg);
+        if (bpb_geom != GeometryStatus::Ok)
+            KLOG_DEBUG_S("fs/fat32", "ValidateGeometry failure", "status", GeometryStatusName(bpb_geom));
         return false;
     }
-
-    // Adoption gate: DuetOS only registers volumes it owns as writable
-    // system volumes. A foreign FAT volume is recognised and logged but
-    // NOT added to the registry — otherwise it could become
-    // Fat32Volume(0), which the boot-time persistence sinks
-    // (KERNEL.LOG / KERNEL.FIX / KERNEL.KPATH) and ~all of the kernel's
-    // FAT-backed storage treat as "the system data volume". Adopting a
-    // Windows EFI System Partition there would write DuetOS files into
-    // the user's Windows install. Inert-by-default: no DuetOS marker →
-    // not adopted (explicit read-only interop mount lives in
-    // `Fat32MountForeignReadOnly` / `VfsMountForeignFat32ReadOnly`).
-    if (!Fat32VolumeIsDuetOsOwned(&v))
+    if (outcome == Outcome::Foreign)
     {
+#ifdef DUETOS_HOST_TEST
+        HostSerialWrite("[fs/fat32] foreign FAT volume");
+        HostSerialWriteHex(static_cast<u64>(block_handle));
+        HostSerialWriteHex(static_cast<u64>(foreign_vol_id));
+#else
+        using arch::SerialWrite;
         SerialWrite("[fs/fat32] foreign FAT volume (no DuetOS marker) — not adopting; handle=");
         arch::SerialWriteHex(static_cast<u64>(block_handle));
         SerialWrite(" volume_id=");
-        arch::SerialWriteHex(static_cast<u64>(v.volume_id));
+        arch::SerialWriteHex(static_cast<u64>(foreign_vol_id));
         SerialWrite("\n");
-        VZero(&v, sizeof(v));
+#endif
         return false;
     }
-    v.read_only = false;
-
-    SerialWrite("[fs/fat32] volume:");
-    SerialWrite(" handle=");
-    arch::SerialWriteHex(static_cast<u64>(block_handle));
-    SerialWrite(" bps=");
-    arch::SerialWriteHex(static_cast<u64>(v.bytes_per_sector));
-    SerialWrite(" spc=");
-    arch::SerialWriteHex(static_cast<u64>(v.sectors_per_cluster));
-    SerialWrite(" res=");
-    arch::SerialWriteHex(static_cast<u64>(v.reserved_sectors));
-    SerialWrite(" fat_size=");
-    arch::SerialWriteHex(static_cast<u64>(v.fat_size_sectors));
-    SerialWrite(" root_cluster=");
-    arch::SerialWriteHex(static_cast<u64>(v.root_cluster));
-    SerialWrite(" data_start=");
-    arch::SerialWriteHex(static_cast<u64>(v.data_start_sector));
-    SerialWrite("\n");
-
-    if (!WalkRootIntoSnapshot(v, v.root_cluster))
+    if (outcome == Outcome::RootWalkFailed)
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "root directory walk failed");
-        VZero(&v, sizeof(v));
         return false;
     }
-    for (u32 i = 0; i < v.root_entry_count; ++i)
+
+#ifdef DUETOS_HOST_TEST
+    (void)log_bps;
+    (void)log_spc;
+    (void)log_res;
+    (void)log_fat_size;
+    (void)log_root_cluster;
+    (void)log_data_start;
+#else
     {
-        LogEntry(v.root_entries[i]);
+        using arch::SerialWrite;
+        SerialWrite("[fs/fat32] volume:");
+        SerialWrite(" handle=");
+        arch::SerialWriteHex(static_cast<u64>(block_handle));
+        SerialWrite(" bps=");
+        arch::SerialWriteHex(static_cast<u64>(log_bps));
+        SerialWrite(" spc=");
+        arch::SerialWriteHex(static_cast<u64>(log_spc));
+        SerialWrite(" res=");
+        arch::SerialWriteHex(static_cast<u64>(log_res));
+        SerialWrite(" fat_size=");
+        arch::SerialWriteHex(static_cast<u64>(log_fat_size));
+        SerialWrite(" root_cluster=");
+        arch::SerialWriteHex(static_cast<u64>(log_root_cluster));
+        SerialWrite(" data_start=");
+        arch::SerialWriteHex(static_cast<u64>(log_data_start));
+        SerialWrite("\n");
+    }
+#endif
+
+    // Log root snapshot entries outside any held mutex by copying one entry
+    // at a time (~144 B stack) under the volume's own lock.
+    const Volume* vol = Fat32Volume(adopted_slot);
+    if (vol != nullptr)
+    {
+        for (u32 i = 0; i < kMaxDirEntries; ++i)
+        {
+            DirEntry entry_copy{};
+            bool has_entry = false;
+            {
+                Fat32VolumeGuard vguard(vol);
+                if (i < vol->root_entry_count)
+                {
+                    CopyEntry(entry_copy, vol->root_entries[i]);
+                    has_entry = true;
+                }
+            }
+            if (!has_entry)
+                break;
+            LogEntry(entry_copy);
+        }
     }
 
-    g_volume_used[slot] = true;
-    RecomputeVolumeHighWater();
-    Fat32InvalidateFatCache();
     if (out_index != nullptr)
-        *out_index = slot;
-    // Register the adopted (DuetOS-owned) volume's whole partition with
-    // the block-layer write chokepoint, so its writes are permitted when
-    // owned-write enforcement is on. Only volumes that passed the
-    // ownership gate above reach here.
+        *out_index = adopted_slot;
     drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
                                           "fat32-system");
     return true;
@@ -615,93 +996,159 @@ void Fat32ProbeAllBlockDevices()
 bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32MountForeignReadOnly");
-    using arch::SerialWrite;
-    Fat32Guard guard;
 
-    // Idempotent reuse if this block handle is already mounted read-only
-    // at an interop slot (>= 1).
-    for (u32 i = 1; i < kMaxVolumes; ++i)
+    enum class Outcome : u8
     {
-        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle && g_volumes[i].read_only)
+        Mounted,
+        AlreadyMounted,
+        RegistryFull,
+        BpbFailed,
+        RootWalkFailed,
+    };
+
+    Outcome outcome = Outcome::BpbFailed;
+    const char* bpb_fail_msg = nullptr;
+    GeometryStatus bpb_geom = GeometryStatus::Ok;
+    u32 mounted_slot = kMaxVolumes;
+    u32 log_vol_id = 0;
+
+    {
+        Fat32MountGuard guard;
+        for (u32 i = 1; i < kMaxVolumes; ++i)
         {
-            if (out_index != nullptr)
-                *out_index = i;
-            return true;
+            if (AtomicLoadRelaxed(&g_volume_used[i]) && g_volumes[i].block_handle == block_handle &&
+                g_volumes[i].read_only)
+            {
+                mounted_slot = i;
+                outcome = Outcome::AlreadyMounted;
+                break;
+            }
+        }
+
+        if (outcome != Outcome::AlreadyMounted)
+        {
+            // Foreign interop mounts ALWAYS land at slot >= 1 (NEVER slot 0).
+            const u32 slot = FindFreeVolumeSlot(/*min_slot=*/1);
+            if (slot >= kMaxVolumes)
+            {
+                outcome = Outcome::RegistryFull;
+            }
+            else
+            {
+                VolumeSlotGuard slot_guard(slot);
+                Volume& v = g_volumes[slot];
+                if (!ParseAndValidateBpb(block_handle, v, MountScratch(), &bpb_fail_msg, &bpb_geom))
+                {
+                    VZero(&v, sizeof(v));
+                    outcome = Outcome::BpbFailed;
+                }
+                else
+                {
+                    v.read_only = true;
+                    g_volume_locks[slot].alloc_rover = 2;
+                    Fat32InvalidateFatCache(&v);
+                    if (!WalkRootIntoSnapshot(v, v.root_cluster))
+                    {
+                        VZero(&v, sizeof(v));
+                        outcome = Outcome::RootWalkFailed;
+                    }
+                    else
+                    {
+                        log_vol_id = v.volume_id;
+                        AtomicStoreRelease(&g_volume_used[slot], true);
+                        RecomputeVolumeHighWater();
+                        Fat32InvalidateFatCache(&v);
+                        Fat32InvalidatePathCache(&v);
+                        mounted_slot = slot;
+                        outcome = Outcome::Mounted;
+                    }
+                }
+            }
         }
     }
 
-    // Foreign interop mounts ALWAYS land at slot >= 1 (NEVER slot 0),
-    // even when no DuetOS-owned volume is registered at slot 0.
-    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/1);
-    if (slot >= kMaxVolumes)
+    if (outcome == Outcome::AlreadyMounted)
+    {
+        if (out_index != nullptr)
+            *out_index = mounted_slot;
+        return true;
+    }
+    if (outcome == Outcome::RegistryFull)
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "foreign RO mount: volume registry full");
         return false;
     }
-
-    Volume& v = g_volumes[slot];
-    if (!ParseAndValidateBpb(block_handle, v))
+    if (outcome == Outcome::BpbFailed)
     {
-        VZero(&v, sizeof(v));
+        if (bpb_fail_msg != nullptr)
+            core::Log(core::LogLevel::Warn, "fs/fat32", bpb_fail_msg);
+        if (bpb_geom != GeometryStatus::Ok)
+            KLOG_DEBUG_S("fs/fat32", "ValidateGeometry failure", "status", GeometryStatusName(bpb_geom));
         return false;
     }
-    v.read_only = true;
-
-    if (!WalkRootIntoSnapshot(v, v.root_cluster))
+    if (outcome == Outcome::RootWalkFailed)
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "foreign RO mount: root directory walk failed");
-        VZero(&v, sizeof(v));
         return false;
     }
 
-    g_volume_used[slot] = true;
-    RecomputeVolumeHighWater();
-    Fat32InvalidateFatCache();
     if (out_index != nullptr)
-        *out_index = slot;
+        *out_index = mounted_slot;
 
-    // Deliberately do NOT call BlockOwnedRegionAdd: the volume is
-    // foreign and read-only, so both the FAT32 read_only flag and the
-    // block-layer owned-write chokepoint refuse any mutation.
-    SerialWrite("[fs/fat32] foreign FAT volume mounted READ-ONLY: handle=");
-    arch::SerialWriteHex(static_cast<u64>(block_handle));
-    SerialWrite(" slot=");
-    arch::SerialWriteHex(static_cast<u64>(slot));
-    SerialWrite(" volume_id=");
-    arch::SerialWriteHex(static_cast<u64>(v.volume_id));
-    SerialWrite("\n");
+#ifdef DUETOS_HOST_TEST
+    (void)log_vol_id;
+#else
+    {
+        using arch::SerialWrite;
+        SerialWrite("[fs/fat32] foreign FAT volume mounted READ-ONLY: handle=");
+        arch::SerialWriteHex(static_cast<u64>(block_handle));
+        SerialWrite(" slot=");
+        arch::SerialWriteHex(static_cast<u64>(mounted_slot));
+        SerialWrite(" volume_id=");
+        arch::SerialWriteHex(static_cast<u64>(log_vol_id));
+        SerialWrite("\n");
+    }
+#endif
     return true;
 }
 
 u32 Fat32VolumeCount()
 {
-    return g_volume_count;
+    return AtomicLoadAcquire(&g_volume_count);
 }
 
 const Volume* Fat32Volume(u32 index)
 {
-    if (index >= kMaxVolumes || !g_volume_used[index])
+    if (index >= kMaxVolumes || !AtomicLoadAcquire(&g_volume_used[index]))
         return nullptr;
     return &g_volumes[index];
 }
 
 bool Fat32ForgetVolume(u32 block_handle)
 {
-    Fat32Guard guard;
+    Fat32MountGuard guard;
     for (u32 i = 0; i < kMaxVolumes; ++i)
     {
-        if (!g_volume_used[i] || g_volumes[i].block_handle != block_handle)
-        {
+        if (!AtomicLoadRelaxed(&g_volume_used[i]) || g_volumes[i].block_handle != block_handle)
             continue;
-        }
         // Clear in place without shifting higher slots down: shifting
         // would invalidate active mount-table indices AND could slide a
         // foreign read-only volume from slot >= 1 down into slot 0.
-        g_volume_used[i] = false;
-        VZero(&g_volumes[i], sizeof(g_volumes[i]));
-        RecomputeVolumeHighWater();
-        Fat32InvalidateFatCache();
-        Fat32InvalidatePathCache();
+        //
+        // Unpublish the slot first so new Fat32Volume(i) lookups immediately
+        // return nullptr, then acquire slot i's per-volume lock
+        // (`kLockClassFat32Mount -> kLockClassFat32`) to drain any in-flight
+        // Fat32VolumeGuard holder before invalidating caches and zeroing
+        // g_volumes[i].
+        AtomicStoreRelease(&g_volume_used[i], false);
+        {
+            VolumeSlotGuard slot_guard(i);
+            Fat32InvalidateFatCache(&g_volumes[i]);
+            Fat32InvalidatePathCache(&g_volumes[i]);
+            g_volume_locks[i].alloc_rover = 2;
+            VZero(&g_volumes[i], sizeof(g_volumes[i]));
+            RecomputeVolumeHighWater();
+        }
         return true;
     }
     return false;
@@ -710,32 +1157,38 @@ bool Fat32ForgetVolume(u32 block_handle)
 ::duetos::core::Result<void> Fat32Shutdown()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Shutdown");
-    Fat32Guard guard;
     u32 dropped = 0;
-    for (u32 i = 0; i < kMaxVolumes; ++i)
     {
-        if (g_volume_used[i])
-            ++dropped;
-        g_volume_used[i] = false;
-        VZero(&g_volumes[i], sizeof(g_volumes[i]));
+        Fat32MountGuard guard;
+        for (u32 i = 0; i < kMaxVolumes; ++i)
+        {
+            if (AtomicLoadRelaxed(&g_volume_used[i]))
+                ++dropped;
+            AtomicStoreRelease(&g_volume_used[i], false);
+            VolumeSlotGuard slot_guard(i);
+            Fat32InvalidateFatCache(&g_volumes[i]);
+            Fat32InvalidatePathCache(&g_volumes[i]);
+            g_volume_locks[i].alloc_rover = 2;
+            VZero(&g_volumes[i], sizeof(g_volumes[i]));
+        }
+        AtomicStoreRelease(&g_volume_count, 0u);
+        Fat32InvalidateFatCache(nullptr);
+        Fat32InvalidatePathCache(nullptr);
     }
-    g_volume_count = 0;
-    Fat32InvalidateFatCache();
-    Fat32InvalidatePathCache();
+#ifdef DUETOS_HOST_TEST
+    (void)dropped;
+#else
     arch::SerialWrite("[fs/fat32] shutdown: dropped ");
     arch::SerialWriteHex(static_cast<u64>(dropped));
     arch::SerialWrite(" volume snapshot(s)\n");
+#endif
     return {};
 }
 
+#ifndef DUETOS_HOST_TEST
 namespace
 {
 
-// Self-register fs/fat32 as a fault domain via KERNEL_INITCALL
-// (Phase::Drivers). Init re-probes every block handle (matching
-// the boot path's probe step but without a CRUD payload);
-// teardown drops the in-memory volume registry so the re-probe
-// lands cleanly.
 ::duetos::core::Result<void> RegisterFat32Module()
 {
     ::duetos::security::RegisterDriverDomain(
@@ -752,5 +1205,6 @@ namespace
 } // namespace
 
 KERNEL_INITCALL(Drivers, "fs/fat32.module", RegisterFat32Module)
+#endif
 
 } // namespace duetos::fs::fat32

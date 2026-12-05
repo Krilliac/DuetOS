@@ -636,6 +636,13 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->name = p->name_storage;
     p->as = as;
     p->root = root;
+    p->vfs_root_lock = {};
+    p->root_node = fs::VfsNode{};
+    p->has_custom_vfs_root = false;
+    if (spawn_parent != nullptr && root == spawn_parent->root && ProcessHasCustomVfsRoot(spawn_parent))
+    {
+        (void)ProcessInheritRoot(p, spawn_parent);
+    }
     p->user_code_va = user_code_va;
     p->user_stack_va = user_stack_va;
     p->user_rsp_init = 0; // loader overrides if it wants a custom rsp
@@ -960,6 +967,144 @@ bool ProcessInstallPublicationGateBeforePublish(Process* process, ProcessPublica
 
     process->publication_gate = gate;
     process->publication_gate_context = context;
+    return true;
+}
+
+bool ProcessSetVfsRoot(Process* proc, const fs::VfsNode& node)
+{
+    if (proc == nullptr)
+    {
+        return false;
+    }
+    // Validate BEFORE taking proc->vfs_root_lock because VfsNodeIsDir on
+    // RamVol calls RamVolStat (which takes RamVol's own lock).
+    if (!fs::VfsNodeIsValid(node) || !fs::VfsNodeIsDir(node))
+    {
+        return false;
+    }
+    if (node.backend == fs::VfsBackend::Ramfs && node.ramfs == nullptr)
+    {
+        return false;
+    }
+    if (node.backend == fs::VfsBackend::RamVol && node.ramvol_path[0] != '/')
+    {
+        return false;
+    }
+
+    const fs::RamfsNode* fallback_ramfs = (node.backend == fs::VfsBackend::Ramfs) ? node.ramfs : fs::RamfsSandboxRoot();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    proc->root_node = node;
+    proc->has_custom_vfs_root = true;
+    proc->root = fallback_ramfs;
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+    return true;
+}
+
+bool ProcessHasCustomVfsRoot(const Process* proc)
+{
+    if (proc == nullptr)
+    {
+        return false;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    const bool custom = proc->has_custom_vfs_root && fs::VfsNodeIsValid(proc->root_node);
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+    return custom;
+}
+
+bool ProcessSnapshotVfsRoot(const Process* proc, fs::VfsNode* out_node, bool* out_has_custom,
+                            const fs::RamfsNode** out_ramfs)
+{
+    if (out_has_custom != nullptr)
+    {
+        *out_has_custom = false;
+    }
+    if (out_ramfs != nullptr)
+    {
+        *out_ramfs = nullptr;
+    }
+    if (out_node != nullptr)
+    {
+        *out_node = fs::VfsNode{};
+    }
+    if (proc == nullptr)
+    {
+        return false;
+    }
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    const bool has_custom = proc->has_custom_vfs_root && fs::VfsNodeIsValid(proc->root_node);
+    const fs::VfsNode node_snap = proc->root_node;
+    const fs::RamfsNode* ramfs_snap = proc->root;
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+
+    if (has_custom)
+    {
+        if (out_has_custom != nullptr)
+        {
+            *out_has_custom = true;
+        }
+        if (out_node != nullptr)
+        {
+            *out_node = node_snap;
+        }
+        if (out_ramfs != nullptr)
+        {
+            *out_ramfs = (node_snap.backend == fs::VfsBackend::Ramfs) ? node_snap.ramfs : nullptr;
+        }
+        return true;
+    }
+    if (ramfs_snap == nullptr)
+    {
+        return false;
+    }
+    if (out_node != nullptr)
+    {
+        *out_node = fs::VfsNodeFromRamfs(ramfs_snap);
+    }
+    if (out_ramfs != nullptr)
+    {
+        *out_ramfs = ramfs_snap;
+    }
+    return true;
+}
+
+bool ProcessInheritRoot(Process* dst, const Process* src)
+{
+    if (dst == nullptr || src == nullptr)
+    {
+        return false;
+    }
+    if (dst == src)
+    {
+        return true;
+    }
+
+    // Snapshot src first, then publish into dst — never nest two Process locks.
+    const sync::IrqFlags src_flags = sync::SpinLockAcquire(src->vfs_root_lock);
+    const bool has_custom = src->has_custom_vfs_root && fs::VfsNodeIsValid(src->root_node);
+    const fs::VfsNode node_snap = src->root_node;
+    const fs::RamfsNode* ramfs_snap = src->root;
+    sync::SpinLockRelease(src->vfs_root_lock, src_flags);
+
+    if (!has_custom && ramfs_snap == nullptr)
+    {
+        return false;
+    }
+
+    const sync::IrqFlags dst_flags = sync::SpinLockAcquire(dst->vfs_root_lock);
+    dst->root = ramfs_snap != nullptr ? ramfs_snap : fs::RamfsSandboxRoot();
+    if (has_custom)
+    {
+        dst->root_node = node_snap;
+        dst->has_custom_vfs_root = true;
+    }
+    else
+    {
+        dst->root_node = fs::VfsNode{};
+        dst->has_custom_vfs_root = false;
+    }
+    sync::SpinLockRelease(dst->vfs_root_lock, dst_flags);
     return true;
 }
 

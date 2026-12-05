@@ -102,6 +102,10 @@ constexpr char kSystemSentinelPayload[] = "DuetOS installer v0 — system partit
                                           "Layout: /esp (ESP, FAT32), /system (Microsoft Basic Data, FAT32).\n"
                                           "Crash-dump partition reserved with kDuetCrashDumpTypeGuid.\n";
 
+constexpr char kDuetFsSentinelPayload[] = "DuetOS installer v1 — DuetFS system partition initialised\n"
+                                          "Layout: /esp (ESP, FAT32), /system (DuetFS, journalled + CRC).\n"
+                                          "Crash-dump partition reserved with kDuetCrashDumpTypeGuid.\n";
+
 // Write `len` bytes at `path`, replacing any existing file via stage-first
 // atomic replacement:
 //   1. Write full payload to sibling `<path>.tmp`.
@@ -143,17 +147,122 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
     return false;
 }
 
-// Stage a kernel image into a slot path on the ESP and validate
-// the on-disk artifact: directory entry size must match and a
-// chunked read-back must compare byte-for-byte against the source.
-// Polling block I/O — fine in the shell-driven install flow.
-bool StageSlotKernel(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len)
+// Ensure `dir_path` exists as a directory on `vol` (idempotent).
+bool EnsureEspDir(const fat32::Volume* vol, const char* dir_path)
 {
-    if (path == nullptr || bytes == nullptr || len == 0)
+    if (vol == nullptr || dir_path == nullptr)
+        return false;
+    fat32::DirEntry existing{};
+    if (fat32::Fat32LookupPath(vol, dir_path, &existing))
+        return (existing.attributes & 0x10) != 0;
+    return fat32::Fat32MkdirAtPath(vol, dir_path);
+}
+
+bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes, u64 explicit_efi_len,
+                          bool allow_ramfs_fallback, bool* out_efi_staged)
+{
+    if (out_efi_staged != nullptr)
+        *out_efi_staged = false;
+    if (vol == nullptr)
+        return false;
+    if (!EnsureEspDir(vol, "/EFI"))
+        return false;
+    if (!EnsureEspDir(vol, "/EFI/BOOT"))
+        return false;
+    if (!EnsureEspDir(vol, "/boot"))
+        return false;
+    if (!EnsureEspDir(vol, "/boot/grub"))
+        return false;
+    // Drop BOOTX64.EFI bytes at the canonical UEFI removable-media path.
+    // Explicit payload (e.g. from signed updater or InstallWithArtifacts)
+    // takes precedence; otherwise fall back to the build-embedded RAMFS blob.
+    const u8* efi_bytes = explicit_efi_bytes;
+    u64 efi_len = explicit_efi_len;
+    if ((efi_bytes == nullptr || efi_len == 0) && allow_ramfs_fallback)
+    {
+        efi_bytes = RamfsBootX64EfiBytes();
+        efi_len = RamfsBootX64EfiSize();
+    }
+    if (efi_bytes != nullptr && efi_len > 0)
+    {
+        if (!StageFileVerified(vol, "/EFI/BOOT/BOOTX64.EFI", efi_bytes, efi_len))
+            return false;
+        if (out_efi_staged != nullptr)
+            *out_efi_staged = true;
+    }
+    return true;
+}
+
+bool WriteDuetFsSystemSentinel(const duetfs::Device* dev)
+{
+    if (dev == nullptr || dev->read == nullptr || dev->write == nullptr || dev->read_only != 0)
+        return false;
+    constexpr char kEtcDir[] = "/etc";
+    constexpr char kSentinelPath[] = "/etc/installed";
+    u32 etc_node = 0;
+    const u32 dir_st = duetfs::duetfs_create_path(dev, reinterpret_cast<const u8*>(kEtcDir), sizeof(kEtcDir),
+                                                  duetfs::kKindDir, &etc_node);
+    if (dir_st != duetfs::kStatusOk && dir_st != duetfs::kStatusNameExists)
+        return false;
+
+    u32 sentinel_node = 0;
+    const u32 file_st = duetfs::duetfs_create_path(dev, reinterpret_cast<const u8*>(kSentinelPath),
+                                                   sizeof(kSentinelPath), duetfs::kKindFile, &sentinel_node);
+    if (file_st != duetfs::kStatusOk)
+    {
+        if (file_st != duetfs::kStatusNameExists)
+            return false;
+        duetfs::LookupResult lr{};
+        if (duetfs::duetfs_lookup(dev, reinterpret_cast<const u8*>(kSentinelPath), sizeof(kSentinelPath), &lr) !=
+                duetfs::kStatusOk ||
+            lr.kind != duetfs::kKindFile)
+            return false;
+        sentinel_node = lr.node_id;
+    }
+
+    const usize payload_len = sizeof(kDuetFsSentinelPayload) - 1;
+    usize written = 0;
+    const u32 wr_st = duetfs::duetfs_write_at(dev, sentinel_node, 0, kDuetFsSentinelPayload, payload_len, &written);
+    return wr_st == duetfs::kStatusOk && written == payload_len;
+}
+
+bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes, u64 explicit_kern_len,
+                         bool allow_ramfs_fallback)
+{
+    if (vol == nullptr)
+        return false;
+    if (!EnsureEspDir(vol, "/boot"))
+        return false;
+    const u64 sentinel_len = sizeof(kSystemSentinelPayload) - 1;
+    if (!WriteFileReplacing(vol, "/boot/.duetos-installed", kSystemSentinelPayload, sentinel_len))
+        return false;
+    // Optional legacy single-kernel write. Uses explicit kernel bytes when
+    // supplied, otherwise falls back to the `.incbin` stage-1 kernel ELF
+    // when DUETOS_INSTALLER_KERNEL_EMBED is ON.
+    const u8* kern_bytes = explicit_kern_bytes;
+    u64 kern_len = explicit_kern_len;
+    if ((kern_bytes == nullptr || kern_len == 0) && allow_ramfs_fallback)
+    {
+        kern_bytes = RamfsKernelElfBytes();
+        kern_len = RamfsKernelElfSize();
+    }
+    if (kern_bytes != nullptr && kern_len > 0)
+    {
+        if (!StageFileVerified(vol, "/boot/duetos-kernel.elf", kern_bytes, kern_len))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len)
+{
+    if (vol == nullptr || path == nullptr || bytes == nullptr || len == 0)
         return false;
     if (!WriteFileReplacing(vol, path, bytes, len))
         return false;
-    fat32::DirEntry entry;
+    fat32::DirEntry entry{};
     if (!fat32::Fat32LookupPath(vol, path, &entry) || static_cast<u64>(entry.size_bytes) != len)
         return false;
     u8 chunk[4096];
@@ -173,65 +282,96 @@ bool StageSlotKernel(const fat32::Volume* vol, const char* path, const u8* bytes
     return true;
 }
 
-bool WriteEspBootSkeleton(const fat32::Volume* vol)
+bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report)
 {
-    if (vol == nullptr)
+    namespace bs = fs::boot_slot;
+    if (esp_vol == nullptr)
         return false;
-    if (!fat32::Fat32MkdirAtPath(vol, "/EFI"))
-        return false;
-    if (!fat32::Fat32MkdirAtPath(vol, "/EFI/BOOT"))
-        return false;
-    if (!fat32::Fat32MkdirAtPath(vol, "/boot"))
-        return false;
-    if (!fat32::Fat32MkdirAtPath(vol, "/boot/grub"))
-        return false;
-    // Drop the embedded BOOTX64.EFI bytes at the canonical UEFI
-    // fall-back removable-media path. UEFI firmware that boots a
-    // removable disk without an explicit boot variable looks for
-    // \EFI\BOOT\BOOTX64.EFI. The embedded image is the experimental
-    // direct loader and currently halts after ELF-header validation;
-    // writing it proves path/layout staging but does not make the disk
-    // bootable. Bytes come from the in-kernel ramfs blob populated at
-    // build time by kernel/CMakeLists.txt's BOOTX64.EFI embed step.
-    const u8* efi_bytes = RamfsBootX64EfiBytes();
-    const u64 efi_len = RamfsBootX64EfiSize();
-    if (efi_bytes != nullptr && efi_len > 0)
+
+    const bool allow_fallback = (artifacts == nullptr) ? true : artifacts->allow_ramfs_fallback;
+    const u8* efi_bytes = (artifacts != nullptr) ? artifacts->efi_bytes : nullptr;
+    const u64 efi_size = (artifacts != nullptr) ? artifacts->efi_size : 0;
+    const u8* kern_a_bytes = (artifacts != nullptr) ? artifacts->kernel_a_bytes : nullptr;
+    const u64 kern_a_size = (artifacts != nullptr) ? artifacts->kernel_a_size : 0;
+    const u8* kern_b_bytes = (artifacts != nullptr) ? artifacts->kernel_b_bytes : nullptr;
+    const u64 kern_b_size = (artifacts != nullptr) ? artifacts->kernel_b_size : 0;
+    const bs::GrubRootConfig* grub_root = (artifacts != nullptr) ? artifacts->grub_root : nullptr;
+    const u64 initial_epoch = (artifacts != nullptr) ? artifacts->initial_epoch : 0;
+
+    BootStageReport rep{};
+    if (!WriteEspBootSkeleton(esp_vol, efi_bytes, efi_size, allow_fallback, &rep.efi_staged))
     {
-        if (fat32::Fat32CreateAtPath(vol, "/EFI/BOOT/BOOTX64.EFI", efi_bytes, efi_len) != static_cast<i64>(efi_len))
-            return false;
+        core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP boot-skeleton write failed");
+        return false;
     }
+
+    bs::State slot_state = bs::Default();
+    slot_state.installed_epoch = initial_epoch;
+    bs::Slot staged = bs::Slot::kInvalid;
+
+    const bool has_explicit_a = (kern_a_bytes != nullptr && kern_a_size > 0);
+    const bool has_explicit_b = (kern_b_bytes != nullptr && kern_b_size > 0);
+
+    if (has_explicit_a || has_explicit_b)
+    {
+        if (has_explicit_a)
+        {
+            rep.slot_a_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kA), kern_a_bytes, kern_a_size);
+            if (!rep.slot_a_staged)
+                return false;
+            staged = bs::Slot::kA;
+        }
+        if (has_explicit_b)
+        {
+            rep.slot_b_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kB), kern_b_bytes, kern_b_size);
+            if (!rep.slot_b_staged)
+                return false;
+            slot_state = bs::BeginInstallWithEpoch(slot_state, bs::Slot::kB, initial_epoch);
+            staged = bs::Slot::kB;
+        }
+    }
+    else if (allow_fallback)
+    {
+        const u8* slot_kern_bytes = RamfsKernelElfBytes();
+        const u64 slot_kern_len = RamfsKernelElfSize();
+        if (slot_kern_bytes != nullptr && slot_kern_len > 0)
+        {
+            // Seed slot A (active/fallback) and stage slot B (inactive target)
+            // so both A/B GRUB menuentries point at verified kernel ELFs.
+            rep.slot_a_staged =
+                StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kA), slot_kern_bytes, slot_kern_len);
+            const bs::Slot target = bs::Other(slot_state.active);
+            rep.slot_b_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(target), slot_kern_bytes, slot_kern_len);
+            if (rep.slot_b_staged)
+            {
+                slot_state = bs::BeginInstallWithEpoch(slot_state, target, initial_epoch);
+                staged = target;
+            }
+            else if (rep.slot_a_staged)
+            {
+                staged = bs::Slot::kA;
+            }
+            else
+            {
+                core::Log(core::LogLevel::Warn, "fs/installer",
+                          "StageBootArtifacts: slot-kernel stage/validate failed — legacy entry remains the boot path");
+            }
+        }
+    }
+
+    if (!PersistSlotStateWithRoot(esp_vol, slot_state, grub_root))
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP grub.cfg/slot-state write failed");
+        return false;
+    }
+
+    rep.slot_state_written = true;
+    rep.grub_cfg_written = true;
+    rep.staged_slot = static_cast<u32>(staged);
+    if (out_report != nullptr)
+        *out_report = rep;
     return true;
 }
-
-bool WriteSystemSentinel(const fat32::Volume* vol)
-{
-    if (vol == nullptr)
-        return false;
-    if (!fat32::Fat32MkdirAtPath(vol, "/boot"))
-        return false;
-    const u64 sentinel_len = sizeof(kSystemSentinelPayload) - 1;
-    if (fat32::Fat32CreateAtPath(vol, "/boot/.duetos-installed", kSystemSentinelPayload, sentinel_len) !=
-        static_cast<i64>(sentinel_len))
-        return false;
-    // Optional kernel.elf write. Bytes come from the .incbin blob
-    // in kernel_elf_blob.S, which is the stage-1 kernel ELF when
-    // the build option DUETOS_INSTALLER_KERNEL_EMBED is ON. When
-    // it's OFF, RamfsKernelElfSize() returns 0 and we skip — the
-    // generated grub.cfg's legacy menuentry points at this path,
-    // so the operator stages the bytes from an out-of-band source
-    // (USB / network) before first install-target boot.
-    const u8* kern_bytes = RamfsKernelElfBytes();
-    const u64 kern_len = RamfsKernelElfSize();
-    if (kern_bytes != nullptr && kern_len > 0)
-    {
-        if (fat32::Fat32CreateAtPath(vol, "/boot/duetos-kernel.elf", kern_bytes, kern_len) !=
-            static_cast<i64>(kern_len))
-            return false;
-    }
-    return true;
-}
-
-} // namespace
 
 const fat32::Volume* FindBootSlotVolume()
 {
@@ -247,7 +387,8 @@ const fat32::Volume* FindBootSlotVolume()
     return (v0 != nullptr && !v0->read_only) ? v0 : nullptr;
 }
 
-bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
+bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
+                              const boot_slot::GrubRootConfig* root_cfg)
 {
     namespace bs = fs::boot_slot;
     if (vol == nullptr)
@@ -273,8 +414,16 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     fat32::DirEntry grub_dir;
     if (fat32::Fat32LookupPath(vol, "/boot/grub", &grub_dir))
     {
-        u8 cfg[bs::kGrubCfgCapacity];
-        const u64 cfg_len = bs::GrubCfgGenerate(state, cfg, sizeof(cfg));
+        bs::GrubRootConfig default_root{};
+        default_root.esp_root_hint = "(hd0,gpt1)";
+        default_root.system_root_hint = "(hd0,gpt2)";
+        default_root.esp_fs_uuid = nullptr;
+        default_root.system_fs_uuid = nullptr;
+        default_root.use_search_fallback = true;
+        const bs::GrubRootConfig* effective_root = (root_cfg != nullptr) ? root_cfg : &default_root;
+
+        u8 cfg[bs::kGrubCfgWithRootCapacity];
+        const u64 cfg_len = bs::GrubCfgGenerateWithRoot(state, effective_root, cfg, sizeof(cfg));
         if (cfg_len == 0 || !WriteFileReplacing(vol, bs::kGrubCfgPath, cfg, cfg_len))
         {
             core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grub.cfg regenerate failed");
@@ -282,6 +431,11 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
         }
     }
     return fat32::Fat32Sync(vol);
+}
+
+bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
+{
+    return PersistSlotStateWithRoot(vol, state, nullptr);
 }
 
 const char* StatusName(Status s)
@@ -315,6 +469,12 @@ const char* StatusName(Status s)
 }
 
 Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
+{
+    return InstallWithArtifacts(block_handle, use_duetfs_system, nullptr, out_report);
+}
+
+Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
+                            Report* out_report)
 {
     if (out_report == nullptr)
         return Status::InvalidHandle;
@@ -482,6 +642,7 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
         return Status::EspFormatFailed;
     }
     u32 sys_vol_idx = storage::kBlockHandleInvalid;
+    bool duetfs_sentinel_written = false;
     if (!use_duetfs_system)
     {
         if (!fat32::Fat32Probe(sys_handle, &sys_vol_idx))
@@ -489,58 +650,47 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
             core::Log(core::LogLevel::Error, "fs/installer", "Install: system probe after format failed");
             return Status::SystemFormatFailed;
         }
-        if (!WriteSystemSentinel(fat32::Fat32Volume(sys_vol_idx)))
+        const bool allow_fallback = (artifacts == nullptr) ? true : artifacts->allow_ramfs_fallback;
+        const u8* legacy_kern = nullptr;
+        u64 legacy_kern_len = 0;
+        if (artifacts != nullptr)
+        {
+            if (artifacts->kernel_b_bytes != nullptr && artifacts->kernel_b_size > 0)
+            {
+                legacy_kern = artifacts->kernel_b_bytes;
+                legacy_kern_len = artifacts->kernel_b_size;
+            }
+            else if (artifacts->kernel_a_bytes != nullptr && artifacts->kernel_a_size > 0)
+            {
+                legacy_kern = artifacts->kernel_a_bytes;
+                legacy_kern_len = artifacts->kernel_a_size;
+            }
+        }
+        if (!WriteSystemSentinel(fat32::Fat32Volume(sys_vol_idx), legacy_kern, legacy_kern_len, allow_fallback))
         {
             // Sentinel is informational; format succeeded so we
             // don't unwind. Log loud.
             core::Log(core::LogLevel::Warn, "fs/installer", "Install: system sentinel write failed (continuing)");
         }
     }
-    // DuetFS sentinel write is left as a follow-on — DuetFS
-    // create_path needs an absolute-path NUL-terminated buffer
-    // routed through the Rust ABI, which the installer doesn't
-    // currently wrap. The duetfs_probe success above is the
-    // strong proof that the partition is initialised; the sentinel
-    // is cosmetic.
-
-    namespace bs = fs::boot_slot;
-    const fat32::Volume* esp_vol = fat32::Fat32Volume(esp_vol_idx);
-    if (!WriteEspBootSkeleton(esp_vol))
+    else
     {
-        core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP boot-skeleton write failed");
-        return Status::EspGrubCfgWriteFailed;
-    }
-
-    // A/B slot staging. The freshly-laid disk starts from the
-    // canonical Default state (active = A); the embedded kernel —
-    // when the build carries one — is staged into the INACTIVE
-    // slot, validated by byte-for-byte read-back, and only then
-    // does BeginInstall flip `pending` so the first boot tries it
-    // (with the legacy system-partition entry as GRUB fallback).
-    bs::State slot_state = bs::Default();
-    bs::Slot staged = bs::Slot::kInvalid;
-    const u8* slot_kern_bytes = RamfsKernelElfBytes();
-    const u64 slot_kern_len = RamfsKernelElfSize();
-    if (slot_kern_bytes != nullptr && slot_kern_len > 0)
-    {
-        const bs::Slot target = bs::Other(slot_state.active);
-        if (StageSlotKernel(esp_vol, bs::SlotKernelPath(target), slot_kern_bytes, slot_kern_len))
+        // Write the DuetFS installation sentinel (/etc/installed) through the
+        // Rust DuetFS FFI (duetfs_create_path + duetfs_write_at).
+        const duetfs::Device sys_dev = duetfs::MakeBlockHandleDevice(sys_handle);
+        duetfs_sentinel_written = WriteDuetFsSystemSentinel(&sys_dev);
+        if (!duetfs_sentinel_written)
         {
-            slot_state = bs::BeginInstall(slot_state, target);
-            staged = target;
-        }
-        else
-        {
-            // Non-fatal: the legacy menuentry (system-partition
-            // kernel) still boots the disk. State stays Default so
-            // GRUB never defaults to an empty slot.
             core::Log(core::LogLevel::Warn, "fs/installer",
-                      "Install: slot-kernel stage/validate failed — legacy entry remains the boot path");
+                      "Install: DuetFS /etc/installed sentinel write failed (continuing)");
         }
     }
-    if (!PersistSlotState(esp_vol, slot_state))
+
+    const fat32::Volume* esp_vol = fat32::Fat32Volume(esp_vol_idx);
+    BootStageReport stage_report{};
+    if (!StageBootArtifacts(esp_vol, artifacts, &stage_report))
     {
-        core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP grub.cfg/slot-state write failed");
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP boot-artifact staging failed");
         return Status::EspGrubCfgWriteFailed;
     }
 
@@ -570,7 +720,11 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
     out_report->system_last_lba = sys_last;
     out_report->crashdump_first_lba = crash_first;
     out_report->crashdump_last_lba = crash_last;
-    out_report->staged_slot = static_cast<u32>(staged);
+    out_report->staged_slot = stage_report.staged_slot;
+    out_report->efi_staged = stage_report.efi_staged;
+    out_report->slot_a_staged = stage_report.slot_a_staged;
+    out_report->slot_b_staged = stage_report.slot_b_staged;
+    out_report->duetfs_sentinel_written = duetfs_sentinel_written;
 
     owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");

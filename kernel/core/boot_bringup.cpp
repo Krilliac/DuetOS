@@ -185,6 +185,7 @@
 #include "fs/gpt.h"
 #include "fs/installer.h"
 #include "fs/ntfs.h"
+#include "fs/updater.h"
 #include "apps/calculator.h"
 #include "apps/about.h"
 #include "apps/browser.h"
@@ -2843,6 +2844,7 @@ void BootBringupDevices(bool force_net_smoke)
     // immediately rather than waiting for an operator to type
     // `install <handle> INSTALL` on a real disk.
     DUETOS_BOOT_SELFTEST(duetos::fs::installer::InstallerSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::updater::UpdaterSelfTest());
 
     // Auto-register every probed FAT32 volume in the mount registry
     // so `VfsMountResolve` (and therefore the file-routing layer)
@@ -2880,6 +2882,36 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] DuetFS bring-up.\n");
     duetos::fs::duetfs::DuetFsBoot();
     DUETOS_BOOT_SELFTEST(duetos::fs::duetfs::DuetFsSelfTest());
+
+    // Optional DuetFS root-boot / pivot handoff (`root=duetfs` or
+    // `root=/disks/duetfsN` on the kernel command line). Seeds the target root
+    // layout idempotently and pivots the global `/` root onto that DuetFS
+    // directory node while keeping kernel-embedded system prefixes reachable.
+    {
+        const char* cmdline = duetos::core::FindBootCmdline(0);
+        duetos::u32 root_handle = duetos::fs::duetfs::kBootHandleSentinel;
+        char root_mount[duetos::fs::duetfs::kDiskMountPathCap] = {};
+        if (duetos::fs::duetfs::ResolveRootPivotTarget(cmdline, &root_handle, root_mount, sizeof(root_mount)))
+        {
+            const auto dev = duetos::fs::duetfs::DeviceForMountHandle(root_handle);
+            if (dev.read != nullptr)
+            {
+                duetos::fs::duetfs::SeedBootRootLayout(dev, "DuetOS v0 (DuetFS root)\n");
+            }
+            const duetos::fs::VfsNode pivot_node =
+                duetos::fs::VfsResolve(duetos::fs::RamfsTrustedRoot(), root_mount, sizeof(root_mount));
+            if (duetos::fs::VfsPivotGlobalRoot(pivot_node, /*allow_embedded_fallback=*/true))
+            {
+                SerialWrite("[duetfs/boot] pivoted global root to ");
+                SerialWrite(root_mount);
+                SerialWrite("\n");
+            }
+            else
+            {
+                duetos::core::Panic("duetfs/boot", "root=duetfs VfsPivotGlobalRoot failed");
+            }
+        }
+    }
 
     SerialWrite("[boot] Routing Win32 file syscalls through FAT32.\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::routing::SelfTest());

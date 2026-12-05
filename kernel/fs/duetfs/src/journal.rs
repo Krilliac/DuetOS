@@ -46,7 +46,7 @@
 //     for v5 — every internal caller writes <= 1 metadata block per
 //     mutation).
 
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
     DiskLayout, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY, MAX_JOURNAL_OPS,
@@ -116,8 +116,8 @@ impl JournalDescriptor {
 }
 
 fn read_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<JournalDescriptor> {
-    let mut block = [0u8; BLOCK_SIZE];
-    dev.read_block(jlba, &mut block).map_err(|_| FsError::Io)?;
+    let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(jlba, &mut *block).map_err(|_| FsError::Io)?;
     let mut d = JournalDescriptor::empty();
     let raw = unsafe {
         core::slice::from_raw_parts_mut(
@@ -130,7 +130,7 @@ fn read_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<
 }
 
 fn write_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, d: &JournalDescriptor) -> FsResult<()> {
-    let mut block = [0u8; BLOCK_SIZE];
+    let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     let raw = unsafe {
         core::slice::from_raw_parts(
             (d as *const JournalDescriptor) as *const u8,
@@ -138,7 +138,7 @@ fn write_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, d: &Journal
         )
     };
     block[..raw.len()].copy_from_slice(raw);
-    dev.write_block(jlba, &block).map_err(|_| FsError::Io)
+    dev.write_block(jlba, &*block).map_err(|_| FsError::Io)
 }
 
 fn compute_descriptor_crc(d: &JournalDescriptor) -> u32 {
@@ -199,11 +199,11 @@ pub fn apply<D: BlockDevice + ?Sized>(
     d.descriptor_crc = compute_descriptor_crc(&d);
     write_descriptor(dev, jlba, &d)?;
     // 3. Apply payloads to their target LBAs.
-    let mut buf = [0u8; BLOCK_SIZE];
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for (i, target_lba) in targets.iter().copied().enumerate().take(ops.len()) {
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        dev.write_block(target_lba, &buf).map_err(|_| FsError::Io)?;
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        dev.write_block(target_lba, &*buf).map_err(|_| FsError::Io)?;
     }
     // 4. Clear.
     let cleared = JournalDescriptor::empty();
@@ -249,14 +249,14 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
     // Verify EVERY target LBA and payload CRC before applying ANY write so a
     // hostile committed descriptor can never overwrite the superblock, the
     // journal itself, the snapshot slot, or out-of-range blocks.
-    let mut buf = [0u8; BLOCK_SIZE];
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for i in 0..d.op_count as usize {
         if !is_valid_journal_target(d.targets[i], layout, effective_blocks) {
             return Err(FsError::Corrupt);
         }
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        if crc32(&buf) != d.payload_crcs[i] {
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        if crc32(&*buf) != d.payload_crcs[i] {
             // Torn payload — abort replay; leave descriptor as
             // COMMITTED so fsck (or a subsequent mount with intact
             // payloads) can finish the apply.
@@ -266,8 +266,8 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
     // Apply.
     for i in 0..d.op_count as usize {
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        dev.write_block(d.targets[i], &buf).map_err(|_| FsError::Io)?;
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        dev.write_block(d.targets[i], &*buf).map_err(|_| FsError::Io)?;
     }
     // Clear.
     let cleared = JournalDescriptor::empty();

@@ -11,6 +11,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "drivers/storage/block.h"
+#include "fs/fat32_internal.h"
 #include "fs/fat32_write_bounds.h"
 #include "fs/file_route.h"
 #include "fs/mount.h"
@@ -18,6 +19,7 @@
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 
 namespace duetos::fs::fat32
 {
@@ -752,8 +754,11 @@ void Fat32OwnershipSelfTest()
     using arch::SerialWrite;
 
     // ---- Tier 1: pure predicate test (always runs; no block I/O).
+    // Uses static storage so Fat32OwnershipSelfTest keeps its stack frame < 4 KiB
+    // (sizeof(Volume) is ~4.6 KiB due to root_entries[kMaxDirEntries]).
     {
-        Volume owned{};
+        static Volume owned{};
+        Zero(&owned, sizeof(owned));
         owned.volume_id = kDuetOsVolumeId;
         const char owned_lbl[11] = {'D', 'U', 'E', 'T', 'O', 'S', ' ', ' ', ' ', ' ', ' '};
         for (u32 i = 0; i < 11; ++i)
@@ -765,27 +770,27 @@ void Fat32OwnershipSelfTest()
         }
 
         // Right label, wrong serial → foreign.
-        Volume bad_serial = owned;
-        bad_serial.volume_id = 0x12345678u;
-        if (Fat32VolumeIsDuetOsOwned(&bad_serial))
+        owned.volume_id = 0x12345678u;
+        if (Fat32VolumeIsDuetOsOwned(&owned))
         {
             ::duetos::core::Panic("fs/fat32", "ownership-predicate self-test: accepted volume with wrong serial");
         }
 
         // Right serial, foreign label ("NO NAME") → foreign.
-        Volume bad_label = owned;
+        owned.volume_id = kDuetOsVolumeId;
         const char foreign_lbl[11] = {'N', 'O', ' ', 'N', 'A', 'M', 'E', ' ', ' ', ' ', ' '};
         for (u32 i = 0; i < 11; ++i)
-            bad_label.volume_label[i] = foreign_lbl[i];
-        if (Fat32VolumeIsDuetOsOwned(&bad_label))
+            owned.volume_label[i] = foreign_lbl[i];
+        if (Fat32VolumeIsDuetOsOwned(&owned))
         {
             ::duetos::core::Panic("fs/fat32", "ownership-predicate self-test: accepted volume with foreign label");
         }
 
         // Prefix-only label ("DUETOSX") must NOT pass on the prefix alone.
-        Volume prefix = owned;
-        prefix.volume_label[6] = 'X';
-        if (Fat32VolumeIsDuetOsOwned(&prefix))
+        for (u32 i = 0; i < 11; ++i)
+            owned.volume_label[i] = owned_lbl[i];
+        owned.volume_label[6] = 'X';
+        if (Fat32VolumeIsDuetOsOwned(&owned))
         {
             ::duetos::core::Panic("fs/fat32", "ownership-predicate self-test: accepted DUETOS-prefixed foreign label");
         }
@@ -796,6 +801,91 @@ void Fat32OwnershipSelfTest()
         }
         SerialWrite("[fs/fat32] ownership-predicate self-test OK (owned accepted; wrong serial/label/prefix + null "
                     "rejected)\n");
+    }
+
+    // ---- Tier 1b: per-volume lock granularity + Fat32DriverLockOwner check.
+    // Runs unconditionally (pure in-memory, zero block I/O) and validates that
+    // two distinct volumes map to independent slots, disjoint 4 KiB scratch
+    // buffers, independent per-volume mutexes (vol B best-effort succeeds while
+    // vol A is held, recursive re-entry on vol A succeeds), and tear-free
+    // Fat32DriverLockOwner reporting.
+    {
+        static Volume vol_a{};
+        static Volume vol_b{};
+        Zero(&vol_a, sizeof(vol_a));
+        Zero(&vol_b, sizeof(vol_b));
+        vol_a.block_handle = 0;
+        vol_b.block_handle = 1;
+
+        const u32 slot_a = internal::VolumeSlotIndex(&vol_a);
+        const u32 slot_b = internal::VolumeSlotIndex(&vol_b);
+        const u8* scratch_a = internal::VolumeScratch(&vol_a);
+        const u8* scratch_b = internal::VolumeScratch(&vol_b);
+        const usize addr_a = reinterpret_cast<usize>(scratch_a);
+        const usize addr_b = reinterpret_cast<usize>(scratch_b);
+        const bool disjoint_scratch =
+            (addr_a + internal::kScratchBytes <= addr_b) || (addr_b + internal::kScratchBytes <= addr_a);
+        if (slot_a == slot_b || !disjoint_scratch)
+        {
+            ::duetos::core::Panic("fs/fat32", "per-volume lock self-test: volumes alias slot or scratch");
+        }
+
+        u64 tid_before = 0;
+        u64 rip_before = 1;
+        Fat32DriverLockOwner(&tid_before, &rip_before);
+        if (tid_before != ~u64{0} || rip_before != 0)
+        {
+            ::duetos::core::Panic("fs/fat32", "per-volume lock self-test: lock owner non-free before acquire");
+        }
+
+        const bool sched_online = (sched::CurrentTask() != nullptr);
+        const u64 expected_tid = sched_online ? sched::CurrentTaskId() : ~u64{0};
+        u64 tid_held_a = ~u64{0};
+        u64 rip_held_a = 0;
+        bool vol_a_reenter_rejected = false;
+        {
+            internal::Fat32VolumeGuard guard_a(&vol_a);
+            // Recursive guard on the same volume must succeed without blocking.
+            internal::Fat32VolumeGuard nested_a(&vol_a);
+            Fat32DriverLockOwner(&tid_held_a, &rip_held_a);
+            // Best-effort on vol A must fail (already held by this task when
+            // scheduler is online).
+            if (sched_online)
+                vol_a_reenter_rejected = !Fat32BeginBestEffortForVolume(&vol_a, 0);
+            else
+                vol_a_reenter_rejected = true;
+        }
+
+        u64 tid_between = 0;
+        u64 rip_between = 1;
+        Fat32DriverLockOwner(&tid_between, &rip_between);
+
+        // Acquire vol B in a separate scope (never holding two kLockClassFat32
+        // mutexes simultaneously on the same thread, keeping lockdep clean if
+        // ever invoked post-scheduler). Multi-thread concurrent vol A / vol B
+        // isolation is verified in test_fat32_concurrency_wave14.cpp.
+        u64 tid_held_b = ~u64{0};
+        u64 rip_held_b = 0;
+        const bool vol_b_best_effort_ok = Fat32BeginBestEffortForVolume(&vol_b, 0);
+        if (vol_b_best_effort_ok)
+        {
+            internal::Fat32VolumeGuard nested_b(&vol_b);
+            Fat32DriverLockOwner(&tid_held_b, &rip_held_b);
+            Fat32EndBestEffortForVolume(&vol_b);
+        }
+
+        u64 tid_after = 0;
+        u64 rip_after = 1;
+        Fat32DriverLockOwner(&tid_after, &rip_after);
+
+        if ((sched_online && (tid_held_a != expected_tid || rip_held_a == 0)) ||
+            (sched_online && (tid_held_b != expected_tid || rip_held_b == 0)) || !vol_a_reenter_rejected ||
+            !vol_b_best_effort_ok || tid_between != ~u64{0} || rip_between != 0 || tid_after != ~u64{0} ||
+            rip_after != 0)
+        {
+            ::duetos::core::Panic("fs/fat32", "per-volume lock self-test: lock state or owner mismatch");
+        }
+        SerialWrite("[fat32-selftest] per-volume locks + lock-owner PASS\n");
     }
 
     // ---- Tier 2: Fat32Format → Fat32Probe round-trip on a fresh RAM

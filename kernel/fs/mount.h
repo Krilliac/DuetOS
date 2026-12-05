@@ -148,9 +148,18 @@ void VfsMountSelfTest();
 /// in follow-up slices when callers actually need them.
 using VfsBackendLookupFn = bool (*)(u32 block_handle, const char* subpath, void* out_node);
 
+/// Resolve `rel_path` (bounded by `rel_path_max`, strictly confined to the
+/// subtree rooted at `root_node`) inside the backend that owns `root_node`.
+/// `root_node` and `out_node` are opaque `const VfsNode*` / `VfsNode*`
+/// pointers so this header stays free of `vfs.h`. Implementations must reject
+/// `..` traversal and never escape `root_node`.
+using VfsBackendLookupFromNodeFn = bool (*)(const void* root_node, const char* rel_path, u64 rel_path_max,
+                                            void* out_node);
+
 struct VfsBackendOps
 {
     VfsBackendLookupFn lookup;
+    VfsBackendLookupFromNodeFn lookup_from_node;
 };
 
 /// Returns the ops table for `t`, or nullptr if no backend is

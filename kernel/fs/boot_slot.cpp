@@ -55,9 +55,47 @@ bool ParseUint(const u8* val, u64 len, u64* out)
     {
         if (val[i] < '0' || val[i] > '9')
             return false;
-        v = v * 10 + static_cast<u64>(val[i] - '0');
+        const u64 d = static_cast<u64>(val[i] - '0');
+        if (v > (0xFFFFFFFFFFFFFFFFull - d) / 10ull)
+            return false;
+        v = v * 10ull + d;
     }
     *out = v;
+    return true;
+}
+
+bool IsSafeGrubHint(const char* s)
+{
+    if (s == nullptr || s[0] == '\0')
+        return false;
+    u64 len = 0;
+    for (; s[len] != '\0'; ++len)
+    {
+        if (len >= 64)
+            return false;
+        const char c = s[len];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '(' ||
+                        c == ')' || c == ',' || c == '-' || c == '_';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+bool IsSafeGrubUuid(const char* s)
+{
+    if (s == nullptr || s[0] == '\0')
+        return false;
+    u64 len = 0;
+    for (; s[len] != '\0'; ++len)
+    {
+        if (len >= 64)
+            return false;
+        const char c = s[len];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-';
+        if (!ok)
+            return false;
+    }
     return true;
 }
 
@@ -113,6 +151,8 @@ State Default()
     s.valid = true;
     for (u32 i = 0; i < sizeof(s._pad); ++i)
         s._pad[i] = 0;
+    s.installed_epoch = 0;
+    s.pending_epoch = 0;
     return s;
 }
 
@@ -209,6 +249,18 @@ bool Parse(const u8* buf, u64 buf_len, State* out)
             if (ParseUint(v_start, v_len, &v))
                 out->tries_remaining = (v > 255) ? 255 : static_cast<u8>(v);
         }
+        else if (IEqRange("epoch", line_start, k_len))
+        {
+            u64 v = 0;
+            if (ParseUint(v_start, v_len, &v))
+                out->installed_epoch = v;
+        }
+        else if (IEqRange("pending_epoch", line_start, k_len))
+        {
+            u64 v = 0;
+            if (ParseUint(v_start, v_len, &v))
+                out->pending_epoch = v;
+        }
         // Unknown keys are ignored — forward-compatible with
         // future fields a future installer might add.
     }
@@ -237,6 +289,16 @@ u64 Serialise(const State& state, u8* buf, u64 buf_cap)
     pos = AppendU64(buf, buf_cap, pos, static_cast<u64>(state.tries_remaining));
     pos = AppendStr(buf, buf_cap, pos, "\nlast_healthy=");
     pos = AppendStr(buf, buf_cap, pos, Name(state.last_healthy));
+    if (state.installed_epoch != 0)
+    {
+        pos = AppendStr(buf, buf_cap, pos, "\nepoch=");
+        pos = AppendU64(buf, buf_cap, pos, state.installed_epoch);
+    }
+    if (state.pending_epoch != 0)
+    {
+        pos = AppendStr(buf, buf_cap, pos, "\npending_epoch=");
+        pos = AppendU64(buf, buf_cap, pos, state.pending_epoch);
+    }
     pos = AppendStr(buf, buf_cap, pos, "\n");
     return (pos >= buf_cap) ? 0 : pos;
 }
@@ -252,6 +314,13 @@ State BeginInstall(const State& cur, Slot target)
     return next;
 }
 
+State BeginInstallWithEpoch(const State& cur, Slot target, u64 target_epoch)
+{
+    State next = BeginInstall(cur, target);
+    next.pending_epoch = target_epoch;
+    return next;
+}
+
 State MarkHealthy(const State& cur, Slot running)
 {
     State next = cur;
@@ -262,6 +331,9 @@ State MarkHealthy(const State& cur, Slot running)
         next.pending = Slot::kInvalid;
         next.last_healthy = running;
         next.tries_remaining = 3;
+        if (cur.pending_epoch > next.installed_epoch)
+            next.installed_epoch = cur.pending_epoch;
+        next.pending_epoch = 0;
     }
     else if (cur.active == running)
     {
@@ -280,6 +352,7 @@ State Rollback(const State& cur)
     if (cur.last_healthy != Slot::kInvalid)
         next.active = cur.last_healthy;
     next.pending = Slot::kInvalid;
+    next.pending_epoch = 0;
     next.tries_remaining = 3;
     return next;
 }
@@ -349,12 +422,47 @@ char EntryIndexChar(Slot s)
 
 } // namespace
 
-u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
+u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap)
 {
     if (buf == nullptr || buf_cap < 512)
         return 0;
     if (state.active != Slot::kA && state.active != Slot::kB)
         return 0;
+
+    const char* esp_hint = "(hd0,gpt1)";
+    const char* sys_hint = "(hd0,gpt2)";
+    const char* esp_uuid = nullptr;
+    const char* sys_uuid = nullptr;
+    bool use_search = false;
+
+    if (root_cfg != nullptr)
+    {
+        if (root_cfg->esp_root_hint != nullptr && root_cfg->esp_root_hint[0] != '\0')
+        {
+            if (!IsSafeGrubHint(root_cfg->esp_root_hint))
+                return 0;
+            esp_hint = root_cfg->esp_root_hint;
+        }
+        if (root_cfg->system_root_hint != nullptr && root_cfg->system_root_hint[0] != '\0')
+        {
+            if (!IsSafeGrubHint(root_cfg->system_root_hint))
+                return 0;
+            sys_hint = root_cfg->system_root_hint;
+        }
+        if (root_cfg->esp_fs_uuid != nullptr && root_cfg->esp_fs_uuid[0] != '\0')
+        {
+            if (!IsSafeGrubUuid(root_cfg->esp_fs_uuid))
+                return 0;
+            esp_uuid = root_cfg->esp_fs_uuid;
+        }
+        if (root_cfg->system_fs_uuid != nullptr && root_cfg->system_fs_uuid[0] != '\0')
+        {
+            if (!IsSafeGrubUuid(root_cfg->system_fs_uuid))
+                return 0;
+            sys_uuid = root_cfg->system_fs_uuid;
+        }
+        use_search = root_cfg->use_search_fallback || esp_uuid != nullptr || sys_uuid != nullptr;
+    }
 
     // The slot GRUB should try first: a pending install with tries
     // left wins; otherwise the active slot. `pending` with
@@ -365,6 +473,40 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
     if ((state.pending == Slot::kA || state.pending == Slot::kB) && state.tries_remaining > 0)
         first = state.pending;
     const Slot second = Other(first);
+
+    auto append_root_clause = [&](u64 p, const char* hint, const char* uuid, const char* sentinel_file) -> u64
+    {
+        p = AppendStr(buf, buf_cap, p, "    set root=");
+        p = AppendStr(buf, buf_cap, p, hint);
+        p = AppendStr(buf, buf_cap, p, "\n");
+        if (uuid != nullptr)
+        {
+            p = AppendStr(buf, buf_cap, p,
+                          "    insmod search\n"
+                          "    insmod search_fs_uuid\n"
+                          "    search --no-floppy --fs-uuid --set=root --hint-bios=");
+            p = AppendStr(buf, buf_cap, p, hint);
+            p = AppendStr(buf, buf_cap, p, " --hint-efi=");
+            p = AppendStr(buf, buf_cap, p, hint);
+            p = AppendStr(buf, buf_cap, p, " ");
+            p = AppendStr(buf, buf_cap, p, uuid);
+            p = AppendStr(buf, buf_cap, p, "\n");
+        }
+        else if (use_search && sentinel_file != nullptr)
+        {
+            p = AppendStr(buf, buf_cap, p,
+                          "    insmod search\n"
+                          "    insmod search_fs_file\n"
+                          "    search --no-floppy --file --set=root --hint-bios=");
+            p = AppendStr(buf, buf_cap, p, hint);
+            p = AppendStr(buf, buf_cap, p, " --hint-efi=");
+            p = AppendStr(buf, buf_cap, p, hint);
+            p = AppendStr(buf, buf_cap, p, " ");
+            p = AppendStr(buf, buf_cap, p, sentinel_file);
+            p = AppendStr(buf, buf_cap, p, "\n");
+        }
+        return p;
+    };
 
     u64 pos = 0;
     pos = AppendStr(buf, buf_cap, pos,
@@ -389,9 +531,9 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
         pos = AppendStr(buf, buf_cap, pos,
                         ")\" {\n"
                         "    insmod part_gpt\n"
-                        "    insmod fat\n"
-                        "    set root=(hd0,gpt1)\n"
-                        "    multiboot2 ");
+                        "    insmod fat\n");
+        pos = append_root_clause(pos, esp_hint, esp_uuid, kSlotStateFilePath);
+        pos = AppendStr(buf, buf_cap, pos, "    multiboot2 ");
         pos = AppendStr(buf, buf_cap, pos, SlotKernelPath(s));
         pos = AppendStr(buf, buf_cap, pos, " slot=");
         pos = AppendStr(buf, buf_cap, pos, Name(s));
@@ -400,16 +542,22 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
     // Legacy single-kernel entry — the system partition's
     // /boot/duetos-kernel.elf staged by the installer's sentinel
     // step. Last-resort fallback when both slot images are absent.
-    // GAP: (hd0,gptN) assumes the install disk enumerates as GRUB's
-    // first disk — multi-disk installs need a search-by-UUID line.
+    // Supports configurable root hint + UUID/file search fallback
+    // for multi-disk installations.
     pos = AppendStr(buf, buf_cap, pos,
                     "menuentry \"DuetOS (legacy single-kernel, system partition)\" {\n"
                     "    insmod part_gpt\n"
-                    "    insmod fat\n"
-                    "    set root=(hd0,gpt2)\n"
+                    "    insmod fat\n");
+    pos = append_root_clause(pos, sys_hint, sys_uuid, "/boot/duetos-kernel.elf");
+    pos = AppendStr(buf, buf_cap, pos,
                     "    multiboot2 /boot/duetos-kernel.elf\n"
                     "    boot\n}\n");
     return (pos >= buf_cap) ? 0 : pos;
+}
+
+u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
+{
+    return GrubCfgGenerateWithRoot(state, nullptr, buf, buf_cap);
 }
 
 bool LoadVia(LoadFn fn, void* ctx, State* out)
@@ -585,6 +733,28 @@ void SelfTest()
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg accepted invalid active");
     if (GrubCfgGenerate(Default(), cfg, 64) != 0)
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg accepted undersized buffer");
+
+    // 10. GrubCfgGenerateWithRoot: UUID search, file-search fallback,
+    //     custom hints, and unsafe-character rejection.
+    {
+        u8 root_cfg_buf[kGrubCfgWithRootCapacity];
+        GrubRootConfig rcfg{};
+        rcfg.esp_root_hint = "(hd1,gpt1)";
+        rcfg.system_root_hint = "(hd1,gpt2)";
+        rcfg.esp_fs_uuid = "CAFE-BABE";
+        rcfg.system_fs_uuid = nullptr;
+        rcfg.use_search_fallback = true;
+        const u64 rn = GrubCfgGenerateWithRoot(Default(), &rcfg, root_cfg_buf, sizeof(root_cfg_buf));
+        if (rn == 0 || !Contains(root_cfg_buf, rn, "search --no-floppy --fs-uuid --set=root") ||
+            !Contains(root_cfg_buf, rn, "CAFE-BABE") || !Contains(root_cfg_buf, rn, "(hd1,gpt1)") ||
+            !Contains(root_cfg_buf, rn, "search --no-floppy --file --set=root"))
+            ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerateWithRoot output malformed");
+
+        GrubRootConfig bad_cfg{};
+        bad_cfg.esp_fs_uuid = "CAFE;reboot";
+        if (GrubCfgGenerateWithRoot(Default(), &bad_cfg, root_cfg_buf, sizeof(root_cfg_buf)) != 0)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerateWithRoot accepted injected UUID");
+    }
 
     KLOG_INFO("fs/boot_slot", "self-test PASS");
 }

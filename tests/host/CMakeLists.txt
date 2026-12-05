@@ -2951,3 +2951,37 @@ target_sources(
 )
 target_link_libraries(test_vulkan_spirv_wave13 PRIVATE Threads::Threads)
 endif()
+
+# Wave 14: DuetFS self-test stack/wedge fix + root-boot pivot helpers.
+add_host_test(duetfs_root_wave14)
+
+# Wave 14: Stage 6 per-process non-ramfs VfsNode subtree roots + global root pivot.
+add_host_test(vfs_stage6_wave14)
+
+# Wave 14: FAT32 per-volume mutex + scratch/cache isolation concurrency stress.
+add_host_test(fat32_concurrency_wave14)
+target_compile_definitions(test_fat32_concurrency_wave14 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_concurrency_wave14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_concurrency_wave14 PRIVATE Threads::Threads)
+
+# Wave 14: Signed A/B System Updater (`DUPK` v1) + boot-slot epoch/GRUB staging.
+add_host_test(updater_wave14)
+target_sources(
+    test_updater_wave14
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/updater.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+)

@@ -27,21 +27,21 @@
 // Multi-snapshot timeline lands in a follow-up. v7 only has to
 // prove the single-slot save / pin / restore round-trip works.
 
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
-    DiskLayout, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, JOURNAL_BLOCKS, MAX_CRC_TABLE_BLOCKS,
+    DiskLayout, BITMAP_LBA, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, JOURNAL_BLOCKS, MAX_CRC_TABLE_BLOCKS,
     MAX_TOTAL_BLOCKS, NODE_TABLE_BLOCKS, SNAPSHOT_BITMAP_OFFSET, SNAPSHOT_CRC_OFFSET, SNAPSHOT_SB_OFFSET,
     SUPERBLOCK_LBA,
 };
 use crate::fs::{FsError, FsResult};
 
-/// Copy `count` blocks from `src..` to `dst..` through one stack block.
+/// Copy `count` blocks from `src..` to `dst..` through one heap-backed block.
 fn copy_blocks<D: BlockDevice + ?Sized>(dev: &mut D, src: u32, dst: u32, count: u32) -> FsResult<()> {
-    let mut buf = [0u8; BLOCK_SIZE];
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for i in 0..count {
-        dev.read_block(src + i, &mut buf).map_err(|_| FsError::Io)?;
-        dev.write_block(dst + i, &buf).map_err(|_| FsError::Io)?;
+        dev.read_block(src + i, &mut *buf).map_err(|_| FsError::Io)?;
+        dev.write_block(dst + i, &*buf).map_err(|_| FsError::Io)?;
     }
     Ok(())
 }
@@ -78,7 +78,7 @@ pub fn create<D: BlockDevice + ?Sized>(dev: &mut D, ts_ns: u64) -> FsResult<()> 
     sb.snapshot_timestamp_ns = ts_ns;
     sb.sb_crc32 = 0;
     sb.sb_crc32 = crate::fs::compute_sb_crc(&sb);
-    let mut new_sb_block = [0u8; BLOCK_SIZE];
+    let mut new_sb_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     let raw = unsafe {
         core::slice::from_raw_parts(
             (&sb as *const crate::format::Superblock) as *const u8,
@@ -89,16 +89,16 @@ pub fn create<D: BlockDevice + ?Sized>(dev: &mut D, ts_ns: u64) -> FsResult<()> 
     // Keep entry [SUPERBLOCK_LBA] in both the snapshot CRC table and live CRC
     // table block 0 aligned with the updated superblock block so fsck(false)
     // stays 0-mismatch both right after snapshot::create and after restore.
-    let new_sb_block_crc = crc32(&new_sb_block);
-    let mut crc0 = [0u8; BLOCK_SIZE];
-    dev.read_block(CRC_TABLE_LBA, &mut crc0).map_err(|_| FsError::Io)?;
+    let new_sb_block_crc = crc32(&*new_sb_block);
+    let mut crc0 = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(CRC_TABLE_LBA, &mut *crc0).map_err(|_| FsError::Io)?;
     crc0[0..4].copy_from_slice(&new_sb_block_crc.to_le_bytes());
-    dev.write_block(slot + SNAPSHOT_CRC_OFFSET, &crc0)
+    dev.write_block(slot + SNAPSHOT_CRC_OFFSET, &*crc0)
         .map_err(|_| FsError::Io)?;
-    dev.write_block(slot + SNAPSHOT_SB_OFFSET, &new_sb_block)
+    dev.write_block(slot + SNAPSHOT_SB_OFFSET, &*new_sb_block)
         .map_err(|_| FsError::Io)?;
-    dev.write_block(CRC_TABLE_LBA, &crc0).map_err(|_| FsError::Io)?;
-    dev.write_block(SUPERBLOCK_LBA, &new_sb_block)
+    dev.write_block(CRC_TABLE_LBA, &*crc0).map_err(|_| FsError::Io)?;
+    dev.write_block(SUPERBLOCK_LBA, &*new_sb_block)
         .map_err(|_| FsError::Io)?;
     Ok(())
 }
@@ -130,7 +130,7 @@ pub fn restore<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     //    so a re-mount + retry restore picks up where we left off).
     //    Carry over the snapshot_present flag from the snapshot SB
     //    itself (it stays YES — the slot remains populated).
-    dev.write_block(SUPERBLOCK_LBA, &snap_sb_block)
+    dev.write_block(SUPERBLOCK_LBA, &*snap_sb_block)
         .map_err(|_| FsError::Io)?;
     Ok(())
 }
@@ -143,9 +143,9 @@ fn check_snapshot_sb<D: BlockDevice + ?Sized>(
     dev: &D,
     slot: u32,
     expect: Option<&DiskLayout>,
-) -> FsResult<(DiskLayout, [u8; BLOCK_SIZE])> {
-    let mut block = [0u8; BLOCK_SIZE];
-    dev.read_block(slot + SNAPSHOT_SB_OFFSET, &mut block)
+) -> FsResult<(DiskLayout, BlockBuf)> {
+    let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(slot + SNAPSHOT_SB_OFFSET, &mut *block)
         .map_err(|_| FsError::Io)?;
     let snap_sb = unsafe { core::ptr::read_unaligned(block.as_ptr() as *const crate::format::Superblock) };
     let Some(layout) = crate::fs::validate_superblock_layout(&snap_sb, dev.block_count()) else {
@@ -171,7 +171,7 @@ fn check_snapshot_sb<D: BlockDevice + ?Sized>(
 /// exists to recover from), probe the at most MAX_CRC_TABLE_BLOCKS
 /// candidate slot positions and accept only a snapshot SB that is
 /// fully valid AND whose own layout places it at the probed LBA.
-fn locate_snapshot<D: BlockDevice + ?Sized>(dev: &D) -> FsResult<(DiskLayout, [u8; BLOCK_SIZE])> {
+fn locate_snapshot<D: BlockDevice + ?Sized>(dev: &D) -> FsResult<(DiskLayout, BlockBuf)> {
     if let Ok((_, live)) = crate::fs::read_validated_superblock(dev) {
         return check_snapshot_sb(dev, live.snapshot_lba, Some(&live));
     }
@@ -203,9 +203,9 @@ fn locate_snapshot<D: BlockDevice + ?Sized>(dev: &D) -> FsResult<(DiskLayout, [u
 /// Read the snapshot bitmap (only meaningful when SB
 /// `snapshot_present == YES`). Returned bytes are LE-packed bits;
 /// `bit set = block pinned by snapshot, allocator must skip`.
-pub fn read_pinned_bitmap<D: BlockDevice + ?Sized>(dev: &D, layout: &DiskLayout) -> FsResult<[u8; BLOCK_SIZE]> {
-    let mut buf = [0u8; BLOCK_SIZE];
-    dev.read_block(layout.snapshot_lba + SNAPSHOT_BITMAP_OFFSET, &mut buf)
+pub(crate) fn read_pinned_bitmap<D: BlockDevice + ?Sized>(dev: &D, layout: &DiskLayout) -> FsResult<BlockBuf> {
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(layout.snapshot_lba + SNAPSHOT_BITMAP_OFFSET, &mut *buf)
         .map_err(|_| FsError::Io)?;
     Ok(buf)
 }

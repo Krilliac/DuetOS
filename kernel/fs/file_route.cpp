@@ -112,122 +112,141 @@ bool CopyPathInto(char (&dst)[::duetos::core::Process::Win32FileHandle::kFat32Pa
     return true;
 }
 
-// Parse "/disk/<idx>/<rest>" → (idx, pointer-into-path-at-rest).
-// Returns false on any malformed prefix (no digits, no separator
-// after the index) or when the caller's namespace root cannot see
-// the matching /disk/<idx> mount point. On a non-disk prefix returns
-// false silently — the caller treats that as "use ramfs."
-//
-// Resolution order:
-//   1. Mount registry — longest-visible-prefix match against
-//      `VfsMountResolveVisible`. Hits when fat32 volumes have been
-//      auto-mounted at boot (kernel/core/main.cpp wires that next to
-//      the FAT32 self-test). `MountEntry::block_handle` carries the
-//      FAT32 volume index.
-//   2. Hardcoded "/disk/<idx>/<rest>" parse — fallback for callers
-//      that hit before auto-mount has run, or when mounts are
-//      cleared between fault-domain restarts. The grammar itself
-//      lives in fs/disk_path_policy.h, shared with the Win32 spawn
-//      path so the two accept sets cannot drift.
-bool ParseDiskPath(const RamfsNode* root, const char* path, u32* out_idx, const char** out_rest)
+bool CopyCStringCap(char* dst, u64 dst_cap, const char* src)
 {
-    if (root == nullptr || path == nullptr)
+    if (dst == nullptr || dst_cap == 0 || src == nullptr)
+    {
+        if (dst != nullptr && dst_cap > 0)
+            dst[0] = '\0';
+        return false;
+    }
+    u64 i = 0;
+    while (src[i] != '\0' && i + 1 < dst_cap)
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return src[i] == '\0';
+}
+
+// Resolve `path` for `proc` into a FAT32 (volume_idx, volume-relative path).
+// Honours custom per-process VfsNode roots (strictly jailed, no global /disk
+// fallback) as well as visible global mounts and early-boot /disk/<idx>
+// fallback for legacy ramfs-rooted processes.
+bool ParseDiskPath(const ::duetos::core::Process* proc, const char* path, u32* out_idx, char (&out_rest)[kPathMax])
+{
+    if (proc == nullptr || path == nullptr || out_idx == nullptr)
+        return false;
+    out_rest[0] = '\0';
+
+    VfsBackendTarget target{};
+    if (duetos::fs::VfsMapPathForProcess(proc, path, kPathMax, &target))
+    {
+        if (target.backend == VfsBackend::Fat32)
+        {
+            *out_idx = target.handle;
+            return CopyCStringCap(out_rest, sizeof(out_rest), target.backend_path);
+        }
+        if (target.custom_root)
+            return false;
+    }
+    if (::duetos::core::ProcessHasCustomVfsRoot(proc) || duetos::fs::VfsPathHasTraversal(path, kPathMax))
         return false;
 
-    // (1) Mount registry — longest visible-prefix match. Only routes
-    // here when the resolved entry is a FAT32 mount (other FS types
-    // fall through to the hardcoded compatibility parser below).
-    const char* mount_sub = nullptr;
-    if (const auto* me = duetos::fs::VfsMountResolveVisible(root, path, kPathMax, &mount_sub))
-    {
-        if (me->fs_type == duetos::fs::FsType::Fat32 && mount_sub != nullptr && mount_sub[0] == '/')
-        {
-            *out_idx = me->block_handle;
-            *out_rest = mount_sub;
-            return true;
-        }
-    }
-
-    // (2) Hardcoded "/disk/<idx>/<rest>" fallback — one shared grammar,
-    // bounded to the FAT32 volume cap.
+    // Hardcoded "/disk/<idx>/<rest>" fallback for early boot / fault-domain
+    // recovery before auto-mount records are restored.
     u32 idx = 0;
     const char* rest = nullptr;
     if (!ParseBoundedDiskPath(path, fat32::kMaxVolumes, &idx, &rest))
         return false;
-    // The shared grammar also accepts a bare "/disk/<idx>", which names
-    // the volume root itself and leaves `rest` empty. Map an empty tail
-    // to "/" — matching Step (1) `VfsMountResolveVisible` above — so
-    // StatPathForProcess("/disk/0") (e.g. Win32 GetFileAttributes("X:\\"))
-    // resolves the volume root directory consistently whether or not the
-    // mount registry is populated. Mutators (Create/Mkdir/Delete/Rmdir)
-    // reject "/" cleanly in FAT32 SplitPath.
     if (rest[0] != '\0' && rest[0] != '/')
         return false;
     char mount_point[16] = {};
-    if (!VfsFormatDiskMountPoint(idx, mount_point, sizeof(mount_point)) || !VfsMountVisibleFromRoot(root, mount_point))
+    if (!VfsFormatDiskMountPoint(idx, mount_point, sizeof(mount_point)) ||
+        !VfsMountVisibleFromRoot(proc->root, mount_point))
         return false;
     *out_idx = idx;
-    *out_rest = (rest[0] == '\0') ? "/" : rest; // always starts with '/' for Fat32LookupPath
-    return true;
+    return CopyCStringCap(out_rest, sizeof(out_rest), (rest[0] == '\0') ? "/" : rest);
 }
 
-// Resolve `path` against the VFS mount registry and, if the matched
-// mount is a DuetFS mount visible from `root`, write the block handle
-// and in-mount subpath (`*out_subpath` always starts with '/'). The
-// kernel's boot DuetFS volume is mounted at "/duetfs", so paths like
-// "/duetfs/etc/version" land here with subpath = "/etc/version".
-bool ParseDuetFsPath(const RamfsNode* root, const char* path, u32* out_block_handle, const char** out_subpath)
+// Resolve `path` for `proc` into a DuetFS (block_handle, volume-relative path),
+// expanding symlinks strictly inside the process's VFS root/jail and verifying
+// that no existing strict ancestor prefix remains a non-directory (in particular,
+// never handing an intermediate symlink to Rust `duetfs_*`, whose `lookup_path`
+// resets absolute symlink targets to volume root inode 0).
+// Works for mounted `/duetfs` / `/disks/duetfsN`, DuetFS custom VfsNode jails,
+// and pivoted DuetFS global root.
+bool ParseDuetFsPathForOp(const ::duetos::core::Process* proc, const char* path, bool follow_final,
+                          u32* out_block_handle, char (&out_subpath)[kPathMax],
+                          char (*out_expanded)[kPathMax] = nullptr)
 {
-    if (root == nullptr || path == nullptr)
+    if (proc == nullptr || path == nullptr || path[0] == '\0' || out_block_handle == nullptr)
         return false;
-    const char* sub = nullptr;
-    const auto* me = duetos::fs::VfsMountResolveVisible(root, path, kPathMax, &sub);
-    if (me == nullptr || me->fs_type != duetos::fs::FsType::DuetFs)
+    out_subpath[0] = '\0';
+    if (out_expanded != nullptr)
+        (*out_expanded)[0] = '\0';
+    if (duetos::fs::VfsPathHasTraversal(path, kPathMax))
         return false;
-    if (sub == nullptr || sub[0] != '/')
-        return false;
-    *out_block_handle = me->block_handle;
-    *out_subpath = sub;
-    return true;
-}
 
-// Resolve `path` against the VFS mount registry for any visible RamVol mount
-// (e.g. `/run`, `/tmp`). Rejects traversal and kernel-private RamVol paths
-// (`/run/guard-allowed`). Writes the normalized in-volume absolute path into
-// `out_abs` (e.g. `/tmp/foo`, `/run/svc/state`).
-bool ParseRamVolPath(const RamfsNode* root, const char* path, char* out_abs, u64 out_cap)
-{
-    if (root == nullptr || path == nullptr || out_abs == nullptr || out_cap < 2)
-        return false;
-    if (path[0] != '/')
-        return false;
-    const char* sub = nullptr;
-    const auto* me = duetos::fs::VfsMountResolveVisible(root, path, kPathMax, &sub);
-    if (me == nullptr || me->fs_type != duetos::fs::FsType::RamVol || sub == nullptr)
-        return false;
-    if (IsKernelPrivateRamVolPath(path) || duetos::fs::VfsPathHasTraversal(path, kPathMax))
-        return false;
-    u64 w = 0;
-    const char* mp = me->mount_point;
-    while (mp[w] != '\0' && w + 1 < out_cap)
+    char expanded[kPathMax];
+    bool sym_loop = false;
+    if (!duetos::fs::VfsResolvePathFollowingSymlinksForProcess(proc, "/", path, expanded, sizeof(expanded),
+                                                               follow_final, 8, &sym_loop) ||
+        sym_loop)
     {
-        out_abs[w] = mp[w];
-        ++w;
+        return false;
     }
-    if (mp[w] != '\0')
+
+    VfsBackendTarget target{};
+    if (!duetos::fs::VfsMapPathForProcess(proc, expanded, kPathMax, &target) || target.backend != VfsBackend::DuetFs)
         return false;
-    if (!(sub[0] == '/' && sub[1] == '\0'))
+
+    u64 exp_len = 0;
+    while (exp_len < kPathMax && expanded[exp_len] != '\0')
+        ++exp_len;
+    if (exp_len == 0 || exp_len >= kPathMax)
+        return false;
+
+    // Verify every existing strict ancestor prefix resolves via symlink-free
+    // VfsResolveForProcess to a directory (never a symlink or regular file).
+    for (u64 pos = 1; pos < exp_len; ++pos)
     {
-        u64 s = 0;
-        while (sub[s] != '\0' && w + 1 < out_cap)
-            out_abs[w++] = sub[s++];
-        if (sub[s] != '\0')
+        if (expanded[pos] != '/')
+            continue;
+        char prefix[kPathMax];
+        for (u64 k = 0; k < pos; ++k)
+            prefix[k] = expanded[k];
+        prefix[pos] = '\0';
+        const VfsNode anc = duetos::fs::VfsResolveForProcess(proc, prefix, kPathMax);
+        if (!duetos::fs::VfsNodeIsValid(anc))
+            break;
+        if (!duetos::fs::VfsNodeIsDir(anc))
             return false;
     }
-    out_abs[w] = '\0';
-    if (IsKernelPrivateRamVolPath(out_abs))
+
+    *out_block_handle = target.handle;
+    if (out_expanded != nullptr && !CopyCStringCap(*out_expanded, kPathMax, expanded))
         return false;
-    return true;
+    return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
+}
+
+// Resolve `path` for `proc` into a RamVol in-volume absolute path (`/run/...`,
+// `/tmp/...`, or jailed RamVol subtree). Rejects traversal and kernel-private
+// RamVol paths (`/run/guard-allowed`).
+bool ParseRamVolPath(const ::duetos::core::Process* proc, const char* path, char* out_abs, u64 out_cap)
+{
+    if (proc == nullptr || path == nullptr || out_abs == nullptr || out_cap < 2)
+        return false;
+    out_abs[0] = '\0';
+    if (IsKernelPrivateRamVolPath(path) || duetos::fs::VfsPathHasTraversal(path, kPathMax))
+        return false;
+    VfsBackendTarget target{};
+    if (!duetos::fs::VfsMapPathForProcess(proc, path, kPathMax, &target) || target.backend != VfsBackend::RamVol)
+        return false;
+    if (IsKernelPrivateRamVolPath(target.backend_path))
+        return false;
+    return CopyCStringCap(out_abs, out_cap, target.backend_path);
 }
 
 // Build a duetfs::Device descriptor from a mount block-handle.
@@ -236,19 +255,17 @@ duetos::fs::duetfs::Device DuetFsDeviceFor(u32 block_handle)
     return duetos::fs::duetfs::DeviceForMountHandle(block_handle);
 }
 
-bool ParseNtfsPath(const RamfsNode* root, const char* path, u32* out_block_handle, const char** out_subpath)
+bool ParseNtfsPath(const ::duetos::core::Process* proc, const char* path, u32* out_block_handle,
+                   char (&out_subpath)[kPathMax])
 {
-    if (root == nullptr || path == nullptr)
+    if (proc == nullptr || path == nullptr || out_block_handle == nullptr)
         return false;
-    const char* sub = nullptr;
-    const auto* me = duetos::fs::VfsMountResolveVisible(root, path, kPathMax, &sub);
-    if (me == nullptr || me->fs_type != duetos::fs::FsType::Ntfs)
+    out_subpath[0] = '\0';
+    VfsBackendTarget target{};
+    if (!duetos::fs::VfsMapPathForProcess(proc, path, kPathMax, &target) || target.backend != VfsBackend::Ntfs)
         return false;
-    if (sub == nullptr || sub[0] != '/')
-        return false;
-    *out_block_handle = me->block_handle;
-    *out_subpath = sub;
-    return true;
+    *out_block_handle = target.handle;
+    return CopyCStringCap(out_subpath, sizeof(out_subpath), target.backend_path);
 }
 
 class NtfsRecordBuffer final
@@ -535,14 +552,15 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
         return u64(-1);
 
     u32 disk_idx = 0;
-    const char* disk_rest = nullptr;
-    const bool routed = ParseDiskPath(proc->root, path, &disk_idx, &disk_rest);
+    char disk_rest[kPathMax];
+    const bool routed = ParseDiskPath(proc, path, &disk_idx, disk_rest);
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    const bool duet_routed = ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub);
+    char duet_sub[kPathMax];
+    char duet_expanded[kPathMax];
+    const bool duet_routed = ParseDuetFsPathForOp(proc, path, true, &duet_handle, duet_sub, &duet_expanded);
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    const bool ntfs_routed = !duet_routed && ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub);
+    char ntfs_sub[kPathMax];
+    const bool ntfs_routed = !duet_routed && ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub);
 
     HandleReservation reservation(proc);
     if (!reservation.IsValid())
@@ -557,45 +575,48 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
 
     if (duet_routed)
     {
-        const auto dev = DuetFsDeviceFor(duet_handle);
-        duetos::fs::duetfs::LookupResult res{};
-        const u64 sub_len = PathLen(duet_sub);
-        const u32 st = duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub), sub_len + 1, &res);
-        if (st != duetos::fs::duetfs::kStatusOk)
+        const VfsNode resolved = VfsResolveForProcess(proc, duet_expanded, kPathMax);
+        if (resolved.backend == VfsBackend::DuetFs)
+        {
+            // Refuse open of a directory — Win32 file handles are file-only.
+            if (resolved.duetfs_kind != duetos::fs::duetfs::kKindFile &&
+                resolved.duetfs_kind != duetos::fs::duetfs::kKindSymlink)
+            {
+                SerialWrite("[fs/route] open: refusing duetfs non-file kind\n");
+                return u64(-1);
+            }
+            h.kind = Process::FsBackingKind::DuetFs;
+            h.ramfs_node = nullptr;
+            h.fat32_volume_idx = 0;
+            h.duetfs_block_handle = resolved.duetfs_block_handle;
+            h.duetfs_node_id = resolved.duetfs_node_id;
+            h.duetfs_size_bytes = static_cast<u64>(resolved.duetfs_size_bytes);
+            h.cursor = 0;
+            h.is_canary = ::duetos::security::CanaryMatchesPath(duet_sub);
+            (void)CopyPathInto(h.fat32_path, nullptr);
+            const u64 handle = reservation.Publish(h);
+            if (handle == u64(-1))
+                return u64(-1);
+            SerialWrite("[fs/route] open ok pid=");
+            SerialWriteHex(proc->pid);
+            SerialWrite(" path=\"");
+            SerialWrite(path);
+            SerialWrite("\" backing=duetfs node=");
+            SerialWriteHex(resolved.duetfs_node_id);
+            SerialWrite(" size=");
+            SerialWriteHex(resolved.duetfs_size_bytes);
+            SerialWrite("\n");
+            return handle;
+        }
+        // Only fall through to ramfs when an explicit embedded-fallback global
+        // pivot resolved this path to ramfs; otherwise fail closed.
+        if (resolved.backend != VfsBackend::Ramfs)
         {
             SerialWrite("[fs/route] open: duetfs miss path=\"");
             SerialWrite(path);
             SerialWrite("\"\n");
             return u64(-1);
         }
-        // Refuse open of a directory — Win32 file handles are file-only.
-        if (res.kind != duetos::fs::duetfs::kKindFile && res.kind != duetos::fs::duetfs::kKindSymlink)
-        {
-            SerialWrite("[fs/route] open: refusing duetfs non-file kind\n");
-            return u64(-1);
-        }
-        h.kind = Process::FsBackingKind::DuetFs;
-        h.ramfs_node = nullptr;
-        h.fat32_volume_idx = 0;
-        h.duetfs_block_handle = duet_handle;
-        h.duetfs_node_id = res.node_id;
-        h.duetfs_size_bytes = static_cast<u64>(res.size_bytes);
-        h.cursor = 0;
-        h.is_canary = ::duetos::security::CanaryMatchesPath(duet_sub);
-        (void)CopyPathInto(h.fat32_path, nullptr);
-        const u64 handle = reservation.Publish(h);
-        if (handle == u64(-1))
-            return u64(-1);
-        SerialWrite("[fs/route] open ok pid=");
-        SerialWriteHex(proc->pid);
-        SerialWrite(" path=\"");
-        SerialWrite(path);
-        SerialWrite("\" backing=duetfs node=");
-        SerialWriteHex(res.node_id);
-        SerialWrite(" size=");
-        SerialWriteHex(res.size_bytes);
-        SerialWrite("\n");
-        return handle;
     }
 
     if (ntfs_routed)
@@ -715,11 +736,11 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
     }
 
     // RamVol (/run, /tmp, ...) — frame-backed writable RAM volume. Routed
-    // through the VFS mount registry so sandboxed processes jailed to
-    // RamfsSandboxRoot cannot escape into hidden RamVol mounts, and
-    // kernel-private RamVol files (/run/guard-allowed) are always denied.
+    // through the VFS mount registry and per-process root so sandboxed and
+    // custom-rooted processes stay strictly confined, and kernel-private
+    // RamVol files (/run/guard-allowed) are always denied.
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         bool rv_dir = false;
         if (!duetos::fs::RamVolStat(rv_abs, nullptr, &rv_dir, nullptr))
@@ -763,8 +784,9 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
         return handle;
     }
 
-    // Ramfs fall-through.
-    const RamfsNode* n = VfsLookup(proc->root, path, kPathMax);
+    // Ramfs fall-through (process-root-aware).
+    const VfsNode vn = VfsResolveForProcess(proc, path, kPathMax);
+    const RamfsNode* n = (vn.backend == VfsBackend::Ramfs) ? vn.ramfs : nullptr;
     if (n == nullptr || n->type != RamfsNodeType::kFile)
     {
         SerialWrite("[fs/route] open: ramfs miss path=\"");
@@ -1149,10 +1171,10 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         return u64(-1);
 
     u32 disk_idx = 0;
-    const char* disk_rest = nullptr;
+    char disk_rest[kPathMax];
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    if (ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub))
     {
         // Canary wall + persistence-drop detector: mirror the FAT32 create
         // path so a ransomware or persistence dropper cannot bypass either
@@ -1210,8 +1232,8 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         return handle;
     }
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
+    char ntfs_sub[kPathMax];
+    if (ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub))
     {
         if (::duetos::security::CanaryCheck(ntfs_sub, "create"))
             return u64(-1);
@@ -1263,7 +1285,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         return handle;
     }
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "create"))
             return u64(-1);
@@ -1309,7 +1331,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         ::duetos::fs::FsWatchPublish(rv_abs, ::duetos::fs::FsWatchMask::kCreate);
         return handle;
     }
-    if (!ParseDiskPath(proc->root, path, &disk_idx, &disk_rest))
+    if (!ParseDiskPath(proc, path, &disk_idx, disk_rest))
     {
         SerialWrite("[fs/route] create: ramfs path rejected (read-only) \"");
         SerialWrite(path);
@@ -1577,8 +1599,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path)
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    if (ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "unlink"))
             return false;
@@ -1595,8 +1617,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
+    char ntfs_sub[kPathMax];
+    if (ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub))
     {
         if (::duetos::security::CanaryCheck(ntfs_sub, "unlink"))
             return false;
@@ -1614,7 +1636,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "unlink"))
             return false;
@@ -1626,8 +1648,8 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 idx = 0;
-    const char* rest = nullptr;
-    if (!ParseDiskPath(proc->root, path, &idx, &rest))
+    char rest[kPathMax];
+    if (!ParseDiskPath(proc, path, &idx, rest))
         return false;
     // Canary wall: refuse unlink of a canary path. Ransomware
     // typically deletes the original after writing the encrypted
@@ -1652,57 +1674,26 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
 {
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
-    u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    if (IsKernelPrivateRamVolPath(path))
+        return false;
+
+    const VfsNode node = VfsResolveForProcess(proc, path, kPathMax);
+    if (VfsNodeIsValid(node))
     {
-        const auto dev = DuetFsDeviceFor(duet_handle);
-        duetos::fs::duetfs::LookupResult res{};
-        const u64 sub_len = PathLen(duet_sub);
-        const u32 st = duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub), sub_len + 1, &res);
-        if (st != duetos::fs::duetfs::kStatusOk)
+        if (node.backend == VfsBackend::RamVol && IsKernelPrivateRamVolPath(node.ramvol_path))
             return false;
         if (out_size != nullptr)
-            *out_size = static_cast<u64>(res.size_bytes);
+            *out_size = VfsNodeSize(node);
         if (out_is_dir != nullptr)
-            *out_is_dir = (res.kind == duetos::fs::duetfs::kKindDir);
+            *out_is_dir = VfsNodeIsDir(node);
         return true;
     }
-    u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
-    {
-        const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(ntfs_handle);
-        if (vol == nullptr)
-            return false;
-        ntfs::DirEntry entry{};
-        if (!ntfs::NtfsLookupPath(*vol, ntfs_sub, &entry))
-            return false;
-        u64 sz = 0;
-        if (!entry.is_directory)
-            (void)ResolveNtfsFileSize(*vol, entry.mft_reference, &sz);
-        if (out_size != nullptr)
-            *out_size = sz;
-        if (out_is_dir != nullptr)
-            *out_is_dir = entry.is_directory;
-        return true;
-    }
-    char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
-    {
-        u64 sz = 0;
-        bool is_dir = false;
-        if (!duetos::fs::RamVolStat(rv_abs, &sz, &is_dir, nullptr))
-            return false;
-        if (out_size != nullptr)
-            *out_size = sz;
-        if (out_is_dir != nullptr)
-            *out_is_dir = is_dir;
-        return true;
-    }
+
+    // Legacy pre-mount `/disk/<idx>/...` compatibility fallback (strictly
+    // disabled for custom VfsNode roots).
     u32 idx = 0;
-    const char* rest = nullptr;
-    if (ParseDiskPath(proc->root, path, &idx, &rest))
+    char rest[kPathMax];
+    if (ParseDiskPath(proc, path, &idx, rest))
     {
         const fat32::Volume* v = fat32::Fat32Volume(idx);
         if (v == nullptr)
@@ -1716,19 +1707,7 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
             *out_is_dir = (e.attributes & 0x10) != 0; // ATTR_DIRECTORY
         return true;
     }
-    // Ramfs fall-through — mirror OpenForProcess so a stat call
-    // sees every path the open call would. Without this,
-    // GetFileAttributesW on a ramfs path (e.g. "/etc/version")
-    // returns INVALID_FILE_ATTRIBUTES even though CreateFileW on
-    // the same path succeeds.
-    const RamfsNode* n = VfsLookup(proc->root, path, kPathMax);
-    if (n == nullptr)
-        return false;
-    if (out_size != nullptr)
-        *out_size = (n->type == RamfsNodeType::kFile) ? n->file_size : 0;
-    if (out_is_dir != nullptr)
-        *out_is_dir = (n->type == RamfsNodeType::kDir);
-    return true;
+    return false;
 }
 
 namespace
@@ -1758,10 +1737,10 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
         return false;
     u32 duet_src_h = 0;
     u32 duet_dst_h = 0;
-    const char* duet_src_sub = nullptr;
-    const char* duet_dst_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, src, &duet_src_h, &duet_src_sub) &&
-        ParseDuetFsPath(proc->root, dst, &duet_dst_h, &duet_dst_sub))
+    char duet_src_sub[kPathMax];
+    char duet_dst_sub[kPathMax];
+    if (ParseDuetFsPathForOp(proc, src, false, &duet_src_h, duet_src_sub) &&
+        ParseDuetFsPathForOp(proc, dst, false, &duet_dst_h, duet_dst_sub))
     {
         if (!AllowRenameEndpoints(duet_src_sub, duet_dst_sub) || duet_src_h != duet_dst_h)
             return false;
@@ -1777,8 +1756,7 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
     }
     char rv_src[kPathMax];
     char rv_dst[kPathMax];
-    if (ParseRamVolPath(proc->root, src, rv_src, sizeof(rv_src)) &&
-        ParseRamVolPath(proc->root, dst, rv_dst, sizeof(rv_dst)))
+    if (ParseRamVolPath(proc, src, rv_src, sizeof(rv_src)) && ParseRamVolPath(proc, dst, rv_dst, sizeof(rv_dst)))
     {
         if (!AllowRenameEndpoints(rv_src, rv_dst) || !duetos::fs::RamVolRename(rv_src, rv_dst))
             return false;
@@ -1787,10 +1765,9 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
     }
     u32 ntfs_src_h = 0;
     u32 ntfs_dst_h = 0;
-    const char* ntfs_src_sub = nullptr;
-    const char* ntfs_dst_sub = nullptr;
-    if (ParseNtfsPath(proc->root, src, &ntfs_src_h, &ntfs_src_sub) &&
-        ParseNtfsPath(proc->root, dst, &ntfs_dst_h, &ntfs_dst_sub))
+    char ntfs_src_sub[kPathMax];
+    char ntfs_dst_sub[kPathMax];
+    if (ParseNtfsPath(proc, src, &ntfs_src_h, ntfs_src_sub) && ParseNtfsPath(proc, dst, &ntfs_dst_h, ntfs_dst_sub))
     {
         if (!AllowRenameEndpoints(ntfs_src_sub, ntfs_dst_sub) || ntfs_src_h != ntfs_dst_h)
             return false;
@@ -1804,11 +1781,11 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
     }
     u32 src_idx = 0;
     u32 dst_idx = 0;
-    const char* src_rest = nullptr;
-    const char* dst_rest = nullptr;
-    if (!ParseDiskPath(proc->root, src, &src_idx, &src_rest))
+    char src_rest[kPathMax];
+    char dst_rest[kPathMax];
+    if (!ParseDiskPath(proc, src, &src_idx, src_rest))
         return false;
-    if (!ParseDiskPath(proc->root, dst, &dst_idx, &dst_rest))
+    if (!ParseDiskPath(proc, dst, &dst_idx, dst_rest))
         return false;
     if (!AllowRenameEndpoints(src_rest, dst_rest) || src_idx != dst_idx)
         return false; // cross-volume rename not supported in v0
@@ -1832,8 +1809,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
         return false;
     // DuetFS path: <duet-handle>:/sub/dir
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    if (ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub))
     {
         const auto dev = DuetFsDeviceFor(duet_handle);
         u32 new_id = 0;
@@ -1846,8 +1823,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
+    char ntfs_sub[kPathMax];
+    if (ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub))
     {
         if (::duetos::security::CanaryCheck(ntfs_sub, "mkdir"))
             return false;
@@ -1860,7 +1837,7 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "mkdir"))
             return false;
@@ -1870,8 +1847,8 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 disk_idx = 0;
-    const char* disk_rest = nullptr;
-    if (!ParseDiskPath(proc->root, path, &disk_idx, &disk_rest))
+    char disk_rest[kPathMax];
+    if (!ParseDiskPath(proc, path, &disk_idx, disk_rest))
         return false;
     const fat32::Volume* vol = fat32::Fat32Volume(disk_idx);
     if (vol == nullptr)
@@ -1892,8 +1869,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    if (ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "rmdir"))
             return false;
@@ -1908,8 +1885,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
+    char ntfs_sub[kPathMax];
+    if (ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub))
     {
         if (::duetos::security::CanaryCheck(ntfs_sub, "rmdir"))
             return false;
@@ -1925,7 +1902,7 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "rmdir"))
             return false;
@@ -1935,8 +1912,8 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
         return true;
     }
     u32 disk_idx = 0;
-    const char* disk_rest = nullptr;
-    if (!ParseDiskPath(proc->root, path, &disk_idx, &disk_rest))
+    char disk_rest[kPathMax];
+    if (!ParseDiskPath(proc, path, &disk_idx, disk_rest))
         return false;
     if (::duetos::security::CanaryCheck(disk_rest, "rmdir"))
         return false;
@@ -1953,9 +1930,27 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
 {
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
+    u32 duet_handle = 0;
+    char duet_sub[kPathMax];
+    char duet_expanded[kPathMax];
+    if (ParseDuetFsPathForOp(proc, path, true, &duet_handle, duet_sub, &duet_expanded))
+    {
+        if (::duetos::security::CanaryCheck(duet_sub, "truncate"))
+            return false;
+        if (::duetos::security::PersistenceCheck(duet_sub, "truncate"))
+            return false;
+        const VfsNode resolved = VfsResolveForProcess(proc, duet_expanded, kPathMax);
+        if (resolved.backend != VfsBackend::DuetFs || resolved.duetfs_kind != duetos::fs::duetfs::kKindFile)
+        {
+            return false;
+        }
+        const auto dev = DuetFsDeviceFor(resolved.duetfs_block_handle);
+        return duetfs_truncate(&dev, resolved.duetfs_node_id, static_cast<u32>(new_size)) ==
+               duetos::fs::duetfs::kStatusOk;
+    }
     u32 ntfs_handle = 0;
-    const char* ntfs_sub = nullptr;
-    if (ParseNtfsPath(proc->root, path, &ntfs_handle, &ntfs_sub))
+    char ntfs_sub[kPathMax];
+    if (ParseNtfsPath(proc, path, &ntfs_handle, ntfs_sub))
     {
         if (::duetos::security::CanaryCheck(ntfs_sub, "truncate"))
             return false;
@@ -1970,7 +1965,7 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         return static_cast<bool>(ntfs::NtfsTruncateFile(*vol, entry.mft_reference, new_size));
     }
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "truncate"))
             return false;
@@ -1979,8 +1974,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         return duetos::fs::RamVolTruncate(rv_abs, new_size);
     }
     u32 disk_idx = 0;
-    const char* disk_rest = nullptr;
-    if (!ParseDiskPath(proc->root, path, &disk_idx, &disk_rest))
+    char disk_rest[kPathMax];
+    if (!ParseDiskPath(proc, path, &disk_idx, disk_rest))
         return false;
     if (::duetos::security::CanaryCheck(disk_rest, "truncate"))
         return false;
@@ -1997,7 +1992,7 @@ bool SymlinkForProcess(::duetos::core::Process* proc, const char* path, const ch
     if (proc == nullptr || path == nullptr || target == nullptr || path[0] == '\0' || target[0] == '\0')
         return false;
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         if (::duetos::security::CanaryCheck(rv_abs, "symlink"))
             return false;
@@ -2007,8 +2002,8 @@ bool SymlinkForProcess(::duetos::core::Process* proc, const char* path, const ch
         return true;
     }
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (!ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    if (!ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub))
         return false;
     const auto dev = DuetFsDeviceFor(duet_handle);
     u32 new_id = 0;
@@ -2029,10 +2024,10 @@ bool LinkForProcess(::duetos::core::Process* proc, const char* existing_path, co
         return false;
     u32 e_handle = 0;
     u32 n_handle = 0;
-    const char* e_sub = nullptr;
-    const char* n_sub = nullptr;
-    if (!ParseDuetFsPath(proc->root, existing_path, &e_handle, &e_sub) ||
-        !ParseDuetFsPath(proc->root, new_path, &n_handle, &n_sub))
+    char e_sub[kPathMax];
+    char n_sub[kPathMax];
+    if (!ParseDuetFsPathForOp(proc, existing_path, false, &e_handle, e_sub) ||
+        !ParseDuetFsPathForOp(proc, new_path, false, &n_handle, n_sub))
         return false;
     if (e_handle != n_handle)
         return false; // cross-volume link unsupported
@@ -2049,28 +2044,24 @@ u64 ReadlinkForProcess(::duetos::core::Process* proc, const char* path, char* ds
     if (proc == nullptr || path == nullptr || dst == nullptr || dst_max == 0 || path[0] == '\0')
         return u64(-1);
     char rv_abs[kPathMax];
-    if (ParseRamVolPath(proc->root, path, rv_abs, sizeof(rv_abs)))
+    if (ParseRamVolPath(proc, path, rv_abs, sizeof(rv_abs)))
     {
         const i64 got = duetos::fs::RamVolReadlink(rv_abs, dst, dst_max);
         return (got < 0) ? u64(-1) : static_cast<u64>(got);
     }
     u32 duet_handle = 0;
-    const char* duet_sub = nullptr;
-    if (!ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
+    char duet_sub[kPathMax];
+    char duet_expanded[kPathMax];
+    if (!ParseDuetFsPathForOp(proc, path, false, &duet_handle, duet_sub, &duet_expanded))
         return u64(-1);
-    const auto dev = DuetFsDeviceFor(duet_handle);
-    duetos::fs::duetfs::LookupResult res{};
-    const u64 sub_len = PathLen(duet_sub);
-    if (duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub), sub_len + 1, &res) != duetos::fs::duetfs::kStatusOk)
-    {
+    const VfsNode resolved = VfsResolveForProcess(proc, duet_expanded, kPathMax);
+    if (resolved.backend != VfsBackend::DuetFs || resolved.duetfs_kind != duetos::fs::duetfs::kKindSymlink)
         return u64(-1);
-    }
-    if (res.kind != duetos::fs::duetfs::kKindSymlink)
-        return u64(-1);
+    const auto dev = DuetFsDeviceFor(resolved.duetfs_block_handle);
     // Reserve one byte for NUL — duetfs_readlink writes raw bytes,
     // so we cap the read to dst_max - 1.
     usize copied = 0;
-    if (duetfs_readlink(&dev, res.node_id, dst, dst_max - 1, &copied) != duetos::fs::duetfs::kStatusOk)
+    if (duetfs_readlink(&dev, resolved.duetfs_node_id, dst, dst_max - 1, &copied) != duetos::fs::duetfs::kStatusOk)
         return u64(-1);
     if (copied >= dst_max)
         copied = dst_max - 1;

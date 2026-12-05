@@ -10,6 +10,7 @@
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "util/string.h"
 
 namespace duetos::fs
@@ -396,6 +397,63 @@ const MountEntry* VfsMountResolve(const char* path, const char** out_subpath)
 namespace
 {
 
+void SetBackendPathCanonical(VfsNode* out, const char* subpath)
+{
+    if (out == nullptr)
+    {
+        return;
+    }
+    if (subpath == nullptr || !VfsJoinSubtreePath("/", subpath, 4096u, out->backend_path, sizeof(out->backend_path)))
+    {
+        // Fail closed on path overflow or invalid subpath: never silently
+        // collapse a deep subdirectory path to volume root "/".
+        out->backend_path[0] = '\0';
+    }
+}
+
+bool CopyBoundedSubpath(const char* src, u64 max_len, char* dst, u64 dst_cap)
+{
+    if (src == nullptr || max_len == 0 || dst == nullptr || dst_cap < 2)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (i < max_len && src[i] != '\0')
+    {
+        if (i + 1 >= dst_cap)
+        {
+            dst[0] = '\0';
+            return false;
+        }
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return true;
+}
+
+bool AsciiNameIEqual(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z')
+            ca = static_cast<char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = static_cast<char>(cb + ('a' - 'A'));
+        if (ca != cb)
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
 bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -413,14 +471,141 @@ bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
     auto* out = static_cast<VfsNode*>(out_node);
+    *out = VfsNode{};
     out->backend = VfsBackend::Fat32;
     out->ramfs = nullptr;
     out->fat32_volume_idx = block_handle;
     out->fat32_entry = entry;
+    SetBackendPathCanonical(out, subpath);
     return true;
 }
 
-constinit VfsBackendOps g_fat32_ops = {&Fat32Lookup};
+bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Fat32 || (root->fat32_entry.attributes & 0x10) == 0)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const auto* v = fat32::Fat32Volume(root->fat32_volume_idx);
+    if (v == nullptr)
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    {
+        *out = *root;
+        return true;
+    }
+
+    // Fast path: when root->backend_path is populated (or root is volume root),
+    // strictly join within root's subtree and delegate to Fat32LookupPath.
+    const char* base = nullptr;
+    if (root->backend_path[0] == '/')
+    {
+        base = root->backend_path;
+    }
+    else if (root->fat32_entry.first_cluster == v->root_cluster)
+    {
+        base = "/";
+    }
+    if (base != nullptr)
+    {
+        char joined[sizeof(VfsNode::backend_path)];
+        if (!VfsJoinSubtreePath(base, rel_path, rel_path_max, joined, sizeof(joined)))
+        {
+            return false;
+        }
+        fat32::DirEntry entry{};
+        if (!fat32::Fat32LookupPath(v, joined, &entry))
+        {
+            return false;
+        }
+        *out = VfsNode{};
+        out->backend = VfsBackend::Fat32;
+        out->fat32_volume_idx = root->fat32_volume_idx;
+        out->fat32_entry = entry;
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        return true;
+    }
+
+    // Fallback for synthetic FAT32 directory nodes without backend_path:
+    // walk child directories starting strictly at root->fat32_entry.first_cluster.
+    char bounded[256];
+    if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
+    {
+        return false;
+    }
+    constexpr u32 kListCap = 64;
+    auto* entries = static_cast<fat32::DirEntry*>(mm::KMalloc(sizeof(fat32::DirEntry) * kListCap));
+    if (entries == nullptr)
+    {
+        return false;
+    }
+    fat32::DirEntry cur = root->fat32_entry;
+    const char* p = bounded;
+    bool ok = true;
+    while (*p != '\0')
+    {
+        char comp[kVfsNameMax + 1];
+        u32 ci = 0;
+        if (!VfsExtractPathComponent(&p, comp, &ci))
+        {
+            ok = false;
+            break;
+        }
+        if (ci == 0)
+        {
+            break;
+        }
+        if (ci == 1 && comp[0] == '.')
+        {
+            continue;
+        }
+        if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || (cur.attributes & 0x10) == 0)
+        {
+            ok = false;
+            break;
+        }
+        const u32 n = fat32::Fat32ListDirByCluster(v, cur.first_cluster, entries, kListCap);
+        bool matched = false;
+        for (u32 i = 0; i < n; ++i)
+        {
+            if (AsciiNameIEqual(entries[i].name, comp))
+            {
+                cur = entries[i];
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+        {
+            ok = false;
+            break;
+        }
+    }
+    mm::KFree(entries);
+    if (!ok)
+    {
+        return false;
+    }
+    *out = VfsNode{};
+    out->backend = VfsBackend::Fat32;
+    out->fat32_volume_idx = root->fat32_volume_idx;
+    out->fat32_entry = cur;
+    return true;
+}
+
+constinit VfsBackendOps g_fat32_ops = {&Fat32Lookup, &Fat32LookupFromNode};
 
 // exFAT read-only backend. `block_handle` here is the exFAT VOLUME
 // INDEX **plus one** (in spirit, mirrors FAT32's `Fat32Lookup`: the
@@ -471,10 +656,12 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
         root.first_cluster = v->first_cluster_of_root;
         root.valid_data_len = 0;
         root.size_bytes = 0;
+        *out = VfsNode{};
         out->backend = VfsBackend::Exfat;
         out->ramfs = nullptr;
         out->exfat_volume_idx = vol_idx;
         out->exfat_entry = root;
+        SetBackendPathCanonical(out, "/");
         return true;
     }
 
@@ -483,14 +670,73 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
     {
         return false;
     }
+    *out = VfsNode{};
     out->backend = VfsBackend::Exfat;
     out->ramfs = nullptr;
     out->exfat_volume_idx = vol_idx;
     out->exfat_entry = entry;
+    SetBackendPathCanonical(out, subpath);
     return true;
 }
 
-constinit VfsBackendOps g_exfat_ops = {&ExfatLookup};
+bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Exfat || (root->exfat_entry.attributes & exfat::kAttrDirectory) == 0)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const exfat::Volume* v = exfat::ExfatVolumeByIndex(root->exfat_volume_idx);
+    if (v == nullptr)
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    {
+        *out = *root;
+        return true;
+    }
+    const char* base = nullptr;
+    if (root->backend_path[0] == '/')
+    {
+        base = root->backend_path;
+    }
+    else if (root->exfat_entry.first_cluster == v->first_cluster_of_root)
+    {
+        base = "/";
+    }
+    if (base == nullptr)
+    {
+        return false;
+    }
+    char joined[sizeof(VfsNode::backend_path)];
+    if (!VfsJoinSubtreePath(base, rel_path, rel_path_max, joined, sizeof(joined)))
+    {
+        return false;
+    }
+    exfat::DirEntry entry{};
+    if (!exfat::ExfatFindByPath(v, joined, &entry))
+    {
+        return false;
+    }
+    *out = VfsNode{};
+    out->backend = VfsBackend::Exfat;
+    out->exfat_volume_idx = root->exfat_volume_idx;
+    out->exfat_entry = entry;
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    return true;
+}
+
+constinit VfsBackendOps g_exfat_ops = {&ExfatLookup, &ExfatLookupFromNode};
 
 bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
 {
@@ -518,6 +764,7 @@ bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
     auto* out = static_cast<VfsNode*>(out_node);
+    *out = VfsNode{};
     out->backend = VfsBackend::DuetFs;
     out->ramfs = nullptr;
     out->fat32_volume_idx = 0;
@@ -526,17 +773,189 @@ bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->duetfs_kind = res.kind;
     out->duetfs_size_bytes = res.size_bytes;
     out->duetfs_child_count = res.child_count;
+    SetBackendPathCanonical(out, subpath);
     return true;
 }
 
-constinit VfsBackendOps g_duetfs_ops = {&DuetFsLookup};
+bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::DuetFs || root->duetfs_kind != duetfs::kKindDir)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const auto dev = duetfs::DeviceForMountHandle(root->duetfs_block_handle);
+    if (dev.read == nullptr)
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    {
+        *out = *root;
+        return true;
+    }
 
-// RamVol is path-addressed and mounted at the fixed point /run
-// (GAP: single fixed mount point — the lookup vtable receives only
-// the in-mount subpath, so the "/run" prefix is reconstructed here;
-// generalising needs the resolver to pass the mount point through).
-// The absolute path IS the stable handle (RamVol node structs are
-// module-private); reads re-resolve via fs::RamVolRead/Stat.
+    const char* base = nullptr;
+    if (root->backend_path[0] == '/')
+    {
+        base = root->backend_path;
+    }
+    else if (root->duetfs_node_id == duetfs::kRootNodeId)
+    {
+        base = "/";
+    }
+
+    char joined[sizeof(VfsNode::backend_path)];
+    joined[0] = '\0';
+    if (base != nullptr && !VfsJoinSubtreePath(base, rel_path, rel_path_max, joined, sizeof(joined)))
+    {
+        return false;
+    }
+
+    // Fast path for volume root (e.g. DuetFS root-boot global pivot):
+    // full duetfs_lookup directly from root inode 0.
+    if (root->duetfs_node_id == duetfs::kRootNodeId && base != nullptr && base[0] == '/' && base[1] == '\0')
+    {
+        duetfs::LookupResult res{};
+        const usize n = static_cast<usize>(StrLen(joined));
+        if (duetfs_lookup(&dev, reinterpret_cast<const u8*>(joined), n + 1, &res) != duetfs::kStatusOk)
+        {
+            return false;
+        }
+        *out = VfsNode{};
+        out->backend = VfsBackend::DuetFs;
+        out->duetfs_block_handle = root->duetfs_block_handle;
+        out->duetfs_node_id = res.node_id;
+        out->duetfs_kind = res.kind;
+        out->duetfs_size_bytes = res.size_bytes;
+        out->duetfs_child_count = res.child_count;
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        return true;
+    }
+
+    // Subtree-jailed walk starting strictly at root->duetfs_node_id via
+    // duetfs_readdir. Walking directory-by-directory guarantees no intermediate
+    // symlink can escape above root->duetfs_node_id.
+    char bounded[256];
+    if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
+    {
+        return false;
+    }
+
+    u32 cur_id = root->duetfs_node_id;
+    u32 cur_kind = root->duetfs_kind;
+    u32 cur_size = root->duetfs_size_bytes;
+    u32 cur_children = root->duetfs_child_count;
+    const char* p = bounded;
+    duetfs::DirEntry batch[8];
+    while (*p != '\0')
+    {
+        char comp[kVfsNameMax + 1];
+        u32 ci = 0;
+        if (!VfsExtractPathComponent(&p, comp, &ci))
+        {
+            return false;
+        }
+        if (ci == 0)
+        {
+            break;
+        }
+        if (ci == 1 && comp[0] == '.')
+        {
+            continue;
+        }
+        if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || cur_kind != duetfs::kKindDir)
+        {
+            return false;
+        }
+
+        bool found = false;
+        u32 start_idx = 0;
+        for (u32 iter = 0; iter < 512u && !found; ++iter)
+        {
+            usize got = 0;
+            if (duetfs_readdir(&dev, cur_id, start_idx, batch, sizeof(batch) / sizeof(batch[0]), &got) !=
+                duetfs::kStatusOk)
+            {
+                return false;
+            }
+            if (got == 0)
+            {
+                break;
+            }
+            for (usize bi = 0; bi < got; ++bi)
+            {
+                if (batch[bi].name_len == ci)
+                {
+                    bool eq = true;
+                    for (u32 k = 0; k < ci; ++k)
+                    {
+                        if (static_cast<char>(batch[bi].name[k]) != comp[k])
+                        {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq)
+                    {
+                        cur_id = batch[bi].node_id;
+                        cur_kind = batch[bi].kind;
+                        cur_size = batch[bi].size_bytes;
+                        cur_children = 0;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            start_idx += static_cast<u32>(got);
+        }
+        if (!found)
+        {
+            return false;
+        }
+    }
+
+    // Refresh child_count for directory leaves when joined path is available.
+    if (cur_kind == duetfs::kKindDir && joined[0] == '/')
+    {
+        duetfs::LookupResult res{};
+        const usize n = static_cast<usize>(StrLen(joined));
+        if (duetfs_lookup(&dev, reinterpret_cast<const u8*>(joined), n + 1, &res) == duetfs::kStatusOk &&
+            res.node_id == cur_id)
+        {
+            cur_children = res.child_count;
+        }
+    }
+
+    *out = VfsNode{};
+    out->backend = VfsBackend::DuetFs;
+    out->duetfs_block_handle = root->duetfs_block_handle;
+    out->duetfs_node_id = cur_id;
+    out->duetfs_kind = cur_kind;
+    out->duetfs_size_bytes = cur_size;
+    out->duetfs_child_count = cur_children;
+    if (joined[0] == '/')
+    {
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    }
+    return true;
+}
+
+constinit VfsBackendOps g_duetfs_ops = {&DuetFsLookup, &DuetFsLookupFromNode};
+
+// RamVol lookup backend. `VfsResolve` handles arbitrary RamVol mount points
+// (`/run`, `/tmp`, ...) directly with the matched mount prefix; this vtable
+// entry provides the `/run` default lookup and subtree-rooted lookup via
+// `RamVolLookupFromNode`.
 bool RamVolLookup(u32 block_handle, const char* subpath, void* out_node)
 {
     (void)block_handle; // synth backend — no block device
@@ -545,41 +964,58 @@ bool RamVolLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
     char abspath[sizeof(VfsNode::ramvol_path)];
-    const char pfx[] = "/run";
-    u32 w = 0;
-    for (; pfx[w] != '\0'; ++w)
+    if (!VfsJoinSubtreePath("/run", subpath, 4096u, abspath, sizeof(abspath)))
     {
-        abspath[w] = pfx[w];
-    }
-    // subpath always starts with '/' (or is exactly "/"); appending
-    // it after "/run" yields "/run", "/run/foo", ... A lone "/"
-    // becomes "/run/" which RamWalk treats as the /run dir.
-    u32 s = 0;
-    while (subpath[s] != '\0' && w < sizeof(abspath) - 1)
-    {
-        abspath[w++] = subpath[s++];
-    }
-    abspath[w] = '\0';
-    if (subpath[s] != '\0')
-    {
-        return false; // path longer than the snapshot buffer
+        return false;
     }
     if (!duetos::fs::RamVolStat(abspath, nullptr, nullptr, nullptr))
     {
         return false;
     }
     auto* out = static_cast<VfsNode*>(out_node);
+    *out = VfsNode{};
     out->backend = VfsBackend::RamVol;
     out->ramfs = nullptr;
     out->fat32_volume_idx = 0;
-    for (u32 i = 0; i <= w; ++i)
-    {
-        out->ramvol_path[i] = abspath[i];
-    }
+    StrCopyCapped(out->ramvol_path, static_cast<u32>(sizeof(out->ramvol_path)), abspath);
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), abspath);
     return true;
 }
 
-constinit VfsBackendOps g_ramvol_ops = {&RamVolLookup};
+bool RamVolLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::RamVol || root->ramvol_path[0] != '/')
+    {
+        return false;
+    }
+    bool root_is_dir = false;
+    if (!duetos::fs::RamVolStat(root->ramvol_path, nullptr, &root_is_dir, nullptr) || !root_is_dir)
+    {
+        return false;
+    }
+    char joined[sizeof(VfsNode::ramvol_path)];
+    if (!VfsJoinSubtreePath(root->ramvol_path, rel_path, rel_path_max, joined, sizeof(joined)))
+    {
+        return false;
+    }
+    if (!duetos::fs::RamVolStat(joined, nullptr, nullptr, nullptr))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    *out = VfsNode{};
+    out->backend = VfsBackend::RamVol;
+    StrCopyCapped(out->ramvol_path, static_cast<u32>(sizeof(out->ramvol_path)), joined);
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    return true;
+}
+
+constinit VfsBackendOps g_ramvol_ops = {&RamVolLookup, &RamVolLookupFromNode};
 
 // ext4 VFS lookup backend. Resolves a (possibly multi-component) path
 // under the ext4 root by walking one directory at a time: read the root
@@ -599,9 +1035,14 @@ constinit VfsBackendOps g_ramvol_ops = {&RamVolLookup};
 // Remaining limits: path components up to `kVfsNameMax` (255) bytes are
 // accepted by the VFS mount layer; symlinks are not auto-followed during
 // lookup.
-bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
+bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_path, const char* rel_path,
+                         u64 rel_path_max, VfsNode* out)
 {
-    if (subpath == nullptr || out_node == nullptr)
+    if (rel_path == nullptr || rel_path_max == 0 || out == nullptr)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
     {
         return false;
     }
@@ -610,32 +1051,47 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
     {
         return false;
     }
-    auto* out = static_cast<VfsNode*>(out_node);
 
-    const char* p = subpath;
-    while (*p == '/')
-    {
-        ++p;
-    }
-    if (*p == '\0')
-    {
-        // Bare mount point — the volume's root directory (inode 2,
-        // EXT4_ROOT_INO). Directories carry size 0 at the VFS layer.
-        out->backend = VfsBackend::Ext4;
-        out->ext4_block_handle = block_handle;
-        out->ext4_inode = 2;
-        out->ext4_size_bytes = 0;
-        out->ext4_is_dir = true;
-        return true;
-    }
-
-    // Walk components from the root directory inode (up to kVfsNameMax = 255 bytes).
-    ext4::InodeInfo dir{};
-    if (!ext4::Ext4ReadInode(*v, 2, &dir))
+    constexpr u32 kExt4RootInode = 2u;
+    const char* eff_base =
+        (base_path != nullptr && base_path[0] == '/') ? base_path : ((start_inode == kExt4RootInode) ? "/" : nullptr);
+    if (eff_base == nullptr)
     {
         return false;
     }
+    char joined[sizeof(VfsNode::backend_path)];
+    if (!VfsJoinSubtreePath(eff_base, rel_path, rel_path_max, joined, sizeof(joined)))
+    {
+        return false;
+    }
+
+    ext4::InodeInfo dir{};
+    if (!ext4::Ext4ReadInode(*v, start_inode, &dir) || (dir.mode & ext4::kInodeModeMask) != ext4::kInodeModeDir)
+    {
+        return false;
+    }
+
+    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    {
+        *out = VfsNode{};
+        out->backend = VfsBackend::Ext4;
+        out->ext4_block_handle = block_handle;
+        out->ext4_inode = start_inode;
+        out->ext4_size_bytes = 0;
+        out->ext4_is_dir = true;
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        return true;
+    }
+
+    char bounded[256];
+    if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
+    {
+        return false;
+    }
+
+    const char* p = bounded;
     ext4::Ext4DirEntry entry{};
+    bool walked = false;
     while (*p != '\0')
     {
         char comp[kVfsNameMax + 1];
@@ -648,9 +1104,11 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         {
             break;
         }
-        // Reject dot / dot-dot components so mounted ext4 paths can never
-        // traverse upward via on-disk `..` directory entries.
-        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
+        if (ci == 1 && comp[0] == '.')
+        {
+            continue;
+        }
+        if (ci == 2 && comp[0] == '.' && comp[1] == '.')
         {
             return false;
         }
@@ -658,10 +1116,9 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         {
             return false;
         }
+        walked = true;
         if (*p != '\0')
         {
-            // More components follow — `entry` must be a directory to
-            // descend into (accept FT_DIR or FT_UNKNOWN and verify i_mode).
             if (entry.file_type != ext4::kFileTypeDir && entry.file_type != ext4::kFileTypeUnknown)
             {
                 return false;
@@ -677,8 +1134,18 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         }
     }
 
-    // `entry` is now the final path component. Read the inode once for
-    // authoritative directory status and regular-file size.
+    if (!walked)
+    {
+        *out = VfsNode{};
+        out->backend = VfsBackend::Ext4;
+        out->ext4_block_handle = block_handle;
+        out->ext4_inode = start_inode;
+        out->ext4_size_bytes = 0;
+        out->ext4_is_dir = true;
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        return true;
+    }
+
     bool is_dir = (entry.file_type == ext4::kFileTypeDir);
     u64 size = 0;
     ext4::InodeInfo info{};
@@ -690,15 +1157,60 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
             size = info.size_bytes;
         }
     }
+    *out = VfsNode{};
     out->backend = VfsBackend::Ext4;
     out->ext4_block_handle = block_handle;
     out->ext4_inode = entry.inode;
     out->ext4_size_bytes = size;
     out->ext4_is_dir = is_dir;
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }
 
-constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup};
+bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    if (subpath == nullptr || out_node == nullptr)
+    {
+        return false;
+    }
+    // Preserve strict rejection of `.` and `..` components on direct mount lookups.
+    const char* scan = subpath;
+    while (*scan != '\0')
+    {
+        char comp[kVfsNameMax + 1];
+        u32 ci = 0;
+        if (!VfsExtractPathComponent(&scan, comp, &ci))
+        {
+            return false;
+        }
+        if (ci == 0)
+        {
+            break;
+        }
+        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
+        {
+            return false;
+        }
+    }
+    return Ext4LookupFromInode(block_handle, 2u, "/", subpath, 4096u, static_cast<VfsNode*>(out_node));
+}
+
+bool Ext4LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Ext4 || !root->ext4_is_dir || root->ext4_inode == 0)
+    {
+        return false;
+    }
+    return Ext4LookupFromInode(root->ext4_block_handle, root->ext4_inode, root->backend_path, rel_path, rel_path_max,
+                               static_cast<VfsNode*>(out_node));
+}
+
+constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup, &Ext4LookupFromNode};
 
 // NTFS VFS lookup backend. Resolves `/` or multi-component paths via
 // `ntfs::NtfsLookupPath` (fresh read through MFT records + `$I30`
@@ -708,6 +1220,30 @@ constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup};
 // NTFS partitions remain strictly read-only (`NtfsVolumeIsWritable`).
 // Enforces the POSIX `kVfsNameMax` (255-byte) component cap at the VFS
 // mount boundary before delegating to the NTFS path walker.
+u64 ResolveNtfsNodeSize(const ntfs::Volume& v, u64 mft_reference)
+{
+    if (v.mft_record_size == 0 || v.mft_record_size > ntfs::kMaxMftRecordSize)
+    {
+        return 0;
+    }
+    auto* rec = static_cast<u8*>(mm::KMalloc(v.mft_record_size));
+    if (rec == nullptr)
+    {
+        return 0;
+    }
+    u64 size = 0;
+    if (ntfs::NtfsReadMftRecord(v, mft_reference, rec))
+    {
+        ntfs::DataLocation data{};
+        if (ntfs::NtfsResolveData(v, rec, &data) && data.valid)
+        {
+            size = data.size_bytes;
+        }
+    }
+    mm::KFree(rec);
+    return size;
+}
+
 bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -731,33 +1267,107 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
 
-    // `entry` is now the final path component (or root record 5).
-    u64 size = 0;
-    if (!entry.is_directory)
-    {
-        // Size comes from the resolved $DATA location: read the target
-        // MFT record, apply the USA fixup, decode $DATA. A failure here
-        // leaves size 0 (the node still resolves — the read path
-        // reports the error).
-        u8 rec[ntfs::kMaxMftRecordSize];
-        if (v->mft_record_size <= sizeof(rec) && ntfs::NtfsReadMftRecord(*v, entry.mft_reference, rec))
-        {
-            ntfs::DataLocation data{};
-            if (ntfs::NtfsResolveData(*v, rec, &data) && data.valid)
-            {
-                size = data.size_bytes;
-            }
-        }
-    }
+    const u64 size = entry.is_directory ? 0 : ResolveNtfsNodeSize(*v, entry.mft_reference);
+    *out = VfsNode{};
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = block_handle;
     out->ntfs_mft_reference = entry.mft_reference;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = entry.is_directory;
+    SetBackendPathCanonical(out, subpath);
     return true;
 }
 
-constinit VfsBackendOps g_ntfs_ops = {&NtfsLookup};
+bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Ntfs || !root->ntfs_is_dir)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const ntfs::Volume* v = ntfs::NtfsVolumeByHandle(root->ntfs_block_handle);
+    if (v == nullptr)
+    {
+        return false;
+    }
+    const char* eff_base = (root->backend_path[0] == '/')
+                               ? root->backend_path
+                               : ((root->ntfs_mft_reference == ntfs::kMftRecordRoot) ? "/" : nullptr);
+    if (eff_base == nullptr)
+    {
+        return false;
+    }
+    char joined[sizeof(VfsNode::backend_path)];
+    if (!VfsJoinSubtreePath(eff_base, rel_path, rel_path_max, joined, sizeof(joined)))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    {
+        *out = *root;
+        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        return true;
+    }
+
+    char bounded[256];
+    if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
+    {
+        return false;
+    }
+
+    u64 cur_ref = root->ntfs_mft_reference;
+    bool cur_is_dir = true;
+    const char* p = bounded;
+    while (*p != '\0')
+    {
+        char comp[kVfsNameMax + 1];
+        u32 ci = 0;
+        if (!VfsExtractPathComponent(&p, comp, &ci))
+        {
+            return false;
+        }
+        if (ci == 0)
+        {
+            break;
+        }
+        if (ci == 1 && comp[0] == '.')
+        {
+            continue;
+        }
+        if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || !cur_is_dir)
+        {
+            return false;
+        }
+        ntfs::DirEntry entry{};
+        if (!ntfs::NtfsFindInDir(*v, cur_ref, comp, &entry))
+        {
+            return false;
+        }
+        cur_ref = entry.mft_reference;
+        cur_is_dir = entry.is_directory;
+    }
+
+    const u64 size = cur_is_dir ? 0 : ResolveNtfsNodeSize(*v, cur_ref);
+    *out = VfsNode{};
+    out->backend = VfsBackend::Ntfs;
+    out->ntfs_block_handle = root->ntfs_block_handle;
+    out->ntfs_mft_reference = cur_ref;
+    out->ntfs_size_bytes = size;
+    out->ntfs_is_dir = cur_is_dir;
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    return true;
+}
+
+constinit VfsBackendOps g_ntfs_ops = {&NtfsLookup, &NtfsLookupFromNode};
 
 } // namespace
 

@@ -305,11 +305,15 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
 
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        const char* sub = nullptr;
-        const fs::MountEntry* me = fs::VfsMountResolve(snapshot.path, &sub);
-        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-            return FinishRegularIo(&guard, acquired, kEIO);
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snapshot.vfs_volume);
+        if (dev.read == nullptr)
+        {
+            const char* sub = nullptr;
+            const fs::MountEntry* me = fs::VfsMountResolve(snapshot.path, &sub);
+            if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
+                return FinishRegularIo(&guard, acquired, kEIO);
+            dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        }
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);

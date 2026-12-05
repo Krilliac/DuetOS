@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "ipc/handle_table.h"
 #include "loader/compat_shim.h"
 #include "loader/manifest.h"
@@ -427,6 +428,16 @@ struct Process
     // fs::RamfsSandboxRoot() (which has one file). Never null
     // for a valid Process.
     const fs::RamfsNode* root;
+    // Stage 6 per-process non-ramfs (or custom ramfs) VFS subtree root.
+    // When `has_custom_vfs_root` is true, `root_node` is authoritative for
+    // path resolution, open, stat, readdir, mutation, and spawn, and `root`
+    // is downgraded to `fs::RamfsSandboxRoot()` for non-ramfs roots so any
+    // legacy `Process::root` reader fails closed. Protected by leaf spinlock
+    // `vfs_root_lock` (never nest locks, allocate, or log while held).
+    mutable sync::SpinLock vfs_root_lock;
+    fs::VfsNode root_node;
+    bool has_custom_vfs_root;
+    u8 _vfs_root_pad[7];
     // ASLR — randomised per process at spawn time. The payload
     // bytes installed in the user code page are patched to embed
     // these VAs, so two processes running "the same" user code
@@ -612,6 +623,9 @@ struct Process
     static constexpr u8 kLinuxFdBackingDuetFs = 3;
     static constexpr u8 kLinuxFdBackingVirtualDev = 4;
     static constexpr u8 kLinuxFdBackingVirtualProc = 5;
+    static constexpr u8 kLinuxFdBackingExt4 = 6;
+    static constexpr u8 kLinuxFdBackingNtfs = 7;
+    static constexpr u8 kLinuxFdBackingExfat = 8;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
     static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
@@ -2040,6 +2054,28 @@ inline Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet cap
 {
     return ProcessCreate(name, as, caps, root, user_code_va, user_stack_va, tick_budget, caps);
 }
+
+/// Install a custom VFS directory subtree root (`Ramfs`, `RamVol`, `Fat32`,
+/// `DuetFs`, `Exfat`, `Ext4`, or `Ntfs`) on `proc`. Rejects null `proc`,
+/// invalid nodes, and non-directory nodes fail-closed without mutating `proc`.
+/// For non-ramfs roots, also downgrades legacy `proc->root` to
+/// `fs::RamfsSandboxRoot()` so any un-migrated `proc->root` check fails closed.
+bool ProcessSetVfsRoot(Process* proc, const fs::VfsNode& node);
+
+/// True iff `proc` has a custom VFS subtree root installed via
+/// `ProcessSetVfsRoot` (or inherited via `ProcessInheritRoot`).
+bool ProcessHasCustomVfsRoot(const Process* proc);
+
+/// Thread-safe snapshot of `proc`'s effective VFS root state under
+/// `proc->vfs_root_lock`. Writes `*out_has_custom`, `*out_node` (when custom
+/// is true, the installed `VfsNode`; otherwise a Ramfs wrapper around
+/// `proc->root`), and optionally `*out_ramfs`.
+bool ProcessSnapshotVfsRoot(const Process* proc, fs::VfsNode* out_node, bool* out_has_custom,
+                            const fs::RamfsNode** out_ramfs = nullptr);
+
+/// Copy `src`'s namespace root (`root`, `root_node`, `has_custom_vfs_root`)
+/// onto `dst` for `fork`/`spawn` without holding two process locks at once.
+bool ProcessInheritRoot(Process* dst, const Process* src);
 
 /// Bump refcount. Use when a second holder appears (a future thread
 /// spawn that shares the process, a borrow into a non-owning table).

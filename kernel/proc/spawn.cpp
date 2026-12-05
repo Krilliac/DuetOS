@@ -22,9 +22,13 @@
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "debug/inspect.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/ntfs.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -355,6 +359,50 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
             }
         }
     }
+    else if (v.backend == VfsBackend::DuetFs)
+    {
+        const auto dev = fs::duetfs::DeviceForMountHandle(v.duetfs_block_handle);
+        if (dev.read != nullptr)
+        {
+            usize got = 0;
+            if (fs::duetfs::duetfs_read_file(&dev, v.duetfs_node_id, 0, buf, static_cast<usize>(sz), &got) ==
+                    fs::duetfs::kStatusOk &&
+                got == sz)
+            {
+                ok = true;
+            }
+        }
+    }
+    else if (v.backend == VfsBackend::Ntfs)
+    {
+        const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
+        if (vol != nullptr && vol->mft_record_size > 0 && vol->mft_record_size <= fs::ntfs::kMaxMftRecordSize)
+        {
+            auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
+            if (rec != nullptr)
+            {
+                if (fs::ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
+                {
+                    fs::ntfs::DataLocation data{};
+                    u64 got = 0;
+                    if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
+                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz)
+                    {
+                        ok = true;
+                    }
+                }
+                mm::KFree(rec);
+            }
+        }
+    }
+    else if (v.backend == VfsBackend::Exfat)
+    {
+        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(v.exfat_volume_idx);
+        if (vol != nullptr)
+        {
+            ok = (fs::exfat::ExfatReadAt(vol, &v.exfat_entry, 0, buf, sz) == static_cast<i64>(sz));
+        }
+    }
 
     if (!ok)
     {
@@ -428,13 +476,30 @@ bool ReadLinuxElfFile(const fs::RamfsNode* root, const char* path, u8** out_buf,
     *out_buf = nullptr;
     *out_len = 0;
 
+    const Process* cur_proc = CurrentProcess();
+    const bool use_custom_proc_root =
+        (cur_proc != nullptr && root == cur_proc->root && ProcessHasCustomVfsRoot(cur_proc));
+    const bool use_proc_symlink_resolve =
+        use_custom_proc_root || (cur_proc != nullptr && root == cur_proc->root && root == fs::RamfsTrustedRoot() &&
+                                 fs::VfsHasGlobalRootOverride());
+
     char normalized[256]{};
     bool sym_loop = false;
-    if (!fs::VfsResolvePathFollowingSymlinks(root, "/", path, normalized, sizeof(normalized), true, 8, &sym_loop) ||
-        sym_loop)
+    const bool resolved_sym =
+        use_proc_symlink_resolve
+            ? fs::VfsResolvePathFollowingSymlinksForProcess(cur_proc, "/", path, normalized, sizeof(normalized), true,
+                                                            8, &sym_loop)
+            : fs::VfsResolvePathFollowingSymlinks(root, "/", path, normalized, sizeof(normalized), true, 8, &sym_loop);
+    if (!resolved_sym || sym_loop)
     {
         if (!fs::VfsCanonicalizePath("/", path, normalized, sizeof(normalized)))
             return false;
+    }
+
+    if (use_custom_proc_root)
+    {
+        const fs::VfsNode jailed = fs::VfsResolveForProcess(cur_proc, normalized, sizeof(normalized));
+        return ReadResolvedVfsFile(jailed, out_buf, out_len, max_bytes);
     }
 
     // Rewrite legacy /fat/<rest> alias to /disk/0/<rest>.

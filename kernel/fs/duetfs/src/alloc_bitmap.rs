@@ -11,11 +11,11 @@
 // operation will leave a node and a bitmap entry that disagree,
 // which `fsck` will reconcile in a future slice.
 
-use crate::block_dev::{BlockDevice, BlockResult};
+use crate::block_dev::{BlockBuf, BlockDevice, BlockResult};
 use crate::format::{BITMAP_BITS, BITMAP_LBA, BLOCK_SIZE, MAX_TOTAL_BLOCKS};
 
 pub struct BitmapAllocator {
-    bits: [u8; BLOCK_SIZE],
+    bits: BlockBuf,
     total_blocks: u32,
     free_count: u32,
     dirty: bool,
@@ -23,8 +23,8 @@ pub struct BitmapAllocator {
 
 impl BitmapAllocator {
     pub fn load<D: BlockDevice + ?Sized>(dev: &D, total_blocks: u32) -> BlockResult<Self> {
-        let mut bits = [0u8; BLOCK_SIZE];
-        dev.read_block(BITMAP_LBA, &mut bits)?;
+        let mut bits = BlockBuf::new_zeroed()?;
+        dev.read_block(BITMAP_LBA, &mut *bits)?;
         let mut free_count: u32 = 0;
         for b in 0..total_blocks.min(MAX_TOTAL_BLOCKS) {
             if !bit_get(&bits, b) {
@@ -39,13 +39,15 @@ impl BitmapAllocator {
         })
     }
 
-    pub fn fresh(total_blocks: u32) -> Self {
-        Self {
-            bits: [0u8; BLOCK_SIZE],
-            total_blocks: total_blocks.min(MAX_TOTAL_BLOCKS),
-            free_count: total_blocks.min(MAX_TOTAL_BLOCKS),
+    pub fn fresh(total_blocks: u32) -> BlockResult<Self> {
+        let bits = BlockBuf::new_zeroed()?;
+        let clamped = total_blocks.min(MAX_TOTAL_BLOCKS);
+        Ok(Self {
+            bits,
+            total_blocks: clamped,
+            free_count: clamped,
             dirty: true,
-        }
+        })
     }
 
     pub fn free_count(&self) -> u32 {
@@ -264,7 +266,7 @@ impl BitmapAllocator {
 
     pub fn flush<D: BlockDevice + ?Sized>(&mut self, dev: &mut D) -> BlockResult<()> {
         if self.dirty {
-            dev.write_block(BITMAP_LBA, &self.bits)?;
+            dev.write_block(BITMAP_LBA, &*self.bits)?;
             self.dirty = false;
         }
         Ok(())

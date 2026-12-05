@@ -175,10 +175,11 @@ u8 ComputeLfnChecksum(const u8* sfn11)
 // completion (end-of-dir or EOC), false on I/O error. A visitor
 // returning false also ends the walk (still not an error).
 //
-// Reuses g_scratch for cluster data; the visitor MUST copy any
+// Reuses `VolumeScratch(&v)` for cluster data; the visitor MUST copy any
 // DirEntry fields it wants to keep before returning.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx)
 {
+    u8* const scratch = VolumeScratch(&v);
     // LFN accumulator. FAT32 spec allows up to 20 LFN fragments ×
     // 13 UTF-16 chars = 260 chars; we truncate to DirEntry::name's
     // 128-byte budget at copy-out time.
@@ -208,7 +209,7 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
         const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
         for (u32 off = 0; off + 32 <= bytes; off += 32)
         {
-            const u8* e = g_scratch + off;
+            const u8* e = scratch + off;
             if (e[0] == 0x00)
                 return true; // end of dir
             if (e[0] == 0xE5)
@@ -304,17 +305,6 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
         }
         cluster = ReadFatEntry(v, cluster);
     }
-    if (step == kMaxDirChainSteps)
-    {
-        // Bound exhausted without reaching a natural EOC. This is
-        // either a directory bigger than v0 supports (~64 clusters
-        // × cluster bytes) or a circular cluster chain — both are
-        // corruption signals worth surfacing. The caller still
-        // sees the entries we DID walk; it just won't know the
-        // tail is missing without this WARN.
-        KLOG_WARN_V("fs/fat32", "WalkDirChain hit step bound; possible cluster-chain corruption",
-                    static_cast<u64>(first_cluster));
-    }
     return true;
 }
 
@@ -347,6 +337,7 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
 {
     if (v == nullptr || out == nullptr || cap == 0)
         return 0;
+    Fat32VolumeGuard guard(v);
     struct Ctx
     {
         DirEntry* out;
