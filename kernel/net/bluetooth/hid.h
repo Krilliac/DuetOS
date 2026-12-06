@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/bluetooth/l2cap.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -66,8 +67,7 @@ namespace duetos::net::bluetooth
 inline constexpr u32 kBtHidMaxConnections = 4;
 inline constexpr u32 kBtHidReasmMax = 64; // boot reports never fragment; bound is generous.
 
-// Fixed L2CAP channel ID for the ATT protocol (BLE HOGP rides it).
-inline constexpr u16 kL2capCidAtt = 0x0004;
+// Fixed L2CAP channel ID `kL2capCidAtt` (0x0004) is defined in l2cap.h.
 
 // ATT opcodes carrying a server-pushed value (Vol 3 Part F §3.4.7).
 inline constexpr u8 kAttHandleValueNotification = 0x1B;
@@ -142,6 +142,38 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len);
 using BtHidAclSink = void (*)(const u8* acl_pkt, u32 len);
 void BtHidSetAclSink(BtHidAclSink sink);
 
+/// L2CAP / GATT upper-stack ingress: deliver an already-unframed ATT SDU
+/// (CID 0x0004) for a registered LE HOGP keyboard on `acl_handle`. Decodes
+/// boot reports and (when `emit_confirm` is true) pushes ATT Handle Value
+/// Confirmation on Indication (0x1D). Callers that already sent the ATT
+/// confirmation (e.g., `GattClientSession`) pass `emit_confirm = false`.
+/// Returns true if a boot keyboard report was decoded and emitted.
+bool BtHidDeliverAttSdu(u16 acl_handle, const u8* sdu, u32 sdu_len, bool emit_confirm = true);
+
+/// L2CAP dynamic PSM ingress: deliver an already-unframed Classic HIDP SDU
+/// arriving on `cid` (e.g. PSM 0x0013 Interrupt or PSM 0x0011 Control).
+/// Returns true if a boot keyboard report was decoded and emitted.
+bool BtHidDeliverHidpSdu(u16 acl_handle, u16 cid, const u8* sdu, u32 sdu_len);
+
+/// L2CAP dynamic PSM SDU callback trampoline forwarding into `BtHidDeliverHidpSdu`.
+void BtHidL2capPsmDispatch(void* ctx, u16 acl_handle, u16 local_cid, u16 psm, const u8* sdu, u32 sdu_len);
+
+/// Register Classic HID PSM handlers (0x0011 Control, 0x0013 Interrupt) on
+/// an `L2capMux` so dynamic L2CAP channels route straight into `BtHidDeliverHidpSdu`.
+inline void BtHidAttachToL2capMux(L2capMux& mux)
+{
+    (void)mux.RegisterPsmHandler(kL2capPsmHidInterrupt, BtHidL2capPsmDispatch, nullptr);
+    (void)mux.RegisterPsmHandler(kL2capPsmHidControl, BtHidL2capPsmDispatch, nullptr);
+}
+
+/// Update the optional HOGP Battery Service level (0..100%) for `acl_handle`.
+/// Returns false if `level_pct > 100` or `acl_handle` is not registered.
+bool BtHidUpdateBatteryLevel(u16 acl_handle, u8 level_pct);
+
+/// Read the last reported HOGP Battery Level (0..100%) for `acl_handle`.
+/// Returns false if not registered or no battery reading has been recorded yet.
+bool BtHidGetBatteryLevel(u16 acl_handle, u8* out_level_pct);
+
 // ---- Pure parse helpers (no state; exposed for the self-test) ----
 
 /// Decode the 4-byte ACL header and locate its payload. Returns
@@ -168,6 +200,8 @@ struct BtHidConnectionInfo
     u16 acl_handle;
     u16 match_id; // LE: ATT report handle; Classic: interrupt CID
     u64 reports_seen;
+    bool battery_valid;
+    u8 battery_level; // 0..100 when battery_valid
 };
 
 u32 BtHidConnectionCount();

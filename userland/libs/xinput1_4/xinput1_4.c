@@ -30,10 +30,6 @@
 #define ERROR_SUCCESS_ 0u
 #define ERROR_DEVICE_NOT_CONNECTED_ 1167u
 
-/* XINPUT_BATTERY_INFORMATION values. */
-#define BATTERY_TYPE_WIRED_ 0x01u
-#define BATTERY_LEVEL_FULL_ 0x03u
-
 /* Process-wide XInput state: mute latch (0 = enabled by default in BSS)
  * plus per-slot previous digital state and bounded VK_PAD_* keystroke rings. */
 static DuetXInputContext g_xinput;
@@ -48,6 +44,18 @@ static inline long long xi_gamepad_wire(DWORD user_index, DuetGamepadWire* wire)
                      : "=a"(rv)
                      : "a"((long long)230) /* SYS_GAMEPAD_STATE */, "D"((long long)user_index),
                        "S"((long long)(unsigned long long)wire), "d"((long long)sizeof(DuetGamepadWire))
+                     : "memory");
+    return rv;
+}
+
+/* SYS_GAMEPAD_STATE = 230 — v2 (48-byte) query including battery info. */
+static inline long long xi_gamepad_wire_v2(DWORD user_index, DuetGamepadWireV2* wire)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)230) /* SYS_GAMEPAD_STATE */, "D"((long long)user_index),
+                       "S"((long long)(unsigned long long)wire), "d"((long long)sizeof(DuetGamepadWireV2))
                      : "memory");
     return rv;
 }
@@ -117,23 +125,27 @@ __declspec(dllexport) DWORD XInputSetState(DWORD user_index, void* vibration)
                                         xi_query_cb, xi_rumble_cb, NULL);
 }
 
-/* XINPUT_BATTERY_INFORMATION = { BYTE BatteryType; BYTE BatteryLevel; } */
+/* XINPUT_BATTERY_INFORMATION = { BYTE BatteryType; BYTE BatteryLevel; }
+ * Queries SYS_GAMEPAD_STATE v2 (48 bytes) for live HID battery type & level,
+ * falling back cleanly to legacy v1 (44 bytes) if needed. */
 __declspec(dllexport) DWORD XInputGetBatteryInformation(DWORD user_index, BYTE dev_type, void* battery)
 {
     (void)dev_type;
-    if (battery)
-        dx_memzero(battery, 2);
-    DuetGamepadWire wire;
-    if (!xi_query(user_index, &wire))
+    DuetXInputBatteryInformation* out = (DuetXInputBatteryInformation*)battery;
+    if (out)
+        dx_memzero(out, sizeof(*out));
+    if (user_index >= DUET_XINPUT_MAX_SLOTS)
         return ERROR_DEVICE_NOT_CONNECTED_;
-    // GAP: USB HID gamepads are reported as wired/full — no battery
-    // level plumbing in the HID driver. Revisit with wireless receivers.
-    if (battery)
-    {
-        ((BYTE*)battery)[0] = (BYTE)BATTERY_TYPE_WIRED_;
-        ((BYTE*)battery)[1] = (BYTE)BATTERY_LEVEL_FULL_;
-    }
-    return ERROR_SUCCESS_;
+
+    DuetGamepadWireV2 wire2;
+    dx_memzero(&wire2, sizeof(wire2));
+    if (xi_gamepad_wire_v2(user_index, &wire2) == 0)
+        return (DWORD)duet_xinput_wire_to_battery(&wire2, out);
+
+    DuetGamepadWire wire1;
+    if (!xi_query(user_index, &wire1))
+        return ERROR_DEVICE_NOT_CONNECTED_;
+    return (DWORD)duet_xinput_wire_v1_to_battery(&wire1, out);
 }
 
 /* XINPUT_KEYSTROKE = 8 bytes. Edge-detects buttons, triggers, and

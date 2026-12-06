@@ -103,6 +103,32 @@ struct GamepadCapabilities
 };
 static_assert(sizeof(GamepadCapabilities) == 20, "must match XINPUT_CAPABILITIES");
 
+// Battery type -- matches Microsoft XInput BATTERY_TYPE_* constants.
+enum class GamepadBatteryType : u8
+{
+    Disconnected = 0x00,
+    Wired = 0x01,
+    Alkaline = 0x02,
+    Nimh = 0x03,
+    Unknown = 0xFF,
+};
+
+// Battery level -- matches Microsoft XInput BATTERY_LEVEL_* constants.
+enum class GamepadBatteryLevel : u8
+{
+    Empty = 0x00,
+    Low = 0x01,
+    Medium = 0x02,
+    Full = 0x03,
+};
+
+struct GamepadBatteryInfo
+{
+    GamepadBatteryType type;
+    GamepadBatteryLevel level;
+    u8 percent; // 0..100 (100 for Wired, 0 for Disconnected)
+};
+
 // Per-field location in a HID report, same concept as HidMouseField
 // in hid_descriptor.h.
 struct GamepadReportField
@@ -149,6 +175,12 @@ struct HidGamepadLayout
     u32 rumble_report_size_bits;    // Output report payload bits (ID byte excluded)
     GamepadReportField rumble_left; // bit offsets are payload-relative
     GamepadReportField rumble_right;
+
+    // Optional battery strength -- HID Generic Device Controls page (0x06),
+    // usage Battery Strength (0x20). When absent, connected USB pads report
+    // Wired/Full; when present, incoming reports dynamically update percent
+    // and BatteryLevel.
+    GamepadReportField battery;
 };
 
 /// Transport callback that writes one encoded rumble output report to
@@ -212,6 +244,27 @@ bool GamepadSetRumble(u32 slot, u16 left_motor, u16 right_motor);
 /// Read back the last commanded motor speeds. Returns false if the
 /// slot is out of range / not connected or an out pointer is null.
 bool GamepadGetRumble(u32 slot, u16* out_left, u16* out_right);
+
+/// Map a 0..100 battery percentage to XInput `GamepadBatteryLevel`.
+constexpr GamepadBatteryLevel GamepadBatteryLevelFromPercent(u8 percent)
+{
+    if (percent <= 10u)
+        return GamepadBatteryLevel::Empty;
+    if (percent <= 35u)
+        return GamepadBatteryLevel::Low;
+    if (percent <= 75u)
+        return GamepadBatteryLevel::Medium;
+    return GamepadBatteryLevel::Full;
+}
+
+/// Update runtime battery type and percentage (0..100, clamped) for a
+/// connected gamepad slot. Returns false if the slot is out of range or
+/// not connected.
+bool GamepadUpdateBattery(u32 slot, GamepadBatteryType type, u8 percent);
+
+/// Read the current battery state for `slot`. If disconnected or out of
+/// range, populates `*out` with `{Disconnected, Empty, 0}` and returns false.
+bool GamepadGetBattery(u32 slot, GamepadBatteryInfo* out);
 
 /// Extract a gamepad report layout from a HID report descriptor.
 /// Returns `out->valid`. Analogous to HidExtractMouseLayout in

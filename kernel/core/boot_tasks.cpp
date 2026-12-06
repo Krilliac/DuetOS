@@ -54,6 +54,7 @@
 #include "drivers/video/modal_input.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/scrollbar.h"
@@ -4012,6 +4013,8 @@ void MouseReaderTask(void*)
         const bool aero_start_hover_changed = duetos::drivers::video::AeroStartMenuIsOpen() &&
                                               duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, false);
         const bool top_strip_hover_changed = duetos::drivers::video::TopStripHandleHover(cx, cy);
+        const bool osk_hover_changed =
+            duetos::drivers::video::OskIsVisible() && duetos::drivers::video::OskHandleMouse(cx, cy, false, false);
         bool snap_grid_hover_changed = false;
         if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()) &&
             duetos::drivers::video::ShellStyleCurrent().snap_grid_hover_enabled &&
@@ -4488,6 +4491,12 @@ void MouseReaderTask(void*)
         }
         if (press_edge && !menu_handled && duetos::drivers::video::QuakeShellIsOpen() &&
             duetos::drivers::video::QuakeShellFeedMouse(cx, cy, true))
+        {
+            need_compose = true;
+            menu_handled = true;
+        }
+        if ((press_edge || release_edge) && !menu_handled && duetos::drivers::video::OskIsVisible() &&
+            duetos::drivers::video::OskHandleMouse(cx, cy, press_edge, release_edge))
         {
             need_compose = true;
             menu_handled = true;
@@ -5685,7 +5694,7 @@ void MouseReaderTask(void*)
         // or deferred non-press updates (wheel volume, outside-flyout close).
         if (!drag.active && !composed_this_iter &&
             (need_compose || alt_tab_hover_changed || quick_hover_changed || aero_start_hover_changed ||
-             top_strip_hover_changed || snap_grid_hover_changed ||
+             top_strip_hover_changed || snap_grid_hover_changed || osk_hover_changed ||
              (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
         {
             duetos::drivers::video::CursorHide();

@@ -106,6 +106,7 @@ const HostControllerInfo& HostController(u64 index);
 //   0xEF  Misc     — IAD-based composite devices
 // -------------------------------------------------------------------
 
+inline constexpr u8 kUsbClassAudio = 0x01;
 inline constexpr u8 kUsbClassHid = 0x03;
 inline constexpr u8 kUsbClassMsc = 0x08;
 inline constexpr u8 kUsbClassHub = 0x09;

@@ -3083,3 +3083,57 @@ target_sources(
 # Wave 18: Storage Phase 2 (NVMe Multi-Namespace CNS=0x02 & Software RAID-0/1/Linear).
 add_host_test(storage_nvme_raid_wave18)
 
+# Wave 19: SMB2/SMB3 Client Protocol, RFC 1320 MD4 + HMAC-MD5 + NTLMv2 Auth, & VFS /smb Routing.
+add_host_test(smb2_client_wave19)
+target_compile_definitions(test_smb2_client_wave19 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smb2_client_wave19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+
+# Wave 19: Bluetooth L2CAP Channel Mux, RFCOMM, ATT/GATT+HOGP, & A2DP/AVDTP+SBC.
+add_host_test(bt_l2cap_gatt_a2dp_wave19)
+target_compile_definitions(test_bt_l2cap_gatt_a2dp_wave19 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_l2cap_gatt_a2dp_wave19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/l2cap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/rfcomm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/gatt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/a2dp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/bt_stack_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+
+# Wave 19: Live Hot-Unplug Detach + Re-Attach (AHCI/NVMe/xHCI), USB Audio Class 1.0/2.0, & Gamepad Battery Plumbing.
+add_host_test(hotplug_usb_audio_wave19)
+target_compile_definitions(test_hotplug_usb_audio_wave19 PRIVATE DUETOS_HOSTED_TEST=1)
+target_include_directories(
+    test_hotplug_usb_audio_wave19
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/libs/xinput1_4"
+)
+target_sources(
+    test_hotplug_usb_audio_wave19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_class_desc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp"
+)
+
+# Wave 19: Per-Session Console/Shell Multiplex Sink, Accessibility OSK, & ImageView PNG Unification.
+add_host_test(terminal_osk_imageview_wave19)
+target_compile_definitions(test_terminal_osk_imageview_wave19 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_terminal_osk_imageview_wave19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/png.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp"
+)
+

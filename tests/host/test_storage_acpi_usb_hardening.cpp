@@ -22,6 +22,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "time/timekeeper.h"
 
 #include <array>
@@ -157,6 +158,38 @@ namespace duetos::sched
 {
 void SchedSleepTicks(u64) {}
 } // namespace duetos::sched
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock& lock)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    const u32 ticket =
+        static_cast<u32>(_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&lock.next_ticket), 1));
+    while (static_cast<u32>(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(&lock.now_serving), 0, 0)) !=
+           ticket)
+    {
+        std::this_thread::yield();
+    }
+#else
+    const u32 ticket = __atomic_fetch_add(&lock.next_ticket, 1u, __ATOMIC_RELAXED);
+    while (__atomic_load_n(&lock.now_serving, __ATOMIC_ACQUIRE) != ticket)
+    {
+        std::this_thread::yield();
+    }
+#endif
+    return IrqFlags{0};
+}
+
+void SpinLockRelease(SpinLock& lock, IrqFlags)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    (void)_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&lock.now_serving), 1);
+#else
+    __atomic_fetch_add(&lock.now_serving, 1u, __ATOMIC_RELEASE);
+#endif
+}
+} // namespace duetos::sync
 
 namespace duetos::debug
 {

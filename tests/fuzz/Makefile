@@ -395,7 +395,7 @@ $(BIN)/libusbclass_fuzz.a: host_shim/usbclass_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern usbclass=$(BIN)/libusbclass.rlib $< -o $@
 
-$(BIN)/fuzz_usbclass: fuzz_usbclass.cpp $(USB)/usb_class_desc.cpp \
+$(BIN)/fuzz_usbclass: fuzz_usbclass.cpp $(USB)/usb_class_desc.cpp $(USB)/usb_audio.cpp \
 		$(BIN)/libusbclass_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(USBCLASS_RUST)/include $^ -o $@
 

@@ -184,8 +184,10 @@ struct Port
     u8* scratch_virt;          // mirror of scratch_dma.virt for tight call sites
     u64 sector_count;          // from IDENTIFY
     u32 block_handle;          // block layer handle, or kBlockHandleInvalid
+    u32 last_block_handle;     // last registered handle, reclaimed on re-attach
     char name[12];             // "sata0".."sata7"
     bool online;
+    bool detached;
     bool suspended_online;
     sched::Mutex lock; // Serialises slot-0 + scratch_dma across SMP callers.
 };
@@ -196,6 +198,8 @@ struct CachedCtrl
     u64 bar5_phys;
     u64 bar5_size;
     volatile u8* mmio;
+    u32 pi;
+    u32 num_ports;
     bool active;
 };
 
@@ -255,25 +259,48 @@ bool AhciPortVanished(volatile u8* port)
     return (ssts & 0xF) != kSstsDetReady;
 }
 
-// Latch a vanished port offline so every subsequent I/O fails fast
-// (the `!p.online` guard at the top of each block op) instead of
-// re-spinning the full per-command timeout against absent hardware.
-// Idempotent: only the first transition logs / fires, so a poll that
-// keeps observing the same dead port stays quiet after the first beat.
-// Leaves a WARN sentinel + an ArmedLog probe + a StorageError ereport
-// (so the FMA diagnosis engine correlates the loss) behind it.
-void AhciMarkGone(Port& p, const char* where)
+void PortStop(volatile u8* port);
+
+// Internal locked detach path: caller holds `p.lock`. Halts PxCMD.ST/FRE
+// when MMIO is still decoded, unregisters `p.block_handle` (cleaning owned
+// regions and child partitions), retains `p.scratch_dma` for fast re-attach,
+// and records the detach event. Idempotent.
+bool DetachPortLocked(Port& p, const char* where)
 {
-    if (!p.online)
-        return;
-    p.online = false;
-    KLOG_WARN_2V("drivers/ahci", "port vanished — marking offline (surprise-removal / link loss)", "port_idx",
-                 p.port_idx, "PxSSTS", Reg(p.regs, kPortRegSsts));
-    KLOG_DEBUG_S("drivers/ahci", "device-gone detected at", "where", where);
+    const bool was_online = __atomic_exchange_n(&p.online, false, __ATOMIC_SEQ_CST);
+    const bool had_handle = (p.block_handle != kBlockHandleInvalid);
+    if (!was_online && !had_handle && p.detached)
+        return false;
+
+    const u32 ssts = (p.regs != nullptr) ? Reg(p.regs, kPortRegSsts) : kMmioGone;
+    if (p.regs != nullptr && ssts != kMmioGone)
+    {
+        PortStop(p.regs);
+    }
+
+    if (p.block_handle != kBlockHandleInvalid)
+    {
+        p.last_block_handle = p.block_handle;
+        (void)BlockDeviceUnregister(p.block_handle);
+        p.block_handle = kBlockHandleInvalid;
+    }
+
+    p.sector_count = 0;
+    p.detached = true;
+
+    KLOG_WARN_2V("drivers/ahci", "port detached — marking offline (surprise-removal / link loss)", "port_idx",
+                 p.port_idx, "PxSSTS", ssts);
+    KLOG_DEBUG_S("drivers/ahci", "port detach triggered at", "where", where);
     KBP_PROBE_V(::duetos::debug::ProbeId::kStorageDeviceGone, p.port_idx);
     ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::StorageError,
-                                     ::duetos::diag::fma::EreportSeverity::Critical, p.port_idx,
-                                     Reg(p.regs, kPortRegSsts), 0, "drv.ahci");
+                                     ::duetos::diag::fma::EreportSeverity::Critical, p.port_idx, ssts, 0, "drv.ahci");
+    return true;
+}
+
+// Latch a vanished port offline (called from I/O paths while `p.lock` is held).
+void AhciMarkGone(Port& p, const char* where)
+{
+    (void)DetachPortLocked(p, where);
 }
 
 // HPET-deadline helpers, sibling to the NVMe driver's pair. Letting
@@ -822,6 +849,8 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     p.port_idx = port_idx;
     p.ctrl_idx = ctrl_idx;
     p.block_handle = kBlockHandleInvalid;
+    p.last_block_handle = kBlockHandleInvalid;
+    p.detached = false;
     NamePort(p, g_port_count);
 
     // Allocate the shared 4 KiB DMA-coherent region. AHCI is 32-bit
@@ -883,7 +912,9 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         mm::FreeDmaCoherent(p.scratch_dma);
         return false;
     }
+    p.last_block_handle = p.block_handle;
     p.online = true;
+    p.detached = false;
     ++g_port_count;
 
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  online", "port_idx", port_idx, "sectors",
@@ -955,6 +986,8 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     const u32 pi = Reg(hba, kHbaRegPi);
     const u32 ghc = Reg(hba, kHbaRegGhc);
     const u32 num_ports = (cap & 0x1F) + 1;
+    cc.pi = pi;
+    cc.num_ports = num_ports;
 
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "controller", "bar5_phys",
                          static_cast<u64>(bar5.address), "abar_mmio", reinterpret_cast<u64>(hba));
@@ -1118,6 +1151,11 @@ void AhciTeardown()
         {
             PortStop(p.regs);
         }
+        if (p.block_handle != kBlockHandleInvalid)
+        {
+            (void)BlockDeviceUnregister(p.block_handle);
+            p.block_handle = kBlockHandleInvalid;
+        }
         p.regs = nullptr;
     }
     // Pass 2: disable PCI Bus Master Enable across active controllers.
@@ -1155,8 +1193,10 @@ void AhciTeardown()
         p.scratch_virt = nullptr;
         p.sector_count = 0;
         p.block_handle = kBlockHandleInvalid;
+        p.last_block_handle = kBlockHandleInvalid;
         p.name[0] = '\0';
         p.online = false;
+        p.detached = false;
     }
     g_port_count = 0;
     g_init_done = false;
@@ -1335,13 +1375,216 @@ void AhciHealthPoll()
     // issues a command, so without this poll a yanked-but-idle drive
     // stays marked online indefinitely and the kernel keeps believing
     // a dead device is alive. Called from the heartbeat. Silent when
-    // clean (AhciMarkGone only logs the first transition); cheap — one
-    // PxSSTS read per online port, no allocations, no locks.
+    // clean (DetachPortLocked only logs the first transition).
+    if (g_ahci_suspended)
+        return;
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
-        if (p.online && AhciPortVanished(p.regs))
-            AhciMarkGone(p, "poll");
+        if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE) && p.regs != nullptr && AhciPortVanished(p.regs))
+        {
+            PortLockScope guard(p.lock);
+            (void)DetachPortLocked(p, "poll");
+        }
+    }
+}
+
+namespace
+{
+
+bool DetachPortSlot(u32 slot_idx, const char* reason)
+{
+    if (slot_idx >= g_port_count)
+        return false;
+    PortLockScope guard(g_ports[slot_idx].lock);
+    return DetachPortLocked(g_ports[slot_idx], reason);
+}
+
+bool ReattachPortSlot(u32 slot_idx)
+{
+    if (g_ahci_suspended || !g_init_done || slot_idx >= g_port_count)
+        return false;
+
+    Port& p = g_ports[slot_idx];
+    const u32 port_idx = p.port_idx;
+    PortLockScope guard(p.lock);
+    if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE))
+    {
+        if (p.regs != nullptr && !AhciPortVanished(p.regs))
+            return true;
+        (void)DetachPortLocked(p, "reattach-stale");
+    }
+    if (p.regs == nullptr)
+    {
+        if (p.ctrl_idx < kMaxControllers && g_ctrls[p.ctrl_idx].active && g_ctrls[p.ctrl_idx].mmio != nullptr)
+            p.regs = g_ctrls[p.ctrl_idx].mmio + kHbaPortsBase + p.port_idx * kHbaPortStride;
+        else
+            return false;
+    }
+    const u32 ssts = Reg(p.regs, kPortRegSsts);
+    const u32 sig = Reg(p.regs, kPortRegSig);
+    if (!AhciSstsLinkUp(ssts) || !AhciSigIsSata(sig))
+        return false;
+
+    if (p.scratch_virt == nullptr || p.scratch_phys == 0)
+    {
+        auto r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
+        if (!r.has_value())
+        {
+            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach OOM: AllocDmaCoherent failed",
+                               static_cast<u64>(r.error()));
+            return false;
+        }
+        p.scratch_dma = r.value();
+        p.scratch_phys = p.scratch_dma.phys;
+        p.scratch_virt = static_cast<u8*>(p.scratch_dma.virt);
+    }
+    VolatileZero(p.scratch_virt, mm::kPageSize);
+
+    PortStop(p.regs);
+    const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
+    const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
+    Reg(p.regs, kPortRegClb) = static_cast<u32>(clb_phys & 0xFFFFFFFFu);
+    Reg(p.regs, kPortRegClbu) = static_cast<u32>(clb_phys >> 32u);
+    Reg(p.regs, kPortRegFb) = static_cast<u32>(fb_phys & 0xFFFFFFFFu);
+    Reg(p.regs, kPortRegFbu) = static_cast<u32>(fb_phys >> 32u);
+    Reg(p.regs, kPortRegSerr) = 0xFFFFFFFFu;
+    Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
+
+    if (!PortStart(p.regs))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: PortStart failed idx", port_idx);
+        return false;
+    }
+    if (!IdentifyDevice(p))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: IDENTIFY failed idx", port_idx);
+        PortStop(p.regs);
+        return false;
+    }
+
+    BlockDesc desc{};
+    desc.name = p.name;
+    desc.ops = &kAhciOps;
+    desc.cookie = &p;
+    desc.sector_size = kSectorSize;
+    desc.sector_count = p.sector_count;
+    const u32 h = BlockDeviceReattach(p.last_block_handle, desc);
+    if (h == kBlockHandleInvalid)
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "reattach: block registry full");
+        PortStop(p.regs);
+        return false;
+    }
+    p.block_handle = h;
+    p.last_block_handle = h;
+    p.detached = false;
+    __atomic_store_n(&p.online, true, __ATOMIC_RELEASE);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "port re-attached online", "port_idx", port_idx,
+                         "sectors", p.sector_count);
+    return true;
+}
+
+} // namespace
+
+bool AhciHandlePortDetach(u32 port_idx)
+{
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        if (g_ports[i].port_idx != port_idx)
+            continue;
+        return DetachPortSlot(i, "hot-unplug");
+    }
+    return false;
+}
+
+bool AhciReattachPort(u32 port_idx)
+{
+    if (g_ahci_suspended || !g_init_done)
+        return false;
+
+    // Fast path: re-attach a previously known port slot, reusing its
+    // per-port DMA scratch buffer (or allocating one if absent).
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        if (g_ports[i].port_idx != port_idx)
+            continue;
+        return ReattachPortSlot(i);
+    }
+
+    // Newly plugged drive on a previously empty implemented HBA port.
+    for (u32 c = 0; c < kMaxControllers; ++c)
+    {
+        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
+            continue;
+        if (port_idx >= g_ctrls[c].num_ports || port_idx >= 32u)
+            continue;
+        if ((g_ctrls[c].pi & (1u << port_idx)) == 0u)
+            continue;
+        if (Reg(g_ctrls[c].mmio, kHbaRegCap) == kMmioGone)
+            continue;
+        return BringUpPort(g_ctrls[c].mmio, port_idx, c);
+    }
+    return false;
+}
+
+void AhciHotplugPoll()
+{
+    if (g_ahci_suspended || !g_init_done)
+        return;
+
+    // Pass 1: evaluate transitions on every tracked port. Dispatch directly by
+    // g_ports[] slot index so multi-HBA port_idx collisions (e.g. ctrl 0 port 0
+    // vs ctrl 1 port 0) always target the exact controller+port slot.
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        if (p.regs == nullptr)
+            continue;
+        const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
+        const u32 ssts = Reg(p.regs, kPortRegSsts);
+        const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);
+        const AhciHotplugAction action = AhciEvaluateHotplugTransition(was_online, ssts, sig);
+        if (action == AhciHotplugAction::Detach)
+        {
+            (void)DetachPortSlot(i, "hot-unplug");
+        }
+        else if (action == AhciHotplugAction::Reattach)
+        {
+            (void)ReattachPortSlot(i);
+        }
+    }
+
+    // Pass 2: detect drives plugged into implemented ports that were empty at boot.
+    for (u32 c = 0; c < kMaxControllers; ++c)
+    {
+        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
+            continue;
+        if (Reg(g_ctrls[c].mmio, kHbaRegCap) == kMmioGone)
+            continue;
+        const u32 limit = (g_ctrls[c].num_ports < 32u) ? g_ctrls[c].num_ports : 32u;
+        for (u32 pi_idx = 0; pi_idx < limit; ++pi_idx)
+        {
+            if ((g_ctrls[c].pi & (1u << pi_idx)) == 0u)
+                continue;
+            bool tracked = false;
+            for (u32 k = 0; k < g_port_count; ++k)
+            {
+                if (g_ports[k].ctrl_idx == c && g_ports[k].port_idx == pi_idx)
+                {
+                    tracked = true;
+                    break;
+                }
+            }
+            if (tracked)
+                continue;
+            volatile u8* port_regs = g_ctrls[c].mmio + kHbaPortsBase + pi_idx * kHbaPortStride;
+            const u32 ssts = Reg(port_regs, kPortRegSsts);
+            if (!AhciSstsLinkUp(ssts))
+                continue;
+            if (AhciSigIsSata(Reg(port_regs, kPortRegSig)))
+                (void)BringUpPort(g_ctrls[c].mmio, pi_idx, c);
+        }
     }
 }
 

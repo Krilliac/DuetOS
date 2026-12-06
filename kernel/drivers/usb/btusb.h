@@ -93,6 +93,43 @@ bool BtusbProbe();
 /// Snapshot of driver state for the `bt` shell command.
 BtusbStats BtusbStatsRead();
 
+// ---- Upper-stack ACL-out, LE command, & L2CAP ingress helpers ----
+
+/// Pure encoder: build an HCI_LE_Set_Scan_Enable command packet (5 bytes).
+/// Returns byte count written, or 0 on invalid/short buffer.
+u32 BtusbBuildLeScanEnableCmd(u8* out, u32 out_cap, bool enable, bool filter_duplicates);
+
+/// Pure encoder: build an HCI_LE_Create_Connection command packet (Vol 4 Part E
+/// §7.8.12, OGF 0x08 / OCF 0x000D, 28 bytes). Returns byte count written or 0.
+u32 BtusbBuildLeCreateConnectionCmd(u8* out, u32 out_cap, u16 scan_interval, u16 scan_window, u8 peer_addr_type,
+                                    const u8 peer_addr[6], u16 conn_interval_min, u16 conn_interval_max,
+                                    u16 max_latency, u16 supervision_timeout);
+
+/// Send HCI_LE_Set_Scan_Enable down EP0 on the active btusb controller.
+bool BtusbLeSetScanEnable(bool enable, bool filter_duplicates);
+
+/// Send HCI_LE_Create_Connection down EP0 on the active btusb controller.
+bool BtusbLeCreateConnection(u8 peer_addr_type, const u8 peer_addr[6], u16 conn_interval_min, u16 conn_interval_max,
+                             u16 supervision_timeout);
+
+/// Send one raw host->controller HCI ACL packet via bulk-OUT (or installed TX hook).
+bool BtusbSendAcl(const u8* acl_pkt, u32 len);
+
+/// Frame one L2CAP PDU inside an HCI ACL Start packet (PB=2, BC=0) and transmit.
+bool BtusbSendL2capPdu(u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len);
+
+/// Optional local ACL egress override hook (loopback / upper-stack testing).
+using BtusbAclTxHook = bool (*)(void* ctx, const u8* acl_pkt, u32 len);
+void BtusbSetAclTxHook(BtusbAclTxHook hook, void* ctx);
+
+/// L2CAP ingress hook invoked on incoming ACL packets alongside `BtHidDeliverAcl`.
+using BtusbAclIngressHook = void (*)(void* ctx, u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len);
+void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx);
+
+/// Deliver one received HCI ACL packet to both `BtHidDeliverAcl` and any
+/// registered L2CAP ingress hook.
+void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len);
+
 /// Boot-time self-test of the transport-framing logic: HCI command
 /// class-request parameters, endpoint-role classification from a
 /// synthetic Bluetooth-interface config descriptor, and the ACL

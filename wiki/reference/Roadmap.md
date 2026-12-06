@@ -270,7 +270,9 @@ landed.)
   refuse src/dst aliasing on user scatterlists for any op that
   doesn't byte-copy the full output.
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
-  parser invariants per class C.
+  parser invariants per class C (Wave 19 L2CAP/RFCOMM/GATT/A2DP bounds
+  and standalone-link safety checked; keep enforcing on any future SDP/HW
+  extensions).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
@@ -564,18 +566,18 @@ and `kernel/drivers/npu/npu.cpp:50,66`).
   `StorageError` ereport. Predicate self-tests (`[ahci/nvme-selftest] PASS
   (surprise-removal predicate)`) run unconditionally. Full rationale:
   [`security/Hardware-Safety` → Runtime hardware faults](../security/Hardware-Safety.md#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime).
-- **Residual:** (1) **Re-attach** — bringing a re-plugged drive or USB/NIC
-  device back online (re-enumerate, COMRESET / NVMe CC.EN reset,
-  re-IDENTIFY, re-register with the block/USB/net layer) is unimplemented;
-  a latched-offline device stays offline until reboot. (2) **Block-layer
-  unregister** — a vanished device's `BlockDeviceRegister` handle leaks
-  (no `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
-  **PCIe hot-plug IRQ** (Downstream Port Containment / PME) would replace
-  the periodic poll, same way the VT-d fault MSI replaces
-  `VtdFaultPoll`. (xHCI/USB + wired NIC `e1000`/`pcnet`/`rtl8125`
-  surprise-removal detection and 1 Hz `XhciHealthPoll`/`NetHealthPoll`
-  landed with `[xhci-selftest]` / `[net-selftest]` and
-  `tests/host/test_surprise_removal.cpp`.)
+- **Landed (Wave 19):** `BlockDeviceUnregister`/`BlockDeviceReattach`
+  (`kBlockMaxDevices=64` with per-slot generation bumps and guard/partition
+  invalidation) plus live detach/re-attach/hotplug-poll recovery across
+  AHCI (`AhciHandlePortDetach`/`AhciReattachPort`/`AhciHotplugPoll`),
+  NVMe (`NvmeHandleDetach`/`NvmeReattach`/`NvmeHotplugPoll`), and xHCI
+  (`XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll`, verified by
+  `HotplugRecoverySelfTest` and `tests/host/test_hotplug_usb_audio_wave19.cpp`).
+- **Residual:** (1) Wired NIC (`e1000`/`pcnet`/`rtl8125`) re-attach
+  recovery (detection + 1 Hz `NetHealthPoll` landed in
+  `tests/host/test_surprise_removal.cpp`); (2) a **PCIe hot-plug IRQ**
+  (Downstream Port Containment / PME) to replace periodic polling; and
+  (3) physical-hardware cable pull/insert soak validation.
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -1042,9 +1044,9 @@ rather than inherit the launch path's extension guess. See
   CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
   landed.)
 
-### Device Manager — AHCI/NVMe/xHCI live hot-unplug (residual)
+### Device Manager — AHCI/NVMe/xHCI live hot-unplug
 
-- **Landed (Waves 13 & 15):** all VirtIO class drivers (`rng`, `blk`,
+- **Landed (Waves 13, 15, & 19):** all VirtIO class drivers (`rng`, `blk`,
   `net`, multiport `console`, `balloon`, `input`, `scsi`, `vsock`, `gpu`)
   carry real queue setup + I/O + `0xFFFF`/`0xFFFFFFFF` surprise-removal
   detach (`VirtioPciDetachDevice`, Wave 13). Wave 15 Track 4 expanded
@@ -1055,9 +1057,13 @@ rather than inherit the launch path's extension guess. See
   button / `E` hotkey (`AuthIsAdmin` capability gate, root/mount/busy/
   system-critical precheck, `VirtioPciDetachDevice` wiring, UI status bar
   & klog feedback, and `DeviceMgrSelfTest` + `tests/host/test_apps_ux_wave15.cpp`).
-- **Residual:** live hot-unplug detach + re-attach driver paths in AHCI,
-  NVMe, and xHCI (surprise-removal detection is live, live detach/re-attach
-  is not yet wired).
+  Wave 19 added `BlockDeviceUnregister`/`BlockDeviceReattach` (`kBlockMaxDevices=64`)
+  and live detach/re-attach/hotplug-poll recovery across AHCI
+  (`AhciHandlePortDetach`/`AhciReattachPort`/`AhciHotplugPoll`), NVMe
+  (`NvmeHandleDetach`/`NvmeReattach`/`NvmeHotplugPoll`), and xHCI
+  (`XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll`), verified by
+  `HotplugRecoverySelfTest` and `tests/host/test_hotplug_usb_audio_wave19.cpp`.
+- **Residual:** real-hardware physical drive/USB cable pull & insert soak validation.
 
 ### Network Status — real RF scan
 
@@ -1069,23 +1075,24 @@ rather than inherit the launch path's extension guess. See
 
 ### Terminal emulator (windowed userland shell)
 
-- **Today:** `Ctrl+Alt+T` opens the kernel shell (ring-0).
-- **Blocks on:** console-multiplex refactor — the kernel shell
-  is wired to a single global `ConsoleWrite`; a windowed
-  terminal needs the shell to take a per-session sink.
-- **Owner:** `userland/shell/` + a PTY layer.
+- **Today (Wave 19):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
+  gives `Shell` isolated per-session channels (`ShellActiveSession`/
+  `ShellSwitchSession`/`ShellExecuteInSession`) and `Terminal` hosts up to
+  `4` interactive ring-0 sessions/tabs (`[console-selftest] PASS`,
+  `[shell-selftest] PASS`, `tests/host/test_terminal_osk_imageview_wave19.cpp`).
+- **Remaining (`Owner: userland/shell/` + PTY):** userland shell host +
+  PTY transport once ring-3 interactive apps need external shells.
 
 ### PNG / JPEG / PDF / video viewers
 
-- **Today:** BMP, TGA, PNG (`kernel/util/png.{h,cpp}` 8-bit RGB/RGBA in
-  ImageView; full PNG including 7-pass Adam7 interlace, palette+`tRNS`,
-  grayscale+alpha, and 1..16-bit depths in `kernel/web/png.{h,cpp}` with
-  `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`, wired into
-  `kernel/apps/imageview.cpp` in Wave 12) all decode and display; HDA
-  audio output + capture landed in Wave 13.
-- **Residual:** unify `ImageView`'s PNG loader onto `kernel/web/png.h`
-  for interlaced/palette/grayscale files; PDF and video container/codec
-  viewers remain out of scope for v0.
+- **Today:** BMP, TGA, PNG (unified onto full `duetos::web::PngDecode` in
+  `kernel/web/png.{h,cpp}` with 7-pass Adam7 interlace, palette+`tRNS`,
+  grayscale+alpha, 1..16-bit depths, and RGBA8888 alpha compositing in
+  Wave 19; `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`,
+  wired into `kernel/apps/imageview.cpp` in Wave 12) all decode and
+  display; HDA audio output + capture (Wave 13) and UAC 1.0/2.0 USB audio
+  (Wave 19) are live.
+- **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
 
@@ -1120,9 +1127,9 @@ rather than inherit the launch path's extension guess. See
 
 ### Accessibility — screen reader + on-screen keyboard
 
-- **Residual:** screen reader (blocks on an AT-SPI-equivalent
-  kernel surface); on-screen keyboard (blocks on a widget-slot
-  bump). (Magnifier landed.)
+- **Landed:** Magnifier and docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`,
+  `[osk-selftest] PASS`, Wave 19).
+- **Residual:** screen reader (blocks on an AT-SPI-equivalent kernel surface).
 
 ---
 
@@ -1434,9 +1441,11 @@ done, it is merely written.
 20. ~~**XAudio2 / WASAPI real mixing.**~~ **LANDED (Wave 13):** freestanding
     `duet_audio_mix.h` DSP mixing/resampling/gain/matrix + capture wired
     across `xaudio2_8`, `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.
-21. **Audio depth (HW/USB/HDMI)** — USB audio class and HDMI/DP audio
-    remain pending; HDA capture, DMA posbuf, and per-PID multi-producer
-    software mixing landed in Wave 13.
+21. **Audio depth (HW/USB/HDMI)** — HDA capture, DMA posbuf, and per-PID
+    multi-producer software mixing landed in Wave 13; UAC 1.0/2.0
+    descriptor/PCM ring (`usb_audio.{h,cpp}`) and `AudioOutputBackend::UsbAudio`
+    with HDA fallback landed in Wave 19 (`[usb-audio-selftest] PASS`);
+    HDMI/DP audio and physical USB-audio validation remain pending.
 22. **DirectInput / XInput** bound to real HID devices. **The
     XInput half is REAL end-to-end as of 2026-08-05.** The
     `hid_gamepad` driver is wired through xHCI — descriptor parse
@@ -1458,8 +1467,11 @@ done, it is merely written.
       and real `XInputSetState` in `xinput1_4.dll` and `xinput1_3.dll` (with
       `XInputEnable` mute-latch zeroing). Covered by `tests/host/test_hid_rumble_ffb.cpp`,
       `GamepadSelfTest`, and `xinput_smoke`.
-    - **Battery plumbing.** Every pad reports wired/full because
-      no battery level reaches the slot table.
+    - ~~**Battery plumbing.**~~ **LANDED (Wave 19):** `hid_gamepad`
+      extracts HID `0x06`/`0x20` Battery Strength (`GamepadUpdateBattery`/
+      `GamepadGetBattery`), plumbed via `GamepadStateWireV2` (`48` B, keeping
+      the `44` B `GamepadStateWire` ABI intact) into `xinput1_4.dll` and
+      `xinput1_3.dll` (`XInputGetBatteryInformation`, `tests/host/test_hotplug_usb_audio_wave19.cpp`).
     - ~~**`XInputGetKeystroke` and `XInputEnable`**~~ **LANDED:**
       real `XInputEnable` mute latch (zeroes gamepad state and active rumble
       while preserving connection/`dwPacketNumber`) and `VK_PAD_*`
@@ -1550,7 +1562,7 @@ done, it is merely written.
     `// GAP:` — the baseline shares storage with the thing it measures,
     which needs the writable persistent store to fix properly.
 30. **Secure Boot chain verification.**
-31. **Bluetooth.** HCI, L2CAP, then HID and A2DP.
+31. ~~**Bluetooth (HCI + L2CAP/RFCOMM/GATT/A2DP).**~~ **LANDED (Wave 19):** HCI parser + `btusb` ACL/LE scan+connect transport + L2CAP B/K-frame mux + TS 07.10 RFCOMM + ATT/GATT Battery (`0x180F`) / HOGP (`0x1812` LE HID binding) + AVDTP v1.3 / SBC A2DP (`kernel/net/bluetooth/`, `[bt-upper-selftest] PASS`, `test_bt_l2cap_gatt_a2dp_wave19`); serial `btuart` transport and physical HW pairing remain deferred.
 32. **Precision touchpad HID** — gestures, palm rejection.
 33. **UVC camera.**
 34. **Multi-monitor + hotplug**, per-head modeset.
@@ -1572,7 +1584,7 @@ done, it is merely written.
 40. ~~**TRIM/discard**, **NVMe namespace management**, **software RAID**.~~ **LANDED (Waves 11–18):** AHCI/NVMe/BlockOps TRIM/discard (`BlkDiscard`, NVMe Dataset Management), active multi-namespace NVMe enumeration (`CNS=0x02`, `nvme0n1..n8`, `nvme_ns.h`), and software RAID-0/1/Linear (`md0..md3`, CRC32 `DuetRaidSuperblock`, failover & rebuild, `raid.{h,cpp}`, `test_storage_nvme_raid_wave18.cpp`) live.
 41. ~~**File-change notification** (`ReadDirectoryChangesW` / inotify).~~ **LANDED (Wave 3):** kernel-owned `kernel/fs/fs_watch.{h,cpp}` pub/sub bus wired to `file_route.cpp`, Linux `inotify`/`fanotify`, and Win32 `ReadDirectoryChangesW` (`test_fs_watch.cpp`).
 42. **Memory-mapped file completeness.**
-43. **SMB client** — the biggest single interop win on a home network.
+43. ~~**SMB client**~~ **LANDED (Wave 19):** SMB2/SMB3 VFS client (`smb2.{h,cpp}`, `smb2_auth.{h,cpp}`, RFC 1320 MD4 / HMAC-MD5 / NTLMv2 + SPNEGO, dialects `0x0202`–`0x0311` w/ SHA-512 preauth hash, `FsType::Smb2` / `VfsBackend::Smb2` mount/CRUD/readdir, loopback verification in `[smb2-selftest] PASS` and `tests/host/test_smb2_client_wave19.cpp`).
 44. **Disk quotas**, **NFS client**.
 
 ### Tier 5 — networking

@@ -41,6 +41,7 @@ enum class FsType : u32
     DuetFs = 4,
     RamVol = 5, ///< frame-backed writable RAM volume; synth (block_handle == 0) like Ramfs
     Exfat = 6,  ///< read-only VFS tier; fs::exfat::* (root directory only, see fs/exfat.h)
+    Smb2 = 7,   ///< SMB2/SMB3 network share; net::smb2::* (mounted under /smb/<name>)
 };
 
 const char* FsTypeName(FsType t);
@@ -86,6 +87,12 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
 /// at `mount_point` with `MountEntry::read_only = true`. Returns
 /// `kInvalidMountId` on any failure without leaking a volume slot.
 MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
+
+/// Mount a registered SMB2/SMB3 share handle (`1..net::smb2::kSmb2MaxMounts`)
+/// into the VFS mount registry at `mount_point` (e.g. `"/smb/public"`).
+/// Validates the mount point and verifies `smb2_handle` refers to an active
+/// SMB2 mount slot before binding. Returns `kInvalidMountId` on failure.
+MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_only = false);
 
 /// Drop a mount. Returns true on success, false if the id is
 /// unknown or already free.
@@ -163,7 +170,7 @@ struct VfsBackendOps
 };
 
 /// Returns the ops table for `t`, or nullptr if no backend is
-/// registered. FAT32, DuetFS, RamVol, ext4, NTFS, and exFAT are wired;
+/// registered. FAT32, DuetFS, RamVol, ext4, NTFS, exFAT, and SMB2 are wired;
 /// each surfaces a backend-tagged VfsNode that VfsResolve hands back.
 const VfsBackendOps* VfsBackendForFsType(FsType t);
 

@@ -62,6 +62,7 @@ struct GamepadSlot
     // GamepadSetRumble callers can never reorder hardware writes or invert
     // rumble_sent_*. Checked/cleared only under `lock`; never held with `lock`.
     bool rumble_dispatching;
+    GamepadBatteryInfo battery;
 };
 
 static GamepadSlot g_slots[kGamepadMaxSlots];
@@ -211,6 +212,29 @@ u16 HatToDpad(i32 hat_value)
 constexpr u16 kUsagePagePid = 0x0F;
 constexpr u16 kPidUsageMagnitude = 0x70;
 
+// Generic Device Controls usage page + Battery Strength usage (HID Usage Tables §9).
+constexpr u16 kUsagePageGenericDevice = 0x06;
+constexpr u16 kUsageBatteryStrength = 0x20;
+
+u8 ScaleBatteryPercent(i32 value, i32 lo, i32 hi)
+{
+    if (lo >= hi)
+    {
+        if (value <= 0)
+            return 0u;
+        return (value >= 100) ? 100u : static_cast<u8>(value);
+    }
+    i32 clamped = value;
+    if (clamped < lo)
+        clamped = lo;
+    if (clamped > hi)
+        clamped = hi;
+    const u64 range = static_cast<u64>(static_cast<i64>(hi) - static_cast<i64>(lo));
+    const u64 delta = static_cast<u64>(static_cast<i64>(clamped) - static_cast<i64>(lo));
+    const u64 scaled = (delta * 100ULL + (range / 2ULL)) / range;
+    return static_cast<u8>(scaled > 100ULL ? 100ULL : scaled);
+}
+
 // Distinct Output report IDs one descriptor walk will track.
 constexpr u32 kMaxOutputReportIds = 8;
 
@@ -334,6 +358,17 @@ u32 GamepadConnect(const HidGamepadLayout* layout)
             g_slots[i].rumble_sent_valid = false;
             g_slots[i].rumble_sent_left = 0;
             g_slots[i].rumble_sent_right = 0;
+            // Wired USB pads report Wired/Full by default; wireless/battery-
+            // capable HID descriptors start as Nimh/Full until live reports
+            // (or GamepadUpdateBattery) supply the actual battery strength.
+            if (g_slots[i].layout.battery.present)
+            {
+                g_slots[i].battery = {GamepadBatteryType::Nimh, GamepadBatteryLevel::Full, 100u};
+            }
+            else
+            {
+                g_slots[i].battery = {GamepadBatteryType::Wired, GamepadBatteryLevel::Full, 100u};
+            }
             return i;
         }
     }
@@ -360,6 +395,7 @@ void GamepadDisconnect(u32 slot)
     g_slots[slot].rumble_sent_valid = false;
     g_slots[slot].rumble_sent_left = 0;
     g_slots[slot].rumble_sent_right = 0;
+    g_slots[slot].battery = {GamepadBatteryType::Disconnected, GamepadBatteryLevel::Empty, 0u};
 }
 
 void GamepadInjectReport(u32 slot, const u8* report, u32 len)
@@ -458,6 +494,18 @@ void GamepadInjectReport(u32 slot, const u8* report, u32 len)
     {
         i32 hat_val = ExtractFieldValue(payload, payload_len, lay.hat);
         btn |= HatToDpad(hat_val);
+    }
+
+    // Battery strength field (HID Generic Device Controls 0x06 / 0x20)
+    if (lay.battery.present)
+    {
+        const i32 raw_batt = ExtractFieldValue(payload, payload_len, lay.battery);
+        const u8 pct = ScaleBatteryPercent(raw_batt, lay.battery.logical_min, lay.battery.logical_max);
+        GamepadBatteryInfo& bi = g_slots[slot].battery;
+        if (bi.type == GamepadBatteryType::Wired || bi.type == GamepadBatteryType::Disconnected)
+            bi.type = GamepadBatteryType::Nimh;
+        bi.percent = pct;
+        bi.level = GamepadBatteryLevelFromPercent(pct);
     }
 
     s.buttons = btn;
@@ -701,6 +749,48 @@ bool GamepadGetRumble(u32 slot, u16* out_left, u16* out_right)
     return true;
 }
 
+bool GamepadUpdateBattery(u32 slot, GamepadBatteryType type, u8 percent)
+{
+    if (slot >= kGamepadMaxSlots)
+        return false;
+    SlotGuard guard(g_slots[slot].lock);
+    if (!g_slots[slot].connected)
+        return false;
+    const u8 clamped = (percent > 100u) ? 100u : percent;
+    GamepadBatteryInfo& bi = g_slots[slot].battery;
+    bi.type = type;
+    if (type == GamepadBatteryType::Disconnected)
+    {
+        bi.percent = 0u;
+        bi.level = GamepadBatteryLevel::Empty;
+    }
+    else if (type == GamepadBatteryType::Wired)
+    {
+        bi.percent = 100u;
+        bi.level = GamepadBatteryLevel::Full;
+    }
+    else
+    {
+        bi.percent = clamped;
+        bi.level = GamepadBatteryLevelFromPercent(clamped);
+    }
+    return true;
+}
+
+bool GamepadGetBattery(u32 slot, GamepadBatteryInfo* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {GamepadBatteryType::Disconnected, GamepadBatteryLevel::Empty, 0u};
+    if (slot >= kGamepadMaxSlots)
+        return false;
+    SlotGuard guard(g_slots[slot].lock);
+    if (!g_slots[slot].connected)
+        return false;
+    *out = g_slots[slot].battery;
+    return true;
+}
+
 // ---------------------------------------------------------------
 // HID report descriptor -> gamepad layout extraction
 // ---------------------------------------------------------------
@@ -916,6 +1006,26 @@ bool GamepadExtractLayout(const u8* desc, u32 len, HidGamepadLayout* out)
                 {
                     out->button_offset_bits = bit_offset;
                     out->button_count = report_count;
+                }
+
+                if (!is_constant && report_id == input_report_id && usage_page == kUsagePageGenericDevice &&
+                    report_size >= 1u && report_size <= 32u)
+                {
+                    for (u32 i = 0; i < report_count; ++i)
+                    {
+                        u32 u = usage;
+                        if (usage_stack_top > 0u)
+                            u = (i < usage_stack_top) ? usage_stack[i] : usage_stack[usage_stack_top - 1u];
+                        if (static_cast<u16>(u) == kUsageBatteryStrength && !out->battery.present)
+                        {
+                            out->battery.present = true;
+                            out->battery.is_signed = (logical_min < 0);
+                            out->battery.bit_size = static_cast<u8>(report_size);
+                            out->battery.bit_offset = bit_offset + i * report_size;
+                            out->battery.logical_min = logical_min;
+                            out->battery.logical_max = logical_max;
+                        }
+                    }
                 }
 
                 bit_offset += field_bits;
@@ -1299,6 +1409,70 @@ void GamepadSelfTest()
         const u32 n = GamepadEncodeRumbleReport(lay, 0xFFFF, 0x8000, enc, sizeof(enc));
         GP_ASSERT(n == 3, "ID byte + 2 motor bytes");
         GP_ASSERT(enc[0] == 0x05 && enc[1] == 0xFF && enc[2] == 0x80, "descriptor-driven report bytes");
+    }
+
+    // Test 7: battery plumbing -- wired default, HID Generic Device Controls
+    // (0x06) / Battery Strength (0x20) descriptor extraction, dynamic level
+    // decode from reports, explicit GamepadUpdateBattery, and disconnect reset.
+    {
+        static const u8 batt_desc[] = {
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x05, // Usage (Gamepad)
+            0xA1, 0x01, // Collection (Application)
+            0x05, 0x09, //   Usage Page (Button)
+            0x19, 0x01, //   Usage Minimum (1)
+            0x29, 0x08, //   Usage Maximum (8)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x01, //   Logical Maximum (1)
+            0x95, 0x08, //   Report Count (8)
+            0x75, 0x01, //   Report Size (1)
+            0x81, 0x02, //   Input (Data,Var,Abs) -- buttons @ bit 0
+            0x05, 0x06, //   Usage Page (Generic Device Controls)
+            0x09, 0x20, //   Usage (Battery Strength)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x64, //   Logical Maximum (100)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x02, //   Input (Data,Var,Abs) -- battery @ bit 8
+            0xC0,       // End Collection
+        };
+        HidGamepadLayout lay{};
+        GP_ASSERT(GamepadExtractLayout(batt_desc, sizeof(batt_desc), &lay), "battery gamepad layout extracts");
+        GP_ASSERT(lay.battery.present && lay.battery.bit_offset == 8 && lay.battery.bit_size == 8,
+                  "battery field at bit 8");
+        GP_ASSERT(lay.battery.logical_min == 0 && lay.battery.logical_max == 100, "battery range 0..100");
+
+        const u32 s = GamepadConnect(&lay);
+        GP_ASSERT(s < kGamepadMaxSlots, "connect wireless battery pad");
+        GamepadBatteryInfo bi{};
+        GP_ASSERT(GamepadGetBattery(s, &bi) && bi.type == GamepadBatteryType::Nimh &&
+                      bi.level == GamepadBatteryLevel::Full,
+                  "battery-capable pad initializes Nimh/Full");
+
+        const u8 r_low[2] = {0x00, 20u};
+        GamepadInjectReport(s, r_low, sizeof(r_low));
+        GP_ASSERT(GamepadGetBattery(s, &bi) && bi.percent == 20u && bi.level == GamepadBatteryLevel::Low,
+                  "20% report -> Low");
+
+        const u8 r_med[2] = {0x00, 55u};
+        GamepadInjectReport(s, r_med, sizeof(r_med));
+        GP_ASSERT(GamepadGetBattery(s, &bi) && bi.percent == 55u && bi.level == GamepadBatteryLevel::Medium,
+                  "55% report -> Medium");
+
+        const u8 r_empty[2] = {0x00, 0u};
+        GamepadInjectReport(s, r_empty, sizeof(r_empty));
+        GP_ASSERT(GamepadGetBattery(s, &bi) && bi.percent == 0u && bi.level == GamepadBatteryLevel::Empty,
+                  "0% report -> Empty");
+
+        GP_ASSERT(GamepadUpdateBattery(s, GamepadBatteryType::Alkaline, 88u), "explicit battery update");
+        GP_ASSERT(GamepadGetBattery(s, &bi) && bi.type == GamepadBatteryType::Alkaline &&
+                      bi.level == GamepadBatteryLevel::Full && bi.percent == 88u,
+                  "Alkaline 88% -> Full");
+
+        GamepadDisconnect(s);
+        GP_ASSERT(!GamepadGetBattery(s, &bi) && bi.type == GamepadBatteryType::Disconnected &&
+                      bi.level == GamepadBatteryLevel::Empty,
+                  "disconnected pad reports Disconnected/Empty");
     }
 
 #ifndef DUETOS_HOSTED_TEST

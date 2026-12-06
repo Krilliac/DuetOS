@@ -10,6 +10,7 @@
 #include "net/bluetooth/diag.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
+#include "net/bluetooth/l2cap.h"
 #include "sched/sched.h"
 
 namespace duetos::drivers::usb
@@ -71,10 +72,22 @@ struct BtusbState
     u8* evt_buf_virt;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
+    BtusbAclTxHook acl_tx_hook;
+    void* acl_tx_ctx;
+    BtusbAclIngressHook acl_ingress_hook;
+    void* acl_ingress_ctx;
     BtusbStats stats;
 };
 
 constinit BtusbState g_state{};
+
+constexpr u16 kOcfLeCreateConnection = 0x000Du;
+
+void WriteLe16Local(u8* dst, u16 v)
+{
+    dst[0] = static_cast<u8>(v & 0xFFu);
+    dst[1] = static_cast<u8>((v >> 8) & 0xFFu);
+}
 
 // Pure: a received bulk-IN length is worth handing to the HID
 // stack iff it could contain at least an ACL header. Exposed shape
@@ -228,11 +241,13 @@ void ProcessHciEvent(const u8* buf, u32 len)
 
     if (hdr.event_code == kEvtDisconnectionComplete)
     {
-        // §7.7.5: [0]=status, [1..2]=connection_handle LE, [3]=reason.
-        if (hdr.parameter_total_length >= 3 && hdr.parameters != nullptr)
+        // §7.7.5: [0]=status, [1..2]=connection_handle LE (12-bit), [3]=reason.
+        if (hdr.parameter_total_length >= 4u && hdr.parameters != nullptr && hdr.parameters[0] == 0x00u)
         {
-            const u16 handle = u16(u16(hdr.parameters[1]) | (u16(hdr.parameters[2]) << 8));
+            const u16 handle = static_cast<u16>(
+                (static_cast<u32>(hdr.parameters[1]) | (static_cast<u32>(hdr.parameters[2]) << 8)) & 0x0FFFu);
             BtHidUnregister(handle);
+            BtL2capGlobalMux().DropAclConnection(handle);
         }
     }
 }
@@ -314,7 +329,7 @@ void AclRxEntry(void*)
             {
                 ++g_state.stats.acl_packets_rx;
                 g_state.stats.acl_bytes_rx += got;
-                BtHidDeliverAcl(g_state.rx_buf_virt, got);
+                BtusbDeliverAclPacket(g_state.rx_buf_virt, got);
             }
             else
             {
@@ -511,6 +526,139 @@ BtusbStats BtusbStatsRead()
     return g_state.stats;
 }
 
+u32 BtusbBuildLeScanEnableCmd(u8* out, u32 out_cap, bool enable, bool filter_duplicates)
+{
+    return duetos::net::bluetooth::HciBuildCmdLeSetScanEnable(out, out_cap, enable ? 1u : 0u,
+                                                              filter_duplicates ? 1u : 0u);
+}
+
+u32 BtusbBuildLeCreateConnectionCmd(u8* out, u32 out_cap, u16 scan_interval, u16 scan_window, u8 peer_addr_type,
+                                    const u8 peer_addr[6], u16 conn_interval_min, u16 conn_interval_max,
+                                    u16 max_latency, u16 supervision_timeout)
+{
+    if (out == nullptr || peer_addr == nullptr)
+        return 0u;
+    if (scan_interval < 0x0004u || scan_interval > 0x4000u || scan_window < 0x0004u || scan_window > scan_interval)
+        return 0u;
+    if (peer_addr_type > 0x03u)
+        return 0u;
+    if (conn_interval_min < 0x0006u || conn_interval_max > 0x0C80u || conn_interval_min > conn_interval_max)
+        return 0u;
+    if (max_latency > 0x01F3u || supervision_timeout < 0x000Au || supervision_timeout > 0x0C80u)
+        return 0u;
+
+    // Bluetooth Core 5.4 Vol 4 Part E §7.8.12: 25 parameter bytes.
+    u8 p[25] = {};
+    WriteLe16Local(p + 0, scan_interval);
+    WriteLe16Local(p + 2, scan_window);
+    p[4] = 0x00u; // Initiator_Filter_Policy: use Peer_Address
+    p[5] = peer_addr_type;
+    for (u32 i = 0; i < 6u; ++i)
+        p[6u + i] = peer_addr[i];
+    p[12] = duetos::net::bluetooth::kLeOwnAddrTypePublic;
+    WriteLe16Local(p + 13, conn_interval_min);
+    WriteLe16Local(p + 15, conn_interval_max);
+    WriteLe16Local(p + 17, max_latency);
+    WriteLe16Local(p + 19, supervision_timeout);
+    WriteLe16Local(p + 21, 0u); // Min_CE_Length
+    WriteLe16Local(p + 23, 0u); // Max_CE_Length
+
+    return duetos::net::bluetooth::HciBuildCmdWithParams(out, out_cap, duetos::net::bluetooth::kOgfLeController,
+                                                         kOcfLeCreateConnection, p, static_cast<u8>(sizeof(p)));
+}
+
+bool BtusbLeSetScanEnable(bool enable, bool filter_duplicates)
+{
+    if (!g_state.online)
+        return false;
+    u8 cmd[8];
+    const u32 n = BtusbBuildLeScanEnableCmd(cmd, sizeof(cmd), enable, filter_duplicates);
+    if (n == 0u)
+        return false;
+    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(n));
+}
+
+bool BtusbLeCreateConnection(u8 peer_addr_type, const u8 peer_addr[6], u16 conn_interval_min, u16 conn_interval_max,
+                             u16 supervision_timeout)
+{
+    if (!g_state.online)
+        return false;
+    u8 cmd[32];
+    const u32 n = BtusbBuildLeCreateConnectionCmd(cmd, sizeof(cmd), /*scan_interval=*/0x0060u, /*scan_window=*/0x0030u,
+                                                  peer_addr_type, peer_addr, conn_interval_min, conn_interval_max,
+                                                  /*max_latency=*/0u, supervision_timeout);
+    if (n == 0u)
+        return false;
+    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(n));
+}
+
+bool BtusbSendAcl(const u8* acl_pkt, u32 len)
+{
+    if (acl_pkt == nullptr || len < kAclMinBytes || len > mm::kPageSize)
+        return false;
+    if (g_state.acl_tx_hook != nullptr)
+    {
+        const bool ok = g_state.acl_tx_hook(g_state.acl_tx_ctx, acl_pkt, len);
+        if (ok)
+            ++g_state.stats.acl_packets_tx;
+        return ok;
+    }
+    if (!g_state.online || g_state.tx_buf_virt == nullptr)
+        return false;
+    const u64 before = g_state.stats.acl_packets_tx;
+    AclTxSink(acl_pkt, len);
+    return g_state.stats.acl_packets_tx > before;
+}
+
+bool BtusbSendL2capPdu(u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len)
+{
+    if (l2cap_pdu == nullptr || pdu_len < duetos::net::bluetooth::kL2capHeaderBytes ||
+        pdu_len > duetos::net::bluetooth::kL2capHeaderBytes + duetos::net::bluetooth::kL2capMaxMtu)
+        return false;
+    u8 acl[4u + duetos::net::bluetooth::kL2capHeaderBytes + duetos::net::bluetooth::kL2capMaxMtu];
+    const u16 hf = static_cast<u16>((acl_handle & 0x0FFFu) | (2u << 12)); // PB=2 Start, BC=0
+    WriteLe16Local(acl, hf);
+    WriteLe16Local(acl + 2, static_cast<u16>(pdu_len));
+    for (u32 i = 0; i < pdu_len; ++i)
+        acl[4u + i] = l2cap_pdu[i];
+    return BtusbSendAcl(acl, 4u + pdu_len);
+}
+
+void BtusbSetAclTxHook(BtusbAclTxHook hook, void* ctx)
+{
+    g_state.acl_tx_hook = hook;
+    g_state.acl_tx_ctx = ctx;
+}
+
+void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx)
+{
+    g_state.acl_ingress_hook = hook;
+    g_state.acl_ingress_ctx = ctx;
+}
+
+void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len)
+{
+    using namespace duetos::net::bluetooth;
+    if (acl_pkt == nullptr || !AclAcceptLen(len))
+        return;
+    // When an upper-stack L2CAP ingress hook is installed, it owns L2CAP/ATT
+    // demultiplexing (including forwarding HOGP reports into BtHidDeliverAttSdu
+    // / BtHidDeliverHidpSdu) so we must not double-dispatch into BtHidDeliverAcl.
+    if (g_state.acl_ingress_hook != nullptr)
+    {
+        BtHidAclHeader hdr{};
+        const u8* payload = nullptr;
+        u32 payload_len = 0u;
+        if (BtHidParseAclHeader(acl_pkt, len, &hdr, &payload, &payload_len) && hdr.bc == 0u &&
+            hdr.pb != kAclPbContinuation && hdr.pb != 0x03u && payload != nullptr && payload_len >= kL2capHeaderBytes)
+        {
+            g_state.acl_ingress_hook(g_state.acl_ingress_ctx, hdr.handle, payload, payload_len);
+        }
+        return;
+    }
+    BtHidDeliverAcl(acl_pkt, len);
+}
+
 namespace
 {
 
@@ -687,16 +835,27 @@ void BtusbSelfTest()
         }
 
         // Disconnection_Complete tears down the matching HID
-        // connection.
+        // connection (only when status == 0; upper 4 handle bits masked).
         {
             BtHidInit();
             Expect(BtHidRegisterLeKeyboard(0x0040, 0x002A).has_value(), "register LE kbd for disc test");
             Expect(BtHidConnectionCount() == 1, "one connection before disconnect");
+            // Non-zero status must NOT tear down the live connection.
+            u8 e_fail[6];
+            e_fail[0] = kEvtDisconnectionComplete;
+            e_fail[1] = 4;
+            e_fail[2] = 0x02; // status != 0 (unknown connection)
+            wle(e_fail + 3, 0x0040);
+            e_fail[5] = 0x13;
+            ProcessHciEvent(e_fail, sizeof(e_fail));
+            Expect(BtHidConnectionCount() == 1, "non-zero status disconnect ignored");
+
+            // Status == 0 with upper reserved bits set in handle still matches 0x0040.
             u8 e[6];
             e[0] = kEvtDisconnectionComplete;
             e[1] = 4;
             e[2] = 0x00; // status
-            wle(e + 3, 0x0040);
+            wle(e + 3, 0xF040);
             e[5] = 0x13; // reason: remote terminated
             ProcessHciEvent(e, sizeof(e));
             Expect(BtHidConnectionCount() == 0, "connection torn down on disconnect");
@@ -706,6 +865,56 @@ void BtusbSelfTest()
         BluetoothDiagUnregisterAdapter(slot);
         g_state.diag_slot_valid = saved_valid;
         g_state.diag_slot = saved_slot;
+    }
+
+    // ---- LE command builders + ACL TX/ingress hooks. -----------
+    {
+        u8 cmd[32] = {};
+        const u32 n_scan = BtusbBuildLeScanEnableCmd(cmd, sizeof(cmd), true, true);
+        Expect(n_scan == 5u && cmd[0] == 0x0Cu && cmd[1] == 0x20u && cmd[2] == 2u && cmd[3] == 1u && cmd[4] == 1u,
+               "LE scan enable cmd");
+
+        const u8 peer[6] = {0x66u, 0x55u, 0x44u, 0x33u, 0x22u, 0x11u};
+        const u32 n_conn = BtusbBuildLeCreateConnectionCmd(cmd, sizeof(cmd), 0x0060u, 0x0030u, 1u, peer, 0x0018u,
+                                                           0x0028u, 0u, 0x0190u);
+        Expect(n_conn == 28u && cmd[0] == 0x0Du && cmd[1] == 0x20u && cmd[2] == 25u && cmd[8] == 1u && cmd[9] == 0x66u,
+               "LE create connection cmd");
+        Expect(BtusbBuildLeCreateConnectionCmd(cmd, sizeof(cmd), 0x0020u, 0x0040u, 0u, peer, 0x0018u, 0x0028u, 0u,
+                                               0x0190u) == 0u,
+               "LE create conn invalid window rejected");
+
+        struct HookCap
+        {
+            u32 tx_len;
+            u16 rx_handle;
+            u32 rx_len;
+        } cap{};
+
+        auto tx_hook = [](void* ctx, const u8*, u32 len) -> bool
+        {
+            static_cast<HookCap*>(ctx)->tx_len = len;
+            return true;
+        };
+        auto rx_hook = [](void* ctx, u16 h, const u8*, u32 len)
+        {
+            auto* c = static_cast<HookCap*>(ctx);
+            c->rx_handle = h;
+            c->rx_len = len;
+        };
+
+        const u64 saved_tx_pkts = g_state.stats.acl_packets_tx;
+        BtusbSetAclTxHook(tx_hook, &cap);
+        BtusbSetAclIngressHook(rx_hook, &cap);
+        const u8 l2_pdu[6] = {2u, 0u, 0x04u, 0x00u, 0x0Au, 0x01u};
+        Expect(BtusbSendL2capPdu(0x0044u, l2_pdu, sizeof(l2_pdu)), "BtusbSendL2capPdu via hook");
+        Expect(cap.tx_len == 10u, "BtusbSendL2capPdu ACL len");
+
+        const u8 rx_acl[10] = {0x44u, 0x20u, 6u, 0u, 2u, 0u, 0x04u, 0x00u, 0x0Au, 0x01u};
+        BtusbDeliverAclPacket(rx_acl, sizeof(rx_acl));
+        Expect(cap.rx_handle == 0x0044u && cap.rx_len == 6u, "BtusbDeliverAclPacket ingress hook");
+        BtusbSetAclTxHook(nullptr, nullptr);
+        BtusbSetAclIngressHook(nullptr, nullptr);
+        g_state.stats.acl_packets_tx = saved_tx_pkts;
     }
 
     arch::SerialWrite("[btusb] selftest pass\n");

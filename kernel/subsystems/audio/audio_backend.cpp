@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/audio/audio.h"
 #include "drivers/audio/hda.h"
+#include "drivers/usb/usb_audio.h"
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/zone.h"
@@ -51,6 +52,7 @@ struct State
 };
 
 constinit State g = {false, false, false, 0, 0, 0, 0, {}, {}};
+constinit duetos::u8 g_preferred_backend = static_cast<duetos::u8>(AudioOutputBackend::Hda);
 constinit sync::SpinLock g_mixer_lock = {};
 constinit AudioCursorTable g_cursor_table = {};
 
@@ -279,7 +281,33 @@ duetos::u32 StreamPos()
 
 bool IsActive()
 {
-    return g.active;
+    return g.active || drivers::usb::UsbAudioHasActiveOutput();
+}
+
+bool AudioIsUsbAudioAvailable()
+{
+    return drivers::usb::UsbAudioHasActiveOutput();
+}
+
+bool AudioSetOutputBackend(AudioOutputBackend backend)
+{
+    if (backend == AudioOutputBackend::UsbAudio)
+    {
+        if (!drivers::usb::UsbAudioHasActiveOutput())
+            return false;
+        __atomic_store_n(&g_preferred_backend, static_cast<duetos::u8>(backend), __ATOMIC_RELEASE);
+        drivers::usb::UsbAudioPrimarySetVolume(AudioGetMasterVolume());
+        drivers::usb::UsbAudioPrimarySetMute(AudioIsMuted());
+        return true;
+    }
+    __atomic_store_n(&g_preferred_backend, static_cast<duetos::u8>(AudioOutputBackend::Hda), __ATOMIC_RELEASE);
+    return true;
+}
+
+AudioOutputBackend AudioGetOutputBackend()
+{
+    const auto pref = static_cast<AudioOutputBackend>(__atomic_load_n(&g_preferred_backend, __ATOMIC_ACQUIRE));
+    return AudioResolveEffectiveBackend(pref, g.active, drivers::usb::UsbAudioHasActiveOutput());
 }
 
 duetos::u32 BufferFrames()
@@ -291,6 +319,8 @@ duetos::u32 BufferFrames()
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+        return {};
     if (!g.active)
         return Err{ErrorCode::NotReady};
     const auto* ac = FindHdaController();
@@ -314,6 +344,8 @@ duetos::u32 BufferFrames()
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+        return {};
     if (!g.active)
         return Err{ErrorCode::NotReady};
     const auto* ac = FindHdaController();
@@ -344,6 +376,8 @@ void WriteSilence()
     else
         CursorTableOnSilence(&g_cursor_table);
     sync::SpinLockRelease(g_mixer_lock, flags);
+    if (drivers::usb::UsbAudioHasActiveOutput())
+        drivers::usb::UsbAudioPrimaryClearRing();
 }
 
 namespace
@@ -504,6 +538,11 @@ duetos::u32 WritePcmS16Stereo(const duetos::i16* samples, duetos::u32 frame_coun
 {
     if (samples == nullptr || frame_count == 0)
         return 0;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+    {
+        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, AudioGetMasterVolume(),
+                                                                   AudioIsMuted());
+    }
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     if (g.pcm.virt == nullptr)
     {
@@ -529,6 +568,11 @@ duetos::u32 WritePcmS16StereoOverwrite(const duetos::i16* samples, duetos::u32 f
 {
     if (samples == nullptr || frame_count == 0)
         return 0;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+    {
+        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, AudioGetMasterVolume(),
+                                                                   AudioIsMuted());
+    }
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     if (g.pcm.virt == nullptr)
     {
@@ -588,6 +632,31 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
 {
     if (samples == nullptr || frame_count == 0)
         return 0;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+    {
+        bool has_slot = false;
+        duetos::u8 eff_vol = 100u;
+        bool eff_muted = false;
+        {
+            auto flags = sync::SpinLockAcquire(g_mixer_lock);
+            const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+            const bool master_muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+            has_slot = (producer_id < kMaxAudioProducers && g_cursor_table.slots[producer_id].active);
+            if (has_slot)
+            {
+                const duetos::u64 slot_pid =
+                    g_cursor_table.slots[producer_id].owner_bound
+                        ? g_cursor_table.slots[producer_id].owner_pid
+                        : static_cast<duetos::u64>(g_cursor_table.slots[producer_id].owner_tag);
+                eff_muted = master_muted;
+                eff_vol = ResolveEffectiveOwnerVolLocked(slot_pid, vol, master_muted, &eff_muted);
+            }
+            sync::SpinLockRelease(g_mixer_lock, flags);
+        }
+        if (!has_slot)
+            return 0;
+        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
+    }
     const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     if (g.pcm.virt == nullptr)
@@ -617,6 +686,12 @@ duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, 
 {
     if (samples == nullptr || frame_count == 0)
         return 0;
+    if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
+    {
+        bool eff_muted = false;
+        const duetos::u8 eff_vol = AudioEffectiveOwnerVolume(owner_pid, &eff_muted);
+        return drivers::usb::UsbAudioPrimaryPushPcmS16StereoScaled(samples, frame_count, eff_vol, eff_muted);
+    }
     const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     if (g.pcm.virt == nullptr)
@@ -927,6 +1002,7 @@ void AudioSetMasterVolume(duetos::u8 pct)
     const duetos::u8 clamped = (pct > 100u) ? 100u : pct;
     __atomic_store_n(&g_master_volume, clamped, __ATOMIC_RELEASE);
     sync::SpinLockRelease(g_mixer_lock, flags);
+    drivers::usb::UsbAudioPrimarySetVolume(clamped);
 }
 
 duetos::u8 AudioGetMasterVolume()
@@ -939,6 +1015,7 @@ void AudioSetMuted(bool muted)
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     __atomic_store_n(&g_muted, muted, __ATOMIC_RELEASE);
     sync::SpinLockRelease(g_mixer_lock, flags);
+    drivers::usb::UsbAudioPrimarySetMute(muted);
 }
 
 bool AudioIsMuted()

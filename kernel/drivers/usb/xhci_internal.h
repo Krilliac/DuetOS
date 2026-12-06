@@ -103,6 +103,7 @@ inline constexpr u32 kTrbTypeDataStage = 3;
 inline constexpr u32 kTrbTypeStatusStage = 4;
 inline constexpr u32 kTrbTypeLink = 6;
 inline constexpr u32 kTrbTypeEnableSlot = 9;
+inline constexpr u32 kTrbTypeDisableSlot = 10;
 inline constexpr u32 kTrbTypeAddressDevice = 11;
 inline constexpr u32 kTrbTypeNoOp = 23; // command-ring NoOp
 inline constexpr u32 kTrbTypeTransferEvent = 32;
@@ -150,9 +151,10 @@ inline constexpr u8 kEpAttrTypeInterrupt = 0x03;
 inline constexpr u8 kEpAddrDirIn = 0x80;
 
 // PORTSC bit layout we care about.
-inline constexpr u32 kPortScCcs = 1u << 0; // current-connect status (RO)
-inline constexpr u32 kPortScPed = 1u << 1; // port enabled/disabled (RW1C)
-inline constexpr u32 kPortScPr = 1u << 4;  // port reset (RW1S)
+inline constexpr u32 kPortScCcs = 1u << 0;  // current-connect status (RO)
+inline constexpr u32 kPortScPed = 1u << 1;  // port enabled/disabled (RW1C)
+inline constexpr u32 kPortScPr = 1u << 4;   // port reset (RW1S)
+inline constexpr u32 kPortScCsc = 1u << 17; // connect status change (RW1C)
 
 // PORTSC RW1C bits (PED + the 7 change bits at 17..23).
 inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);

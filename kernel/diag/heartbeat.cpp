@@ -5,6 +5,7 @@
 #include "drivers/iommu/vtd.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/usb/xhci.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
@@ -427,6 +428,9 @@ void RegisterHeartbeatKstats()
         // as the VT-d fault poll above.
         ::duetos::drivers::storage::AhciHealthPoll();
         ::duetos::drivers::storage::NvmeHealthPoll();
+        ::duetos::drivers::storage::AhciHotplugPoll();
+        ::duetos::drivers::storage::NvmeHotplugPoll();
+        ::duetos::drivers::usb::xhci::XhciHotplugPoll();
 
         // FMA diagnosis pass. Runs AFTER FaultReactDrainPending +
         // FaultDomainTick so the engine sees the full picture of

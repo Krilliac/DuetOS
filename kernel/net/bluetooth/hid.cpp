@@ -162,6 +162,8 @@ struct BtHidConnection
     bool reasm_active;
 
     u64 reports_seen;
+    bool battery_valid;
+    u8 battery_level;
 };
 
 struct BtHidState
@@ -442,6 +444,100 @@ void BtHidSetAclSink(BtHidAclSink sink)
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
 }
 
+bool BtHidDeliverAttSdu(u16 acl_handle, const u8* sdu, u32 sdu_len, bool emit_confirm)
+{
+    if (sdu == nullptr || sdu_len == 0u)
+        return false;
+
+    bool decoded = false;
+    bool send_confirm = false;
+    BtHidAclSink sink = nullptr;
+
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::LeHogp)
+    {
+        send_confirm = emit_confirm && (sdu[0] == kAttHandleValueIndication);
+        sink = g_acl_sink;
+        u8 report[8];
+        if (BtHidExtractBootReport(BtHidKind::LeHogp, c->att_report_handle, sdu, sdu_len, report))
+        {
+            EmitReportLocked(*c, report);
+            decoded = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+
+    if (send_confirm && sink != nullptr)
+    {
+        const u8 confirm = kAttHandleValueConfirmation;
+        u8 pkt[16];
+        const u32 n = BuildAcl(pkt, acl_handle, 2u /*start*/, kL2capCidAtt, &confirm, 1u);
+        sink(pkt, n);
+    }
+    return decoded;
+}
+
+bool BtHidDeliverHidpSdu(u16 acl_handle, u16 cid, const u8* sdu, u32 sdu_len)
+{
+    if (sdu == nullptr || sdu_len == 0u)
+        return false;
+
+    bool decoded = false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::Classic && (c->interrupt_cid == 0u || c->interrupt_cid == cid))
+    {
+        u8 report[8];
+        if (BtHidExtractBootReport(BtHidKind::Classic, 0u, sdu, sdu_len, report))
+        {
+            EmitReportLocked(*c, report);
+            decoded = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return decoded;
+}
+
+void BtHidL2capPsmDispatch(void*, u16 acl_handle, u16 local_cid, u16, const u8* sdu, u32 sdu_len)
+{
+    (void)BtHidDeliverHidpSdu(acl_handle, local_cid, sdu, sdu_len);
+}
+
+bool BtHidUpdateBatteryLevel(u16 acl_handle, u8 level_pct)
+{
+    if (level_pct > 100u)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    c->battery_level = level_pct;
+    c->battery_valid = true;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return true;
+}
+
+bool BtHidGetBatteryLevel(u16 acl_handle, u8* out_level_pct)
+{
+    if (out_level_pct == nullptr)
+        return false;
+    *out_level_pct = 0u;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr || !c->battery_valid)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    *out_level_pct = c->battery_level;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return true;
+}
+
 u32 BtHidConnectionCount()
 {
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
@@ -467,6 +563,8 @@ BtHidConnectionInfo BtHidConnectionAt(u32 index)
         info.acl_handle = c.acl_handle;
         info.match_id = (c.kind == BtHidKind::Classic) ? c.interrupt_cid : c.att_report_handle;
         info.reports_seen = c.reports_seen;
+        info.battery_valid = c.battery_valid;
+        info.battery_level = c.battery_level;
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
     return info;

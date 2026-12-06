@@ -11,6 +11,7 @@
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "net/smb2.h"
 #include "util/string.h"
 
 namespace duetos::fs
@@ -81,6 +82,8 @@ const char* FsTypeName(FsType t)
         return "ramvol";
     case FsType::Exfat:
         return "exfat";
+    case FsType::Smb2:
+        return "smb2";
     }
     return "unknown";
 }
@@ -105,7 +108,7 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
         }
     }
     else if ((fs_type != FsType::DuetFs && block_handle == drivers::storage::kBlockHandleInvalid) ||
-             (fs_type == FsType::Exfat && block_handle == 0))
+             ((fs_type == FsType::Exfat || fs_type == FsType::Smb2) && block_handle == 0))
     {
         return kInvalidMountId;
     }
@@ -149,6 +152,14 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
             {
                 const exfat::Volume* vol = exfat::ExfatVolumeByIndex(block_handle - 1u);
                 if (vol == nullptr || vol->read_only)
+                {
+                    g_mounts[i].read_only = true;
+                }
+            }
+            else if (fs_type == FsType::Smb2)
+            {
+                const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
+                if (m != nullptr && m->read_only)
                 {
                     g_mounts[i].read_only = true;
                 }
@@ -260,6 +271,30 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         *out_volume_idx = vol_idx;
     }
+    return id;
+}
+
+MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_only)
+{
+    if (!ValidMountPoint(mount_point) || smb2_handle == net::smb2::kSmb2InvalidHandle)
+    {
+        return kInvalidMountId;
+    }
+    if (VfsMountFind(mount_point) != nullptr)
+    {
+        return kInvalidMountId;
+    }
+    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(smb2_handle);
+    if (m == nullptr)
+    {
+        return kInvalidMountId;
+    }
+    const MountId id = VfsMount(mount_point, FsType::Smb2, smb2_handle);
+    if (id == kInvalidMountId)
+    {
+        return kInvalidMountId;
+    }
+    g_mounts[id].read_only = read_only || m->read_only;
     return id;
 }
 
@@ -396,6 +431,19 @@ const MountEntry* VfsMountResolve(const char* path, const char** out_subpath)
 
 namespace
 {
+
+void ResetVfsNode(VfsNode* out)
+{
+    if (out == nullptr)
+    {
+        return;
+    }
+    auto* raw = reinterpret_cast<u8*>(out);
+    for (usize i = 0; i < sizeof(VfsNode); ++i)
+    {
+        raw[i] = 0;
+    }
+}
 
 void SetBackendPathCanonical(VfsNode* out, const char* subpath)
 {
@@ -1073,7 +1121,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
 
     if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
     {
-        *out = VfsNode{};
+        ResetVfsNode(out);
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
@@ -1136,7 +1184,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
 
     if (!walked)
     {
-        *out = VfsNode{};
+        ResetVfsNode(out);
         out->backend = VfsBackend::Ext4;
         out->ext4_block_handle = block_handle;
         out->ext4_inode = start_inode;
@@ -1157,7 +1205,7 @@ bool Ext4LookupFromInode(u32 block_handle, u32 start_inode, const char* base_pat
             size = info.size_bytes;
         }
     }
-    *out = VfsNode{};
+    ResetVfsNode(out);
     out->backend = VfsBackend::Ext4;
     out->ext4_block_handle = block_handle;
     out->ext4_inode = entry.inode;
@@ -1369,6 +1417,86 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
 
 constinit VfsBackendOps g_ntfs_ops = {&NtfsLookup, &NtfsLookupFromNode};
 
+bool Smb2Lookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    if (subpath == nullptr || out_node == nullptr || block_handle == net::smb2::kSmb2InvalidHandle)
+    {
+        return false;
+    }
+    if (!VfsPathComponentsWithinMax(subpath, 4096u))
+    {
+        return false;
+    }
+    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
+    if (m == nullptr)
+    {
+        return false;
+    }
+    net::smb2::Smb2DirEntry entry{};
+    if (!net::smb2::Smb2StatPath(block_handle, subpath, &entry))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    ResetVfsNode(out);
+    out->backend = VfsBackend::Smb2;
+    out->smb2_mount_handle = block_handle;
+    out->smb2_size_bytes = entry.size_bytes;
+    out->smb2_is_dir = entry.is_dir;
+    out->smb2_read_only = m->read_only;
+    SetBackendPathCanonical(out, subpath);
+    if (out->backend_path[0] != '/')
+    {
+        ResetVfsNode(out);
+        return false;
+    }
+    return true;
+}
+
+bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Smb2 || !root->smb2_is_dir ||
+        root->smb2_mount_handle == net::smb2::kSmb2InvalidHandle || root->backend_path[0] != '/')
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(root->smb2_mount_handle);
+    if (m == nullptr)
+    {
+        return false;
+    }
+    char joined[sizeof(VfsNode::backend_path)];
+    if (!VfsJoinSubtreePath(root->backend_path, rel_path, rel_path_max, joined, sizeof(joined)) || joined[0] != '/')
+    {
+        return false;
+    }
+    net::smb2::Smb2DirEntry entry{};
+    if (!net::smb2::Smb2StatPath(root->smb2_mount_handle, joined, &entry))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    ResetVfsNode(out);
+    out->backend = VfsBackend::Smb2;
+    out->smb2_mount_handle = root->smb2_mount_handle;
+    out->smb2_size_bytes = entry.size_bytes;
+    out->smb2_is_dir = entry.is_dir;
+    out->smb2_read_only = root->smb2_read_only || m->read_only;
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    return true;
+}
+
+constinit VfsBackendOps g_smb2_ops = {&Smb2Lookup, &Smb2LookupFromNode};
+
 } // namespace
 
 const VfsBackendOps* VfsBackendForFsType(FsType t)
@@ -1402,6 +1530,9 @@ const VfsBackendOps* VfsBackendForFsType(FsType t)
         // but is deliberately NOT reachable through this vtable —
         // VfsBackendLookupFn has no write arm.
         return &g_exfat_ops;
+    case FsType::Smb2:
+        // SMB2/SMB3 network share backend (`net::smb2::*`).
+        return &g_smb2_ops;
     case FsType::Ramfs:
     default:
         return nullptr;

@@ -88,6 +88,58 @@ void AhciSelfTest();
 void AhciHealthPoll();
 
 // -------------------------------------------------------------
+// Live hot-unplug detach + re-attach recovery (Wave 19).
+// -------------------------------------------------------------
+
+enum class AhciHotplugAction : u8
+{
+    None = 0,
+    Detach,
+    Reattach,
+};
+
+/// True when a freshly read PxSSTS register indicates valid MMIO decode
+/// and an established SATA PHY link (DET == 0x3).
+constexpr bool AhciSstsLinkUp(u32 ssts)
+{
+    return ssts != 0xFFFFFFFFu && (ssts & 0xFu) == 0x3u;
+}
+
+/// True when a freshly read PxSIG register identifies a SATA disk.
+constexpr bool AhciSigIsSata(u32 sig)
+{
+    return sig == 0x00000101u;
+}
+
+/// Pure transition classifier for AHCI hot-unplug / hot-reattach polling.
+constexpr AhciHotplugAction AhciEvaluateHotplugTransition(bool was_online, u32 ssts, u32 sig)
+{
+    if (was_online && !AhciSstsLinkUp(ssts))
+        return AhciHotplugAction::Detach;
+    if (!was_online && AhciSstsLinkUp(ssts) && AhciSigIsSata(sig))
+        return AhciHotplugAction::Reattach;
+    return AhciHotplugAction::None;
+}
+
+/// Cleanly detach SATA port `port_idx`: halt PxCMD.ST/FRE, unregister its
+/// block handle (invalidating owned-region/write-guard entries and child
+/// partitions), retain per-port DMA tables for fast re-attach, and mark the
+/// port offline/detached. Idempotent: returns false if not found or already
+/// detached.
+bool AhciHandlePortDetach(u32 port_idx);
+
+/// Re-attach SATA port `port_idx`: verify PxSSTS link-up + SATA signature,
+/// reuse or allocate per-port DMA scratch tables, program PxCLB/PxFB,
+/// re-start PxCMD.FRE/ST, re-run ATA IDENTIFY, and re-register a live block
+/// handle via `BlockDeviceReattach`. Safe to call while offline -> online.
+bool AhciReattachPort(u32 port_idx);
+
+/// Live hotplug poll: detaches vanished ports and re-attaches detached or
+/// newly-plugged SATA ports whose link has come back up. Safe no-op during
+/// S3 suspend or before `AhciInit`.
+void AhciHotplugPoll();
+
+// -------------------------------------------------------------
 // Panic-time surface — mirrors NVMe's contract.
 //
 // The panic path falls back to AHCI when NVMe isn't available

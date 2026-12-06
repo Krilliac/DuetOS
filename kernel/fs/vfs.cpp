@@ -7,6 +7,7 @@
 #include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "net/smb2.h"
 #include "proc/process.h"
 #include "sync/spinlock.h"
 #include "util/saturating.h"
@@ -540,6 +541,9 @@ bool FsTypeForVfsBackend(VfsBackend b, FsType* out_ft)
     case VfsBackend::Exfat:
         *out_ft = FsType::Exfat;
         return true;
+    case VfsBackend::Smb2:
+        *out_ft = FsType::Smb2;
+        return true;
     case VfsBackend::Ramfs:
     case VfsBackend::Invalid:
     default:
@@ -589,6 +593,14 @@ bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget
         out_target->handle = me->block_handle - 1u;
         out_target->read_only = true;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Smb2:
+        if (me->block_handle == net::smb2::kSmb2InvalidHandle)
+        {
+            return false;
+        }
+        out_target->backend = VfsBackend::Smb2;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::Ramfs:
     default:
         return false;
@@ -637,6 +649,10 @@ bool VfsNodeIsDir(const VfsNode& n)
     {
         return (n.exfat_entry.attributes & 0x10) != 0;
     }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return n.smb2_is_dir;
+    }
     return false;
 }
 
@@ -670,6 +686,10 @@ bool VfsNodeIsFile(const VfsNode& n)
     if (n.backend == VfsBackend::Exfat)
     {
         return (n.exfat_entry.attributes & 0x10) == 0;
+    }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return !n.smb2_is_dir;
     }
     return false;
 }
@@ -705,7 +725,158 @@ u64 VfsNodeSize(const VfsNode& n)
     {
         return n.exfat_entry.size_bytes;
     }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return n.smb2_is_dir ? 0 : n.smb2_size_bytes;
+    }
     return 0;
+}
+
+i32 VfsListDir(const VfsNode& dir_node, VfsDirEntry* out_entries, u32 max_entries)
+{
+    if (!VfsNodeIsValid(dir_node) || !VfsNodeIsDir(dir_node))
+    {
+        return -1;
+    }
+    if (max_entries > 0u && out_entries == nullptr)
+    {
+        return -1;
+    }
+    if (dir_node.backend == VfsBackend::Ramfs)
+    {
+        if (dir_node.ramfs == nullptr || dir_node.ramfs->children == nullptr)
+        {
+            return 0;
+        }
+        u32 written = 0u;
+        for (u32 i = 0; dir_node.ramfs->children[i] != nullptr && written < max_entries; ++i)
+        {
+            const RamfsNode* c = dir_node.ramfs->children[i];
+            VfsDirEntry& dst = out_entries[written++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            if (c->name != nullptr)
+            {
+                while (c->name[k] != '\0' && k < kVfsNameMax)
+                {
+                    dst.name[k] = c->name[k];
+                    ++k;
+                }
+            }
+            dst.name[k] = '\0';
+            dst.is_dir = RamfsIsDir(c);
+            dst.size_bytes = dst.is_dir ? 0u : c->file_size;
+        }
+        return static_cast<i32>(written);
+    }
+    if (dir_node.backend == VfsBackend::Smb2)
+    {
+        if (dir_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        const char* subpath = dir_node.backend_path;
+        struct Smb2CollectCtx
+        {
+            VfsDirEntry* out;
+            u32 cap;
+            u32 count;
+        };
+        Smb2CollectCtx ctx{out_entries, max_entries, 0u};
+        auto cb = [](const net::smb2::Smb2DirEntry& e, void* cookie) -> bool
+        {
+            auto* c = static_cast<Smb2CollectCtx*>(cookie);
+            if (c->count >= c->cap)
+            {
+                return false;
+            }
+            VfsDirEntry& dst = c->out[c->count++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            while (e.name[k] != '\0' && k < kVfsNameMax)
+            {
+                dst.name[k] = e.name[k];
+                ++k;
+            }
+            dst.name[k] = '\0';
+            dst.size_bytes = e.size_bytes;
+            dst.is_dir = e.is_dir;
+            return c->count < c->cap;
+        };
+        const i32 rc = net::smb2::Smb2ListDirStream(dir_node.smb2_mount_handle, subpath, cb, &ctx);
+        return (rc < 0) ? -1 : static_cast<i32>(ctx.count);
+    }
+    return -1;
+}
+
+i32 VfsListDir(const RamfsNode* root, const char* path, u64 path_max, VfsDirEntry* out_entries, u32 max_entries)
+{
+    const VfsNode node = VfsResolve(root, path, path_max);
+    return VfsListDir(node, out_entries, max_entries);
+}
+
+i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_bytes)
+{
+    if (!VfsNodeIsValid(file_node) || !VfsNodeIsFile(file_node))
+    {
+        return -1;
+    }
+    if (max_bytes > 0u && out_buf == nullptr)
+    {
+        return -1;
+    }
+    if (file_node.backend == VfsBackend::Ramfs)
+    {
+        if (file_node.ramfs == nullptr)
+        {
+            return -1;
+        }
+        if (offset >= file_node.ramfs->file_size)
+        {
+            return 0;
+        }
+        const u64 avail = file_node.ramfs->file_size - offset;
+        const usize take = (max_bytes < avail) ? max_bytes : static_cast<usize>(avail);
+        if (take > 0u && file_node.ramfs->file_bytes == nullptr)
+        {
+            return -1;
+        }
+        for (usize i = 0; i < take; ++i)
+        {
+            out_buf[i] = file_node.ramfs->file_bytes[offset + i];
+        }
+        return static_cast<i64>(take);
+    }
+    if (file_node.backend == VfsBackend::Smb2)
+    {
+        if (file_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        return net::smb2::Smb2ReadFile(file_node.smb2_mount_handle, file_node.backend_path, offset, out_buf, max_bytes);
+    }
+    return -1;
+}
+
+i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len)
+{
+    if (!VfsNodeIsValid(file_node) || !VfsNodeIsFile(file_node))
+    {
+        return -1;
+    }
+    if (len > 0u && data == nullptr)
+    {
+        return -1;
+    }
+    if (file_node.backend == VfsBackend::Smb2)
+    {
+        if (file_node.backend_path[0] != '/' || file_node.smb2_read_only)
+        {
+            return -1;
+        }
+        return net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false);
+    }
+    return -1;
 }
 
 VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
@@ -774,6 +945,10 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
             {
                 if (ops->lookup(me->block_handle, sub, &out))
                 {
+                    if (me->fs_type == FsType::Smb2 && out.backend == VfsBackend::Smb2)
+                    {
+                        out.smb2_read_only = out.smb2_read_only || me->read_only;
+                    }
                     return out;
                 }
             }
@@ -1043,6 +1218,22 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
         out_target->handle = root_node.ntfs_block_handle;
         out_target->read_only = false;
         return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Smb2)
+    {
+        if (root_node.backend_path[0] != '/')
+        {
+            return false;
+        }
+        const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(root_node.smb2_mount_handle);
+        if (m == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.smb2_mount_handle;
+        out_target->read_only = root_node.smb2_read_only || m->read_only;
+        return VfsJoinSubtreePath(root_node.backend_path, path, path_max, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
     }
     return false;
 }

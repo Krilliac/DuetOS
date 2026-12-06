@@ -68,6 +68,7 @@ constinit bool g_paint_enabled = true;
 // fan-out (if multiple terminals or a log scope want copies) just
 // chains the existing callback. Null until something registers.
 constinit ConsoleMirrorFn g_mirror = nullptr;
+constinit bool g_console_self_test_passed = false;
 
 ConsoleState& Shell()
 {
@@ -119,37 +120,8 @@ void AdvanceCursor(ConsoleState& cs)
     }
 }
 
-void WriteCharImpl(ConsoleState& cs, char c)
+void WriteToBuffer(ConsoleState& cs, char c)
 {
-    // Shell-slot writes mirror to COM1 when the serial-input
-    // pump is online (boot=tty + headless host). Mirror happens
-    // even under capture mode — the operator still wants to
-    // see what their command is producing, even if a script is
-    // also collecting it into a buffer.
-    if (&cs == &g_consoles[kConsoleShellIdx] && g_shell_serial_mirror != 0)
-    {
-        arch::SerialWriteByte(static_cast<u8>(c));
-    }
-    // Shell-slot writes also fan out to a registered mirror
-    // (typically the windowed Terminal app). Mirror runs BEFORE
-    // capture diversion so a piped command's intermediate output
-    // is still visible in the terminal window if one is active.
-    if (&cs == &g_consoles[kConsoleShellIdx] && g_mirror != nullptr)
-    {
-        g_mirror(c);
-    }
-    // Shell-slot writes under capture mode divert to the
-    // buffer instead of the scrollback. Klog-slot writes
-    // always take the normal path so kernel activity still
-    // lands in its dedicated console even during a pipe.
-    if (&cs == &g_consoles[kConsoleShellIdx] && g_capture_buf != nullptr)
-    {
-        if (g_capture_len != nullptr && *g_capture_len + 1 < g_capture_cap)
-        {
-            g_capture_buf[(*g_capture_len)++] = c;
-        }
-        return;
-    }
     if (!cs.ready)
     {
         return;
@@ -195,6 +167,49 @@ void WriteCharImpl(ConsoleState& cs, char c)
     AdvanceCursor(cs);
 }
 
+void WriteCharImpl(ConsoleState& cs, char c)
+{
+    if (&cs == &g_consoles[kConsoleShellIdx])
+    {
+        const ConsoleSessionId sid = ConsoleMuxActiveSession();
+        // Shell-slot writes on session 0 mirror to COM1 when the
+        // serial-input pump is online (boot=tty + headless host),
+        // matching `ConsoleWriteSessionChar`. Secondary sessions
+        // stay isolated in their own mux ring + sink.
+        if (sid == kConsoleSessionDefault && g_shell_serial_mirror != 0)
+        {
+            arch::SerialWriteByte(static_cast<u8>(c));
+        }
+        // Legacy session-0 mirror callback runs BEFORE capture
+        // diversion, preserving exact pre-Wave-19 behaviour for any
+        // external caller using ConsoleRegisterMirror.
+        if (sid == kConsoleSessionDefault && g_mirror != nullptr)
+        {
+            g_mirror(c);
+        }
+        // Shell-slot writes under capture mode divert to the
+        // buffer instead of the scrollback or mux sinks. Klog-slot
+        // writes always take the normal path so kernel activity
+        // still lands in its dedicated console even during a pipe.
+        if (g_capture_buf != nullptr)
+        {
+            if (g_capture_len != nullptr && *g_capture_len + 1 < g_capture_cap)
+            {
+                g_capture_buf[(*g_capture_len)++] = c;
+            }
+            return;
+        }
+        // Route into the active ConsoleMux session ring + sink.
+        ConsoleMuxWriteSessionChar(sid, c);
+        // Only session 0 mirrors into the legacy 80x40 framebuffer grid.
+        if (sid != kConsoleSessionDefault)
+        {
+            return;
+        }
+    }
+    WriteToBuffer(cs, c);
+}
+
 void RedrawImpl(const ConsoleState& cs)
 {
     if (!cs.ready)
@@ -222,6 +237,8 @@ void RedrawImpl(const ConsoleState& cs)
 
 void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg)
 {
+    ConsoleMuxInit();
+
     ConsoleState& cs = Shell();
     cs.origin_x = x;
     cs.origin_y = y;
@@ -249,6 +266,12 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg)
 
 void ConsoleClear()
 {
+    const ConsoleSessionId sid = ConsoleMuxActiveSession();
+    (void)ConsoleMuxClearOutput(sid);
+    if (sid != kConsoleSessionDefault)
+    {
+        return;
+    }
     ConsoleState& cs = Shell();
     if (!cs.ready)
     {
@@ -403,6 +426,150 @@ void ConsoleEndCapture()
 void ConsoleEnableSerialMirror(bool on)
 {
     g_shell_serial_mirror = on ? 1u : 0u;
+}
+
+ConsoleSessionId ConsoleActiveSession()
+{
+    return ConsoleMuxActiveSession();
+}
+
+bool ConsoleSetActiveSession(ConsoleSessionId sid)
+{
+    return ConsoleMuxSetActiveSession(sid);
+}
+
+void ConsoleWriteSessionChar(ConsoleSessionId sid, char c)
+{
+    if (!ConsoleMuxIsSessionOpen(sid))
+    {
+        return;
+    }
+    if (g_capture_buf != nullptr && sid == ConsoleMuxActiveSession())
+    {
+        if (g_capture_len != nullptr && *g_capture_len + 1 < g_capture_cap)
+        {
+            g_capture_buf[(*g_capture_len)++] = c;
+        }
+        return;
+    }
+    if (sid == kConsoleSessionDefault)
+    {
+        if (g_shell_serial_mirror != 0)
+        {
+            arch::SerialWriteByte(static_cast<u8>(c));
+        }
+        if (g_mirror != nullptr)
+        {
+            g_mirror(c);
+        }
+        ConsoleMuxWriteSessionChar(sid, c);
+        WriteToBuffer(Shell(), c);
+        return;
+    }
+    ConsoleMuxWriteSessionChar(sid, c);
+}
+
+void ConsoleWriteSession(ConsoleSessionId sid, const char* s)
+{
+    if (s == nullptr)
+    {
+        return;
+    }
+    while (*s != '\0')
+    {
+        ConsoleWriteSessionChar(sid, *s);
+        ++s;
+    }
+}
+
+void ConsoleWriteSessionln(ConsoleSessionId sid, const char* s)
+{
+    ConsoleWriteSession(sid, s);
+    ConsoleWriteSessionChar(sid, '\n');
+}
+
+void ConsoleSelfTest()
+{
+    const u32 saved_target = g_render_target;
+    const ConsoleSessionId saved_sid = ConsoleMuxActiveSession();
+    bool ok = true;
+
+    // 1. Ctrl+Alt+F1/F2 klog/shell render-target toggle.
+    ConsoleSelectKlog();
+    if (!ConsoleIsKlogActive())
+        ok = false;
+    ConsoleSelectShell();
+    if (ConsoleIsKlogActive())
+        ok = false;
+
+    // 2. Capture pipe diverts ConsoleWrite without polluting framebuffer.
+    char cap[32] = {};
+    u32 cap_len = 0u;
+    ConsoleBeginCapture(cap, static_cast<u32>(sizeof(cap)), &cap_len);
+    ConsoleWrite("pipe-ok");
+    ConsoleEndCapture();
+    if (cap_len != 7u || cap[0] != 'p' || cap[6] != 'k')
+        ok = false;
+
+    // 3. Per-session multiplex isolation: create a secondary session,
+    //    register a sink, write to it, verify history & sink, then close.
+    const ConsoleSessionId sid = ConsoleMuxCreateSession("selftest");
+    if (sid == kConsoleSessionInvalid || sid == kConsoleSessionDefault)
+    {
+        ok = false;
+    }
+    else
+    {
+        struct SinkProbe
+        {
+            u32 bytes;
+            char first;
+            char last;
+        };
+        SinkProbe probe{0u, '\0', '\0'};
+        auto sink_cb = [](ConsoleSessionId /*s*/, const char* data, u32 len, void* ctx)
+        {
+            auto* p = static_cast<SinkProbe*>(ctx);
+            if (len > 0u)
+            {
+                if (p->bytes == 0u)
+                    p->first = data[0];
+                p->last = data[len - 1u];
+                p->bytes += len;
+            }
+        };
+        ok &= ConsoleMuxRegisterSink(sid, sink_cb, &probe);
+        ok &= ConsoleSetActiveSession(sid);
+        ConsoleWrite("mux42");
+        if (probe.bytes != 5u || probe.first != 'm' || probe.last != '2')
+            ok = false;
+
+        char hist[16] = {};
+        const u32 hlen = ConsoleMuxReadHistory(sid, hist, static_cast<u32>(sizeof(hist)));
+        if (hlen != 5u || hist[0] != 'm' || hist[4] != '2' || hist[5] != '\0')
+            ok = false;
+
+        ok &= ConsoleMuxCloseSession(sid);
+        if (ConsoleActiveSession() != kConsoleSessionDefault)
+            ok = false;
+    }
+
+    (void)ConsoleSetActiveSession(saved_sid);
+    g_render_target = saved_target;
+    g_console_self_test_passed = ok;
+    if (ok)
+    {
+        arch::SerialWrite("[console-selftest] PASS (capture,klog-toggle,mux-sessions)\n");
+    }
+    else
+    {
+        arch::SerialWrite("[console-selftest] FAIL\n");
+    }
+}
+
+bool ConsoleSelfTestPassed()
+{
+    return g_console_self_test_passed;
 }
 
 } // namespace duetos::drivers::video

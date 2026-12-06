@@ -71,6 +71,7 @@
 #include "drivers/audio/hda_jack.h"
 #include "drivers/audio/hda_jack_inventory.h"
 #include "subsystems/audio/audio_backend.h"
+#include "drivers/usb/usb_audio.h"
 #include "drivers/gpu/cea861.h"
 #include "drivers/gpu/cvt.h"
 #include "drivers/gpu/display_power.h"
@@ -123,6 +124,8 @@
 #include "net/net_adv_selftest.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
+#include "net/bluetooth/bt_stack_selftest.h"
+#include "net/smb2.h"
 #include "net/wireless/beacon.h"
 #include "net/wireless/inventory.h"
 #include "crypto/aes.h"
@@ -243,6 +246,7 @@
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/svg.h"
 #include "drivers/video/chrome_text.h"
@@ -2442,6 +2446,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BluetoothDiagSelfTest());
     duetos::net::bluetooth::BtHidInit();
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BtHidSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BtUpperStackSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::UnicodeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::BmpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::TgaSelfTest());
@@ -2586,6 +2591,8 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::GamepadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbAudioSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::usb::xhci::HotplugRecoverySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::msc::MscSelfTest());
 
     // ath9k_htc USB Wi-Fi adapters (AR9271 / AR7010 family) are the
@@ -2858,6 +2865,7 @@ void BootBringupDevices(bool force_net_smoke)
     // the Set-Cookie hook, and hostile-input rejection.
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::smb2::Smb2SelfTest());
     // Cookie jar: Set-Cookie parse, domain/path/expiry/secure/host-only
     // matching, eviction, and same-name overwrite. In-memory only; disk
     // round-trip requires a live FAT32 volume (GAP'd from the self-test).
@@ -4547,6 +4555,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // prompt — the user sees the tail end of the kernel's own
     // output, then their own typing cursor.
     duetos::core::ShellInit();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::ConsoleSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has

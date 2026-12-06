@@ -25,6 +25,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "drivers/usb/xhci_internal.h"
+#include "drivers/usb/usb_audio.h"
 #include "drivers/input/hid_gamepad.h"
 
 namespace duetos::drivers::usb::xhci::internal
@@ -285,6 +286,10 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
         return false;
     port.config_desc_ok = true;
     port.config_desc_bytes = want;
+
+    // Best-effort USB Audio Class (UAC 1.0/2.0) registration if the
+    // configuration exposes an Audio Control + Audio Streaming function.
+    (void)UsbAudioAttachFromConfig(port.slot_id, dev->scratch_virt, want);
 
     return ParseConfigForHidBoot(dev->scratch_virt, want, port);
 }
@@ -648,3 +653,294 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
 }
 
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+
+namespace
+{
+
+constinit bool g_hotplug_primed[internal::kMaxControllers] = {};
+
+void ClearPortRecord(PortRecord& rec, u8 port_num)
+{
+    internal::ZeroBytes(&rec, sizeof(rec));
+    rec.port_num = port_num;
+}
+
+} // namespace
+
+bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
+{
+    using namespace internal;
+    if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
+        return false;
+    if (port_num == 0u || port_num > kMaxXhciPortsPerController)
+        return false;
+
+    ControllerInfo& info = g_controllers[ctrlr_idx];
+    Runtime& rt = g_poll_rt[ctrlr_idx];
+    PortRecord& rec = info.ports[port_num - 1u];
+
+    DeviceState* dev = nullptr;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        if (__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) && g_devices[i].ctrlr_idx == ctrlr_idx &&
+            g_devices[i].port_num == port_num)
+        {
+            dev = &g_devices[i];
+            break;
+        }
+    }
+
+    if (dev == nullptr && !rec.connected && !rec.slot_ok)
+        return false;
+
+    const u8 slot_id = (dev != nullptr) ? dev->slot_id : rec.slot_id;
+    if (dev != nullptr)
+    {
+        __atomic_store_n(&dev->gone, true, __ATOMIC_RELEASE);
+        for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+        {
+            __atomic_store_n(&dev->hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+            dev->hid_eps[e].ready = false;
+            dev->hid_eps[e].outstanding_phys = 0u;
+        }
+        for (u32 e = 0u; e < dev->hid_ep_count && e < kMaxHidInterfacesPerPort; ++e)
+        {
+            if (dev->hid_eps[e].is_gamepad)
+                drivers::input::GamepadDisconnect(dev->hid_eps[e].gamepad_slot);
+        }
+    }
+
+    if (slot_id != 0u)
+        (void)UsbAudioDetachSlot(slot_id);
+
+    // Issue xHCI Disable Slot command when the controller is still online.
+    if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots)
+    {
+        const u64 cmd_phys = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(slot_id) << 24u);
+        if (cmd_phys != 0u)
+        {
+            u32 status = 0u;
+            u8 slot_out = 0u;
+            (void)WaitCmdCompletion(rt, cmd_phys, &status, &slot_out);
+        }
+        if (rt.dcbaa != nullptr)
+            rt.dcbaa[slot_id] = 0u;
+    }
+
+    if (dev != nullptr)
+        ResetDeviceState(*dev, /*keep_gone=*/false);
+
+    if (rec.slot_ok && info.slots_enabled > 0u)
+        --info.slots_enabled;
+    for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
+    {
+        const HidInterfaceRecord& iface = rec.hid_ifaces[f];
+        if (!iface.bound)
+            continue;
+        if (iface.kind == HidIfaceKind::BootKeyboard && info.hid_keyboards_bound > 0u)
+            --info.hid_keyboards_bound;
+        else if (iface.kind == HidIfaceKind::BootMouse && info.hid_mice_bound > 0u)
+            --info.hid_mice_bound;
+        else if (iface.kind == HidIfaceKind::GamepadCandidate && info.hid_gamepads_bound > 0u)
+            --info.hid_gamepads_bound;
+    }
+
+    ClearPortRecord(rec, port_num);
+
+    // Acknowledge PORTSC.CSC without disturbing PED/other RW1C bits.
+    if (!XhciIsControllerGone(rt) && rt.op != nullptr)
+    {
+        const u64 portsc_off = 0x400u + static_cast<u64>(port_num - 1u) * 0x10u;
+        const u32 portsc = ReadMmio32(rt.op, portsc_off);
+        if (portsc != kXhciMmioGone && (portsc & kPortScCsc) != 0u)
+            WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+    }
+
+    KLOG_INFO_2V("drivers/usb/xhci", "port detached cleanly", "ctrlr", static_cast<u64>(ctrlr_idx), "port",
+                 static_cast<u64>(port_num));
+    return true;
+}
+
+bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
+{
+    using namespace internal;
+    if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
+        return false;
+    if (port_num == 0u || port_num > kMaxXhciPortsPerController)
+        return false;
+
+    ControllerInfo& info = g_controllers[ctrlr_idx];
+    Runtime& rt = g_poll_rt[ctrlr_idx];
+    if (!info.init_ok || XhciIsControllerGone(rt) || rt.op == nullptr)
+        return false;
+    if (XhciCheckControllerGone(rt, "hotplug-reattach"))
+        return false;
+
+    const u64 portsc_off = 0x400u + static_cast<u64>(port_num - 1u) * 0x10u;
+    u32 portsc = ReadMmio32(rt.op, portsc_off);
+    if (portsc == kXhciMmioGone)
+    {
+        XhciMarkControllerGone(rt, portsc, "hotplug-reattach");
+        return false;
+    }
+    if ((portsc & kPortScCcs) == 0u)
+        return false;
+
+    // Acknowledge CSC before initiating port reset.
+    if ((portsc & kPortScCsc) != 0u)
+    {
+        WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+        portsc = ReadMmio32(rt.op, portsc_off);
+    }
+
+    if ((portsc & kPortScPed) == 0u)
+    {
+        WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScPr);
+        for (u64 j = 0u; j < 1'000'000u; ++j)
+        {
+            const u32 cur = ReadMmio32(rt.op, portsc_off);
+            if (cur == kXhciMmioGone)
+            {
+                XhciMarkControllerGone(rt, cur, "hotplug-reset");
+                return false;
+            }
+            if ((cur & kPortScPr) == 0u && (cur & kPortScPed) != 0u)
+            {
+                portsc = cur;
+                break;
+            }
+            asm volatile("pause" : : : "memory");
+        }
+    }
+
+    portsc = ReadMmio32(rt.op, portsc_off);
+    if (portsc == kXhciMmioGone || (portsc & kPortScPed) == 0u)
+        return false;
+
+    PortRecord& rec = info.ports[port_num - 1u];
+    ClearPortRecord(rec, port_num);
+
+    // Enable Slot command before marking the port connected so a failed
+    // EnableSlot leaves the port cleanly detached for subsequent hotplug retry.
+    const u64 cmd_p = SubmitCmd(rt, kTrbTypeEnableSlot, 0u, 0u, 0u, 0u);
+    u32 cs = 0u;
+    u8 slot_id = 0u;
+    if (cmd_p == 0u || !WaitCmdCompletion(rt, cmd_p, &cs, &slot_id))
+        return false;
+    const u32 code = (cs >> 24u) & 0xFFu;
+    if (code != kCompletionCodeSuccess || slot_id == 0u || slot_id > info.max_slots)
+        return false;
+
+    rec.connected = true;
+    rec.reset_ok = true;
+    rec.portsc_at_scan = portsc;
+    rec.speed = static_cast<u8>((portsc >> 10u) & 0xFu);
+    rec.slot_ok = true;
+    rec.slot_id = slot_id;
+    ++info.slots_enabled;
+
+    if (!AddressDevice(rt, rec))
+    {
+        (void)XhciPortDetach(ctrlr_idx, port_num);
+        return false;
+    }
+    ++info.devices_addressed;
+
+    if (!FetchDeviceDescriptor(rt, rec))
+    {
+        (void)XhciPortDetach(ctrlr_idx, port_num);
+        return false;
+    }
+    ++info.descriptors_fetched;
+
+    if (FetchAndParseConfig(rt, rec))
+        ++info.configs_parsed;
+
+    for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
+    {
+        HidInterfaceRecord& iface = rec.hid_ifaces[f];
+        if (iface.kind == HidIfaceKind::None)
+            continue;
+        const bool is_pad = (iface.kind == HidIfaceKind::GamepadCandidate);
+        const bool bound = is_pad ? BringUpHidGamepad(rt, rec, iface) : BringUpHidKeyboard(rt, rec, iface);
+        if (!bound)
+            continue;
+        if (iface.kind == HidIfaceKind::BootKeyboard)
+            ++info.hid_keyboards_bound;
+        else if (iface.kind == HidIfaceKind::BootMouse)
+            ++info.hid_mice_bound;
+        else if (iface.kind == HidIfaceKind::GamepadCandidate)
+            ++info.hid_gamepads_bound;
+    }
+
+    KLOG_INFO_2V("drivers/usb/xhci", "port re-attached online", "port", static_cast<u64>(port_num), "slot",
+                 static_cast<u64>(rec.slot_id));
+    return true;
+}
+
+void XhciHotplugPoll()
+{
+    using namespace internal;
+    for (u32 c = 0u; c < g_controller_count && c < kMaxControllers; ++c)
+    {
+        ControllerInfo& info = g_controllers[c];
+        Runtime& rt = g_poll_rt[c];
+        if (!info.init_ok || XhciIsControllerGone(rt) || rt.op == nullptr)
+            continue;
+        if (XhciCheckControllerGone(rt, "hotplug-poll"))
+            continue;
+
+        const bool first_poll = !g_hotplug_primed[c];
+        g_hotplug_primed[c] = true;
+
+        const u8 ports_to_scan = (info.max_ports < kMaxXhciPortsPerController)
+                                     ? info.max_ports
+                                     : static_cast<u8>(kMaxXhciPortsPerController);
+        for (u8 p = 0u; p < ports_to_scan; ++p)
+        {
+            const u64 portsc_off = 0x400u + static_cast<u64>(p) * 0x10u;
+            const u32 portsc = ReadMmio32(rt.op, portsc_off);
+            if (portsc == kXhciMmioGone)
+            {
+                XhciMarkControllerGone(rt, portsc, "hotplug-portsc");
+                break;
+            }
+            const PortRecord& rec = info.ports[p];
+            const bool had_device = rec.connected || rec.slot_ok;
+
+            // On the first hotplug poll after boot, clear any initial power-on
+            // CSC latch on already-enumerated devices without detaching them so
+            // boot-time QEMU USB HID stays completely undisturbed.
+            if (first_poll && had_device && (portsc & kPortScCcs) != 0u)
+            {
+                if ((portsc & kPortScCsc) != 0u)
+                    WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+                continue;
+            }
+
+            const XhciHotplugAction action = XhciEvaluatePortHotplug(had_device, portsc);
+            if (action == XhciHotplugAction::Detach)
+            {
+                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
+            }
+            else if (action == XhciHotplugAction::Reattach)
+            {
+                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+            }
+            else if (action == XhciHotplugAction::DetachThenReattach)
+            {
+                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
+                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+            }
+            else if ((portsc & kPortScCsc) != 0u)
+            {
+                WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+            }
+        }
+    }
+}
+
+} // namespace duetos::drivers::usb::xhci

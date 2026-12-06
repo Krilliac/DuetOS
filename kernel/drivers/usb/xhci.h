@@ -67,6 +67,36 @@ inline constexpr u32 kMaxXhciPortsPerController = 16;
 inline constexpr u32 kXhciMmioGone = 0xFFFFFFFFu;
 inline constexpr u32 kXhciUsbStsHse = 1u << 2;  // Host System Error
 inline constexpr u32 kXhciUsbStsHce = 1u << 12; // Host Controller Error
+inline constexpr u32 kXhciPortScCcs = 1u << 0;  // Current Connect Status
+inline constexpr u32 kXhciPortScPed = 1u << 1;  // Port Enabled/Disabled
+inline constexpr u32 kXhciPortScPr = 1u << 4;   // Port Reset
+inline constexpr u32 kXhciPortScCsc = 1u << 17; // Connect Status Change (RW1C)
+
+/// Hot-unplug / hot-reattach transition decision for an xHCI root-hub port.
+enum class XhciHotplugAction : u8
+{
+    None = 0,
+    Detach,
+    Reattach,
+    DetachThenReattach,
+};
+
+/// Classify live xHCI port hotplug state from whether the port previously
+/// held an enumerated device and its freshly read PORTSC dword.
+constexpr XhciHotplugAction XhciEvaluatePortHotplug(bool had_device, u32 portsc)
+{
+    if (portsc == kXhciMmioGone)
+        return had_device ? XhciHotplugAction::Detach : XhciHotplugAction::None;
+    const bool ccs = (portsc & kXhciPortScCcs) != 0u;
+    const bool csc = (portsc & kXhciPortScCsc) != 0u;
+    if (had_device && !ccs)
+        return XhciHotplugAction::Detach;
+    if (had_device && ccs && csc)
+        return XhciHotplugAction::DetachThenReattach;
+    if (!had_device && ccs)
+        return XhciHotplugAction::Reattach;
+    return XhciHotplugAction::None;
+}
 
 /// True when a freshly-read xHCI USBSTS dword indicates surprise-removal
 /// (all-ones MMIO decode) or a fatal controller hardware error (HSE / HCE).
@@ -239,6 +269,27 @@ void XhciSurpriseRemovalSelfTest();
 /// Periodic health poll called from the 1 Hz ticker/heartbeat path to
 /// detect idle surprise-removed xHCI controllers or unplugged USB devices.
 void XhciHealthPoll();
+
+/// Cleanly detach xHCI root-hub port `port_num` (1-based) on controller
+/// `ctrlr_idx`: issue Disable Slot command teardown, clear HID/gamepad/USB-
+/// Audio bindings, reset the DeviceState slot, clear PORTSC.CSC, and mark
+/// the port detached. Idempotent.
+bool XhciPortDetach(u32 ctrlr_idx, u8 port_num);
+
+/// Re-attach a freshly connected device on xHCI root-hub port `port_num`
+/// (1-based) on controller `ctrlr_idx`: acknowledge PORTSC.CSC, reset port
+/// if needed, Enable Slot, Address Device, fetch Device/Config descriptors,
+/// and bring up HID / USB Audio interfaces.
+bool XhciPortReattach(u32 ctrlr_idx, u8 port_num);
+
+/// Live hotplug poll scanning PORTSC.CSC / CCS across brought-up xHCI
+/// controllers to run `XhciPortDetach` / `XhciPortReattach` without
+/// disturbing boot-enumerated QEMU USB HID devices.
+void XhciHotplugPoll();
+
+/// Boot self-test exercising block-slot, AHCI, NVMe, and xHCI hot-unplug
+/// detach -> re-attach transition predicates.
+void HotplugRecoverySelfTest();
 
 u32 XhciCount();
 const ControllerInfo* XhciControllerAt(u32 i);

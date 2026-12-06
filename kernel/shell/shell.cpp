@@ -139,8 +139,20 @@ using duetos::drivers::video::ConsoleWriteln;
 
 } // namespace
 
+constinit bool g_redraw_suppressed = false;
+constinit duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
+constinit bool g_shell_self_test_passed = false;
+
+static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
+static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
+              "console_mux history depth must match shell kHistoryCap");
+
 void ShellInit()
 {
+    duetos::drivers::video::ConsoleMuxInit();
+    g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
+    (void)duetos::drivers::video::ConsoleSetActiveSession(g_shell_session);
+
     ConsoleWriteln("");
 
     // Print /etc/motd if present — human-facing welcome text,
@@ -200,7 +212,20 @@ void ShellInit()
 // re-echo per prompt, preventing the "HDUETOS>HEDUETOS>HEL"
 // prefix-leakage artifact (F-036) where every typed character
 // triggered a re-arm and thus another redraw.
-constinit bool g_redraw_suppressed = false;
+namespace
+{
+
+ShellSessionLiveView LiveSessionView()
+{
+    return ShellSessionLiveView{
+        g_input,          &g_len,
+        g_history,        &g_history_head,
+        &g_history_count, &g_history_cursor,
+        &g_shell_session, &g_redraw_suppressed,
+    };
+}
+
+} // namespace
 
 void ShellRedrawRearm()
 {
@@ -407,6 +432,115 @@ bool ShellInterruptRequested()
         return true;
     }
     return false;
+}
+
+duetos::drivers::video::ConsoleSessionId ShellActiveSession()
+{
+    const auto sid = ShellMuxResolveActive(LiveSessionView());
+    (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
+    return sid;
+}
+
+bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    if (!ShellMuxSwitchLive(sid, LiveSessionView()))
+    {
+        return false;
+    }
+    return duetos::drivers::video::ConsoleSetActiveSession(sid);
+}
+
+bool ShellExecuteInSession(duetos::drivers::video::ConsoleSessionId sid, const char* line)
+{
+    if (line == nullptr || !duetos::drivers::video::ConsoleMuxIsSessionOpen(sid))
+    {
+        return false;
+    }
+    char cmd_buf[kInputMax] = {};
+    u32 n = 0u;
+    for (; n + 1u < kInputMax && line[n] != '\0'; ++n)
+    {
+        cmd_buf[n] = line[n];
+    }
+    cmd_buf[n] = '\0';
+
+    const auto prev_sid = ShellActiveSession();
+    if (!ShellSwitchSession(sid))
+    {
+        return false;
+    }
+    Dispatch(cmd_buf);
+    (void)ShellSwitchSession(prev_sid);
+    return true;
+}
+
+void ShellSelfTest()
+{
+    using duetos::drivers::video::ConsoleMuxCloseSession;
+    using duetos::drivers::video::ConsoleMuxCreateSession;
+    using duetos::drivers::video::ConsoleMuxReadHistory;
+    using duetos::drivers::video::ConsoleSessionId;
+    using duetos::drivers::video::kConsoleSessionInvalid;
+
+    const ConsoleSessionId saved_sid = ShellActiveSession();
+    bool ok = true;
+
+    const ConsoleSessionId sid = ConsoleMuxCreateSession("shell-test");
+    if (sid == kConsoleSessionInvalid)
+    {
+        ok = false;
+    }
+    else
+    {
+        // Save session 0 state, switch to secondary session, type into its
+        // independent edit buffer, and verify session 0 stays isolated.
+        ok &= ShellSwitchSession(sid);
+        ShellFeedChar('o');
+        ShellFeedChar('k');
+        if (g_len != 2u || g_input[0] != 'o' || g_input[1] != 'k')
+        {
+            ok = false;
+        }
+        ok &= ShellSwitchSession(saved_sid);
+
+        // Execute a builtin command inside `sid` and confirm output lands
+        // in `sid`'s mux history ring.
+        ok &= ShellExecuteInSession(sid, "echo mux-shell-ok");
+        char out[64] = {};
+        const u32 out_len = ConsoleMuxReadHistory(sid, out, static_cast<u32>(sizeof(out)));
+        bool found = false;
+        for (u32 i = 0u; i + 12u <= out_len; ++i)
+        {
+            if (out[i] == 'm' && out[i + 1u] == 'u' && out[i + 2u] == 'x' && out[i + 3u] == '-' && out[i + 4u] == 's' &&
+                out[i + 5u] == 'h' && out[i + 6u] == 'e' && out[i + 7u] == 'l' && out[i + 8u] == 'l' &&
+                out[i + 9u] == '-' && out[i + 10u] == 'o' && out[i + 11u] == 'k')
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            ok = false;
+        }
+        ok &= ConsoleMuxCloseSession(sid);
+    }
+
+    (void)ShellSwitchSession(saved_sid);
+    g_shell_self_test_passed = ok;
+    if (ok)
+    {
+        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation)\n");
+    }
+    else
+    {
+        arch::SerialWrite("[shell-selftest] FAIL\n");
+    }
+}
+
+bool ShellSelfTestPassed()
+{
+    return g_shell_self_test_passed;
 }
 
 // ShellTabComplete moved to shell_complete.cpp.

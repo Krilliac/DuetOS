@@ -60,6 +60,7 @@
 #include "drivers/video/menu.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
@@ -3502,6 +3503,7 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     QuakeShellRedraw();
     NotifyRedraw();
     MagnifierRedraw();
+    OskPaint();
     // DnD ghost — paints just below the cursor during an
     // active drag. Sits under the tooltip + dialogs so a
     // hovered tooltip / open dialog doesn't get visually

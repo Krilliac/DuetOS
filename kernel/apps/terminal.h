@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/video/console_mux.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
 
@@ -82,6 +83,7 @@ namespace duetos::apps::terminal
 /// the backing store can hold.
 inline constexpr duetos::u32 kMaxCols = 100;
 inline constexpr duetos::u32 kMaxRows = 36;
+inline constexpr duetos::u32 kMaxTerminalSessions = 4u;
 
 /// Install Terminal state on `handle`. Seeds the grid from the
 /// current framebuffer-console shell buffer (boot log + the most
@@ -163,5 +165,41 @@ duetos::u32 TerminalCommandCount();
 
 /// Query current live terminal cursor column/row when available.
 bool TerminalGetCursor(duetos::u32* out_col, duetos::u32* out_row);
+
+// ---------------------------------------------------------------
+// Multi-session Terminal multiplexing (Wave 19).
+//
+// Each Terminal session binds a distinct `ConsoleSessionId` from
+// `console_mux` with its own VT parser, character-cell grid, and
+// 128-line scrollback ring. Switching sessions atomically rebinds
+// both the rendered viewport and the kernel shell's active session.
+// ---------------------------------------------------------------
+
+/// Active `ConsoleSessionId` currently displayed by the Terminal.
+duetos::drivers::video::ConsoleSessionId TerminalActiveSession();
+
+/// Count of currently open Terminal sessions (1..kMaxTerminalSessions).
+duetos::u32 TerminalSessionCount();
+
+/// Create a new independent Terminal session backed by a fresh
+/// `ConsoleMux` session. Returns its `ConsoleSessionId` or
+/// `kConsoleSessionInvalid` if full.
+duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name = nullptr);
+
+/// Switch the displayed Terminal viewport and active kernel shell
+/// session to `sid`. Returns false if `sid` is not an open Terminal session.
+bool TerminalSwitchSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Close a secondary Terminal session (`sid != kConsoleSessionDefault`),
+/// releasing its mux sink and falling back to session 0 if active.
+bool TerminalCloseSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Cycle forward / backward through currently open Terminal sessions.
+bool TerminalNextSession();
+bool TerminalPrevSession();
+
+/// Feed raw VT bytes into a specific open Terminal session's parser
+/// regardless of whether it is currently foregrounded.
+bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, const duetos::u8* bytes, duetos::u32 len);
 
 } // namespace duetos::apps::terminal

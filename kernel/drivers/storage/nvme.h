@@ -115,6 +115,60 @@ void NvmeSelfTest();
 /// controller is healthy.
 void NvmeHealthPoll();
 
+// -------------------------------------------------------------
+// Live hot-unplug detach + re-attach recovery (Wave 19).
+// -------------------------------------------------------------
+
+inline constexpr u32 kNvmeMmioGone = 0xFFFFFFFFu;
+inline constexpr u32 kNvmeCstsReady = 1u << 0;
+inline constexpr u32 kNvmeCstsCfs = 1u << 1;
+
+enum class NvmeHotplugAction : u8
+{
+    None = 0,
+    Detach,
+    Reattach,
+};
+
+/// True when a freshly read CSTS register indicates surprise-removal
+/// (all-ones MMIO decode) or Controller Fatal Status (CFS).
+constexpr bool NvmeCstsIsGone(u32 csts)
+{
+    return csts == kNvmeMmioGone || (csts & kNvmeCstsCfs) != 0u;
+}
+
+/// Pure transition classifier for NVMe hot-unplug / hot-reattach polling.
+/// `pending_detach` covers mid-I/O surprise removal where `SubmitAndWait`
+/// latched `online = false` while holding a queue lock and deferred full
+/// detach + block-handle teardown to the hotplug poll.
+constexpr NvmeHotplugAction NvmeEvaluateHotplugTransition(bool was_online, bool was_detached, u32 csts,
+                                                          bool pending_detach = false)
+{
+    if (pending_detach)
+        return NvmeHotplugAction::Detach;
+    if (was_online && NvmeCstsIsGone(csts))
+        return NvmeHotplugAction::Detach;
+    if (!was_online && was_detached && !NvmeCstsIsGone(csts))
+        return NvmeHotplugAction::Reattach;
+    return NvmeHotplugAction::None;
+}
+
+/// Cleanly detach the NVMe controller: drain in-flight I/O, quiesce CC.EN
+/// when MMIO is decoded, mask MSI-X, and unregister all active `nvme0n1..nK`
+/// block handles without leaking MMIO or crashing in-flight callers.
+/// Idempotent: returns false if already detached and offline.
+bool NvmeHandleDetach();
+
+/// Re-attach a detached NVMe controller: restore PCI BAR0/BME, reset CC.EN,
+/// reprogram admin queues over existing DMA pages, re-run Identify Controller
+/// + CNS=0x02 Active Namespace List, recreate I/O SQ/CQ, and re-register
+/// `nvme0n1..nK` block handles. Preserves S3 zero-MapMmio/zero-KMalloc caches.
+bool NvmeReattach();
+
+/// Live hotplug poll: detaches on surprise-removal/CFS and attempts clean
+/// re-attach once a detached controller returns valid non-CFS CSTS.
+void NvmeHotplugPoll();
+
 /// Translate an NVMe status-code-type / status-code pair into a
 /// short human-readable name. SCT 0 = Generic Command Status,
 /// SCT 1 = Command Specific Status, SCT 2 = Media and Data

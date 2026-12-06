@@ -20,8 +20,21 @@
 
 #define DUET_XINPUT_MAX_SLOTS 4u
 #define DUET_XINPUT_WIRE_SIZE 44u
+#define DUET_XINPUT_WIRE_V2_SIZE 48u
 #define DUET_XINPUT_ERROR_SUCCESS 0u
 #define DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED 1167u
+
+/* XINPUT_BATTERY_INFORMATION constants (match hid_gamepad.h). */
+#define DUET_BATTERY_TYPE_DISCONNECTED 0x00u
+#define DUET_BATTERY_TYPE_WIRED 0x01u
+#define DUET_BATTERY_TYPE_ALKALINE 0x02u
+#define DUET_BATTERY_TYPE_NIMH 0x03u
+#define DUET_BATTERY_TYPE_UNKNOWN 0xFFu
+
+#define DUET_BATTERY_LEVEL_EMPTY 0x00u
+#define DUET_BATTERY_LEVEL_LOW 0x01u
+#define DUET_BATTERY_LEVEL_MEDIUM 0x02u
+#define DUET_BATTERY_LEVEL_FULL 0x03u
 
 #if defined(__cplusplus)
 #define DUET_XINPUT_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -102,6 +115,26 @@ typedef struct DuetGamepadWire
 } DuetGamepadWire;
 DUET_XINPUT_STATIC_ASSERT(sizeof(DuetGamepadWire) == DUET_XINPUT_WIRE_SIZE, "SYS_GAMEPAD_STATE wire ABI is 44 bytes");
 
+/* XINPUT_BATTERY_INFORMATION image (2 bytes). */
+typedef struct DuetXInputBatteryInformation
+{
+    uint8_t BatteryType;
+    uint8_t BatteryLevel;
+} DuetXInputBatteryInformation;
+DUET_XINPUT_STATIC_ASSERT(sizeof(DuetXInputBatteryInformation) == 2, "must match XINPUT_BATTERY_INFORMATION");
+
+/* SYS_GAMEPAD_STATE v2 wire snapshot (48 bytes) — backward-compatible superset
+ * of DuetGamepadWire carrying real HID battery type & level. */
+typedef struct DuetGamepadWireV2
+{
+    DuetGamepadWire v1;
+    uint8_t battery_type;
+    uint8_t battery_level;
+    uint16_t reserved2; /* always 0 */
+} DuetGamepadWireV2;
+DUET_XINPUT_STATIC_ASSERT(sizeof(DuetGamepadWireV2) == DUET_XINPUT_WIRE_V2_SIZE,
+                          "SYS_GAMEPAD_STATE v2 wire ABI is 48 bytes");
+
 static inline void duet_xinput_zero_(void* p, uint32_t n)
 {
     uint8_t* d = (uint8_t*)p;
@@ -153,6 +186,45 @@ static inline uint32_t duet_xinput_wire_to_capabilities(const DuetGamepadWire* w
     out->Gamepad.sThumbRY = w->cap_thumb_ry;
     out->Vibration.wLeftMotorSpeed = (uint16_t)((uint16_t)w->cap_left_motor * 257u);
     out->Vibration.wRightMotorSpeed = (uint16_t)((uint16_t)w->cap_right_motor * 257u);
+    return DUET_XINPUT_ERROR_SUCCESS;
+}
+
+/* wire v2 -> XINPUT_BATTERY_INFORMATION. Disconnected slots report
+ * BATTERY_TYPE_DISCONNECTED / BATTERY_LEVEL_EMPTY and return
+ * ERROR_DEVICE_NOT_CONNECTED. */
+static inline uint32_t duet_xinput_wire_to_battery(const DuetGamepadWireV2* w, DuetXInputBatteryInformation* out)
+{
+    if (out)
+    {
+        out->BatteryType = (uint8_t)DUET_BATTERY_TYPE_DISCONNECTED;
+        out->BatteryLevel = (uint8_t)DUET_BATTERY_LEVEL_EMPTY;
+    }
+    if (!w || w->v1.connected == 0u)
+        return DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    if (out)
+    {
+        out->BatteryType = w->battery_type;
+        out->BatteryLevel = w->battery_level;
+    }
+    return DUET_XINPUT_ERROR_SUCCESS;
+}
+
+/* Fallback v1 wire -> XINPUT_BATTERY_INFORMATION (for kernels speaking only
+ * the legacy 44-byte SYS_GAMEPAD_STATE ABI). */
+static inline uint32_t duet_xinput_wire_v1_to_battery(const DuetGamepadWire* w, DuetXInputBatteryInformation* out)
+{
+    if (out)
+    {
+        out->BatteryType = (uint8_t)DUET_BATTERY_TYPE_DISCONNECTED;
+        out->BatteryLevel = (uint8_t)DUET_BATTERY_LEVEL_EMPTY;
+    }
+    if (!w || w->connected == 0u)
+        return DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    if (out)
+    {
+        out->BatteryType = (uint8_t)DUET_BATTERY_TYPE_WIRED;
+        out->BatteryLevel = (uint8_t)DUET_BATTERY_LEVEL_FULL;
+    }
     return DUET_XINPUT_ERROR_SUCCESS;
 }
 

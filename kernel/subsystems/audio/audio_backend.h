@@ -737,6 +737,39 @@ bool AudioToggleOwnerMute(duetos::u64 owner_pid);
 /// Query effective per-PID volume scaling `[0..100]` and mute state.
 duetos::u8 AudioEffectiveOwnerVolume(duetos::u64 owner_pid, bool* out_muted);
 
+/// Output device backend selector (Intel HDA vs USB Audio Class 1.0/2.0).
+enum class AudioOutputBackend : duetos::u8
+{
+    Hda = 0,
+    UsbAudio = 1,
+};
+
+/// Resolve the effective output backend given the operator preference and
+/// live hardware availability. Automatically falls back to `Hda` if the
+/// active USB Audio device is hot-unplugged, or uses `UsbAudio` when HDA
+/// is absent and USB Audio is attached.
+constexpr AudioOutputBackend AudioResolveEffectiveBackend(AudioOutputBackend preferred, bool hda_active,
+                                                          bool usb_audio_active)
+{
+    if (preferred == AudioOutputBackend::UsbAudio)
+        return usb_audio_active ? AudioOutputBackend::UsbAudio : AudioOutputBackend::Hda;
+    if (!hda_active && usb_audio_active)
+        return AudioOutputBackend::UsbAudio;
+    return AudioOutputBackend::Hda;
+}
+
+/// Select the preferred audio output backend (`Hda` or `UsbAudio`).
+/// Selecting `UsbAudio` fails (returns false) if no playback-capable USB
+/// Audio device is currently attached.
+bool AudioSetOutputBackend(AudioOutputBackend backend);
+
+/// Effective currently-active output backend (reflects automatic fallback
+/// to `Hda` if a selected USB Audio device is hot-unplugged).
+AudioOutputBackend AudioGetOutputBackend();
+
+/// True iff a playback-capable USB Audio Class 1.0/2.0 device is attached.
+bool AudioIsUsbAudioAvailable();
+
 /// Tear down: stop the stream, free DMA, clear state. Idempotent.
 ::duetos::core::Result<void> Shutdown();
 

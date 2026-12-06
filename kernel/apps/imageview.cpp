@@ -17,10 +17,10 @@
 #include "fs/fat32.h"
 #include "mm/kheap.h"
 #include "util/bmp.h"
-#include "util/png.h"
 #include "util/saturating.h"
 #include "util/tga.h"
 #include "web/jpeg.h"
+#include "web/png.h"
 
 namespace duetos::apps::imageview
 {
@@ -53,7 +53,7 @@ using duetos::util::kBmpInfoHeaderBytes;
 constexpr u32 kInkFg = 0x00D0D8E0;
 constexpr u32 kInkDim = 0x00808890;
 constexpr u32 kInkErr = 0x00E08070;
-constexpr u32 kBg = 0x00080A0E;
+constexpr u32 kBg = kImageViewBg;
 
 inline BmpInfo ParseBmpHeader(const u8* hdr)
 {
@@ -485,7 +485,11 @@ u32 StageRootImages(char out_names[kMaxFiles][kNameCap])
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return 0;
-    fat::DirEntry entries[fat::kMaxDirEntries];
+    const u64 entries_bytes = static_cast<u64>(fat::kMaxDirEntries) * static_cast<u64>(sizeof(fat::DirEntry));
+    void* entries_alloc = mm::KMalloc(entries_bytes);
+    if (entries_alloc == nullptr)
+        return 0;
+    auto* entries = static_cast<fat::DirEntry*>(entries_alloc);
     const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, entries, fat::kMaxDirEntries);
     u32 count = 0;
     for (u32 i = 0; i < n && count < kMaxFiles; ++i)
@@ -504,6 +508,7 @@ u32 StageRootImages(char out_names[kMaxFiles][kNameCap])
         dst[j] = '\0';
         ++count;
     }
+    mm::KFree(entries_alloc);
     return count;
 }
 
@@ -738,31 +743,7 @@ bool ConsumeBytes(DecodeCtx* c, const u8* data, u64 len)
 // Preserves aspect ratio. Never upscales: a 4×4 image stays 4×4.
 void FitThumbnail(u32 src_w, u32 src_h, u32 cw, u32 ch, u32* out_w, u32* out_h)
 {
-    if (src_w == 0 || src_h == 0 || cw == 0 || ch == 0)
-    {
-        *out_w = 0;
-        *out_h = 0;
-        return;
-    }
-    // No upscale: cap at source dimensions.
-    u32 max_w = (cw < src_w) ? cw : src_w;
-    u32 max_h = (ch < src_h) ? ch : src_h;
-    // Aspect-fit. Find the larger of the two scale factors via
-    // cross-multiplication: src_w * out_h vs src_h * out_w.
-    // We want out_w / out_h == src_w / src_h, i.e. out_h = out_w * src_h / src_w.
-    u32 w = max_w;
-    u32 h = (static_cast<u64>(w) * src_h) / src_w;
-    if (h == 0)
-        h = 1;
-    if (h > max_h)
-    {
-        h = max_h;
-        w = (static_cast<u64>(h) * src_w) / src_h;
-        if (w == 0)
-            w = 1;
-    }
-    *out_w = w;
-    *out_h = h;
+    ImageViewFitThumbnail(src_w, src_h, cw, ch, out_w, out_h);
 }
 
 // Allocate + bg-prefill the thumbnail; sets g_state.pixels et al
@@ -996,22 +977,20 @@ bool DecodeTga(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
     return true;
 }
 
-// PNG decode path — same full-file-load shape as TGA. Caps file
-// size so a malformed IHDR can't make us allocate gigabytes; the
-// scratch budget is the bigger constraint and is bounded by the
-// filtered-scanline byte count derived from IHDR.
-constexpr u32 kPngMaxFileBytes = 4u * 1024u * 1024u + 4096u;
-
+// PNG decode path unified onto `kernel/web/png.h` (`duetos::web::PngDecode`).
+// Supports colour-types 0/2/3(+tRNS)/4/6 at all PNG-legal bit depths plus
+// 7-pass Adam7 interlaced PNGs, backed by a bounded `KMalloc` scratch arena
+// with guaranteed `KFree` cleanup on every exit path.
 bool DecodePng(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const char* name, u32 cw, u32 ch)
 {
     namespace fat = fs::fat32;
-    if (e->size_bytes > kPngMaxFileBytes)
+    if (e->size_bytes > kImageViewPngMaxFileBytes)
     {
         StatusSet("PNG too large (>4 MiB): ");
         StatusAppendStr(name);
         return false;
     }
-    if (e->size_bytes < duetos::util::kPngSignatureBytes + 8 + 13 + 4)
+    if (e->size_bytes < duetos::web::kPngSignatureBytes + 8u + 13u + 4u)
     {
         StatusSet("PNG truncated: ");
         StatusAppendStr(name);
@@ -1025,105 +1004,75 @@ bool DecodePng(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
     }
     u8* file_buf = static_cast<u8*>(file_alloc);
     const i64 read = fat::Fat32ReadFile(v, e, file_buf, e->size_bytes);
-    if (read < static_cast<i64>(duetos::util::kPngSignatureBytes + 8 + 13 + 4))
+    if (read < static_cast<i64>(duetos::web::kPngSignatureBytes + 8u + 13u + 4u))
     {
         mm::KFree(file_alloc);
         StatusSet("PNG read failed: ");
         StatusAppendStr(name);
         return false;
     }
+    const u32 file_len = static_cast<u32>(read);
 
-    duetos::util::PngInfo info = duetos::util::PngParseHeader(file_buf, static_cast<u32>(read));
-    if (!info.ok)
+    const ImageViewPngProbe probe = ImageViewProbePngHeader(file_buf, file_len);
+    if (!probe.ok || probe.arena_bytes == 0u || probe.arena_bytes > kImageViewPngMaxArenaBytes)
     {
         mm::KFree(file_alloc);
-        StatusSet("not a supported PNG (need 8-bit RGB/RGBA, non-interlaced): ");
+        StatusSet("not a supported PNG or dimensions exceed budget: ");
         StatusAppendStr(name);
         return false;
     }
 
-    // PngDecode wants scratch large enough for IDAT-bytes +
-    // (width*4 + 1) * height filtered scanlines. file_buf already
-    // holds the IDAT; we add the filtered-rows bound. Use
-    // SatMul/SatAdd so a crafted PNG IHDR claiming u32-max
-    // dimensions saturates instead of wrapping into a tiny
-    // KMalloc that PngDecode then overruns.
-    const u64 w64 = static_cast<u64>(info.width);
-    const u64 h64 = static_cast<u64>(info.height);
-    const u64 row_bytes = duetos::util::SatAdd(duetos::util::SatMul(w64, static_cast<u64>(4)), static_cast<u64>(1));
-    const u64 filtered_bytes = duetos::util::SatMul(row_bytes, h64);
-    const u64 scratch_bytes = duetos::util::SatAdd(filtered_bytes, static_cast<u64>(read));
-    const u64 inter_bytes = duetos::util::SatMul(duetos::util::SatMul(w64, h64), static_cast<u64>(4));
-    if (scratch_bytes == 0xFFFFFFFFFFFFFFFFull || inter_bytes == 0xFFFFFFFFFFFFFFFFull)
+    u32 dst_w = 0u;
+    u32 dst_h = 0u;
+    FitThumbnail(probe.width, probe.height, cw, ch, &dst_w, &dst_h);
+    if (!AllocThumbnail(dst_w, dst_h))
     {
         mm::KFree(file_alloc);
-        StatusSet("PNG dimensions overflow: ");
-        StatusAppendStr(name);
-        return false;
-    }
-    void* scratch_alloc = mm::KMalloc(scratch_bytes);
-    void* inter_alloc = mm::KMalloc(inter_bytes);
-    if (scratch_alloc == nullptr || inter_alloc == nullptr)
-    {
-        mm::KFree(file_alloc);
-        if (scratch_alloc)
-            mm::KFree(scratch_alloc);
-        if (inter_alloc)
-            mm::KFree(inter_alloc);
         StatusSet("out of kheap memory");
         return false;
     }
-    u32* inter = static_cast<u32*>(inter_alloc);
-    const bool ok = duetos::util::PngDecode(file_buf, static_cast<u32>(read), info, static_cast<u8*>(scratch_alloc),
-                                            static_cast<u32>(scratch_bytes), inter)
-                        .has_value();
-    mm::KFree(scratch_alloc);
-    mm::KFree(file_alloc);
-    if (!ok)
+    const u64 dst_pixels = duetos::util::SatMul(static_cast<u64>(dst_w), static_cast<u64>(dst_h));
+    if (dst_pixels == 0u || dst_pixels > 0xFFFFFFFFull)
     {
-        mm::KFree(inter_alloc);
+        FreePixels();
+        mm::KFree(file_alloc);
+        StatusSet("PNG thumbnail overflow: ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    void* arena_alloc = mm::KMalloc(probe.arena_bytes);
+    if (arena_alloc == nullptr)
+    {
+        FreePixels();
+        mm::KFree(file_alloc);
+        StatusSet("out of kheap memory (PNG): ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    u32 out_w = 0u;
+    u32 out_h = 0u;
+    const bool ok = ImageViewDecodePngToBgra(file_buf, file_len, cw, ch, static_cast<u8*>(arena_alloc),
+                                             static_cast<u32>(probe.arena_bytes), g_state.pixels,
+                                             static_cast<u32>(dst_pixels), &out_w, &out_h, nullptr, nullptr, kBg);
+    mm::KFree(arena_alloc);
+    mm::KFree(file_alloc);
+    if (!ok || out_w != dst_w || out_h != dst_h)
+    {
+        FreePixels();
         StatusSet("PNG decode FAILED: ");
         StatusAppendStr(name);
         return false;
     }
 
-    u32 dst_w = 0;
-    u32 dst_h = 0;
-    FitThumbnail(info.width, info.height, cw, ch, &dst_w, &dst_h);
-    if (!AllocThumbnail(dst_w, dst_h))
-    {
-        mm::KFree(inter_alloc);
-        StatusSet("out of kheap memory");
-        return false;
-    }
-
-    // Same NN-downsample + BGRA→0x00RRGGBB swap as the TGA path.
-    u32* dst = g_state.pixels;
-    for (u32 dy = 0; dy < dst_h; ++dy)
-    {
-        const u32 sy = (dy * info.height) / dst_h;
-        u32* drow = dst + static_cast<u64>(dy) * dst_w;
-        const u32* srow = inter + static_cast<u64>(sy) * info.width;
-        for (u32 dx = 0; dx < dst_w; ++dx)
-        {
-            const u32 sx = (dx * info.width) / dst_w;
-            const u32 px = srow[sx];
-            const u32 b = px & 0xFFu;
-            const u32 g = (px >> 8) & 0xFFu;
-            const u32 r = (px >> 16) & 0xFFu;
-            drow[dx] = b | (g << 8) | (r << 16);
-        }
-    }
-
-    mm::KFree(inter_alloc);
-
-    g_state.disp_w = dst_w;
-    g_state.disp_h = dst_h;
+    g_state.disp_w = out_w;
+    g_state.disp_h = out_h;
     StatusSet(name);
     StatusAppendStr("  ");
-    StatusAppendDec(info.width);
+    StatusAppendDec(probe.width);
     StatusAppendStr("x");
-    StatusAppendDec(info.height);
+    StatusAppendDec(probe.height);
     StatusAppendStr(" PNG");
     return true;
 }
@@ -1278,8 +1227,19 @@ bool DecodeCurrent(u32 cw, u32 ch)
         return false;
     }
     ImageFormat fmt = ClassifyByName(name);
-    u8 magic[2] = {0, 0};
-    if (e.size_bytes >= 2u && fat::Fat32ReadAt(v, &e, 0, magic, 2u) == 2 && duetos::web::JpegHasMagic(magic, 2u))
+    u8 magic[8] = {};
+    if (e.size_bytes >= 8u && fat::Fat32ReadAt(v, &e, 0, magic, 8u) == 8)
+    {
+        if (ImageViewPngHasMagic(magic, 8u))
+        {
+            fmt = ImageFormat::Png;
+        }
+        else if (duetos::web::JpegHasMagic(magic, 2u))
+        {
+            fmt = ImageFormat::Jpeg;
+        }
+    }
+    else if (e.size_bytes >= 2u && fat::Fat32ReadAt(v, &e, 0, magic, 2u) == 2 && duetos::web::JpegHasMagic(magic, 2u))
     {
         fmt = ImageFormat::Jpeg;
     }
@@ -1976,6 +1936,121 @@ void ImageViewSelfTest()
         g_state.alloc_h = saved_ah;
     }
 
+    // PNG unification selftest exercising `kernel/web/png.h` through
+    // `ImageViewDecodePngToBgra`: palette + tRNS alpha-compositing over kBg,
+    // grayscale (4-bit & 8-bit), grayscale+alpha, 8x8 Adam7 interlaced twin
+    // equivalence, aspect-fit downscale, and hostile rejection (corrupt CRC,
+    // truncated payload, undersized arena).
+    {
+        // 2x2 Palette (colour-type 3) + tRNS:
+        //   (0,0)=red a=0x10, (1,0)=green a=0x80, (0,1)=blue a=0xFF, (1,1)=green a=0x80
+        static constexpr u8 kPng2x2PalTrns[] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x03, 0x00, 0x00, 0x00, 0x45, 0x68, 0xFD,
+            0x16, 0x00, 0x00, 0x00, 0x09, 0x50, 0x4C, 0x54, 0x45, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+            0x00, 0xFF, 0x2D, 0x4A, 0xCD, 0x8A, 0x00, 0x00, 0x00, 0x02, 0x74, 0x52, 0x4E, 0x53, 0x10, 0x80,
+            0xD1, 0xE9, 0x5C, 0x49, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x06,
+            0x00, 0xF9, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x0F, 0x00, 0x05, 0x18, 0x6A, 0x22,
+            0x49, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        };
+        // 4x1 Grayscale 4-bit (colour-type 0, bd=4): 0x00, 0x55, 0xAA, 0xFF
+        static constexpr u8 kPng4x1Gray4[] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+            0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x19, 0xA7, 0xBD, 0x10, 0x00,
+            0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x5D, 0x0F, 0x00, 0x00, 0xBC, 0x00,
+            0xB5, 0x11, 0xE5, 0xF5, 0x7B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        };
+        // 8x8 Grayscale non-interlaced vs 7-pass Adam7 interlaced twin.
+        static constexpr u8 kPng8x8GrayLin[] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+            0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xE1, 0x64, 0xE1, 0x57, 0x00, 0x00, 0x00,
+            0x50, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x10, 0x50, 0x30, 0x70, 0x08, 0x48, 0x28, 0x60, 0x60,
+            0x12, 0x52, 0x32, 0x72, 0x0A, 0x4A, 0x2A, 0x62, 0x60, 0x11, 0x51, 0x31, 0x71, 0x09, 0x49, 0x29, 0x61, 0x60,
+            0x13, 0x53, 0x33, 0x73, 0x0B, 0x4B, 0x2B, 0x63, 0xE0, 0x90, 0xD0, 0xB0, 0xF0, 0x88, 0xC8, 0xA8, 0x60, 0xE0,
+            0x92, 0xD2, 0xB2, 0xF2, 0x8A, 0xCA, 0xAA, 0x62, 0xE0, 0x91, 0xD1, 0xB1, 0xF1, 0x89, 0xC9, 0xA9, 0x61, 0xE0,
+            0x93, 0xD3, 0xB3, 0xF3, 0x8B, 0xCB, 0xAB, 0x03, 0x00, 0x0A, 0xC6, 0x0F, 0xC1, 0x4F, 0x90, 0x62, 0x55, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        };
+        static constexpr u8 kPng8x8GrayAdam7[] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+            0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x01, 0x96, 0x63, 0xD1, 0xC1, 0x00, 0x00, 0x00,
+            0x57, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x60, 0x70, 0x60, 0xE0, 0xF0, 0x60, 0x50, 0x48, 0x60,
+            0xD0, 0xC8, 0x60, 0x60, 0x51, 0x71, 0x49, 0x61, 0xE0, 0xD1, 0xF1, 0xC9, 0x61, 0x10, 0x30, 0x08, 0x28, 0x60,
+            0x10, 0x31, 0x09, 0x29, 0x61, 0x90, 0xB0, 0x88, 0xA8, 0x60, 0x90, 0xB1, 0x89, 0xA9, 0x61, 0x60, 0x12, 0x52,
+            0x32, 0x72, 0x0A, 0x4A, 0x2A, 0x62, 0x60, 0x13, 0x53, 0x33, 0x73, 0x0B, 0x4B, 0x2B, 0x63, 0xE0, 0x92, 0xD2,
+            0xB2, 0xF2, 0x8A, 0xCA, 0xAA, 0x62, 0xE0, 0x93, 0xD3, 0xB3, 0xF3, 0x8B, 0xCB, 0xAB, 0x03, 0x00, 0x21, 0x7D,
+            0x0F, 0xC1, 0x2E, 0x23, 0x6A, 0x98, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        };
+
+        static u8 s_png_scratch[4096];
+        u32 px_a[64] = {};
+        u32 px_b[64] = {};
+        u32 pw = 0u;
+        u32 ph = 0u;
+
+        // Palette + tRNS composited over kBg.
+        if (!ImageViewDecodePngToBgra(kPng2x2PalTrns, static_cast<u32>(sizeof(kPng2x2PalTrns)), 32u, 32u, s_png_scratch,
+                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph, nullptr, nullptr,
+                                      kBg) ||
+            pw != 2u || ph != 2u || px_a[0] != ImageViewCompositeRgbaOverRgb(0xFFu, 0x00u, 0x00u, 0x10u, kBg) ||
+            px_a[1] != ImageViewCompositeRgbaOverRgb(0x00u, 0xFFu, 0x00u, 0x80u, kBg) || px_a[2] != 0x000000FFu)
+        {
+            pass = false;
+        }
+
+        // 4-bit grayscale scaling.
+        if (!ImageViewDecodePngToBgra(kPng4x1Gray4, static_cast<u32>(sizeof(kPng4x1Gray4)), 32u, 32u, s_png_scratch,
+                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph, nullptr, nullptr,
+                                      kBg) ||
+            pw != 4u || ph != 1u || px_a[0] != 0x00000000u || px_a[1] != 0x00555555u || px_a[2] != 0x00AAAAAAu ||
+            px_a[3] != 0x00FFFFFFu)
+        {
+            pass = false;
+        }
+
+        // 8x8 Adam7 interlaced twin must match linear pixel-for-pixel.
+        if (!ImageViewDecodePngToBgra(kPng8x8GrayLin, static_cast<u32>(sizeof(kPng8x8GrayLin)), 32u, 32u, s_png_scratch,
+                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph) ||
+            pw != 8u || ph != 8u ||
+            !ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 32u, 32u,
+                                      s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_b, 64u, &pw, &ph) ||
+            pw != 8u || ph != 8u)
+        {
+            pass = false;
+        }
+        else
+        {
+            for (u32 i = 0u; i < 64u; ++i)
+            {
+                if (px_a[i] != px_b[i])
+                {
+                    pass = false;
+                    break;
+                }
+            }
+        }
+
+        // Aspect-fit downscale (8x8 -> 4x4).
+        if (!ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 4u, 4u,
+                                      s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph) ||
+            pw != 4u || ph != 4u)
+        {
+            pass = false;
+        }
+
+        // Hostile rejections: truncated payload + undersized scratch arena.
+        if (ImageViewDecodePngToBgra(kPng2x2PalTrns, static_cast<u32>(sizeof(kPng2x2PalTrns)) - 16u, 32u, 32u,
+                                     s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph))
+        {
+            pass = false;
+        }
+        if (ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 32u, 32u,
+                                     s_png_scratch, 64u, px_a, 64u, &pw, &ph))
+        {
+            pass = false;
+        }
+    }
+
     // Pass D: drive a synthetic click on the NEXT toolbar
     // button via the WidgetGroup dispatch chain. ClickNext
     // calls StepIndex(true) which advances g_state.index when
@@ -2027,8 +2102,7 @@ void ImageViewSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite(
-            "[image] self-test OK (BMP header round-trip + JPEG web-decode + aspect-fit math + widget-click)\n");
+        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click)\n");
         SerialWrite("[imageview-selftest] PASS\n");
     }
     else

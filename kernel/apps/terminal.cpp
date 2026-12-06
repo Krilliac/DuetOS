@@ -97,9 +97,10 @@ struct Cell
 // "scroll back to the dawn of time" guarantee.
 inline constexpr u32 kScrollbackLines = 128;
 
-struct State
+struct SessionState
 {
-    WindowHandle handle;
+    bool in_use;
+    duetos::drivers::video::ConsoleSessionId session_id;
     util::vt::Parser parser;
 
     u32 cols;
@@ -111,7 +112,7 @@ struct State
     // `scrollback_count` clamps the ring at kScrollbackLines once
     // it's full. `scroll_offset` is how many lines the viewport
     // is shifted *up* from the live grid (0 = live, max =
-    // scrollback_count + max scroll-into-grid headroom).
+    // scrollback_count).
     Cell scrollback[kScrollbackLines * kMaxCols];
     u32 scrollback_head;
     u32 scrollback_count;
@@ -125,7 +126,30 @@ struct State
     bool cur_visible;
 };
 
-constinit State g_state = {kWindowInvalid, {}, 0, 0, {}, {}, 0, 0, 0, 0, 0, 0, kColorDefault, kColorDefault, true};
+constinit WindowHandle g_term_window = kWindowInvalid;
+constinit SessionState g_sessions[kMaxTerminalSessions] = {};
+constinit u32 g_active_slot = 0u;
+
+SessionState& Active()
+{
+    if (g_active_slot >= kMaxTerminalSessions)
+    {
+        g_active_slot = 0u;
+    }
+    return g_sessions[g_active_slot];
+}
+
+u32 FindSlotIndexBySession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
+    {
+        if (g_sessions[i].in_use && g_sessions[i].session_id == sid)
+        {
+            return i;
+        }
+    }
+    return kMaxTerminalSessions;
+}
 
 // ---------------------------------------------------------------
 // Pass D chrome: TERMINAL window. Header (Title Bold) label + a
@@ -206,9 +230,9 @@ void RebindTerminalChromeBounds(u32 cx, u32 cy, u32 cw, u32 ch)
 
 // ---- Grid primitives -------------------------------------------
 
-Cell& At(u32 x, u32 y)
+Cell& At(SessionState& s, u32 x, u32 y)
 {
-    return g_state.grid[y * kMaxCols + x];
+    return s.grid[y * kMaxCols + x];
 }
 
 void ClearCell(Cell& c)
@@ -219,160 +243,166 @@ void ClearCell(Cell& c)
     c.bg = kColorDefault;
 }
 
-void ClearRow(u32 y)
+void ClearRow(SessionState& s, u32 y)
 {
     if (y >= kMaxRows)
         return;
     for (u32 x = 0; x < kMaxCols; ++x)
-        ClearCell(At(x, y));
+        ClearCell(At(s, x, y));
 }
 
-void ClearAll()
+void ClearAll(SessionState& s)
 {
     for (u32 y = 0; y < kMaxRows; ++y)
-        ClearRow(y);
+        ClearRow(s, y);
 }
 
 // Push the row about to be discarded by a scroll-up into the
 // scrollback ring. Callers: ScrollUp (the only producer).
-void ScrollbackPushRow(u32 grid_row)
+void ScrollbackPushRow(SessionState& s, u32 grid_row)
 {
-    Cell* dst = &g_state.scrollback[g_state.scrollback_head * kMaxCols];
+    Cell* dst = &s.scrollback[s.scrollback_head * kMaxCols];
     for (u32 x = 0; x < kMaxCols; ++x)
-        dst[x] = At(x, grid_row);
-    g_state.scrollback_head = (g_state.scrollback_head + 1) % kScrollbackLines;
-    if (g_state.scrollback_count < kScrollbackLines)
-        ++g_state.scrollback_count;
+        dst[x] = At(s, x, grid_row);
+    s.scrollback_head = (s.scrollback_head + 1) % kScrollbackLines;
+    if (s.scrollback_count < kScrollbackLines)
+        ++s.scrollback_count;
 }
 
 // Fetch a scrollback row pointer, where `lines_back == 0` is the
 // most recently retired row. Returns nullptr if the ring doesn't
 // hold that depth yet.
-const Cell* ScrollbackRow(u32 lines_back)
+const Cell* ScrollbackRow(const SessionState& s, u32 lines_back)
 {
-    if (lines_back >= g_state.scrollback_count)
+    if (lines_back >= s.scrollback_count)
         return nullptr;
     // Most-recent retired row sits at (head - 1) mod depth.
-    const u32 idx = (g_state.scrollback_head + kScrollbackLines - 1 - lines_back) % kScrollbackLines;
-    return &g_state.scrollback[idx * kMaxCols];
+    const u32 idx = (s.scrollback_head + kScrollbackLines - 1 - lines_back) % kScrollbackLines;
+    return &s.scrollback[idx * kMaxCols];
 }
 
-void ScrollUp()
+void ScrollUp(SessionState& s)
 {
     // Shift every row up by one, blank the last visible row.
     // Row 0 is the row being discarded — retire it into the
     // scrollback ring first so PgUp / wheel can walk back to it.
-    if (g_state.rows == 0)
+    if (s.rows == 0)
         return;
-    ScrollbackPushRow(0);
-    for (u32 y = 0; y + 1 < g_state.rows; ++y)
+    ScrollbackPushRow(s, 0);
+    for (u32 y = 0; y + 1 < s.rows; ++y)
     {
-        for (u32 x = 0; x < g_state.cols; ++x)
-            At(x, y) = At(x, y + 1);
+        for (u32 x = 0; x < s.cols; ++x)
+            At(s, x, y) = At(s, x, y + 1);
     }
-    const u32 last = g_state.rows - 1;
-    for (u32 x = 0; x < g_state.cols; ++x)
-        ClearCell(At(x, last));
+    const u32 last = s.rows - 1;
+    for (u32 x = 0; x < s.cols; ++x)
+        ClearCell(At(s, x, last));
 }
 
-void AdvanceCursor()
+void AdvanceCursor(SessionState& s)
 {
-    if (g_state.cols == 0 || g_state.rows == 0)
+    if (s.cols == 0 || s.rows == 0)
         return;
-    g_state.cur_x++;
-    if (g_state.cur_x >= g_state.cols)
+    s.cur_x++;
+    if (s.cur_x >= s.cols)
     {
-        g_state.cur_x = 0;
-        g_state.cur_y++;
+        s.cur_x = 0;
+        s.cur_y++;
     }
-    if (g_state.cur_y >= g_state.rows)
+    if (s.cur_y >= s.rows)
     {
-        ScrollUp();
-        g_state.cur_y = g_state.rows - 1;
-    }
-}
-
-void NewLine()
-{
-    if (g_state.cols == 0 || g_state.rows == 0)
-        return;
-    g_state.cur_x = 0;
-    g_state.cur_y++;
-    if (g_state.cur_y >= g_state.rows)
-    {
-        ScrollUp();
-        g_state.cur_y = g_state.rows - 1;
+        ScrollUp(s);
+        s.cur_y = s.rows - 1;
     }
 }
 
-void Backspace()
+void NewLine(SessionState& s)
 {
-    if (g_state.cur_x > 0)
+    if (s.cols == 0 || s.rows == 0)
+        return;
+    s.cur_x = 0;
+    s.cur_y++;
+    if (s.cur_y >= s.rows)
     {
-        g_state.cur_x--;
+        ScrollUp(s);
+        s.cur_y = s.rows - 1;
+    }
+}
+
+void Backspace(SessionState& s)
+{
+    if (s.cur_x > 0)
+    {
+        s.cur_x--;
     }
     // We deliberately don't auto-wrap to the previous row: that
     // breaks ANSI assumptions inside applications. Pure BS only.
 }
 
-void Tab()
+void Tab(SessionState& s)
 {
-    if (g_state.cols == 0)
+    if (s.cols == 0)
         return;
-    const u32 next = (g_state.cur_x + 8u) & ~7u;
-    g_state.cur_x = (next < g_state.cols) ? next : (g_state.cols - 1);
+    const u32 next = (s.cur_x + 8u) & ~7u;
+    s.cur_x = (next < s.cols) ? next : (s.cols - 1);
 }
 
-void PutCp(u32 cp)
+void PutCp(SessionState& s, u32 cp)
 {
-    if (g_state.cols == 0 || g_state.rows == 0)
+    if (s.cols == 0 || s.rows == 0)
         return;
     if (cp == 0)
         return; // Skip NUL — parsers can legitimately emit it for invalid sequences.
-    if (g_state.cur_x >= g_state.cols)
+    if (s.cur_x >= s.cols)
     {
-        g_state.cur_x = 0;
-        g_state.cur_y++;
-        if (g_state.cur_y >= g_state.rows)
+        s.cur_x = 0;
+        s.cur_y++;
+        if (s.cur_y >= s.rows)
         {
-            ScrollUp();
-            g_state.cur_y = g_state.rows - 1;
+            ScrollUp(s);
+            s.cur_y = s.rows - 1;
         }
     }
-    Cell& c = At(g_state.cur_x, g_state.cur_y);
+    Cell& c = At(s, s.cur_x, s.cur_y);
     c.cp = cp;
-    c.attr = g_state.cur_attr;
-    c.fg = g_state.cur_fg;
-    c.bg = g_state.cur_bg;
-    AdvanceCursor();
+    c.attr = s.cur_attr;
+    c.fg = s.cur_fg;
+    c.bg = s.cur_bg;
+    AdvanceCursor(s);
 }
 
 // ---- Parser callbacks ------------------------------------------
 
-void OnPrint(void* /*cookie*/, u32 cp)
+SessionState& StateFromCookie(void* cookie)
 {
-    PutCp(cp);
+    return (cookie != nullptr) ? *static_cast<SessionState*>(cookie) : Active();
 }
 
-void OnExecute(void* /*cookie*/, u8 ctrl)
+void OnPrint(void* cookie, u32 cp)
 {
+    PutCp(StateFromCookie(cookie), cp);
+}
+
+void OnExecute(void* cookie, u8 ctrl)
+{
+    SessionState& s = StateFromCookie(cookie);
     switch (ctrl)
     {
     case 0x07: // BEL — slice 1 ignores; sound_cue later.
         break;
     case 0x08: // BS
-        Backspace();
+        Backspace(s);
         break;
     case 0x09: // HT
-        Tab();
+        Tab(s);
         break;
     case 0x0A: // LF
     case 0x0B: // VT
     case 0x0C: // FF
-        NewLine();
+        NewLine(s);
         break;
     case 0x0D: // CR
-        g_state.cur_x = 0;
+        s.cur_x = 0;
         break;
     default:
         break;
@@ -407,13 +437,13 @@ u16 ParamOr(const u16* params, u32 nparams, u32 idx, u16 def_val)
 // 256-colour orange and bold) would mis-parse the trailing 1 as
 // "reset all". A malformed sub-form aborts the rest of the
 // sequence; that's the xterm-style "ignore on doubt" behaviour.
-void DoSgr(const u16* params, u32 nparams)
+void DoSgr(SessionState& s, const u16* params, u32 nparams)
 {
     if (nparams == 0)
     {
-        g_state.cur_attr = 0;
-        g_state.cur_fg = kColorDefault;
-        g_state.cur_bg = kColorDefault;
+        s.cur_attr = 0;
+        s.cur_fg = kColorDefault;
+        s.cur_bg = kColorDefault;
         return;
     }
     u32 i = 0;
@@ -439,57 +469,57 @@ void DoSgr(const u16* params, u32 nparams)
         }
         if (p == 0)
         {
-            g_state.cur_attr = 0;
-            g_state.cur_fg = kColorDefault;
-            g_state.cur_bg = kColorDefault;
+            s.cur_attr = 0;
+            s.cur_fg = kColorDefault;
+            s.cur_bg = kColorDefault;
         }
         else if (p == 1)
         {
-            g_state.cur_attr |= kAttrBold;
+            s.cur_attr |= kAttrBold;
         }
         else if (p == 4)
         {
-            g_state.cur_attr |= kAttrUnderline;
+            s.cur_attr |= kAttrUnderline;
         }
         else if (p == 7)
         {
-            g_state.cur_attr |= kAttrReverse;
+            s.cur_attr |= kAttrReverse;
         }
         else if (p == 22)
         {
-            g_state.cur_attr &= ~kAttrBold;
+            s.cur_attr &= ~kAttrBold;
         }
         else if (p == 24)
         {
-            g_state.cur_attr &= ~kAttrUnderline;
+            s.cur_attr &= ~kAttrUnderline;
         }
         else if (p == 27)
         {
-            g_state.cur_attr &= ~kAttrReverse;
+            s.cur_attr &= ~kAttrReverse;
         }
         else if (p >= 30 && p <= 37)
         {
-            g_state.cur_fg = static_cast<u8>(p - 30);
+            s.cur_fg = static_cast<u8>(p - 30);
         }
         else if (p == 39)
         {
-            g_state.cur_fg = kColorDefault;
+            s.cur_fg = kColorDefault;
         }
         else if (p >= 40 && p <= 47)
         {
-            g_state.cur_bg = static_cast<u8>(p - 40);
+            s.cur_bg = static_cast<u8>(p - 40);
         }
         else if (p == 49)
         {
-            g_state.cur_bg = kColorDefault;
+            s.cur_bg = kColorDefault;
         }
         else if (p >= 90 && p <= 97)
         {
-            g_state.cur_fg = static_cast<u8>(p - 90 + 8);
+            s.cur_fg = static_cast<u8>(p - 90 + 8);
         }
         else if (p >= 100 && p <= 107)
         {
-            g_state.cur_bg = static_cast<u8>(p - 100 + 8);
+            s.cur_bg = static_cast<u8>(p - 100 + 8);
         }
         // Anything else (unsupported attribute) is silently ignored,
         // matching xterm — strict CSI parsers reject unknown SGR
@@ -499,83 +529,84 @@ void DoSgr(const u16* params, u32 nparams)
     }
 }
 
-void DoEraseInDisplay(const u16* params, u32 nparams)
+void DoEraseInDisplay(SessionState& s, const u16* params, u32 nparams)
 {
     const u16 mode = (nparams == 0) ? 0 : params[0];
     if (mode == 2 || mode == 3)
     {
-        ClearAll();
-        g_state.cur_x = 0;
-        g_state.cur_y = 0;
+        ClearAll(s);
+        s.cur_x = 0;
+        s.cur_y = 0;
         return;
     }
     if (mode == 0)
     {
         // From cursor to end of screen.
-        for (u32 x = g_state.cur_x; x < g_state.cols; ++x)
-            ClearCell(At(x, g_state.cur_y));
-        for (u32 y = g_state.cur_y + 1; y < g_state.rows; ++y)
-            ClearRow(y);
+        for (u32 x = s.cur_x; x < s.cols; ++x)
+            ClearCell(At(s, x, s.cur_y));
+        for (u32 y = s.cur_y + 1; y < s.rows; ++y)
+            ClearRow(s, y);
         return;
     }
     if (mode == 1)
     {
-        for (u32 y = 0; y < g_state.cur_y; ++y)
-            ClearRow(y);
-        for (u32 x = 0; x <= g_state.cur_x && x < g_state.cols; ++x)
-            ClearCell(At(x, g_state.cur_y));
+        for (u32 y = 0; y < s.cur_y; ++y)
+            ClearRow(s, y);
+        for (u32 x = 0; x <= s.cur_x && x < s.cols; ++x)
+            ClearCell(At(s, x, s.cur_y));
     }
 }
 
-void DoEraseInLine(const u16* params, u32 nparams)
+void DoEraseInLine(SessionState& s, const u16* params, u32 nparams)
 {
     const u16 mode = (nparams == 0) ? 0 : params[0];
-    if (g_state.cur_y >= g_state.rows)
+    if (s.cur_y >= s.rows)
         return;
     if (mode == 0)
     {
-        for (u32 x = g_state.cur_x; x < g_state.cols; ++x)
-            ClearCell(At(x, g_state.cur_y));
+        for (u32 x = s.cur_x; x < s.cols; ++x)
+            ClearCell(At(s, x, s.cur_y));
     }
     else if (mode == 1)
     {
-        for (u32 x = 0; x <= g_state.cur_x && x < g_state.cols; ++x)
-            ClearCell(At(x, g_state.cur_y));
+        for (u32 x = 0; x <= s.cur_x && x < s.cols; ++x)
+            ClearCell(At(s, x, s.cur_y));
     }
     else if (mode == 2)
     {
-        ClearRow(g_state.cur_y);
+        ClearRow(s, s.cur_y);
     }
 }
 
-void OnCsi(void* /*cookie*/, char final_byte, char /*private_marker*/, const u16* params, u32 nparams)
+void OnCsi(void* cookie, char final_byte, char /*private_marker*/, const u16* params, u32 nparams)
 {
+    SessionState& s = StateFromCookie(cookie);
     switch (final_byte)
     {
     case 'A': // CUU
     {
         const u16 n = ParamOr(params, nparams, 0, 1);
-        g_state.cur_y = (g_state.cur_y > n) ? (g_state.cur_y - n) : 0;
+        s.cur_y = (s.cur_y > n) ? (s.cur_y - n) : 0;
         break;
     }
     case 'B': // CUD
     {
         const u16 n = ParamOr(params, nparams, 0, 1);
-        const u32 max_y = (g_state.rows > 0) ? (g_state.rows - 1) : 0;
-        g_state.cur_y = (g_state.cur_y + n > max_y) ? max_y : (g_state.cur_y + n);
+        const u32 max_y = (s.rows > 0) ? (s.rows - 1) : 0;
+        s.cur_y = (s.cur_y + n > max_y) ? max_y : (s.cur_y + n);
         break;
     }
     case 'C': // CUF
     {
         const u16 n = ParamOr(params, nparams, 0, 1);
-        const u32 max_x = (g_state.cols > 0) ? (g_state.cols - 1) : 0;
-        g_state.cur_x = (g_state.cur_x + n > max_x) ? max_x : (g_state.cur_x + n);
+        const u32 max_x = (s.cols > 0) ? (s.cols - 1) : 0;
+        s.cur_x = (s.cur_x + n > max_x) ? max_x : (s.cur_x + n);
         break;
     }
     case 'D': // CUB
     {
         const u16 n = ParamOr(params, nparams, 0, 1);
-        g_state.cur_x = (g_state.cur_x > n) ? (g_state.cur_x - n) : 0;
+        s.cur_x = (s.cur_x > n) ? (s.cur_x - n) : 0;
         break;
     }
     case 'H':
@@ -583,20 +614,20 @@ void OnCsi(void* /*cookie*/, char final_byte, char /*private_marker*/, const u16
     {
         const u16 r = ParamOr(params, nparams, 0, 1);
         const u16 c = ParamOr(params, nparams, 1, 1);
-        const u32 max_y = (g_state.rows > 0) ? (g_state.rows - 1) : 0;
-        const u32 max_x = (g_state.cols > 0) ? (g_state.cols - 1) : 0;
-        g_state.cur_y = (r > 0) ? ((static_cast<u32>(r - 1) > max_y) ? max_y : static_cast<u32>(r - 1)) : 0;
-        g_state.cur_x = (c > 0) ? ((static_cast<u32>(c - 1) > max_x) ? max_x : static_cast<u32>(c - 1)) : 0;
+        const u32 max_y = (s.rows > 0) ? (s.rows - 1) : 0;
+        const u32 max_x = (s.cols > 0) ? (s.cols - 1) : 0;
+        s.cur_y = (r > 0) ? ((static_cast<u32>(r - 1) > max_y) ? max_y : static_cast<u32>(r - 1)) : 0;
+        s.cur_x = (c > 0) ? ((static_cast<u32>(c - 1) > max_x) ? max_x : static_cast<u32>(c - 1)) : 0;
         break;
     }
     case 'J':
-        DoEraseInDisplay(params, nparams);
+        DoEraseInDisplay(s, params, nparams);
         break;
     case 'K':
-        DoEraseInLine(params, nparams);
+        DoEraseInLine(s, params, nparams);
         break;
     case 'm':
-        DoSgr(params, nparams);
+        DoSgr(s, params, nparams);
         break;
     default:
         // Unsupported CSI — silent. The parser already
@@ -613,24 +644,49 @@ void OnOsc(void* /*cookie*/, u32 /*cmd*/, const char* /*str*/, u32 /*str_len*/)
     // WindowSetTitle here once that API exists. v0 swallows.
 }
 
+void InitSessionParser(SessionState& s)
+{
+    util::vt::Callbacks cb = {};
+    cb.cookie = &s;
+    cb.print = &OnPrint;
+    cb.execute = &OnExecute;
+    cb.csi = &OnCsi;
+    cb.osc = &OnOsc;
+    util::vt::ParserInit(s.parser, cb);
+}
+
+void ResetSessionState(SessionState& s)
+{
+    s.cur_x = 0;
+    s.cur_y = 0;
+    s.cur_attr = 0;
+    s.cur_fg = kColorDefault;
+    s.cur_bg = kColorDefault;
+    s.scrollback_head = 0;
+    s.scrollback_count = 0;
+    s.scroll_offset = 0;
+    ClearAll(s);
+    util::vt::ParserReset(s.parser);
+}
+
 // ---- Drawing ---------------------------------------------------
 
-void RecomputeGridSize(u32 cw, u32 ch)
+void RecomputeGridSize(SessionState& s, u32 cw, u32 ch)
 {
     if (cw < (2 * kPad + kCellW) || ch < (2 * kPad + kCellH))
     {
-        g_state.cols = 0;
-        g_state.rows = 0;
+        s.cols = 0;
+        s.rows = 0;
         return;
     }
     const u32 cols = (cw - 2 * kPad) / kCellW;
     const u32 rows = (ch - 2 * kPad) / kCellH;
-    g_state.cols = (cols > kMaxCols) ? kMaxCols : cols;
-    g_state.rows = (rows > kMaxRows) ? kMaxRows : rows;
-    if (g_state.cur_x >= g_state.cols && g_state.cols > 0)
-        g_state.cur_x = g_state.cols - 1;
-    if (g_state.cur_y >= g_state.rows && g_state.rows > 0)
-        g_state.cur_y = g_state.rows - 1;
+    s.cols = (cols > kMaxCols) ? kMaxCols : cols;
+    s.rows = (rows > kMaxRows) ? kMaxRows : rows;
+    if (s.cur_x >= s.cols && s.cols > 0)
+        s.cur_x = s.cols - 1;
+    if (s.cur_y >= s.rows && s.rows > 0)
+        s.cur_y = s.rows - 1;
 }
 
 char CpToAscii(u32 cp)
@@ -646,17 +702,25 @@ char CpToAscii(u32 cp)
 
 void RefreshTerminalHeader()
 {
+    const SessionState& s = Active();
     duetos::u32 o = 0;
     ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "TERMINAL");
-    if (g_state.scroll_offset > 0)
+    if (TerminalSessionCount() > 1u)
+    {
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [S");
+        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.session_id);
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "]");
+    }
+    if (s.scroll_offset > 0)
     {
         ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "  SCROLL:+");
-        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, g_state.scroll_offset);
+        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.scroll_offset);
     }
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
+    SessionState& s = Active();
     const auto& t = ThemeCurrent();
     const u32 ink_default = ResolveTerminalInk(t.banner_fg, 0x00E8EDF2u);
     const u32 ink_default_bold = 0x00FFFFFFu; // brightened theme ink for SGR bold
@@ -682,16 +746,16 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
     const u32 inner_y = have_chrome ? (cy + kTermHeaderH) : cy;
     const u32 inner_h = have_chrome ? (ch - chrome_band) : ch;
-    RecomputeGridSize(cw, inner_h);
+    RecomputeGridSize(s, cw, inner_h);
 
     const u32 grid_x0 = cx + kPad;
     const u32 grid_y0 = inner_y + kPad;
 
-    const u32 k = g_state.scroll_offset;
+    const u32 k = s.scroll_offset;
     // Cursor only displays when the viewport is live (k == 0); a
     // scrolled-back view hides it, matching xterm.
-    const bool cursor_eligible = (k == 0) && g_state.cur_visible;
-    for (u32 y = 0; y < g_state.rows; ++y)
+    const bool cursor_eligible = (k == 0) && s.cur_visible;
+    for (u32 y = 0; y < s.rows; ++y)
     {
         const u32 row_y = grid_y0 + y * kCellH;
         // Resolve the cell source for this viewport row. With
@@ -705,17 +769,17 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         if (y < k)
         {
             const u32 lines_back = k - y - 1;
-            row_src = ScrollbackRow(lines_back);
+            row_src = ScrollbackRow(s, lines_back);
         }
         else
         {
             grid_y = y - k;
-            if (grid_y >= g_state.rows)
+            if (grid_y >= s.rows)
                 continue;
         }
-        for (u32 x = 0; x < g_state.cols; ++x)
+        for (u32 x = 0; x < s.cols; ++x)
         {
-            const Cell& c = row_src ? row_src[x] : At(x, grid_y);
+            const Cell& c = row_src ? row_src[x] : At(s, x, grid_y);
             const bool has_fg = (c.fg != kColorDefault);
             const bool has_bg = (c.bg != kColorDefault);
             // Bold on a palette-indexed fg promotes 0..7 → 8..15
@@ -730,8 +794,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
             // Cursor lives at grid (cur_x, cur_y); only paint it
             // when the viewport is live AND we're rendering from
             // the live grid (row_src == nullptr).
-            const bool is_cursor =
-                cursor_eligible && (row_src == nullptr) && (x == g_state.cur_x && grid_y == g_state.cur_y);
+            const bool is_cursor = cursor_eligible && (row_src == nullptr) && (x == s.cur_x && grid_y == s.cur_y);
             if (c.attr & kAttrReverse)
             {
                 const u32 tmp = fg;
@@ -764,27 +827,27 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 // in the ring. (We don't allow scrolling the live grid out of
 // view; the bottom row of the viewport is always the most recent
 // retired row when scrolled.)
-u32 ScrollOffsetMax()
+u32 ScrollOffsetMax(const SessionState& s)
 {
-    return g_state.scrollback_count;
+    return s.scrollback_count;
 }
 
 // Drop any active scroll-back. Called on shell input so a
 // keystroke snaps the viewport to the live grid, matching xterm.
-void ScrollSnapLive()
+void ScrollSnapLive(SessionState& s)
 {
-    g_state.scroll_offset = 0;
+    s.scroll_offset = 0;
 }
 
-void ScrollAdjust(i32 delta)
+void ScrollAdjust(SessionState& s, i32 delta)
 {
-    const u32 max_off = ScrollOffsetMax();
-    i32 next = static_cast<i32>(g_state.scroll_offset) + delta;
+    const u32 max_off = ScrollOffsetMax(s);
+    i32 next = static_cast<i32>(s.scroll_offset) + delta;
     if (next < 0)
         next = 0;
     if (next > static_cast<i32>(max_off))
         next = static_cast<i32>(max_off);
-    g_state.scroll_offset = static_cast<u32>(next);
+    s.scroll_offset = static_cast<u32>(next);
 }
 
 // Per-window wheel hook — mapped at TerminalInit. dz > 0 (wheel
@@ -793,8 +856,9 @@ void ScrollAdjust(i32 delta)
 // Smooth 3-line step per notch (1 line when Shift is held).
 void OnWheel(i32 dz, u8 modifiers)
 {
+    SessionState& s = Active();
     const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
-    g_state.scroll_offset = ux::WheelStepBackOffset(g_state.scroll_offset, ScrollOffsetMax(), dz, step);
+    s.scroll_offset = ux::WheelStepBackOffset(s.scroll_offset, ScrollOffsetMax(s), dz, step);
 }
 
 // ---- Viewport → clipboard --------------------------------------
@@ -810,22 +874,23 @@ void CopyVisibleViewport()
 {
     using duetos::drivers::video::kWindowClipboardMax;
     using duetos::drivers::video::WindowClipboardSetText;
+    SessionState& s = Active();
     char out[kWindowClipboardMax + 1];
     u32 out_len = 0;
-    const u32 k = g_state.scroll_offset;
-    for (u32 y = 0; y < g_state.rows; ++y)
+    const u32 k = s.scroll_offset;
+    for (u32 y = 0; y < s.rows; ++y)
     {
         const Cell* row_src = nullptr;
         u32 grid_y = 0;
         if (y < k)
         {
             const u32 lines_back = k - y - 1;
-            row_src = ScrollbackRow(lines_back);
+            row_src = ScrollbackRow(s, lines_back);
         }
         else
         {
             grid_y = y - k;
-            if (grid_y >= g_state.rows)
+            if (grid_y >= s.rows)
                 continue;
         }
         // Collect printable ASCII per cell, then strip trailing
@@ -834,9 +899,9 @@ void CopyVisibleViewport()
         // dense rectangular grid full of padding.
         u32 row_end = 0;
         char row[kMaxCols + 1];
-        for (u32 x = 0; x < g_state.cols; ++x)
+        for (u32 x = 0; x < s.cols; ++x)
         {
-            const Cell& c = row_src ? row_src[x] : At(x, grid_y);
+            const Cell& c = row_src ? row_src[x] : At(s, x, grid_y);
             char ch = (c.cp == 0) ? ' ' : CpToAscii(c.cp);
             row[x] = ch;
             if (ch != ' ')
@@ -853,21 +918,21 @@ void CopyVisibleViewport()
     WindowClipboardSetText(out);
 }
 
-// ---- Console mirror hook ---------------------------------------
+// ---- ConsoleMux per-session sink callback ----------------------
 //
-// The kernel shell prints to the framebuffer console via the
-// 3,800+ ConsoleWrite* call sites scattered across kernel/shell/.
-// Rather than refactor those, the Terminal app registers as a
-// mirror on the console — every byte the shell writes to the
-// shell-slot buffer also flows here, through the VT parser, into
-// our grid. The framebuffer console can paint or not paint that
-// data independently; this terminal becomes a true second view of
-// the same shell session.
+// Each open Terminal session registers this callback with `console_mux`
+// passing its own `SessionState*` as `user_ctx`. Output emitted to any
+// session (foreground or background) flows straight into that session's
+// VT parser without cross-talk.
 
-void MirrorFromConsole(char c)
+void MuxSinkCallback(duetos::drivers::video::ConsoleSessionId /*sid*/, const char* data, u32 len, void* user_ctx)
 {
-    const u8 byte = static_cast<u8>(c);
-    util::vt::ParserFeed(g_state.parser, &byte, 1);
+    auto* s = static_cast<SessionState*>(user_ctx);
+    if (s == nullptr || !s->in_use || data == nullptr || len == 0u)
+    {
+        return;
+    }
+    util::vt::ParserFeed(s->parser, reinterpret_cast<const u8*>(data), len);
 }
 
 // ---- Initial-grid seed -----------------------------------------
@@ -878,7 +943,7 @@ void MirrorFromConsole(char c)
 // once, feed each row + newline through the parser, and the
 // resulting grid mirrors the console exactly.
 
-void SeedFromConsole()
+void SeedFromConsole(SessionState& s)
 {
     using duetos::drivers::video::kConsoleCols;
     using duetos::drivers::video::kConsoleRows;
@@ -888,10 +953,10 @@ void SeedFromConsole()
         {
             const char ch = duetos::drivers::video::ConsoleShellCharAt(r, c);
             const u8 byte = static_cast<u8>(ch);
-            util::vt::ParserFeed(g_state.parser, &byte, 1);
+            util::vt::ParserFeed(s.parser, &byte, 1);
         }
         const u8 nl[] = {'\r', '\n'};
-        util::vt::ParserFeed(g_state.parser, nl, 2);
+        util::vt::ParserFeed(s.parser, nl, 2);
     }
 }
 
@@ -899,28 +964,39 @@ void SeedFromConsole()
 
 void TerminalInit(WindowHandle handle)
 {
-    g_state.handle = handle;
-    g_state.cur_x = 0;
-    g_state.cur_y = 0;
-    g_state.cur_attr = 0;
-    g_state.cur_fg = kColorDefault;
-    g_state.cur_bg = kColorDefault;
-    g_state.cur_visible = true;
-    ClearAll();
+    duetos::drivers::video::ConsoleMuxInit();
+    g_term_window = handle;
+    for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
+    {
+        g_sessions[i].in_use = false;
+        g_sessions[i].session_id = duetos::drivers::video::kConsoleSessionInvalid;
+    }
+    g_active_slot = 0u;
 
-    util::vt::Callbacks cb = {};
-    cb.cookie = &g_state;
-    cb.print = &OnPrint;
-    cb.execute = &OnExecute;
-    cb.csi = &OnCsi;
-    cb.osc = &OnOsc;
-    util::vt::ParserInit(g_state.parser, cb);
+    SessionState& s0 = g_sessions[0];
+    s0.in_use = true;
+    s0.session_id = duetos::drivers::video::kConsoleSessionDefault;
+    s0.cols = duetos::drivers::video::kConsoleCols;
+    s0.rows = kMaxRows;
+    s0.cur_x = 0;
+    s0.cur_y = 0;
+    s0.cur_attr = 0;
+    s0.cur_fg = kColorDefault;
+    s0.cur_bg = kColorDefault;
+    s0.cur_visible = true;
+    s0.scrollback_head = 0;
+    s0.scrollback_count = 0;
+    s0.scroll_offset = 0;
+    ClearAll(s0);
+    InitSessionParser(s0);
 
     // Pre-populate from whatever's already in the kernel shell's
-    // backing buffer (boot log + first prompt), then register the
-    // live mirror so subsequent ConsoleWrite* calls land here too.
-    SeedFromConsole();
-    duetos::drivers::video::ConsoleRegisterMirror(&MirrorFromConsole);
+    // backing buffer (boot log + first prompt), then bind session 0's
+    // ConsoleMux sink so subsequent ConsoleWrite* calls land here
+    // without double-echoing through the legacy mirror slot.
+    SeedFromConsole(s0);
+    duetos::drivers::video::ConsoleRegisterMirror(nullptr);
+    (void)duetos::drivers::video::ConsoleMuxRegisterSink(s0.session_id, &MuxSinkCallback, &s0);
 
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, &OnWheel);
@@ -928,12 +1004,12 @@ void TerminalInit(WindowHandle handle)
 
 WindowHandle TerminalWindow()
 {
-    return g_state.handle;
+    return g_term_window;
 }
 
 bool TerminalIsOpen()
 {
-    return g_state.handle != kWindowInvalid;
+    return g_term_window != kWindowInvalid;
 }
 
 bool TerminalFeedChar(char c)
@@ -949,12 +1025,13 @@ bool TerminalFeedChar(char c)
     // Any input snaps the viewport to live so the user sees the
     // shell's response, not the historical position they were
     // browsing — same convention as xterm / iTerm / Konsole.
-    // The shell's response flows back to us through the console
-    // mirror — no local echo here. This is the "merge": the
-    // windowed terminal and the framebuffer console both write
-    // to the same shell, and both read its output via the same
-    // ConsoleWrite* path.
-    ScrollSnapLive();
+    SessionState& s = Active();
+    ScrollSnapLive(s);
+    if (s.in_use && s.session_id != duetos::drivers::video::kConsoleSessionInvalid &&
+        duetos::core::ShellActiveSession() != s.session_id)
+    {
+        (void)duetos::core::ShellSwitchSession(s.session_id);
+    }
     if (c == '\r' || c == '\n')
     {
         ++g_terminal_command_count;
@@ -977,14 +1054,15 @@ bool TerminalFeedChar(char c)
 
 bool TerminalFeedArrow(u16 keycode)
 {
+    SessionState& s = Active();
     // Up / Down: scrollback line-by-line while scrolled, else shell
     // history cycle. PgUp / PgDn: scrollback by (rows - 1) for context
     // overlap. Home / End: scrollback limits.
     if (keycode == duetos::drivers::input::kKeyArrowUp)
     {
-        if (g_state.scroll_offset > 0)
+        if (s.scroll_offset > 0)
         {
-            ScrollAdjust(1);
+            ScrollAdjust(s, 1);
             return true;
         }
         duetos::core::ShellHistoryPrev();
@@ -992,9 +1070,9 @@ bool TerminalFeedArrow(u16 keycode)
     }
     if (keycode == duetos::drivers::input::kKeyArrowDown)
     {
-        if (g_state.scroll_offset > 0)
+        if (s.scroll_offset > 0)
         {
-            ScrollAdjust(-1);
+            ScrollAdjust(s, -1);
             return true;
         }
         duetos::core::ShellHistoryNext();
@@ -1002,25 +1080,25 @@ bool TerminalFeedArrow(u16 keycode)
     }
     if (keycode == duetos::drivers::input::kKeyPageUp)
     {
-        const i32 step = (g_state.rows > 1) ? static_cast<i32>(g_state.rows - 1U) : 1;
-        ScrollAdjust(step);
+        const i32 step = (s.rows > 1) ? static_cast<i32>(s.rows - 1U) : 1;
+        ScrollAdjust(s, step);
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyPageDown)
     {
-        const i32 step = (g_state.rows > 1) ? -static_cast<i32>(g_state.rows - 1U) : -1;
-        ScrollAdjust(step);
+        const i32 step = (s.rows > 1) ? -static_cast<i32>(s.rows - 1U) : -1;
+        ScrollAdjust(s, step);
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyHome)
     {
         // Jump to oldest available scrollback line.
-        g_state.scroll_offset = ScrollOffsetMax();
+        s.scroll_offset = ScrollOffsetMax(s);
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyEnd)
     {
-        ScrollSnapLive();
+        ScrollSnapLive(s);
         return true;
     }
     return true;
@@ -1033,29 +1111,21 @@ void TerminalCopyVisibleViewport()
 
 void TerminalFeedBytes(const u8* bytes, u32 len)
 {
-    util::vt::ParserFeed(g_state.parser, bytes, len);
+    util::vt::ParserFeed(Active().parser, bytes, len);
 }
 
 void TerminalClearScreen()
 {
-    ClearAll();
-    g_state.cur_x = 0;
-    g_state.cur_y = 0;
-    ScrollSnapLive();
+    SessionState& s = Active();
+    ClearAll(s);
+    s.cur_x = 0;
+    s.cur_y = 0;
+    ScrollSnapLive(s);
 }
 
 void TerminalReset()
 {
-    g_state.cur_x = 0;
-    g_state.cur_y = 0;
-    g_state.cur_attr = 0;
-    g_state.cur_fg = kColorDefault;
-    g_state.cur_bg = kColorDefault;
-    g_state.scrollback_head = 0;
-    g_state.scrollback_count = 0;
-    g_state.scroll_offset = 0;
-    ClearAll();
-    util::vt::ParserReset(g_state.parser);
+    ResetSessionState(Active());
 }
 
 // --- Self-test --------------------------------------------------
@@ -1063,9 +1133,9 @@ void TerminalReset()
 namespace
 {
 
-bool ExpectCell(u32 x, u32 y, u32 expect_cp, const char* tag)
+bool ExpectCell(const SessionState& s, u32 x, u32 y, u32 expect_cp, const char* tag)
 {
-    if (At(x, y).cp != expect_cp)
+    if (s.grid[y * kMaxCols + x].cp != expect_cp)
     {
         arch::SerialWrite("[terminal-selftest] FAIL ");
         arch::SerialWrite(tag);
@@ -1075,9 +1145,9 @@ bool ExpectCell(u32 x, u32 y, u32 expect_cp, const char* tag)
     return true;
 }
 
-bool ExpectCursor(u32 x, u32 y, const char* tag)
+bool ExpectCursor(const SessionState& s, u32 x, u32 y, const char* tag)
 {
-    if (g_state.cur_x != x || g_state.cur_y != y)
+    if (s.cur_x != x || s.cur_y != y)
     {
         arch::SerialWrite("[terminal-selftest] FAIL ");
         arch::SerialWrite(tag);
@@ -1087,9 +1157,9 @@ bool ExpectCursor(u32 x, u32 y, const char* tag)
     return true;
 }
 
-bool ExpectCellAttrs(u32 x, u32 y, u8 expect_fg, u8 expect_bg, u8 expect_attr, const char* tag)
+bool ExpectCellAttrs(const SessionState& s, u32 x, u32 y, u8 expect_fg, u8 expect_bg, u8 expect_attr, const char* tag)
 {
-    const Cell& c = At(x, y);
+    const Cell& c = s.grid[y * kMaxCols + x];
     if (c.fg != expect_fg || c.bg != expect_bg || c.attr != expect_attr)
     {
         arch::SerialWrite("[terminal-selftest] FAIL ");
@@ -1104,164 +1174,141 @@ bool ExpectCellAttrs(u32 x, u32 y, u8 expect_fg, u8 expect_bg, u8 expect_attr, c
 
 void TerminalSelfTest()
 {
-    // Save real state, install a clean one. `State` is ~131 KiB
+    // Save real state, install a clean one. `SessionState` is ~131 KiB
     // once the scrollback ring is included, so the snapshot lives
     // in BSS (static) rather than on the kernel stack — a stack
     // copy of that size blows the canary on a debug-build's smaller
     // kernel stack (observed: __stack_chk_fail during selftest,
     // 2026-05-21).
-    static State saved;
-    saved = g_state;
-    g_state = {};
-    g_state.handle = kWindowInvalid;
-    g_state.cols = 16;
-    g_state.rows = 4;
-    g_state.cur_visible = false;
-    util::vt::Callbacks cb = {};
-    cb.cookie = &g_state;
-    cb.print = &OnPrint;
-    cb.execute = &OnExecute;
-    cb.csi = &OnCsi;
-    cb.osc = &OnOsc;
-    util::vt::ParserInit(g_state.parser, cb);
+    static SessionState saved;
+    const u32 saved_slot = g_active_slot;
+    const auto saved_shell_sid = duetos::core::ShellActiveSession();
+    g_active_slot = 0u;
+    saved = g_sessions[0];
+    g_sessions[0] = {};
+    g_sessions[0].in_use = true;
+    g_sessions[0].session_id = duetos::drivers::video::kConsoleSessionDefault;
+    g_sessions[0].cols = 16;
+    g_sessions[0].rows = 4;
+    g_sessions[0].cur_visible = false;
+    InitSessionParser(g_sessions[0]);
 
+    SessionState& s = g_sessions[0];
     bool ok = true;
 
     // 1. Plain print + LF.
     const u8 t1[] = {'A', 'B', '\r', '\n', 'C'};
-    util::vt::ParserFeed(g_state.parser, t1, 5);
-    ok &= ExpectCell(0, 0, 'A', "row0col0");
-    ok &= ExpectCell(1, 0, 'B', "row0col1");
-    ok &= ExpectCell(0, 1, 'C', "row1col0");
+    util::vt::ParserFeed(s.parser, t1, 5);
+    ok &= ExpectCell(s, 0, 0, 'A', "row0col0");
+    ok &= ExpectCell(s, 1, 0, 'B', "row0col1");
+    ok &= ExpectCell(s, 0, 1, 'C', "row1col0");
 
     // 2. CSI CUP: move to (1,1) one-based -> (0,0).
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
-    ok &= ExpectCursor(0, 0, "cup-1-1");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
+    ok &= ExpectCursor(s, 0, 0, "cup-1-1");
 
     // 3. CSI CUP: move to (3,5).
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
-    ok &= ExpectCursor(4, 2, "cup-3-5");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
+    ok &= ExpectCursor(s, 4, 2, "cup-3-5");
 
-    // 4. Scroll on overflow. Walking the trace:
-    //   i=0 writes '0' at (0,0), then LF moves cursor to (0,1).
-    //   i=1 writes '1' at (0,1), then LF moves cursor to (0,2).
-    //   i=2 writes '2' at (0,2), then LF moves cursor to (0,3).
-    //   i=3 writes '3' at (0,3), then LF tries (0,4) — scroll;
-    //        the '0' is lost. Row layout: '1','2','3',blank.
-    //   i=4 writes '4' into the now-blank (0,3), then LF scrolls
-    //        again. Final layout: '2','3','4',blank.
+    // 4. Scroll on overflow.
     TerminalReset();
-    g_state.cols = 16;
-    g_state.rows = 4;
-    g_state.cur_visible = false;
+    s.cols = 16;
+    s.rows = 4;
+    s.cur_visible = false;
     for (u32 i = 0; i < 5; ++i)
     {
         const u8 line[] = {static_cast<u8>('0' + i), '\r', '\n'};
-        util::vt::ParserFeed(g_state.parser, line, 3);
+        util::vt::ParserFeed(s.parser, line, 3);
     }
-    ok &= ExpectCell(0, 0, '2', "scroll-row0");
-    ok &= ExpectCell(0, 1, '3', "scroll-row1");
-    ok &= ExpectCell(0, 2, '4', "scroll-row2");
-    ok &= ExpectCell(0, 3, 0, "scroll-row3-blank");
+    ok &= ExpectCell(s, 0, 0, '2', "scroll-row0");
+    ok &= ExpectCell(s, 0, 1, '3', "scroll-row1");
+    ok &= ExpectCell(s, 0, 2, '4', "scroll-row2");
+    ok &= ExpectCell(s, 0, 3, 0, "scroll-row3-blank");
 
     // 5. Erase in display mode 2 — full clear.
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[2J"), 4);
-    ok &= ExpectCell(0, 0, 0, "ed2-clears");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[2J"), 4);
+    ok &= ExpectCell(s, 0, 0, 0, "ed2-clears");
 
     // 6. SGR colours — red fg, then white-on-blue, then reset, then
     //    bright (90-series).
     TerminalReset();
-    g_state.cols = 16;
-    g_state.rows = 4;
-    g_state.cur_visible = false;
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
-    ok &= ExpectCellAttrs(0, 0, /*fg=*/1u, kColorDefault, /*attr=*/0u, "sgr-31-red-fg");
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
-    ok &= ExpectCellAttrs(1, 0, /*fg=*/7u, /*bg=*/4u, /*attr=*/0u, "sgr-37;44-white-on-blue");
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
-    ok &= ExpectCellAttrs(2, 0, kColorDefault, kColorDefault, 0u, "sgr-0-resets-colour");
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
-    ok &= ExpectCellAttrs(3, 0, /*fg=*/10u, kColorDefault, 0u, "sgr-92-bright-green");
+    s.cols = 16;
+    s.rows = 4;
+    s.cur_visible = false;
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
+    ok &= ExpectCellAttrs(s, 0, 0, /*fg=*/1u, kColorDefault, /*attr=*/0u, "sgr-31-red-fg");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
+    ok &= ExpectCellAttrs(s, 1, 0, /*fg=*/7u, /*bg=*/4u, /*attr=*/0u, "sgr-37;44-white-on-blue");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
+    ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, kColorDefault, 0u, "sgr-0-resets-colour");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
+    ok &= ExpectCellAttrs(s, 3, 0, /*fg=*/10u, kColorDefault, 0u, "sgr-92-bright-green");
 
     // 7. Bold mid-sequence preserves prior colour selection.
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
-    ok &= ExpectCellAttrs(4, 0, /*fg=*/3u, kColorDefault, kAttrBold, "sgr-33;1-yellow-bold");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
+    ok &= ExpectCellAttrs(s, 4, 0, /*fg=*/3u, kColorDefault, kAttrBold, "sgr-33;1-yellow-bold");
 
     // 8. 256-colour selector consumes its sub-params so a trailing
     //    SGR (here `;1` = bold) isn't mis-parsed as "reset all".
     TerminalReset();
-    g_state.cols = 16;
-    g_state.rows = 4;
-    g_state.cur_visible = false;
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
-    // fg stays default (256-colour not rendered yet) but bold MUST be set.
-    ok &= ExpectCellAttrs(0, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-38;5;N;1-consumes-and-bolds");
+    s.cols = 16;
+    s.rows = 4;
+    s.cur_visible = false;
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
+    ok &= ExpectCellAttrs(s, 0, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-38;5;N;1-consumes-and-bolds");
 
     // 9. Default-colour codes (39 fg-default / 49 bg-default).
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[39md"), 6);
-    ok &= ExpectCellAttrs(2, 0, kColorDefault, /*bg=*/4u, kAttrBold, "sgr-39-fg-default-bg-stays");
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("\x1b[49me"), 6);
-    ok &= ExpectCellAttrs(3, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-49-bg-default");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[39md"), 6);
+    ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, /*bg=*/4u, kAttrBold, "sgr-39-fg-default-bg-stays");
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[49me"), 6);
+    ok &= ExpectCellAttrs(s, 3, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-49-bg-default");
 
     // 10. Scrollback — write enough lines to retire one into the
     //     ring, then verify ScrollbackRow(0) returns it.
     TerminalReset();
-    g_state.cols = 4;
-    g_state.rows = 2;
-    g_state.cur_visible = false;
-    // Three lines into a 2-row grid: first line scrolls off and
-    // lands in the scrollback ring at depth 0.
-    util::vt::ParserFeed(g_state.parser, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
-    if (g_state.scrollback_count != 1)
+    s.cols = 4;
+    s.rows = 2;
+    s.cur_visible = false;
+    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
+    if (s.scrollback_count != 1)
     {
         arch::SerialWrite("[terminal-selftest] FAIL sb-count\n");
         ok = false;
     }
     {
-        const Cell* row = ScrollbackRow(0);
+        const Cell* row = ScrollbackRow(s, 0);
         if (!row || row[0].cp != 'A' || row[1].cp != 'A')
         {
             arch::SerialWrite("[terminal-selftest] FAIL sb-row0-contents\n");
             ok = false;
         }
     }
-    // Scroll back: the viewport's top row should now show 'AA'
-    // (the retired line) and ScrollOffsetMax should clamp at 1.
-    ScrollAdjust(5); // request 5, clamped to ScrollOffsetMax()
-    if (g_state.scroll_offset != 1)
+    ScrollAdjust(s, 5);
+    if (s.scroll_offset != 1)
     {
         arch::SerialWrite("[terminal-selftest] FAIL sb-clamp\n");
         ok = false;
     }
-    // Snap-to-live drops the offset back to zero.
-    ScrollSnapLive();
-    if (g_state.scroll_offset != 0)
+    ScrollSnapLive(s);
+    if (s.scroll_offset != 0)
     {
         arch::SerialWrite("[terminal-selftest] FAIL sb-snap\n");
         ok = false;
     }
 
-    // 11. CopyVisibleViewport — emits a sensible string with
-    //     trailing-whitespace-trimmed rows. We can't call the
-    //     real WindowClipboardSetText from selftest (compositor
-    //     state); instead verify the in-band shape via a direct
-    //     read of the ring after building it on stack.
-    //     (Smoke-grep: the visible viewport has "AA\nBB\nCC\n"
-    //     wait — only 'BB' and 'CC' are live after the scroll;
-    //     'AA' is in scrollback. Live viewport = "BB\nCC\n".)
-    g_state.scroll_offset = 0;
-    // Hand-roll the same trim+pack the real function does so we
-    // can assert on the result without driving the clipboard ring.
+    // 11. CopyVisibleViewport shape check.
+    s.scroll_offset = 0;
     char vp[16];
     duetos::u32 vp_len = 0;
-    for (duetos::u32 y = 0; y < g_state.rows && vp_len < sizeof(vp); ++y)
+    for (duetos::u32 y = 0; y < s.rows && vp_len < sizeof(vp); ++y)
     {
         duetos::u32 row_end = 0;
         char row[kMaxCols + 1];
-        for (duetos::u32 x = 0; x < g_state.cols; ++x)
+        for (duetos::u32 x = 0; x < s.cols; ++x)
         {
-            const Cell& c = At(x, y);
+            const Cell& c = At(s, x, y);
             const char ch = (c.cp == 0) ? ' ' : CpToAscii(c.cp);
             row[x] = ch;
             if (ch != ' ')
@@ -1281,16 +1328,7 @@ void TerminalSelfTest()
         ok = false;
     }
 
-    // 12. Pass D chrome — header + footer AppLabel bind + bounds
-    //     rebind. We deliberately do NOT call PaintAll here: under
-    //     TTF themes (duet*) AppLabel::PaintSelf would route into
-    //     TtfDrawString -> CompositeCoverage -> FramebufferBlendFill
-    //     at the synthetic (0,0) origin, racing the compositor lock
-    //     before the WM is online and silently halting boot. The
-    //     live DrawFn path exercises the paint once the WM composes
-    //     a real terminal window. The bind + rebind + buffer-non-
-    //     empty + label-bound checks below validate the chrome
-    //     contract without painting.
+    // 12. Pass D chrome bind + bounds rebind.
     BindTerminalChromeOnce();
     RebindTerminalChromeBounds(0U, 0U, 320U, 200U);
     if (g_term_header[0] == '\0' || g_term_footer[0] == '\0')
@@ -1304,8 +1342,7 @@ void TerminalSelfTest()
         ok = false;
     }
 
-    // 13. Footer must advertise "Ctrl+C" (F-037 — interrupt hint).
-    //     Inline substring scan; no libc strstr in freestanding kernel.
+    // 13. Footer must advertise "Ctrl+C".
     {
         const char* needle = "Ctrl+C";
         const char* hay = g_term_footer;
@@ -1334,42 +1371,79 @@ void TerminalSelfTest()
     // 14. Smooth mouse-wheel scrollback + Home/End + Ctrl+L clear screen.
     {
         TerminalReset();
-        g_state.cols = 8;
-        g_state.rows = 2;
-        g_state.cur_visible = false;
+        s.cols = 8;
+        s.rows = 2;
+        s.cur_visible = false;
         for (u32 i = 0; i < 8; ++i)
         {
             const u8 ln[] = {static_cast<u8>('0' + i), '\r', '\n'};
-            util::vt::ParserFeed(g_state.parser, ln, 3);
+            util::vt::ParserFeed(s.parser, ln, 3);
         }
-        const u32 sb = g_state.scrollback_count;
+        const u32 sb = s.scrollback_count;
         OnWheel(1, 0U);
-        if (sb >= 3U && g_state.scroll_offset != 3U)
+        if (sb >= 3U && s.scroll_offset != 3U)
         {
             arch::SerialWrite("[terminal-selftest] FAIL smooth-wheel\n");
             ok = false;
         }
         TerminalFeedArrow(duetos::drivers::input::kKeyHome);
-        if (g_state.scroll_offset != sb)
+        if (s.scroll_offset != sb)
         {
             arch::SerialWrite("[terminal-selftest] FAIL home-scrollback\n");
             ok = false;
         }
         TerminalFeedArrow(duetos::drivers::input::kKeyEnd);
-        if (g_state.scroll_offset != 0U)
+        if (s.scroll_offset != 0U)
         {
             arch::SerialWrite("[terminal-selftest] FAIL end-snap-live\n");
             ok = false;
         }
         TerminalFeedChar(static_cast<char>(0x0C)); // Ctrl+L
-        if (At(0, 0).cp != 0 || g_state.cur_x != 0 || g_state.cur_y != 0 || g_state.scrollback_count != sb)
+        if (At(s, 0, 0).cp != 0 || s.cur_x != 0 || s.cur_y != 0 || s.scrollback_count != sb)
         {
             arch::SerialWrite("[terminal-selftest] FAIL ctrl-l-clear\n");
             ok = false;
         }
     }
 
-    g_state = saved;
+    // 15. Multi-session isolation + switch + close via ConsoleMux.
+    {
+        const auto s2 = TerminalCreateSession("tab2");
+        if (s2 == duetos::drivers::video::kConsoleSessionInvalid)
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL mux-create\n");
+            ok = false;
+        }
+        else
+        {
+            // Write to s2 via ConsoleMux while s0 is active; s0 must not see it.
+            duetos::drivers::video::ConsoleMuxWriteSessionStr(s2, "TAB2");
+            if (At(s, 0, 0).cp == 'T')
+            {
+                arch::SerialWrite("[terminal-selftest] FAIL mux-leak-to-s0\n");
+                ok = false;
+            }
+            if (!TerminalSwitchSession(s2))
+            {
+                arch::SerialWrite("[terminal-selftest] FAIL mux-switch\n");
+                ok = false;
+            }
+            else
+            {
+                ok &= ExpectCell(Active(), 0, 0, 'T', "mux-s2-cell0");
+                ok &= ExpectCell(Active(), 3, 0, '2', "mux-s2-cell3");
+            }
+            if (!TerminalCloseSession(s2) || TerminalActiveSession() != duetos::drivers::video::kConsoleSessionDefault)
+            {
+                arch::SerialWrite("[terminal-selftest] FAIL mux-close\n");
+                ok = false;
+            }
+        }
+    }
+
+    g_sessions[0] = saved;
+    g_active_slot = saved_slot;
+    (void)duetos::core::ShellSwitchSession(saved_shell_sid);
     g_terminal_self_test_passed = ok;
     if (ok)
         arch::SerialWrite("[terminal-selftest] PASS\n");
@@ -1387,9 +1461,10 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
         return 0u;
     }
 
+    const SessionState& s = Active();
     // Fallback to framebuffer console shell buffer when Terminal grid has not
     // yet been sized by a window draw pass.
-    if (g_state.rows == 0u || g_state.cols == 0u)
+    if (s.rows == 0u || s.cols == 0u)
     {
         using duetos::drivers::video::ConsoleShellCharAt;
         using duetos::drivers::video::kConsoleCols;
@@ -1437,8 +1512,8 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
     }
 
     // Live grid has rows [0 .. active_rows-1] plus scrollback_count retired rows.
-    const u32 active_rows = (g_state.cur_y + 1u <= g_state.rows) ? (g_state.cur_y + 1u) : g_state.rows;
-    const u32 total_avail = g_state.scrollback_count + active_rows;
+    const u32 active_rows = (s.cur_y + 1u <= s.rows) ? (s.cur_y + 1u) : s.rows;
+    const u32 total_avail = s.scrollback_count + active_rows;
     const u32 take = (total_avail < max_lines) ? total_avail : max_lines;
     const u32 first_virtual = total_avail - take;
 
@@ -1447,25 +1522,25 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
         const u32 vrow = first_virtual + i;
         const Cell* row_src = nullptr;
         u32 grid_y = 0u;
-        if (vrow < g_state.scrollback_count)
+        if (vrow < s.scrollback_count)
         {
-            const u32 lines_back = g_state.scrollback_count - 1u - vrow;
-            row_src = ScrollbackRow(lines_back);
+            const u32 lines_back = s.scrollback_count - 1u - vrow;
+            row_src = ScrollbackRow(s, lines_back);
         }
         else
         {
-            grid_y = vrow - g_state.scrollback_count;
-            if (grid_y >= g_state.rows)
+            grid_y = vrow - s.scrollback_count;
+            if (grid_y >= s.rows)
             {
-                grid_y = g_state.rows - 1u;
+                grid_y = s.rows - 1u;
             }
         }
         char* dst = out_buf + i * line_stride;
         u32 len = 0u;
         u32 trim = 0u;
-        for (u32 x = 0u; x < g_state.cols && len + 1u < line_stride; ++x)
+        for (u32 x = 0u; x < s.cols && len + 1u < line_stride; ++x)
         {
-            const Cell& c = (row_src != nullptr) ? row_src[x] : At(x, grid_y);
+            const Cell& c = (row_src != nullptr) ? row_src[x] : s.grid[grid_y * kMaxCols + x];
             const char ch = (c.cp == 0u) ? ' ' : CpToAscii(c.cp);
             dst[len++] = ch;
             if (ch != ' ')
@@ -1495,18 +1570,156 @@ u32 TerminalCommandCount()
 
 bool TerminalGetCursor(u32* out_col, u32* out_row)
 {
-    if (g_state.rows == 0u || g_state.cols == 0u)
+    const SessionState& s = Active();
+    if (s.rows == 0u || s.cols == 0u)
     {
         return false;
     }
     if (out_col != nullptr)
     {
-        *out_col = g_state.cur_x;
+        *out_col = s.cur_x;
     }
     if (out_row != nullptr)
     {
-        *out_row = g_state.cur_y;
+        *out_row = s.cur_y;
     }
+    return true;
+}
+
+duetos::drivers::video::ConsoleSessionId TerminalActiveSession()
+{
+    const SessionState& s = Active();
+    return s.in_use ? s.session_id : duetos::drivers::video::kConsoleSessionDefault;
+}
+
+u32 TerminalSessionCount()
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
+    {
+        if (g_sessions[i].in_use)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name)
+{
+    u32 free_slot = kMaxTerminalSessions;
+    for (u32 i = 1u; i < kMaxTerminalSessions; ++i)
+    {
+        if (!g_sessions[i].in_use)
+        {
+            free_slot = i;
+            break;
+        }
+    }
+    if (free_slot >= kMaxTerminalSessions)
+    {
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+    const auto sid = duetos::drivers::video::ConsoleMuxCreateSession(name);
+    if (sid == duetos::drivers::video::kConsoleSessionInvalid)
+    {
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+
+    SessionState& s = g_sessions[free_slot];
+    const SessionState& cur = Active();
+    s.in_use = true;
+    s.session_id = sid;
+    s.cols = (cur.cols > 0u) ? cur.cols : duetos::drivers::video::kConsoleCols;
+    s.rows = (cur.rows > 0u) ? cur.rows : kMaxRows;
+    s.cur_visible = true;
+    InitSessionParser(s);
+    ResetSessionState(s);
+    (void)duetos::drivers::video::ConsoleMuxRegisterSink(sid, &MuxSinkCallback, &s);
+    return sid;
+}
+
+bool TerminalSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    g_active_slot = slot;
+    (void)duetos::core::ShellSwitchSession(sid);
+    return true;
+}
+
+bool TerminalCloseSession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    if (sid == duetos::drivers::video::kConsoleSessionDefault)
+    {
+        return false;
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions || slot == 0u)
+    {
+        return false;
+    }
+    (void)duetos::drivers::video::ConsoleMuxRegisterSink(sid, nullptr, nullptr);
+    (void)duetos::drivers::video::ConsoleMuxCloseSession(sid);
+    g_sessions[slot].in_use = false;
+    g_sessions[slot].session_id = duetos::drivers::video::kConsoleSessionInvalid;
+    if (g_active_slot == slot)
+    {
+        g_active_slot = 0u;
+        (void)duetos::core::ShellSwitchSession(g_sessions[0].session_id);
+    }
+    return true;
+}
+
+bool TerminalNextSession()
+{
+    if (TerminalSessionCount() <= 1u)
+    {
+        return false;
+    }
+    for (u32 step = 1u; step <= kMaxTerminalSessions; ++step)
+    {
+        const u32 idx = (g_active_slot + step) % kMaxTerminalSessions;
+        if (g_sessions[idx].in_use)
+        {
+            return TerminalSwitchSession(g_sessions[idx].session_id);
+        }
+    }
+    return false;
+}
+
+bool TerminalPrevSession()
+{
+    if (TerminalSessionCount() <= 1u)
+    {
+        return false;
+    }
+    for (u32 step = 1u; step <= kMaxTerminalSessions; ++step)
+    {
+        const u32 idx = (g_active_slot + kMaxTerminalSessions - step) % kMaxTerminalSessions;
+        if (g_sessions[idx].in_use)
+        {
+            return TerminalSwitchSession(g_sessions[idx].session_id);
+        }
+    }
+    return false;
+}
+
+bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, const duetos::u8* bytes, duetos::u32 len)
+{
+    if (bytes == nullptr || len == 0u)
+    {
+        return false;
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    util::vt::ParserFeed(g_sessions[slot].parser, bytes, len);
     return true;
 }
 

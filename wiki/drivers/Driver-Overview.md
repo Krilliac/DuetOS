@@ -114,8 +114,8 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `storage` | 4 | `kernel/drivers/storage/` |
 | `tpm` | 3 | `kernel/drivers/tpm/` |
-| `usb` | 21 | `kernel/drivers/usb/` |
-| `video` | 54 | `kernel/drivers/video/` |
+| `usb` | 22 | `kernel/drivers/usb/` |
+| `video` | 56 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

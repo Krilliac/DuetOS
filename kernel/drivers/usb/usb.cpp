@@ -87,6 +87,16 @@ bool HubProbe(u8 subclass, u8 prog_if)
     return false;
 }
 
+bool AudioProbe(u8 subclass, u8 prog_if)
+{
+    arch::SerialWrite("[usb-audio] probe subclass=");
+    arch::SerialWriteHex(subclass);
+    arch::SerialWrite(" prog_if=");
+    arch::SerialWriteHex(prog_if);
+    arch::SerialWrite(prog_if == 0x20u ? " uac2=ready\n" : " uac1=ready\n");
+    return subclass == 0x01u || subclass == 0x02u;
+}
+
 bool VideoProbe(u8 subclass, u8 prog_if)
 {
     arch::SerialWrite("[usb-video] probe subclass=");
@@ -144,11 +154,9 @@ bool WirelessProbe(u8 subclass, u8 prog_if)
 }
 
 constexpr UsbClassDriver kClassDrivers[] = {
-    {kUsbClassHid, "hid", HidProbe},
-    {kUsbClassMsc, "msc", MscProbe},
-    {kUsbClassHub, "hub", HubProbe},
-    {kUsbClassVideo, "video", VideoProbe},
-    {kUsbClassWireless, "wireless", WirelessProbe},
+    {kUsbClassAudio, "audio", AudioProbe}, {kUsbClassHid, "hid", HidProbe},
+    {kUsbClassMsc, "msc", MscProbe},       {kUsbClassHub, "hub", HubProbe},
+    {kUsbClassVideo, "video", VideoProbe}, {kUsbClassWireless, "wireless", WirelessProbe},
 };
 
 // xHCI capability registers (offsets at the base of the
