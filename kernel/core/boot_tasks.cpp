@@ -35,9 +35,11 @@
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/net/net.h"
 #include "drivers/power/backlight.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/video/aero_start_menu.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/alt_tab_hud_core.h"
 #include "drivers/video/calendar.h"
@@ -52,6 +54,7 @@
 #include "drivers/video/modal_input.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/snap_zone_core.h"
@@ -59,19 +62,25 @@
 #include "drivers/video/svg.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/titlebar_buttons.h"
+#include "drivers/video/top_strip.h"
 #include "drivers/video/tray_flyout.h"
 #include "drivers/video/ttf.h"
-#include "drivers/video/volume_flyout.h"
 #include "drivers/video/ttf_raster.h"
+#include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
+#include "mm/frame_allocator.h"
+#include "net/wireguard.h"
+#include "power/suspend.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sched/sched_sample_ring.h"
 #include "security/auth.h"
 #include "security/broker.h"
+#include "security/guard.h"
 #include "security/login.h"
 #include "shell/shell.h"
 #include "subsystems/audio/audio_backend.h"
@@ -97,11 +106,82 @@ duetos::u64 s_shared_counter = 0;
 // implement the Ctrl+Esc shortcut.
 void StartMenuToggle();
 
+duetos::u32 CcListAudioStreams(duetos::drivers::video::ControlCenterAudioStream* out, duetos::u32 max_streams)
+{
+    if (out == nullptr || max_streams == 0u)
+    {
+        return 0u;
+    }
+    duetos::subsystems::audio::AudioOwnerMixerEntry raw[4]{};
+    const duetos::u32 cap = (max_streams < 4u) ? max_streams : 4u;
+    const duetos::u32 got = duetos::subsystems::audio::AudioListOwnerMixers(raw, cap);
+    for (duetos::u32 i = 0u; i < got; ++i)
+    {
+        out[i] = {};
+        out[i].pid = raw[i].pid;
+        out[i].volume = raw[i].volume_pct;
+        out[i].muted = raw[i].muted;
+        out[i].abi_kind = raw[i].abi_kind;
+        for (duetos::u32 c = 0u; c + 1u < sizeof(out[i].name) && raw[i].name[c] != '\0'; ++c)
+        {
+            out[i].name[c] = raw[i].name[c];
+        }
+    }
+    return got;
+}
+
+bool CcSetAudioStreamVol(duetos::u64 pid, duetos::u8 pct)
+{
+    return duetos::subsystems::audio::AudioSetOwnerVolume(pid, pct);
+}
+
+bool CcToggleAudioStreamMute(duetos::u64 pid)
+{
+    return duetos::subsystems::audio::AudioToggleOwnerMute(pid);
+}
+
+void EnsureControlCenterCallbacksWired()
+{
+    static constinit bool s_cc_wired = false;
+    if (!__atomic_load_n(&s_cc_wired, __ATOMIC_ACQUIRE))
+    {
+        duetos::drivers::video::ControlCenterSetAudioCallbacks(&CcListAudioStreams, &CcSetAudioStreamVol,
+                                                               &CcToggleAudioStreamMute);
+        __atomic_store_n(&s_cc_wired, true, __ATOMIC_RELEASE);
+    }
+}
+
+void SyncControlCenterTelemetryOutsideLock(bool* out_guard_on, bool* out_wg_on, bool* out_vtd_on)
+{
+    *out_guard_on = (duetos::security::GuardMode() != duetos::security::Mode::Off);
+    const auto wg_st = duetos::net::wireguard::StatsRead();
+    *out_wg_on = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
+    *out_vtd_on = duetos::drivers::iommu::IommuEnableEffective();
+}
+
+void ApplyControlCenterStatusLocked(bool guard_on, bool wg_on, bool vtd_on)
+{
+    using namespace duetos::drivers::video;
+    const bool bsp_on = (ShellStyleCurrent().tiling_mode == ShellTilingMode::AutoBsp);
+    const bool aero_dark = (ThemeCurrentId() == ThemeId::DuetAero);
+    ControlCenterSyncStatus(guard_on, wg_on, vtd_on, bsp_on, aero_dark);
+}
+
+void NotifyShowKindSafe(const char* text, duetos::drivers::video::NotifyKind kind)
+{
+    duetos::drivers::video::CompositorLock();
+    duetos::drivers::video::NotifyShowKind(text, kind);
+    duetos::drivers::video::CompositorUnlock();
+}
+
 } // namespace
 
 void UiTickerTask(void*)
 {
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
+    duetos::u64 prev_cpu_total = 0;
+    duetos::u64 prev_cpu_idle = 0;
+    bool cpu_seeded = false;
     for (;;)
     {
         duetos::sched::SchedSleepTicks(100);
@@ -148,7 +228,34 @@ void UiTickerTask(void*)
         // app hasn't been initialised yet.
         duetos::apps::sysmon::SysmonTick();
         duetos::apps::dbg::DbgTick();
+        const auto sched_st = duetos::sched::SchedStatsRead();
+        duetos::u32 cpu_pct = 0u;
+        if (cpu_seeded && sched_st.total_ticks > prev_cpu_total)
+        {
+            const duetos::u64 td = sched_st.total_ticks - prev_cpu_total;
+            const duetos::u64 id = (sched_st.idle_ticks > prev_cpu_idle) ? (sched_st.idle_ticks - prev_cpu_idle) : 0ULL;
+            const duetos::u64 bd = (td > id) ? (td - id) : 0ULL;
+            cpu_pct = static_cast<duetos::u32>((bd * 100ULL) / td);
+            if (cpu_pct > 100u)
+                cpu_pct = 100u;
+        }
+        prev_cpu_total = sched_st.total_ticks;
+        prev_cpu_idle = sched_st.idle_ticks;
+        cpu_seeded = true;
+        const duetos::u64 tot_frames = duetos::mm::TotalFrames();
+        const duetos::u64 free_frames = duetos::mm::FreeFramesCount();
+        const duetos::u64 used_frames = (tot_frames > free_frames) ? (tot_frames - free_frames) : 0ULL;
+        const auto wg_st = duetos::net::wireguard::StatsRead();
+        duetos::drivers::video::TopStripTelemetry strip_tel{};
+        strip_tel.cpu_pct = cpu_pct;
+        strip_tel.ram_total_mb = static_cast<duetos::u32>((tot_frames * 4ULL) >> 10);
+        strip_tel.ram_used_mb = static_cast<duetos::u32>((used_frames * 4ULL) >> 10);
+        strip_tel.vtd_active = duetos::drivers::iommu::IommuEnableEffective();
+        strip_tel.wg0_up = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
+        strip_tel.guard_enforcing = (duetos::security::GuardMode() == duetos::security::Mode::Enforce);
+
         duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
         // F-029: drive the Display panel's resolution revert-timeout
         // here — OUTSIDE the compose pass (DesktopCompose below) but
         // under the compositor lock, so the framebuffer rebind +
@@ -483,6 +590,19 @@ void CloseOverlaysForQuickLauncher()
     {
         TrayFlyoutClose();
     }
+    if (ControlCenterIsOpen())
+    {
+        ControlCenterClose();
+    }
+    if (AeroStartMenuIsOpen())
+    {
+        AeroStartMenuClose();
+    }
+    if (TopStripIsMenuOpen())
+    {
+        TopStripCloseMenu();
+    }
+    DesktopSnapGridHide();
 }
 
 // Execute a pending action activated from the Quick-Search overlay.
@@ -721,7 +841,556 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
                                                             : "[ui] quick-launch tile-right\n");
         break;
     }
+    case QuickLaunchCommand::OpenPath:
+    {
+        CompositorLock();
+        DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
+        if (act.label[0] != '\0')
+        {
+            NotifyShow(act.label);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette open-path\n");
+        break;
+    }
+    case QuickLaunchCommand::RunShellCommand:
+    {
+        CompositorLock();
+        if (!QuakeShellIsTargetOpen())
+        {
+            QuakeShellOpen();
+        }
+        duetos::u32 start = (act.label[0] == '>') ? 1u : 0u;
+        while (act.label[start] == ' ' || act.label[start] == '\t')
+        {
+            ++start;
+        }
+        for (duetos::u32 i = start; act.label[i] != '\0'; ++i)
+        {
+            (void)duetos::apps::terminal::TerminalFeedCharDirect(act.label[i]);
+        }
+        (void)duetos::apps::terminal::TerminalFeedCharDirect('\n');
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette run-shell\n");
+        break;
+    }
+    case QuickLaunchCommand::CopyMathResult:
+    {
+        char num_buf[32]{};
+        duetos::i64 val = act.math_value;
+        duetos::u32 pos = 0u;
+        if (val < 0)
+        {
+            num_buf[pos++] = '-';
+        }
+        duetos::u64 mag = (val < 0) ? (static_cast<duetos::u64>(-(val + 1)) + 1ULL) : static_cast<duetos::u64>(val);
+        char rev[24]{};
+        duetos::u32 ri = 0u;
+        if (mag == 0ULL)
+        {
+            rev[ri++] = '0';
+        }
+        else
+        {
+            while (mag > 0ULL && ri < 24u)
+            {
+                rev[ri++] = static_cast<char>('0' + (mag % 10ULL));
+                mag /= 10ULL;
+            }
+        }
+        while (ri > 0u && pos + 1u < sizeof(num_buf))
+        {
+            num_buf[pos++] = rev[--ri];
+        }
+        num_buf[pos] = '\0';
+        CompositorLock();
+        WindowClipboardSetText(num_buf);
+        NotifyShow(act.label[0] != '\0' ? act.label : num_buf);
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette copy-math\n");
+        break;
+    }
+    case QuickLaunchCommand::ThemeDuetAero:
+    case QuickLaunchCommand::ThemeDuetAeroLight:
+    {
+        const ThemeId target_id =
+            (act.cmd == QuickLaunchCommand::ThemeDuetAeroLight) ? ThemeId::DuetAeroLight : ThemeId::DuetAero;
+        CompositorLock();
+        ThemeSet(target_id);
+        ThemeApplyToAll();
+        NotifyShow(ThemeIdName(target_id));
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette theme-aero\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleBspTiling:
+    {
+        CompositorLock();
+        DesktopToggleBspTiling();
+        NotifyShow((ShellStyleCurrent().tiling_mode == ShellTilingMode::AutoBsp) ? "bsp tiling on" : "floating wm");
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette toggle-bsp\n");
+        break;
+    }
+    case QuickLaunchCommand::SwitchWorkspace:
+    {
+        CompositorLock();
+        DesktopSetActiveWorkspace(act.target);
+        NotifyShow((act.target < 4u) ? (act.label[0] != '\0' ? act.label : "workspace") : "workspace");
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette workspace\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleQuakeShell:
+    {
+        CompositorLock();
+        QuakeShellToggle();
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette quake-shell\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleControlCenter:
+    {
+        bool guard_on = false, wg_on = false, vtd_on = false;
+        SyncControlCenterTelemetryOutsideLock(&guard_on, &wg_on, &vtd_on);
+        CompositorLock();
+        if (ControlCenterIsOpen())
+        {
+            ControlCenterClose();
+        }
+        else
+        {
+            ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
+            const auto fb = FramebufferGet();
+            const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
+            const duetos::u32 fb_h = fb.height ? fb.height : 768u;
+            duetos::u32 ax = (fb_w > 16u) ? (fb_w - 16u) : fb_w;
+            duetos::u32 ay = (fb_h > 48u) ? (fb_h - 48u) : fb_h;
+            duetos::u32 cw = 0, ch = 0;
+            TaskbarControlCenterBounds(&ax, &ay, &cw, &ch);
+            ControlCenterOpen(ax + cw, ay, false);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] palette control-center\n");
+        break;
+    }
+    case QuickLaunchCommand::SleepS3:
+    {
+        CompositorLock();
+        CloseOverlaysForQuickLauncher();
+        compose_desktop_locked();
+        CompositorUnlock();
+        const auto out = duetos::power::PowerSuspendToRam();
+        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
+                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SerialWrite("[ui] s3 trigger complete\n");
+        break;
+    }
     case QuickLaunchCommand::None:
+    default:
+        break;
+    }
+}
+
+void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterAction& act)
+{
+    using namespace duetos::drivers::video;
+    using duetos::arch::SerialWrite;
+    if (!act.IsValid())
+    {
+        return;
+    }
+    auto recompose = [](const char* toast = nullptr)
+    {
+        bool guard_on = false, wg_on = false, vtd_on = false;
+        SyncControlCenterTelemetryOutsideLock(&guard_on, &wg_on, &vtd_on);
+        CompositorLock();
+        ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
+        if (toast != nullptr)
+        {
+            NotifyShow(toast);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+    };
+    switch (act.kind)
+    {
+    case ControlCenterActionKind::ToggleGuard:
+    {
+        const auto cur = duetos::security::GuardMode();
+        const auto next = (cur == duetos::security::Mode::Enforce) ? duetos::security::Mode::Advisory
+                                                                   : duetos::security::Mode::Enforce;
+        duetos::security::SetGuardMode(next);
+        recompose(next == duetos::security::Mode::Enforce ? "guard: enforce" : "guard: advisory");
+        SerialWrite("[ui] cc toggle guard\n");
+        break;
+    }
+    case ControlCenterActionKind::ToggleWireGuard:
+    {
+        recompose("wg0 status refreshed");
+        SerialWrite("[ui] cc wireguard\n");
+        break;
+    }
+    case ControlCenterActionKind::ToggleVtd:
+    {
+        recompose(duetos::drivers::iommu::IommuEnableEffective() ? "VT-d IOMMU: active" : "VT-d IOMMU: inactive");
+        SerialWrite("[ui] cc vtd\n");
+        break;
+    }
+    case ControlCenterActionKind::ToggleAutoBsp:
+    {
+        bool bsp_now = false;
+        CompositorLock();
+        DesktopToggleBspTiling();
+        bsp_now = (ShellStyleCurrent().tiling_mode == ShellTilingMode::AutoBsp);
+        CompositorUnlock();
+        recompose(bsp_now ? "bsp tiling on" : "floating wm");
+        SerialWrite("[ui] cc bsp\n");
+        break;
+    }
+    case ControlCenterActionKind::ToggleAeroTheme:
+    {
+        ThemeId next = ThemeId::DuetAero;
+        CompositorLock();
+        const ThemeId cur = ThemeCurrentId();
+        next = (cur == ThemeId::DuetAero) ? ThemeId::DuetAeroLight : ThemeId::DuetAero;
+        ThemeSet(next);
+        ThemeApplyToAll();
+        CompositorUnlock();
+        recompose(ThemeIdName(next));
+        SerialWrite("[ui] cc aero theme\n");
+        break;
+    }
+    case ControlCenterActionKind::SetBrightness:
+        (void)duetos::drivers::power::BacklightSetPercent(static_cast<duetos::i32>(act.value), nullptr);
+        recompose();
+        break;
+    case ControlCenterActionKind::SetMasterVolume:
+        duetos::subsystems::audio::AudioSetMasterVolume(act.value);
+        duetos::subsystems::audio::AudioSetMuted(false);
+        recompose();
+        break;
+    case ControlCenterActionKind::ToggleMasterMute:
+        duetos::subsystems::audio::AudioSetMuted(act.bool_val);
+        recompose();
+        break;
+    case ControlCenterActionKind::SetStreamVolume:
+        (void)duetos::subsystems::audio::AudioSetOwnerVolume(act.pid, act.value);
+        recompose();
+        break;
+    case ControlCenterActionKind::ToggleStreamMute:
+        (void)duetos::subsystems::audio::AudioSetOwnerMute(act.pid, act.bool_val);
+        recompose();
+        break;
+    case ControlCenterActionKind::SleepS3:
+    {
+        CompositorLock();
+        ControlCenterClose();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        const auto out = duetos::power::PowerSuspendToRam();
+        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
+                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SerialWrite("[ui] cc s3 complete\n");
+        break;
+    }
+    case ControlCenterActionKind::None:
+    default:
+        break;
+    }
+}
+
+void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
+{
+    using namespace duetos::drivers::video;
+    using duetos::arch::SerialWrite;
+    if (!act.IsValid())
+    {
+        return;
+    }
+    switch (act.kind)
+    {
+    case AeroStartActionKind::LaunchRoleApp:
+    {
+        CompositorLock();
+        DispatchBootMenuAction(100u + act.target, 0u, 0u);
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case AeroStartActionKind::DispatchMenuAction:
+    {
+        CompositorLock();
+        if (act.target == kAeroStartActionPe64Prompt)
+        {
+            DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
+            NotifyShow("Browse /APPS or press Ctrl+Space for .exe");
+        }
+        else if (act.target == kAeroStartActionElfShell)
+        {
+            DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Terminal), 0u, 0u);
+        }
+        else
+        {
+            DispatchBootMenuAction(act.target, 0u, 0u);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case AeroStartActionKind::OpenPath:
+    {
+        CompositorLock();
+        DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
+        if (act.path[0] != '\0')
+        {
+            NotifyShow(act.path);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case AeroStartActionKind::OpenCommandPalette:
+    {
+        CompositorLock();
+        CloseOverlaysForQuickLauncher();
+        QuickLauncherOpenPalette(act.label);
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case AeroStartActionKind::LockScreen:
+    {
+        duetos::core::SessionRestoreSave();
+        CompositorLock();
+        if (!duetos::core::LoginIsActive())
+        {
+            duetos::core::AuthLogout();
+            duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+        }
+        CompositorUnlock();
+        SerialWrite("[ui] aero-start lock\n");
+        break;
+    }
+    case AeroStartActionKind::Restart:
+        CompositorLock();
+        DispatchBootMenuAction(40u, 0u, 0u);
+        CompositorUnlock();
+        break;
+    case AeroStartActionKind::SleepS3:
+    {
+        const auto out = duetos::power::PowerSuspendToRam();
+        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
+                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        break;
+    }
+    case AeroStartActionKind::Shutdown:
+        CompositorLock();
+        DispatchBootMenuAction(41u, 0u, 0u);
+        CompositorUnlock();
+        break;
+    case AeroStartActionKind::None:
+    default:
+        break;
+    }
+}
+
+void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
+{
+    using namespace duetos::drivers::video;
+    if (!act.IsValid())
+    {
+        return;
+    }
+    switch (act.kind)
+    {
+    case TopStripActionKind::OpenStart:
+    {
+        CompositorLock();
+        CloseOverlaysForQuickLauncher();
+        AeroStartMenuToggle(8u);
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::OpenPalette:
+    {
+        CompositorLock();
+        CloseOverlaysForQuickLauncher();
+        QuickLauncherOpenPalette();
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::SwitchWorkspace:
+    {
+        CompositorLock();
+        DesktopSetActiveWorkspace(act.arg0);
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::ToggleTiling:
+    {
+        CompositorLock();
+        DesktopToggleBspTiling();
+        NotifyShow((ShellStyleCurrent().tiling_mode == ShellTilingMode::AutoBsp) ? "bsp tiling on" : "floating wm");
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::OpenControlCenter:
+    {
+        bool guard_on = false, wg_on = false, vtd_on = false;
+        SyncControlCenterTelemetryOutsideLock(&guard_on, &wg_on, &vtd_on);
+        CompositorLock();
+        if (ControlCenterIsOpen())
+        {
+            ControlCenterClose();
+        }
+        else
+        {
+            ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
+            const auto fb = FramebufferGet();
+            const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
+            ControlCenterOpen((fb_w > 24u) ? (fb_w - 24u) : fb_w, kTopStripHeight + 2u, true);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::ToggleCalendar:
+    {
+        CompositorLock();
+        if (CalendarIsOpen())
+        {
+            CalendarClose();
+        }
+        else
+        {
+            const auto fb = FramebufferGet();
+            const duetos::u32 fb_w = fb.width ? fb.width : 1024u;
+            const duetos::u32 pw = CalendarPanelWidth();
+            CalendarOpen((fb_w > pw + 12u) ? (fb_w - pw - 12u) : 0u, kTopStripHeight + 2u);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::GlobalMenuCommand:
+    {
+        CompositorLock();
+        if (act.arg0 == 0u) // File
+        {
+            if (act.arg1 == 0u)
+                DispatchBootMenuAction(117u, 0u, 0u);
+            else if (act.arg1 == 1u)
+                DispatchBootMenuAction(104u, 0u, 0u);
+            else if (act.arg1 == 2u)
+            {
+                CloseOverlaysForQuickLauncher();
+                QuickLauncherOpenPalette();
+            }
+            else if (act.arg1 == 3u)
+            {
+                const WindowHandle active = WindowActive();
+                if (active != kWindowInvalid)
+                {
+                    if (WindowOwnerPid(active) > 0)
+                        WindowPostMessage(active, 0x0010u, 0, 0);
+                    else
+                        WindowSetVisible(active, false);
+                }
+            }
+        }
+        else if (act.arg0 == 1u) // Edit
+        {
+            if (act.arg1 == 0u)
+                DispatchBootMenuAction(70u, 0u, 0u);
+            else if (act.arg1 == 1u)
+                DispatchBootMenuAction(71u, 0u, 0u);
+            else if (act.arg1 == 2u)
+            {
+                duetos::apps::settings::SettingsSetActivePanel(duetos::apps::settings::Panel::Display);
+                DispatchBootMenuAction(107u, 0u, 0u);
+            }
+        }
+        else if (act.arg0 == 2u) // View
+        {
+            if (act.arg1 == 0u)
+            {
+                const ThemeId next =
+                    (ThemeCurrentId() == ThemeId::DuetAero) ? ThemeId::DuetAeroLight : ThemeId::DuetAero;
+                ThemeSet(next);
+                ThemeApplyToAll();
+            }
+            else if (act.arg1 == 1u)
+                ShellStyleToggleTopStrip();
+            else if (act.arg1 == 2u)
+                ShellStyleToggleTaskbarAlign();
+            else if (act.arg1 == 3u)
+                (void)WindowShowDesktopToggle();
+        }
+        else if (act.arg0 == 3u) // Window
+        {
+            const WindowHandle active = WindowActive();
+            if (act.arg1 == 0u)
+                DesktopToggleBspTiling();
+            else if (act.arg1 == 1u && active != kWindowInvalid)
+                WindowSnapLeft(active);
+            else if (act.arg1 == 2u && active != kWindowInvalid)
+                WindowSnapRight(active);
+            else if (act.arg1 == 3u && active != kWindowInvalid)
+                WindowMaximize(active);
+        }
+        else if (act.arg0 == 4u) // Help
+        {
+            if (act.arg1 == 0u)
+                DispatchBootMenuAction(110u, 0u, 0u);
+            else if (act.arg1 == 1u)
+                DispatchBootMenuAction(114u, 0u, 0u);
+            else if (act.arg1 == 2u)
+                DispatchBootMenuAction(109u, 0u, 0u);
+        }
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+        CompositorUnlock();
+        break;
+    }
+    case TopStripActionKind::None:
     default:
         break;
     }
@@ -922,6 +1591,7 @@ void KbdReaderTask(void*)
         const bool alt = (ev.modifiers & kKeyModAlt) != 0;
         const bool ctrl = (ev.modifiers & kKeyModCtrl) != 0;
         const bool shift = (ev.modifiers & kKeyModShift) != 0;
+        const bool meta = (ev.modifiers & kKeyModMeta) != 0;
         // Publish for non-kbd consumers (wheel handlers etc.)
         // so a Ctrl+wheel gesture can be detected without a
         // race against the kbd ring's own state.
@@ -1162,7 +1832,7 @@ void KbdReaderTask(void*)
         // outside CompositorLock() so FAT32/session-save work never nests.
         if (duetos::drivers::video::QuickLauncherIsOpen())
         {
-            if (ctrl && !alt && !shift && ev.code == ' ')
+            if (((ctrl && !alt) || (alt && !ctrl)) && !shift && !meta && ev.code == ' ')
             {
                 duetos::drivers::video::CompositorLock();
                 const bool still_open = duetos::drivers::video::QuickLauncherIsOpen();
@@ -1176,11 +1846,11 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CompositorUnlock();
                 if (still_open)
                 {
-                    SerialWrite("[ui] quick-launcher close (^Space)\n");
+                    SerialWrite("[ui] quick-launcher close (^Space/Alt+Space)\n");
                     continue;
                 }
             }
-            else if (!ctrl && !alt)
+            else if (!ctrl && !alt && !meta)
             {
                 duetos::drivers::video::CompositorLock();
                 if (!duetos::drivers::video::QuickLauncherIsOpen())
@@ -1208,6 +1878,73 @@ void KbdReaderTask(void*)
                     {
                         ExecuteQuickLaunchAction(pending_action);
                     }
+                    continue;
+                }
+            }
+        }
+
+        // Aero Two-Column Start Menu keyboard navigation & type-to-filter.
+        if (duetos::drivers::video::AeroStartMenuIsOpen() && !ctrl && !alt && !meta)
+        {
+            duetos::drivers::video::CompositorLock();
+            if (!duetos::drivers::video::AeroStartMenuIsOpen())
+            {
+                duetos::drivers::video::CompositorUnlock();
+            }
+            else
+            {
+                bool consumed = duetos::drivers::video::AeroStartMenuFeedKey(static_cast<duetos::u16>(ev.code));
+                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                {
+                    consumed = duetos::drivers::video::AeroStartMenuFeedChar(static_cast<char>(ev.code));
+                }
+                const auto pending = duetos::drivers::video::AeroStartMenuTakePendingAction();
+                if (consumed || pending.IsValid() || !duetos::drivers::video::AeroStartMenuIsOpen())
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                }
+                duetos::drivers::video::CompositorUnlock();
+                if (pending.IsValid())
+                {
+                    ExecuteAeroStartAction(pending);
+                }
+                continue;
+            }
+        }
+
+        // Win+` Quake Shell Dropdown active key capture (toggles off on Win+` or Esc).
+        if (duetos::drivers::video::QuakeShellIsTargetOpen())
+        {
+            if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::QuakeShellToggle();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                continue;
+            }
+            if (!ctrl && !alt && !meta)
+            {
+                duetos::drivers::video::CompositorLock();
+                bool consumed =
+                    duetos::drivers::video::QuakeShellFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                {
+                    consumed = duetos::drivers::video::QuakeShellFeedChar(static_cast<char>(ev.code));
+                }
+                if (consumed || !duetos::drivers::video::QuakeShellIsTargetOpen())
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                }
+                duetos::drivers::video::CompositorUnlock();
+                if (consumed)
+                {
                     continue;
                 }
             }
@@ -2069,8 +2806,8 @@ void KbdReaderTask(void*)
             SerialWrite(ok_tga ? "[ui] ^Alt+T screenshot (TGA) saved\n" : "[ui] ^Alt+T screenshot (TGA) FAILED\n");
             continue;
         }
-        // Ctrl+Space toggles the Aurora Quick-Search / Command Palette overlay.
-        if (ctrl && !alt && !shift && ev.code == ' ')
+        // Ctrl+Space opens Quick-Search; Alt+Space opens the Universal Command Palette.
+        if (ctrl && !alt && !shift && !meta && ev.code == ' ')
         {
             duetos::drivers::video::CompositorLock();
             if (duetos::drivers::video::QuickLauncherIsOpen())
@@ -2088,6 +2825,68 @@ void KbdReaderTask(void*)
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
             duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
+        if (alt && !ctrl && !shift && !meta && ev.code == ' ')
+        {
+            duetos::drivers::video::CompositorLock();
+            if (duetos::drivers::video::QuickLauncherIsOpen())
+            {
+                duetos::drivers::video::QuickLauncherClose();
+                SerialWrite("[ui] command-palette close\n");
+            }
+            else
+            {
+                CloseOverlaysForQuickLauncher();
+                duetos::drivers::video::QuickLauncherOpenPalette();
+                SerialWrite("[ui] command-palette open (Alt+Space)\n");
+            }
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
+        // Win+` toggles Quake Shell dropdown; Win+T toggles Dynamic BSP auto-tiling;
+        // Win+1..4 switches between Virtual Workspaces 1..4.
+        if (meta && !alt && !ctrl && (ev.code == '`' || ev.code == '~'))
+        {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::QuakeShellToggle();
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            SerialWrite("[ui] win+` quake-shell toggle\n");
+            continue;
+        }
+        if (meta && !alt && !ctrl && !shift && (ev.code == 't' || ev.code == 'T'))
+        {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::DesktopToggleBspTiling();
+            duetos::drivers::video::NotifyShow((duetos::drivers::video::ShellStyleCurrent().tiling_mode ==
+                                                duetos::drivers::video::ShellTilingMode::AutoBsp)
+                                                   ? "bsp tiling on"
+                                                   : "floating wm");
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            SerialWrite("[ui] win+t bsp toggle\n");
+            continue;
+        }
+        if (meta && !alt && !ctrl && !shift && ev.code >= '1' && ev.code <= '4')
+        {
+            const duetos::u32 ws = static_cast<duetos::u32>(ev.code - '1');
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::DesktopSetActiveWorkspace(ws);
+            static constexpr const char* kWsNames[4] = {"workspace 1", "workspace 2", "workspace 3", "workspace 4"};
+            duetos::drivers::video::NotifyShow(kWsNames[ws]);
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            SerialWrite("[ui] win+1..4 workspace switch\n");
             continue;
         }
 
@@ -2914,7 +3713,17 @@ void StartMenuToggle()
     {
         duetos::drivers::video::QuickLauncherClose();
     }
-    if (duetos::drivers::video::MenuIsOpen())
+    if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+    {
+        if (duetos::drivers::video::MenuIsOpen())
+        {
+            duetos::drivers::video::MenuClose();
+        }
+        duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
+        duetos::drivers::video::TaskbarStartBounds(&sx, &sy, &sw, &sh);
+        duetos::drivers::video::AeroStartMenuToggle(sx);
+    }
+    else if (duetos::drivers::video::MenuIsOpen())
     {
         duetos::drivers::video::MenuClose();
     }
@@ -2944,6 +3753,7 @@ void MouseReaderTask(void*)
     // KbdReaderTask: a quiescent QEMU smoke leaves this task
     // Blocked inside `Ps2MouseReadEvent` for the entire run.
     duetos::sched::SchedExemptCurrentFromHungTask();
+    EnsureControlCenterCallbacksWired();
     // Drag state is local to this thread. No other task
     // observes windows moving, so keeping the state on the
     // stack (via static-lambda-local) avoids a fragile global.
@@ -3199,6 +4009,60 @@ void MouseReaderTask(void*)
         const bool alt_tab_hover_changed = duetos::drivers::video::AltTabHudTrackHover(cx, cy);
         const bool quick_hover_changed = duetos::drivers::video::QuickLauncherIsOpen() &&
                                          duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, false);
+        const bool aero_start_hover_changed = duetos::drivers::video::AeroStartMenuIsOpen() &&
+                                              duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, false);
+        const bool top_strip_hover_changed = duetos::drivers::video::TopStripHandleHover(cx, cy);
+        bool snap_grid_hover_changed = false;
+        if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()) &&
+            duetos::drivers::video::ShellStyleCurrent().snap_grid_hover_enabled &&
+            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::QuickLauncherIsOpen())
+        {
+            const auto max_hover_win = cached_topmost_under_cursor;
+            if (max_hover_win != duetos::drivers::video::kWindowInvalid &&
+                duetos::drivers::video::WindowPointInMaxBox(max_hover_win, cx, cy))
+            {
+                duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
+                if (duetos::drivers::video::WindowGetBounds(max_hover_win, &wx, &wy, &ww, &wh))
+                {
+                    const duetos::u32 eff_tbh = duetos::drivers::video::WindowEffectiveTitleHeight(max_hover_win);
+                    const auto ab = duetos::drivers::video::ComputeAeroTitlebarButtons(wx, wy, ww, eff_tbh, false);
+                    if (ab.present && (!duetos::drivers::video::DesktopSnapGridIsOpen() ||
+                                       duetos::drivers::video::DesktopSnapGridWindow() != max_hover_win))
+                    {
+                        duetos::drivers::video::DesktopSnapGridShowForWindow(max_hover_win, ab.max.x, ab.max.y,
+                                                                             ab.max.w, ab.max.h);
+                        snap_grid_hover_changed = true;
+                    }
+                }
+            }
+            if (duetos::drivers::video::DesktopSnapGridIsOpen())
+            {
+                duetos::drivers::video::DesktopSnapGridUpdateHover(cx, cy);
+                const auto pop_w = duetos::drivers::video::DesktopSnapGridWindow();
+                duetos::u32 px = 0, py = 0, pw = 0, ph = 0;
+                bool keep_open = false;
+                if (pop_w != duetos::drivers::video::kWindowInvalid &&
+                    duetos::drivers::video::WindowGetBounds(pop_w, &px, &py, &pw, &ph))
+                {
+                    const duetos::u32 eff_tbh = duetos::drivers::video::WindowEffectiveTitleHeight(pop_w);
+                    const auto ab = duetos::drivers::video::ComputeAeroTitlebarButtons(px, py, pw, eff_tbh, false);
+                    const auto fb = duetos::drivers::video::FramebufferGet();
+                    const auto pop_r = duetos::drivers::video::ComputeSnapGridPopoverRect(
+                        ab.max.x, ab.max.y, ab.max.w, ab.max.h, fb.width ? fb.width : 1024u,
+                        fb.height ? fb.height : 768u);
+                    const duetos::drivers::video::SnapRect max_rect{ab.max.x, ab.max.y, ab.max.w, ab.max.h};
+                    if (duetos::drivers::video::SnapGridKeepOpenForPointer(max_rect, pop_r, cx, cy))
+                    {
+                        keep_open = true;
+                    }
+                }
+                if (!keep_open)
+                {
+                    duetos::drivers::video::DesktopSnapGridHide();
+                    snap_grid_hover_changed = true;
+                }
+            }
+        }
         const bool menu_hover_changed = duetos::drivers::video::MenuTrackHoverAt(cx, cy);
 
         // Tooltip hover tracker. Records widget-under-cursor
@@ -3524,6 +4388,12 @@ void MouseReaderTask(void*)
         bool need_compose = false;
         bool composed_this_iter = false;
         duetos::drivers::video::QuickLaunchAction quick_mouse_action{};
+        duetos::drivers::video::ControlCenterAction cc_mouse_action{};
+        duetos::drivers::video::AeroStartAction aero_start_mouse_action{};
+        duetos::drivers::video::TopStripAction top_strip_mouse_action{};
+        bool cc_open_pill_requested = false;
+        duetos::u32 cc_open_pill_x = 0u;
+        duetos::u32 cc_open_pill_y = 0u;
         // DnD gate: a press edge during a drag resolves the
         // drop at the cursor position. Consume the click so
         // it doesn't fall through.
@@ -3579,6 +4449,77 @@ void MouseReaderTask(void*)
                 need_compose = true;
             }
             menu_handled = true;
+        }
+        if (press_edge && !menu_handled && duetos::drivers::video::DesktopSnapGridIsOpen())
+        {
+            if (duetos::drivers::video::DesktopSnapGridHandleClick(cx, cy))
+            {
+                need_compose = true;
+                menu_handled = true;
+            }
+        }
+        if (!menu_handled && duetos::drivers::video::ControlCenterIsOpen())
+        {
+            if (duetos::drivers::video::ControlCenterFeedMouse(cx, cy, press_edge, release_edge, left_down))
+            {
+                cc_mouse_action = duetos::drivers::video::ControlCenterTakePendingAction();
+                need_compose = true;
+                menu_handled = true;
+            }
+            else if (press_edge && !duetos::drivers::video::ControlCenterContains(cx, cy))
+            {
+                duetos::drivers::video::ControlCenterClose();
+                need_compose = true;
+            }
+        }
+        if (press_edge && !menu_handled && duetos::drivers::video::AeroStartMenuIsOpen())
+        {
+            if (duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, true))
+            {
+                aero_start_mouse_action = duetos::drivers::video::AeroStartMenuTakePendingAction();
+                need_compose = true;
+                menu_handled = true;
+            }
+            else if (!duetos::drivers::video::AeroStartMenuContains(cx, cy))
+            {
+                duetos::drivers::video::AeroStartMenuClose();
+                need_compose = true;
+            }
+        }
+        if (press_edge && !menu_handled && duetos::drivers::video::QuakeShellIsOpen() &&
+            duetos::drivers::video::QuakeShellFeedMouse(cx, cy, true))
+        {
+            need_compose = true;
+            menu_handled = true;
+        }
+        {
+            duetos::u32 hover_close_win = duetos::drivers::video::kWindowInvalid;
+            if (press_edge && !menu_handled &&
+                duetos::drivers::video::TaskbarHoverPreviewCloseHit(cx, cy, &hover_close_win) &&
+                hover_close_win != duetos::drivers::video::kWindowInvalid)
+            {
+                const auto wh = static_cast<duetos::drivers::video::WindowHandle>(hover_close_win);
+                if (duetos::drivers::video::WindowOwnerPid(wh) > 0)
+                {
+                    duetos::drivers::video::WindowPostMessage(wh, 0x0010u, 0, 0);
+                }
+                else
+                {
+                    duetos::drivers::video::WindowSetVisible(wh, false);
+                }
+                need_compose = true;
+                menu_handled = true;
+            }
+        }
+        if (press_edge && !menu_handled &&
+            (duetos::drivers::video::TopStripContains(cx, cy) || duetos::drivers::video::TopStripIsMenuOpen()))
+        {
+            if (duetos::drivers::video::TopStripHandleClick(cx, cy))
+            {
+                top_strip_mouse_action = duetos::drivers::video::TopStripTakePendingAction();
+                need_compose = true;
+                menu_handled = true;
+            }
         }
         // Aurora Quick-Search / Command Palette modal mouse click: click a row
         // to activate (deferred outside CompositorLock), click outside to dismiss.
@@ -3717,6 +4658,32 @@ void MouseReaderTask(void*)
         //     close (Full sticks through hover-out by design).
         //   - Click outside Full panel → close.
         //   - Click on RENEW button inside Full → kick DHCP.
+        // Aero Control Center trigger pill (Guard / Net / Audio) on taskbar, evaluated
+        // BEFORE legacy tray handlers so legacy cells never shadow it.
+        if (press_edge && !menu_handled &&
+            duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+        {
+            duetos::u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
+            duetos::drivers::video::TaskbarControlCenterBounds(&ccx, &ccy, &ccw, &cch);
+            if (ccw > 0 && cx >= ccx && cx < ccx + ccw && cy >= ccy && cy < ccy + cch)
+            {
+                if (duetos::drivers::video::ControlCenterIsOpen())
+                {
+                    duetos::drivers::video::ControlCenterClose();
+                    need_compose = true;
+                }
+                else
+                {
+                    cc_open_pill_requested = true;
+                    cc_open_pill_x = ccx + ccw;
+                    cc_open_pill_y = ccy;
+                }
+                menu_handled = true;
+            }
+        }
+
+        // Legacy taskbar tray popups (NetPanel, VolumeFlyout, TrayFlyout) for themes 0..9.
+        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
             duetos::drivers::video::TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
@@ -3785,12 +4752,7 @@ void MouseReaderTask(void*)
             }
         }
 
-        // --- Volume flyout (taskbar speaker cell) ---------------
-        //
-        // Click the speaker cell to toggle a mute + master-volume
-        // slider popup; scroll the wheel over the cell to nudge the
-        // level +/-5%. Mirrors the network flyout's click-toggle and
-        // click-outside-to-close pattern.
+        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             namespace audio = duetos::subsystems::audio;
             duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
@@ -3870,14 +4832,7 @@ void MouseReaderTask(void*)
             }
         }
 
-        // --- Tray flyout (chevron-up overflow button) -----------
-        //
-        // Hover-expand + click-toggle on the chevron at the
-        // left of the system tray. Mirrors Win10/Win11's "show
-        // hidden icons" pattern: hover lifts the chevron's
-        // glyph slightly, click opens a popup with detailed
-        // status rows (network, volume, battery, memory,
-        // CPU, uptime).
+        if (!duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
         {
             duetos::u32 chx = 0, chy = 0, chw = 0, chh = 0;
             duetos::drivers::video::TaskbarChevronBounds(&chx, &chy, &chw, &chh);
@@ -3917,7 +4872,7 @@ void MouseReaderTask(void*)
             }
         }
 
-        // START button press opens (or closes) the menu.
+        // START button (or 36px Concept D Start Orb on Duet Aero) opens / toggles Start Menu.
         if (press_edge && !menu_handled && !drag.active)
         {
             duetos::u32 sx = 0, sy = 0, sw = 0, sh = 0;
@@ -3928,7 +4883,16 @@ void MouseReaderTask(void*)
                 {
                     duetos::drivers::video::QuickLauncherClose();
                 }
-                if (duetos::drivers::video::MenuIsOpen())
+                if (duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+                {
+                    if (duetos::drivers::video::MenuIsOpen())
+                    {
+                        duetos::drivers::video::MenuClose();
+                    }
+                    duetos::drivers::video::AeroStartMenuToggle(sx);
+                    SerialWrite("[ui] aero-start toggle\n");
+                }
+                else if (duetos::drivers::video::MenuIsOpen())
                 {
                     duetos::drivers::video::MenuClose();
                 }
@@ -4167,6 +5131,11 @@ void MouseReaderTask(void*)
                     SerialWrite("\n");
                     duetos::drivers::video::WindowRaise(hit);
                 }
+                else if (duetos::drivers::video::DesktopWindowPointInTabAddBox(hit, cx, cy))
+                {
+                    (void)duetos::drivers::video::DesktopWindowTabGroupAttachNext(hit);
+                    SerialWrite("[ui] tab-stack add\n");
+                }
                 else if (duetos::drivers::video::WindowPointInMinBox(hit, cx, cy))
                 {
                     duetos::drivers::video::WindowMinimize(hit);
@@ -4184,56 +5153,63 @@ void MouseReaderTask(void*)
                     const bool in_title = duetos::drivers::video::WindowPointInTitle(hit, cx, cy);
                     if (in_title)
                     {
-                        // Title-bar double-click toggles
-                        // maximize/restore — the gesture every
-                        // desktop OS converges on. Detected here
-                        // (not in the routing block below)
-                        // because the title-bar branch swallows
-                        // press edges before the routing block
-                        // sees them; without this the second
-                        // click would just re-arm the drag.
-                        const duetos::u64 kTitleDblClickTicks = duetos::drivers::video::WindowDoubleClickTicks();
-                        static duetos::u64 s_title_dc_tick = 0;
-                        static duetos::u32 s_title_dc_hwnd = 0;
-                        const duetos::u32 title_public = duetos::drivers::video::WindowPublicHandle(hit);
-                        const duetos::u64 now_tick = duetos::arch::TimerTicks();
-                        const bool is_title_dbl =
-                            (s_title_dc_hwnd == title_public) && (now_tick - s_title_dc_tick <= kTitleDblClickTicks);
-                        if (is_title_dbl)
+                        if (duetos::drivers::video::DesktopWindowTabStripClick(hit, cx, cy))
                         {
-                            if (duetos::drivers::video::WindowIsMaximized(hit))
-                            {
-                                duetos::drivers::video::WindowRestore(hit);
-                                SerialWrite("[ui] title-bar dblclk -> restore window=");
-                            }
-                            else
-                            {
-                                duetos::drivers::video::WindowMaximize(hit);
-                                SerialWrite("[ui] title-bar dblclk -> maximize window=");
-                            }
-                            SerialWriteHex(hit);
-                            SerialWrite("\n");
-                            // Consume the second click so a fast
-                            // triple-click doesn't fire a third
-                            // toggle in the same gesture.
-                            s_title_dc_hwnd = 0;
+                            need_compose = true;
                         }
                         else
                         {
-                            s_title_dc_tick = now_tick;
-                            s_title_dc_hwnd = title_public;
-                            drag.active = true;
-                            drag.pending_max_restore = duetos::drivers::video::WindowIsMaximized(hit) ||
-                                                       duetos::drivers::video::WindowIsSnapped(hit);
-                            drag.window = hit;
-                            drag.window_identity = title_public;
-                            drag.anchor_cx = cx;
-                            drag.anchor_cy = cy;
-                            drag.grab_offset_x = (cx > wx) ? (cx - wx) : 0u;
-                            drag.grab_offset_y = (cy > wy) ? (cy - wy) : 0u;
-                            SerialWrite("[ui] drag begin window=");
-                            SerialWriteHex(hit);
-                            SerialWrite("\n");
+                            // Title-bar double-click toggles
+                            // maximize/restore — the gesture every
+                            // desktop OS converges on. Detected here
+                            // (not in the routing block below)
+                            // because the title-bar branch swallows
+                            // press edges before the routing block
+                            // sees them; without this the second
+                            // click would just re-arm the drag.
+                            const duetos::u64 kTitleDblClickTicks = duetos::drivers::video::WindowDoubleClickTicks();
+                            static duetos::u64 s_title_dc_tick = 0;
+                            static duetos::u32 s_title_dc_hwnd = 0;
+                            const duetos::u32 title_public = duetos::drivers::video::WindowPublicHandle(hit);
+                            const duetos::u64 now_tick = duetos::arch::TimerTicks();
+                            const bool is_title_dbl = (s_title_dc_hwnd == title_public) &&
+                                                      (now_tick - s_title_dc_tick <= kTitleDblClickTicks);
+                            if (is_title_dbl)
+                            {
+                                if (duetos::drivers::video::WindowIsMaximized(hit))
+                                {
+                                    duetos::drivers::video::WindowRestore(hit);
+                                    SerialWrite("[ui] title-bar dblclk -> restore window=");
+                                }
+                                else
+                                {
+                                    duetos::drivers::video::WindowMaximize(hit);
+                                    SerialWrite("[ui] title-bar dblclk -> maximize window=");
+                                }
+                                SerialWriteHex(hit);
+                                SerialWrite("\n");
+                                // Consume the second click so a fast
+                                // triple-click doesn't fire a third
+                                // toggle in the same gesture.
+                                s_title_dc_hwnd = 0;
+                            }
+                            else
+                            {
+                                s_title_dc_tick = now_tick;
+                                s_title_dc_hwnd = title_public;
+                                drag.active = true;
+                                drag.pending_max_restore = duetos::drivers::video::WindowIsMaximized(hit) ||
+                                                           duetos::drivers::video::WindowIsSnapped(hit);
+                                drag.window = hit;
+                                drag.window_identity = title_public;
+                                drag.anchor_cx = cx;
+                                drag.anchor_cy = cy;
+                                drag.grab_offset_x = (cx > wx) ? (cx - wx) : 0u;
+                                drag.grab_offset_y = (cy > wy) ? (cy - wy) : 0u;
+                                SerialWrite("[ui] drag begin window=");
+                                SerialWriteHex(hit);
+                                SerialWrite("\n");
+                            }
                         }
                     }
                     else
@@ -4309,14 +5285,18 @@ void MouseReaderTask(void*)
             SerialWrite(snapped ? "[ui] drag end (snap-zone) window=" : "[ui] drag end window=");
             SerialWriteHex(drag.window);
             SerialWrite("\n");
+            duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
+            const bool tab_merged =
+                (!snapped && duetos::drivers::video::IsDuetAeroTheme(duetos::drivers::video::ThemeCurrentId()))
+                    ? duetos::drivers::video::DesktopWindowTabMergeDragged(drag.window, cx, cy)
+                    : false;
             drag.active = false;
             drag.pending_max_restore = false;
             drag.window = duetos::drivers::video::kWindowInvalid;
             drag.window_identity = 0;
             drag.anchor_cx = 0;
             drag.anchor_cy = 0;
-            duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
-            if (snapped)
+            if (snapped || tab_merged)
             {
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -4704,7 +5684,8 @@ void MouseReaderTask(void*)
         // Single change-gated recompose for open overlays, hover transitions,
         // or deferred non-press updates (wheel volume, outside-flyout close).
         if (!drag.active && !composed_this_iter &&
-            (need_compose || alt_tab_hover_changed || quick_hover_changed ||
+            (need_compose || alt_tab_hover_changed || quick_hover_changed || aero_start_hover_changed ||
+             top_strip_hover_changed || snap_grid_hover_changed ||
              (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
         {
             duetos::drivers::video::CursorHide();
@@ -4730,6 +5711,30 @@ void MouseReaderTask(void*)
         if (quick_mouse_action.IsValid())
         {
             ExecuteQuickLaunchAction(quick_mouse_action);
+        }
+        if (cc_open_pill_requested)
+        {
+            bool guard_on = false, wg_on = false, vtd_on = false;
+            SyncControlCenterTelemetryOutsideLock(&guard_on, &wg_on, &vtd_on);
+            duetos::drivers::video::CompositorLock();
+            ApplyControlCenterStatusLocked(guard_on, wg_on, vtd_on);
+            duetos::drivers::video::ControlCenterOpen(cc_open_pill_x, cc_open_pill_y, false);
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+        }
+        if (cc_mouse_action.IsValid())
+        {
+            ExecuteControlCenterAction(cc_mouse_action);
+        }
+        if (aero_start_mouse_action.IsValid())
+        {
+            ExecuteAeroStartAction(aero_start_mouse_action);
+        }
+        if (top_strip_mouse_action.IsValid())
+        {
+            ExecuteTopStripAction(top_strip_mouse_action);
         }
 
         // No per-packet trace here. It was a one-shot bring-up aid;

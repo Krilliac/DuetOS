@@ -201,4 +201,380 @@ constexpr TaskbarClockRows ComputeTaskbarClockRows(u32 bar_y, u32 bar_h, bool us
     return {top_y, bot_y};
 }
 
+// ---------------------------------------------------------------------------
+// Wave 17: Duet Aero Studio — Concept D 36px Circular Start Orb &
+// 44px Grounded Glass Taskbar (Left / Centered dock + Show Desktop sliver).
+// Pure constexpr geometry/style helpers with zero kernel globals.
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kAeroTaskbarHeight = 44u;
+inline constexpr u32 kAeroStartOrbDiameter = 36u;
+inline constexpr u32 kAeroStartOrbRadius = 18u;
+inline constexpr u32 kAeroStartOrbGlowRadius = 16u;
+inline constexpr u32 kAeroStartOrbHoverGlowRadius = 22u;
+inline constexpr u32 kAeroStartOrbLeftMargin = 10u;
+inline constexpr u32 kAeroShowDesktopSliverW = 6u;
+inline constexpr u32 kAeroTaskbarPillMaxW = 132u;
+inline constexpr u32 kAeroTaskbarPillMinW = 44u;
+inline constexpr u32 kAeroTaskbarPillH = 32u;
+inline constexpr u32 kAeroTaskbarPillGap = 6u;
+inline constexpr u32 kAeroTaskbarMaxPills = 12u;
+inline constexpr u32 kAeroTaskbarSearchPillW = 96u;
+inline constexpr u32 kAeroTaskbarControlCenterW = 78u;
+inline constexpr u32 kAeroTaskbarClockPillW = 68u;
+inline constexpr u32 kAeroTaskbarRightGap = 6u;
+
+struct AeroRect
+{
+    u32 x;
+    u32 y;
+    u32 w;
+    u32 h;
+
+    [[nodiscard]] constexpr bool Contains(u32 px, u32 py) const noexcept
+    {
+        if (w == 0u || h == 0u)
+        {
+            return false;
+        }
+        const u64 x1 = static_cast<u64>(x) + static_cast<u64>(w);
+        const u64 y1 = static_cast<u64>(y) + static_cast<u64>(h);
+        return static_cast<u64>(px) >= static_cast<u64>(x) && static_cast<u64>(px) < x1 &&
+               static_cast<u64>(py) >= static_cast<u64>(y) && static_cast<u64>(py) < y1;
+    }
+};
+
+struct AeroStartOrbStyle
+{
+    u32 diameter_px;
+    u32 glow_radius_px;
+    u32 grad_top_argb;
+    u32 grad_mid_argb;
+    u32 grad_bot_argb;
+    u32 rim_argb;
+    u32 specular_argb;
+    u32 emblem_argb;
+    u32 halo_argb;
+};
+
+/// Resolve Concept D (Aero Neo) circular 36px Start Orb palette and glow.
+/// Idle: `#5EEAD4 -> #0EA5E9 -> #1D4ED8`, `0x99FFFFFF` rim, `16px` sky halo,
+/// top white specular, white `◈` Duet diamond emblem.
+/// Hover / Open: brightened stops, stronger `0xCCFFFFFF` rim, `22px` sky halo.
+[[nodiscard]] constexpr AeroStartOrbStyle ComputeAeroStartOrbStyle(bool hovered, bool open, bool light_surface) noexcept
+{
+    constexpr u32 kGradTop = 0xFF5EEAD4u;
+    constexpr u32 kGradMid = 0xFF0EA5E9u;
+    constexpr u32 kGradBot = 0xFF1D4ED8u;
+
+    const bool active = hovered || open;
+    const u32 top_argb = active ? (0xFF000000u | LightenStartRgb(kGradTop, 18u)) : kGradTop;
+    const u32 mid_argb = active ? (0xFF000000u | LightenStartRgb(kGradMid, 18u)) : kGradMid;
+    const u32 bot_argb = active ? (0xFF000000u | LightenStartRgb(kGradBot, 16u)) : kGradBot;
+    const u32 rim_argb = active ? 0xCCFFFFFFu : 0x99FFFFFFu;
+    const u32 specular_argb = active ? 0xE6FFFFFFu : 0xBFFFFFFFu;
+    const u32 emblem_argb = 0xFFFFFFFFu;
+    const u32 halo_argb = active ? (open ? 0xE038BDF8u : 0xD938BDF8u) : (light_surface ? 0x8038BDF8u : 0xA638BDF8u);
+
+    return {
+        kAeroStartOrbDiameter,
+        active ? kAeroStartOrbHoverGlowRadius : kAeroStartOrbGlowRadius,
+        top_argb,
+        mid_argb,
+        bot_argb,
+        rim_argb,
+        specular_argb,
+        emblem_argb,
+        halo_argb,
+    };
+}
+
+struct AeroStartOrbRect
+{
+    u32 x;
+    u32 y;
+    u32 diameter;
+    i32 cx;
+    i32 cy;
+    u32 radius;
+
+    [[nodiscard]] constexpr bool Contains(u32 px, u32 py) const noexcept
+    {
+        if (diameter == 0u || radius == 0u)
+        {
+            return false;
+        }
+        const i64 dx = static_cast<i64>(px) - static_cast<i64>(cx);
+        const i64 dy = static_cast<i64>(py) - static_cast<i64>(cy);
+        const i64 r = static_cast<i64>(radius);
+        return (dx * dx + dy * dy) <= (r * r);
+    }
+
+    [[nodiscard]] constexpr bool ContainsBox(u32 px, u32 py) const noexcept
+    {
+        if (diameter == 0u)
+        {
+            return false;
+        }
+        const u64 x1 = static_cast<u64>(x) + static_cast<u64>(diameter);
+        const u64 y1 = static_cast<u64>(y) + static_cast<u64>(diameter);
+        return static_cast<u64>(px) >= static_cast<u64>(x) && static_cast<u64>(px) < x1 &&
+               static_cast<u64>(py) >= static_cast<u64>(y) && static_cast<u64>(py) < y1;
+    }
+};
+
+/// Grounded full-width 44px Aero taskbar rect (`taskbar_island == false`).
+/// Pass `bar_y_override != 0xFFFFFFFFu` when docked at the top (`ShellTopStripHeight()`).
+[[nodiscard]] constexpr AeroRect ComputeAeroTaskbarBarRect(u32 fb_w, u32 fb_h, u32 bar_h = kAeroTaskbarHeight,
+                                                           u32 bar_y_override = 0xFFFFFFFFu) noexcept
+{
+    const u32 eff_h = (bar_h == 0u) ? kAeroTaskbarHeight : bar_h;
+    const u32 clamped_h = (fb_h >= eff_h) ? eff_h : fb_h;
+    u32 y = (fb_h > clamped_h) ? (fb_h - clamped_h) : 0u;
+    if (bar_y_override != 0xFFFFFFFFu)
+    {
+        const u32 max_y = (fb_h > clamped_h) ? (fb_h - clamped_h) : 0u;
+        y = (bar_y_override <= max_y) ? bar_y_override : max_y;
+    }
+    return {0u, y, fb_w, clamped_h};
+}
+
+/// Compute Concept D 36px Start Orb position inside a grounded bottom/top taskbar.
+/// Left alignment anchors at `x = 10`; Centered alignment leads the centered
+/// dock cluster (`[Orb][gap][pill_strip_w]`), clamped away from both edges.
+[[nodiscard]] constexpr AeroStartOrbRect ComputeAeroStartOrbRect(u32 fb_w, u32 fb_h, u32 bar_h, bool centered_dock,
+                                                                 u32 pill_strip_w,
+                                                                 u32 bar_y_override = 0xFFFFFFFFu) noexcept
+{
+    const AeroRect bar = ComputeAeroTaskbarBarRect(fb_w, fb_h, bar_h, bar_y_override);
+    const u32 diam = (bar.h >= kAeroStartOrbDiameter) ? kAeroStartOrbDiameter : bar.h;
+    const u32 radius = diam / 2u;
+    const u32 orb_y = bar.y + ((bar.h > diam) ? (bar.h - diam) / 2u : 0u);
+    const u32 right_reserve =
+        kAeroShowDesktopSliverW + kAeroTaskbarClockPillW + kAeroTaskbarControlCenterW + 4u * kAeroTaskbarRightGap + 8u;
+    const u32 max_cluster_right = (fb_w > right_reserve) ? (fb_w - right_reserve) : fb_w;
+
+    u32 orb_x = kAeroStartOrbLeftMargin;
+    if (centered_dock)
+    {
+        const u32 cluster_w = diam + ((pill_strip_w > 0u) ? (10u + pill_strip_w) : 0u);
+        if (fb_w > cluster_w)
+        {
+            orb_x = (fb_w - cluster_w) / 2u;
+        }
+        if (orb_x + cluster_w > max_cluster_right)
+        {
+            orb_x = (max_cluster_right > cluster_w) ? (max_cluster_right - cluster_w) : kAeroStartOrbLeftMargin;
+        }
+        if (orb_x < kAeroStartOrbLeftMargin)
+        {
+            orb_x = kAeroStartOrbLeftMargin;
+        }
+    }
+    if (fb_w > diam && orb_x + diam > fb_w)
+    {
+        orb_x = fb_w - diam;
+    }
+
+    return {
+        orb_x, orb_y, diam, static_cast<i32>(orb_x + radius), static_cast<i32>(orb_y + radius), radius,
+    };
+}
+
+struct AeroTaskbarButtonsLayout
+{
+    AeroRect bar;
+    AeroStartOrbRect orb;
+    AeroRect search_pill;
+    AeroRect pills[kAeroTaskbarMaxPills];
+    u32 pill_count;
+    u32 pill_strip_w;
+    AeroRect control_center_pill;
+    AeroRect clock_pill;
+    AeroRect show_desktop_sliver;
+};
+
+/// Compute complete grounded 44px Aero taskbar geometry for both `Left` and
+/// `Centered` alignments: Orb, compact search pill, running window capsules
+/// (`<= 132px` each), Control Center pill, clock pill, and far-right `6px`
+/// Show Desktop sliver.
+[[nodiscard]] constexpr AeroTaskbarButtonsLayout ComputeAeroTaskbarButtonsLayout(
+    u32 fb_w, u32 fb_h, u32 bar_h, bool centered_dock, u32 window_count, bool show_search_pill = true,
+    u32 bar_y_override = 0xFFFFFFFFu) noexcept
+{
+    AeroTaskbarButtonsLayout out{};
+    out.bar = ComputeAeroTaskbarBarRect(fb_w, fb_h, bar_h, bar_y_override);
+    if (out.bar.w == 0u || out.bar.h == 0u)
+    {
+        return out;
+    }
+
+    const u32 pill_h = (out.bar.h > kAeroTaskbarPillH) ? kAeroTaskbarPillH : out.bar.h;
+    const u32 pill_y = out.bar.y + (out.bar.h - pill_h) / 2u;
+
+    // Far-right 6px Show Desktop sliver.
+    const u32 sliver_w = (out.bar.w > kAeroShowDesktopSliverW) ? kAeroShowDesktopSliverW : out.bar.w;
+    const u32 sliver_x = (out.bar.w > sliver_w + 2u) ? (out.bar.w - sliver_w - 2u) : 0u;
+    out.show_desktop_sliver = {sliver_x, pill_y, sliver_w, pill_h};
+
+    u32 right_cursor = (sliver_x > kAeroTaskbarRightGap) ? (sliver_x - kAeroTaskbarRightGap) : 0u;
+
+    // Clock pill.
+    if (right_cursor >= kAeroTaskbarClockPillW)
+    {
+        const u32 cx = right_cursor - kAeroTaskbarClockPillW;
+        out.clock_pill = {cx, pill_y, kAeroTaskbarClockPillW, pill_h};
+        right_cursor = (cx > kAeroTaskbarRightGap) ? (cx - kAeroTaskbarRightGap) : 0u;
+    }
+
+    // Control Center trigger pill (Guard / Net / Per-PID Audio).
+    if (right_cursor >= kAeroTaskbarControlCenterW)
+    {
+        const u32 ccx = right_cursor - kAeroTaskbarControlCenterW;
+        out.control_center_pill = {ccx, pill_y, kAeroTaskbarControlCenterW, pill_h};
+        right_cursor = (ccx > kAeroTaskbarRightGap + 4u) ? (ccx - kAeroTaskbarRightGap - 4u) : 0u;
+    }
+
+    const u32 orb_diam = (out.bar.h >= kAeroStartOrbDiameter) ? kAeroStartOrbDiameter : out.bar.h;
+    const u32 left_after_orb_min = kAeroStartOrbLeftMargin + orb_diam + 10u;
+    const u32 middle_avail = (right_cursor > left_after_orb_min) ? (right_cursor - left_after_orb_min) : 0u;
+
+    // Decide whether the compact search pill fits alongside window capsules.
+    const bool include_search = show_search_pill && (middle_avail >= kAeroTaskbarSearchPillW + 16u);
+    const u32 search_stride = include_search ? (kAeroTaskbarSearchPillW + 8u) : 0u;
+    const u32 pills_avail = (middle_avail > search_stride) ? (middle_avail - search_stride) : 0u;
+
+    u32 count = (window_count > kAeroTaskbarMaxPills) ? kAeroTaskbarMaxPills : window_count;
+    u32 pill_w = kAeroTaskbarPillMaxW;
+    while (count > 0u)
+    {
+        const u32 gaps = (count > 1u) ? ((count - 1u) * kAeroTaskbarPillGap) : 0u;
+        if (pills_avail <= gaps)
+        {
+            --count;
+            continue;
+        }
+        const u32 per_pill = (pills_avail - gaps) / count;
+        if (per_pill >= kAeroTaskbarPillMinW)
+        {
+            pill_w = (per_pill > kAeroTaskbarPillMaxW) ? kAeroTaskbarPillMaxW : per_pill;
+            break;
+        }
+        --count;
+    }
+
+    const u32 pills_total_w =
+        (count > 0u) ? (count * pill_w + ((count > 1u) ? (count - 1u) * kAeroTaskbarPillGap : 0u)) : 0u;
+    const u32 strip_w = search_stride + pills_total_w;
+    out.pill_strip_w = strip_w;
+    out.orb = ComputeAeroStartOrbRect(fb_w, fb_h, bar_h, centered_dock, strip_w, bar_y_override);
+
+    u32 cursor_x = out.orb.x + out.orb.diameter + 10u;
+    if (include_search)
+    {
+        out.search_pill = {cursor_x, pill_y, kAeroTaskbarSearchPillW, pill_h};
+        cursor_x += search_stride;
+    }
+
+    out.pill_count = count;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        out.pills[i] = {cursor_x, pill_y, pill_w, pill_h};
+        cursor_x += pill_w + kAeroTaskbarPillGap;
+    }
+
+    return out;
+}
+
+struct AeroHoverPreviewLayout
+{
+    AeroRect card;
+    AeroRect header;
+    AeroRect close_btn;
+    AeroRect abi_badge;
+    AeroRect frame;
+};
+
+/// Compute the compact live hover thumbnail preview card anchored above a
+/// hovered Aero taskbar pill, clamped cleanly within the framebuffer.
+[[nodiscard]] constexpr AeroHoverPreviewLayout ComputeAeroHoverPreviewLayout(const AeroRect& pill, u32 fb_w, u32 fb_h,
+                                                                             u32 top_reserve = 0u) noexcept
+{
+    AeroHoverPreviewLayout out{};
+    if (pill.w == 0u || pill.h == 0u || fb_w < 200u || fb_h < 160u)
+    {
+        return out;
+    }
+
+    constexpr u32 kCardW = 192u;
+    constexpr u32 kCardH = 118u;
+    constexpr u32 kGapAbove = 8u;
+    constexpr u32 kHeaderH = 24u;
+    constexpr u32 kPad = 8u;
+
+    const u32 pill_mid = pill.x + pill.w / 2u;
+    u32 card_x = (pill_mid > kCardW / 2u) ? (pill_mid - kCardW / 2u) : 6u;
+    if (card_x < 6u)
+    {
+        card_x = 6u;
+    }
+    if (card_x + kCardW + 6u > fb_w)
+    {
+        card_x = (fb_w > kCardW + 6u) ? (fb_w - kCardW - 6u) : 0u;
+    }
+
+    u32 card_y = 0u;
+    if (pill.y >= kCardH + kGapAbove + top_reserve + 4u)
+    {
+        card_y = pill.y - kCardH - kGapAbove;
+    }
+    else
+    {
+        const u32 below_y = pill.y + pill.h + kGapAbove;
+        card_y = (below_y + kCardH <= fb_h) ? below_y : top_reserve + 4u;
+    }
+
+    out.card = {card_x, card_y, kCardW, kCardH};
+    out.header = {card_x + kPad, card_y + 4u, kCardW - 2u * kPad, kHeaderH};
+    out.close_btn = {card_x + kCardW - kPad - 18u, card_y + 7u, 18u, 18u};
+    out.abi_badge = {card_x + kCardW - kPad - 18u - 4u - 34u, card_y + 8u, 34u, 16u};
+    out.frame = {card_x + kPad, card_y + kHeaderH + 8u, kCardW - 2u * kPad, kCardH - kHeaderH - 16u};
+    return out;
+}
+
+/// Keep hover thumbnail preview armed when cursor is inside the taskbar pill,
+/// inside the preview card, or crossing the vertical gap corridor between them
+/// (works cleanly for both bottom-docked preview-above and top-docked preview-below).
+[[nodiscard]] constexpr bool AeroHoverCardHasPointerOrBridge(const AeroRect& pill, const AeroRect& card, u32 cx,
+                                                             u32 cy) noexcept
+{
+    if (pill.Contains(cx, cy) || card.Contains(cx, cy))
+    {
+        return true;
+    }
+    if (pill.w == 0u || pill.h == 0u || card.w == 0u || card.h == 0u)
+    {
+        return false;
+    }
+    const u32 min_x = (pill.x < card.x) ? pill.x : card.x;
+    const u64 pill_r = static_cast<u64>(pill.x) + static_cast<u64>(pill.w);
+    const u64 card_r = static_cast<u64>(card.x) + static_cast<u64>(card.w);
+    const u64 end_x = (pill_r > card_r) ? pill_r : card_r;
+    if (static_cast<u64>(cx) < min_x || static_cast<u64>(cx) >= end_x)
+    {
+        return false;
+    }
+    const u64 card_bot = static_cast<u64>(card.y) + static_cast<u64>(card.h);
+    const u64 pill_bot = static_cast<u64>(pill.y) + static_cast<u64>(pill.h);
+    if (pill.y >= card_bot && pill.y - card_bot <= 20ULL)
+    {
+        return static_cast<u64>(cy) >= card_bot && static_cast<u64>(cy) < pill.y;
+    }
+    if (card.y >= pill_bot && card.y - pill_bot <= 20ULL)
+    {
+        return static_cast<u64>(cy) >= pill_bot && static_cast<u64>(cy) < card.y;
+    }
+    return false;
+}
+
 } // namespace duetos::drivers::video

@@ -867,4 +867,85 @@ constexpr i8 ClampCursorDeltaI64(u32 target, u32 current, u32 bound_limit)
     return static_cast<i8>(d);
 }
 
+// ---------------------------------------------------------------------------
+// Duet Aero Studio — 1-px top specular highlight helpers (Wave 17).
+// ---------------------------------------------------------------------------
+
+/// Compute per-pixel alpha along a 1-px Aero top specular edge of width `w`
+/// and rounded corner `radius`.
+///   - `dx`         : horizontal offset [0, w) from the surface left edge
+///   - `w`          : surface width in pixels
+///   - `radius`     : corner radius in pixels (0 = square, constant base_alpha)
+///   - `base_alpha` : peak specular alpha (e.g. 0x38 dark / 0xF2 light)
+///
+/// Pixels outside the top rounded corner inset (`dx < inset` or `dx >= w - inset`)
+/// return 0; pixels within the 4-px corner feather band ramp smoothly from ~50%
+/// to 100% of `base_alpha`; flat interior pixels return `base_alpha`.
+[[nodiscard]] constexpr u8 ComputeAeroSpecularAlpha(u32 dx, u32 w, u32 radius, u8 base_alpha) noexcept
+{
+    if (w == 0U || dx >= w || base_alpha == 0U)
+    {
+        return 0U;
+    }
+    const u32 half_w = w / 2U;
+    const u32 r = (radius > half_w) ? half_w : radius;
+    const u32 inset = (r > 1U) ? RoundedCornerRowInset(r, 0U) : 0U;
+    if (dx < inset || dx >= w - inset)
+    {
+        return 0U;
+    }
+    if (r <= 1U)
+    {
+        return base_alpha;
+    }
+    const u32 dist_left = dx - inset;
+    const u32 dist_right = (w - 1U - inset) - dx;
+    const u32 edge_dist = (dist_left < dist_right) ? dist_left : dist_right;
+    if (edge_dist < 4U)
+    {
+        const u32 scale = 128U + (edge_dist * 127U) / 4U;
+        return static_cast<u8>((static_cast<u32>(base_alpha) * scale + 127U) / 255U);
+    }
+    return base_alpha;
+}
+
+/// Blend a 1-px Aero top specular highlight onto an in-memory 0x00RRGGBB
+/// pixel surface at `(x, y)` with width `w`, rounded corner `radius`, and
+/// straight-alpha `specular_argb` (`0xAARRGGBB`). Overflow-safe and pure
+/// freestanding so host unit tests exercise the exact same math as the kernel.
+inline bool RenderAeroSpecularTopEdge(u32* surface, u32 surf_w, u32 surf_h, u32 pitch_px, u32 x, u32 y, u32 w,
+                                      u32 radius, u32 specular_argb) noexcept
+{
+    if (surface == nullptr || surf_w == 0U || surf_h == 0U || pitch_px < surf_w || w == 0U || x >= surf_w ||
+        y >= surf_h)
+    {
+        return false;
+    }
+    const u8 base_a = static_cast<u8>((specular_argb >> 24) & 0xFFU);
+    if (base_a == 0U)
+    {
+        return false;
+    }
+    const u32 spec_rgb = specular_argb & 0x00FFFFFFU;
+    const u32 avail_w = surf_w - x;
+    const u32 draw_w = (w < avail_w) ? w : avail_w;
+    u32* row = surface + static_cast<u64>(y) * static_cast<u64>(pitch_px) + static_cast<u64>(x);
+    bool painted = false;
+    for (u32 dx = 0U; dx < draw_w; ++dx)
+    {
+        const u8 a = ComputeAeroSpecularAlpha(dx, w, radius, base_a);
+        if (a != 0U)
+        {
+            row[dx] = BlendOver(row[dx], spec_rgb, a);
+            painted = true;
+        }
+    }
+    return painted;
+}
+
+/// Kernel framebuffer sibling of `RenderAeroSpecularTopEdge`: blends the 1-px
+/// top specular highlight directly into the active framebuffer / compose shadow.
+/// Defined in `shadow.cpp`.
+void RenderAeroSpecularTopEdge(u32 x, u32 y, u32 w, u32 radius, u32 specular_argb) noexcept;
+
 } // namespace duetos::drivers::video

@@ -91,8 +91,226 @@ enum class ThemeId : u8
     DuetGreen = 7,
     DuetClassic = 8,
     HighContrast = 9,
-    kCount = 10,
+    DuetAero = 10,
+    DuetAeroLight = 11,
+    kCount = 12,
 };
+
+// ---------------------------------------------------------------------------
+// Duet Aero Studio — composable shell style & triple-ABI accents (Wave 17).
+// ---------------------------------------------------------------------------
+
+enum class ShellTaskbarAlign : u8
+{
+    Left = 0,
+    Centered = 1,
+};
+
+enum class ShellTilingMode : u8
+{
+    Floating = 0,
+    AutoBsp = 1,
+};
+
+enum class ShellGlassMode : u8
+{
+    Preblurred = 0,
+    LiveFrosted = 1,
+    Solid = 2,
+};
+
+enum class ShellAbiKind : u8
+{
+    Duet = 0,
+    Pe64 = 1,
+    Elf = 2,
+};
+
+struct ShellStyleConfig
+{
+    bool top_strip_enabled;
+    ShellTaskbarAlign taskbar_align;
+    ShellTilingMode tiling_mode;
+    ShellGlassMode glass_refraction;
+    bool snap_grid_hover_enabled;
+    bool abi_accents_enabled;
+    bool workspace_strip_visible;
+};
+
+[[nodiscard]] constexpr bool IsDuetAeroTheme(ThemeId id) noexcept
+{
+    return id == ThemeId::DuetAero || id == ThemeId::DuetAeroLight;
+}
+
+[[nodiscard]] constexpr bool IsDuetFamilyTheme(ThemeId id) noexcept
+{
+    return id == ThemeId::Duet || id == ThemeId::DuetLight || id == ThemeId::DuetBlue || id == ThemeId::DuetViolet ||
+           id == ThemeId::DuetGreen || id == ThemeId::DuetClassic || id == ThemeId::DuetAero ||
+           id == ThemeId::DuetAeroLight;
+}
+
+[[nodiscard]] constexpr ShellStyleConfig DefaultShellStyleForTheme(ThemeId id) noexcept
+{
+    if (IsDuetAeroTheme(id))
+    {
+        return ShellStyleConfig{
+            true, ShellTaskbarAlign::Left, ShellTilingMode::Floating, ShellGlassMode::Preblurred, true, true, true,
+        };
+    }
+    return ShellStyleConfig{
+        false, ShellTaskbarAlign::Left, ShellTilingMode::Floating, ShellGlassMode::LiveFrosted, false, false, false,
+    };
+}
+
+[[nodiscard]] constexpr u32 ShellAbiAccentColor(ShellAbiKind abi, bool light_surface = false) noexcept
+{
+    switch (abi)
+    {
+    case ShellAbiKind::Duet:
+        return light_surface ? 0xFF0D9488U : 0xFF2DD4BFU;
+    case ShellAbiKind::Pe64:
+        return light_surface ? 0xFFD97706U : 0xFFF59E0BU;
+    case ShellAbiKind::Elf:
+        return light_surface ? 0xFF7C3AEDU : 0xFFA78BFAU;
+    }
+    return light_surface ? 0xFF0D9488U : 0xFF2DD4BFU;
+}
+
+[[nodiscard]] constexpr u32 ShellTopStripReservedHeight(ThemeId id, const ShellStyleConfig& style) noexcept
+{
+    (void)id;
+    return style.top_strip_enabled ? 26U : 0U;
+}
+
+constexpr void ShellStyleApplyToggleTopStrip(ShellStyleConfig& style) noexcept
+{
+    style.top_strip_enabled = !style.top_strip_enabled;
+}
+
+constexpr void ShellStyleApplyToggleTaskbarAlign(ShellStyleConfig& style) noexcept
+{
+    style.taskbar_align =
+        (style.taskbar_align == ShellTaskbarAlign::Left) ? ShellTaskbarAlign::Centered : ShellTaskbarAlign::Left;
+}
+
+constexpr void ShellStyleApplyToggleTilingMode(ShellStyleConfig& style) noexcept
+{
+    style.tiling_mode =
+        (style.tiling_mode == ShellTilingMode::Floating) ? ShellTilingMode::AutoBsp : ShellTilingMode::Floating;
+}
+
+constexpr void ShellStyleApplyCycleGlassMode(ShellStyleConfig& style) noexcept
+{
+    switch (style.glass_refraction)
+    {
+    case ShellGlassMode::Preblurred:
+        style.glass_refraction = ShellGlassMode::LiveFrosted;
+        break;
+    case ShellGlassMode::LiveFrosted:
+        style.glass_refraction = ShellGlassMode::Solid;
+        break;
+    case ShellGlassMode::Solid:
+        style.glass_refraction = ShellGlassMode::Preblurred;
+        break;
+    }
+}
+
+/// Human-friendly display name for settings cards / top strip / launcher.
+/// CLI / cmdline names stay in `ThemeIdName` ("duetaero", "duetaerolight", ...).
+[[nodiscard]] constexpr const char* ThemeDisplayName(ThemeId id) noexcept
+{
+    switch (id)
+    {
+    case ThemeId::Classic:
+        return "Classic";
+    case ThemeId::Slate10:
+        return "Slate 10";
+    case ThemeId::Amber:
+        return "Amber CRT";
+    case ThemeId::Duet:
+        return "Duet";
+    case ThemeId::DuetLight:
+        return "Duet Light";
+    case ThemeId::DuetBlue:
+        return "Duet Blue";
+    case ThemeId::DuetViolet:
+        return "Duet Violet";
+    case ThemeId::DuetGreen:
+        return "Duet Green";
+    case ThemeId::DuetClassic:
+        return "Duet Classic";
+    case ThemeId::HighContrast:
+        return "High Contrast";
+    case ThemeId::DuetAero:
+        return "Duet Aero";
+    case ThemeId::DuetAeroLight:
+        return "Duet Aero Light";
+    case ThemeId::kCount:
+        break;
+    }
+    return "Unknown";
+}
+
+/// Extended ARGB materiality tokens for Duet Aero Studio dark & light glass.
+struct AeroGlassTokens
+{
+    bool light_surface;
+    u32 window_bg_argb;
+    u32 titlebar_active_top_rgb;
+    u32 titlebar_active_bot_rgb;
+    u32 titlebar_inactive_top_rgb;
+    u32 titlebar_inactive_bot_rgb;
+    u32 specular_top_argb;
+    u32 border_active_argb;
+    u32 border_inactive_argb;
+    u32 taskbar_top_argb;
+    u32 taskbar_bot_argb;
+    u32 top_strip_bg_argb;
+    u32 accent_primary_rgb;
+    u32 accent_peer_rgb;
+    u8 glass_alpha;
+};
+
+[[nodiscard]] constexpr AeroGlassTokens AeroGlassTokensForTheme(ThemeId id) noexcept
+{
+    if (id == ThemeId::DuetAeroLight)
+    {
+        return AeroGlassTokens{
+            .light_surface = true,
+            .window_bg_argb = 0xE0DCEAF8U,
+            .titlebar_active_top_rgb = 0x00F4F9FFU,
+            .titlebar_active_bot_rgb = 0x00D6E6FAU,
+            .titlebar_inactive_top_rgb = 0x00EBF3FCU,
+            .titlebar_inactive_bot_rgb = 0x00D2E1F4U,
+            .specular_top_argb = 0xF2FFFFFFU,
+            .border_active_argb = 0xB80284C7U,
+            .border_inactive_argb = 0x4064748BU,
+            .taskbar_top_argb = 0xD6FFFFFFU,
+            .taskbar_bot_argb = 0xDBD0E2F8U,
+            .top_strip_bg_argb = 0xDCE8F2FCU,
+            .accent_primary_rgb = 0x000284C7U,
+            .accent_peer_rgb = 0x000D9488U,
+            .glass_alpha = 224U,
+        };
+    }
+    return AeroGlassTokens{
+        .light_surface = false,
+        .window_bg_argb = 0xE60B1120U,
+        .titlebar_active_top_rgb = 0x001E3A5FU,
+        .titlebar_active_bot_rgb = 0x000F172AU,
+        .titlebar_inactive_top_rgb = 0x00111827U,
+        .titlebar_inactive_bot_rgb = 0x000B101BU,
+        .specular_top_argb = 0x38FFFFFFU,
+        .border_active_argb = 0x6638BDF8U,
+        .border_inactive_argb = 0x24FFFFFFU,
+        .taskbar_top_argb = 0xD807101FU,
+        .taskbar_bot_argb = 0xF0040914U,
+        .top_strip_bg_argb = 0xD407101FU,
+        .accent_primary_rgb = 0x0038BDF8U,
+        .accent_peer_rgb = 0x002DD4BFU,
+        .glass_alpha = 230U,
+    };
+}
 
 /// Stable role tag for each application window whose chrome is
 /// themed. Ordering is arbitrary — callers register a window
@@ -475,5 +693,20 @@ bool ThemeTactilityEffective();
 /// 100, DuetClassic 160).
 inline constexpr u8 kThemeForceOnDefaultIntensity = 128;
 u8 ThemeIntensityEffective(u8 raw);
+
+// ----- Composable Shell Style runtime accessors (Wave 17) -----
+//
+// Backed by a kernel-internal `ShellStyleConfig` reset automatically whenever
+// `ThemeSet` / `ThemeCycle` switches themes (via `ShellStyleResetForTheme`),
+// while allowing live user toggles from Settings -> Appearance or hotkeys.
+const ShellStyleConfig& ShellStyleCurrent() noexcept;
+void ShellStyleSet(const ShellStyleConfig& style) noexcept;
+void ShellStyleResetForTheme(ThemeId id) noexcept;
+void ShellStyleToggleTopStrip() noexcept;
+void ShellStyleToggleTaskbarAlign() noexcept;
+void ShellStyleToggleTilingMode() noexcept;
+void ShellStyleCycleGlassMode() noexcept;
+[[nodiscard]] bool ShellTopStripEffective() noexcept;
+[[nodiscard]] u32 ShellTopStripHeight() noexcept;
 
 } // namespace duetos::drivers::video

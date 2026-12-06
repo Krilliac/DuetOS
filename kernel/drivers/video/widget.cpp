@@ -42,9 +42,11 @@
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
+#include "drivers/video/aero_start_menu.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
+#include "drivers/video/bsp_tiling.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
@@ -56,23 +58,26 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quake_shell.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/snap_zone_core.h"
-#include "drivers/video/ttf.h"
-#include "drivers/video/ttf_raster.h"
-#include "drivers/video/netpanel.h"
 #include "drivers/video/taskbar.h"
-#include "security/guard.h"
-#include "security/login.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/titlebar_buttons.h"
-#include "drivers/video/wallpaper_aurora.h"
+#include "drivers/video/top_strip.h"
 #include "drivers/video/tray_flyout.h"
+#include "drivers/video/ttf.h"
+#include "drivers/video/ttf_raster.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
+#include "drivers/video/wallpaper_aurora.h"
+#include "drivers/video/window_tabs.h"
 #include "mm/kheap.h"
+#include "security/guard.h"
+#include "security/login.h"
 
 namespace duetos::drivers::video
 {
@@ -163,6 +168,11 @@ TitlebarButtonRects EffectiveTitlebarButtons(const WindowChrome& w)
 {
     const Theme& t = ThemeCurrent();
     const u32 eff_title_h = ResolveTitlebarHeight(w.title_height, t.title_bar_height);
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        const AeroTitlebarButtonRects ab = ComputeAeroTitlebarButtons(w.x, w.y, w.w, eff_title_h, false);
+        return TitlebarButtonRects{ab.present, ab.min, ab.max, ab.close};
+    }
     return ComputeTitlebarButtonRects(w.x, w.y, w.w, w.h, eff_title_h, t.title_button_width,
                                       t.title_close_button_width);
 }
@@ -583,7 +593,39 @@ constinit RegisteredWindow g_windows[kMaxWindows] = {};
 // eligible for generation-bumped reuse.
 constinit u32 g_window_count = 0;
 
-// z_order[0] = bottom of stack, z_order[count-1] = topmost. All
+// `z_order[0]` = bottom, `z_order[count-1]` = top.
+constinit BspWorkspaceManager g_bsp_mgr = {};
+
+struct SnapPopoverOverlayState
+{
+    bool open;
+    WindowHandle window;
+    u32 btn_x;
+    u32 btn_y;
+    u32 btn_w;
+    u32 btn_h;
+    SnapGridCell hover_cell;
+};
+
+constinit SnapPopoverOverlayState g_snap_popover = {};
+
+u8 ClassifyWindowAbiLocked(WindowHandle h)
+{
+    if (h >= kMaxWindows || !g_windows[h].alive)
+    {
+        return static_cast<u8>(ShellAbiKind::Duet);
+    }
+    return TaskbarClassifyTitleAbi(g_windows[h].title, g_windows[h].owner_pid);
+}
+
+bool BspWindowVisibleOnCurrentWorkspace(WindowHandle h)
+{
+    if (h >= kMaxWindows || !g_windows[h].alive)
+    {
+        return false;
+    }
+    return g_bsp_mgr.IsWindowVisibleOnActiveWorkspace(static_cast<u32>(h), g_windows[h].pinned);
+}
 // entries are indices into `g_windows`. Closed windows are removed before a
 // slot can be reused, preventing duplicate/stale z-order entries.
 constinit u32 g_z_order[kMaxWindows] = {};
@@ -966,7 +1008,22 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
         if (body_translucent)
         {
             const u32 argb = (static_cast<u32>(body_alpha) << 24) | (w.colour_client & 0x00FFFFFFU);
-            if (blur_body)
+            const ThemeId cur_tid = ThemeCurrentId();
+            const ShellStyleConfig& sstyle = ShellStyleCurrent();
+            const bool aero = IsDuetAeroTheme(cur_tid);
+            const bool preblur =
+                aero && sstyle.glass_refraction == ShellGlassMode::Preblurred && AuroraWallpaperHasPreblurred();
+            const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
+            if (blur_body && preblur)
+            {
+                AuroraWallpaperBlitPreblurredGlass(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb,
+                                                   aero_tok.glass_alpha);
+            }
+            else if (aero && sstyle.glass_refraction == ShellGlassMode::Solid)
+            {
+                FramebufferFillRect(w.x, body_y, w.w, body_h, aero_tok.window_bg_argb & 0x00FFFFFFU);
+            }
+            else if (blur_body)
             {
                 // Window has no opaque content_fn: apply a lightweight 1-pass
                 // integer backdrop frost so the translucent client surface
@@ -1010,7 +1067,26 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
         // crisp 13-px title typography.
         const u32 title_a = static_cast<u32>(body_alpha) + (255U - body_alpha) / 3U;
         const u32 argb = (title_a << 24) | (title_rgb & 0x00FFFFFFU);
-        FramebufferApplyBackdropBlur(w.x, w.y, w.w, tbh_eff, 5U, 2U, argb, 0U);
+        const ThemeId cur_tid = ThemeCurrentId();
+        const ShellStyleConfig& sstyle = ShellStyleCurrent();
+        if (IsDuetAeroTheme(cur_tid) && sstyle.glass_refraction == ShellGlassMode::Preblurred &&
+            AuroraWallpaperHasPreblurred())
+        {
+            const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
+            const u32 hdr_rgb = is_active ? aero_tok.titlebar_active_top_rgb : aero_tok.titlebar_inactive_top_rgb;
+            AuroraWallpaperBlitPreblurredGlass(w.x, w.y, w.w, tbh_eff, hdr_rgb, static_cast<u8>(title_a));
+        }
+        else if (IsDuetAeroTheme(cur_tid) && sstyle.glass_refraction == ShellGlassMode::Solid)
+        {
+            const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
+            const u32 top_c = is_active ? aero_tok.titlebar_active_top_rgb : aero_tok.titlebar_inactive_top_rgb;
+            const u32 bot_c = is_active ? aero_tok.titlebar_active_bot_rgb : aero_tok.titlebar_inactive_bot_rgb;
+            FramebufferFillRectGradient(w.x, w.y, w.w, tbh_eff, top_c, bot_c);
+        }
+        else
+        {
+            FramebufferApplyBackdropBlur(w.x, w.y, w.w, tbh_eff, 5U, 2U, argb, 0U);
+        }
     }
     else
     {
@@ -1041,15 +1117,24 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
     }
     if (tbh_eff > 0)
     {
-        const u8 raw_sheen = glass ? ThemeIntensityEffective(theme.sheen_alpha) : 0;
-        const u8 sheen = is_active ? raw_sheen : static_cast<u8>(raw_sheen / 2U);
-        if (sheen > 0 && w.w > 2 * radius + 8U)
+        const ThemeId cur_tid = ThemeCurrentId();
+        if (IsDuetAeroTheme(cur_tid))
         {
-            PaintSheenHairline(w.x + radius, w.y, w.w - 2 * radius, sheen);
+            const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(cur_tid);
+            RenderAeroSpecularTopEdge(w.x, w.y, w.w, radius, is_active ? aero_tok.specular_top_argb : 0x18FFFFFFU);
         }
-        else if (!body_translucent)
+        else
         {
-            FramebufferFillRect(w.x + 2, w.y + 1, (w.w > 4) ? w.w - 4 : 0, 1, LightenRgb(title_rgb, 56));
+            const u8 raw_sheen = glass ? ThemeIntensityEffective(theme.sheen_alpha) : 0;
+            const u8 sheen = is_active ? raw_sheen : static_cast<u8>(raw_sheen / 2U);
+            if (sheen > 0 && w.w > 2 * radius + 8U)
+            {
+                PaintSheenHairline(w.x + radius, w.y, w.w - 2 * radius, sheen);
+            }
+            else if (!body_translucent)
+            {
+                FramebufferFillRect(w.x + 2, w.y + 1, (w.w > 4) ? w.w - 4 : 0, 1, LightenRgb(title_rgb, 56));
+            }
         }
     }
 
@@ -1153,6 +1238,30 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
             paint_ctrl_bg(btns.min, min_vis);
             paint_ctrl_bg(btns.max, max_vis);
             paint_ctrl_bg(btns.close, close_vis);
+
+            if (IsDuetAeroTheme(ThemeCurrentId()))
+            {
+                const AeroTitlebarButtonRects aero_btns = ComputeAeroTitlebarButtons(w.x, w.y, w.w, tbh_eff, false);
+                if (aero_btns.tab_add_present)
+                {
+                    const bool add_hot = allow_hover && aero_btns.tab_add.Contains(hover_x, hover_y);
+                    const TitlebarButtonVisual add_vis =
+                        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Minimize, body_translucent, add_hot,
+                                                          title_rgb, w.colour_close_btn, eff_hover_lift);
+                    paint_ctrl_bg(aero_btns.tab_add, add_vis);
+                    const TitlebarGlyphBox add_g = ComputeTitlebarGlyphBox(aero_btns.tab_add);
+                    if (add_g.drawable)
+                    {
+                        const u32 add_ink = theme.desktop_bg < 0x00808080U ? 0x00CBE7FFU : 0x001E293BU;
+                        const u32 cx = add_g.x + add_g.w / 2u;
+                        const u32 cy = add_g.y + add_g.h / 2u;
+                        const u32 span = (add_g.glyph_side >= 8u) ? add_g.glyph_side : 8u;
+                        const u32 hs = span / 2u;
+                        FramebufferFillRect(cx - hs, cy, span, 2u, add_ink);
+                        FramebufferFillRect(cx, cy - hs, 2u, span, add_ink);
+                    }
+                }
+            }
 
             const TitlebarGlyphBox min_g = ComputeTitlebarGlyphBox(btns.min);
             if (min_g.drawable)
@@ -1327,6 +1436,8 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
         g_windows[h].longs[i] = 0;
     }
     g_z_order[g_z_order_count++] = h;
+    (void)g_bsp_mgr.SetWindowWorkspace(static_cast<u32>(h), g_bsp_mgr.ActiveWorkspace());
+    TaskbarSetWindowAbi(static_cast<u32>(h), ClassifyWindowAbiLocked(h));
     // The latest-registered window lands on top of z-order and
     // is the obvious "just appeared" active choice. Boot-time
     // registration ends with the last window active, which is
@@ -1571,6 +1682,10 @@ WindowHandle WindowTopmostAt(u32 x, u32 y)
     {
         const WindowHandle h = g_z_order[i - 1];
         if (!g_windows[h].alive || !g_windows[h].visible)
+            continue;
+        if (!BspWindowVisibleOnCurrentWorkspace(h))
+            continue;
+        if (WindowTabsIsGrouped(static_cast<u32>(h)) && !WindowTabsIsActiveTab(static_cast<u32>(h)))
             continue;
         const auto& c = g_windows[h].chrome;
         if (x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
@@ -2047,6 +2162,12 @@ void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
 SnapRect CurrentWorkAreaRect()
 {
     const auto info = FramebufferGet();
+    const u32 top_h = ShellTopStripHeight();
+    const bool tb_top = (TaskbarGetDock() == TaskbarDock::Top);
+    if (top_h > 0u || (IsDuetAeroTheme(ThemeCurrentId()) && tb_top))
+    {
+        return ComputeAeroWorkArea(info.width, info.height, top_h, TaskbarHeight(), tb_top);
+    }
     return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
 }
 
@@ -2464,6 +2585,17 @@ void WindowClose(WindowHandle h)
         break;
     }
 
+    WindowTabsRemoveWindow(static_cast<u32>(h));
+    (void)g_bsp_mgr.RemoveWindow(static_cast<u32>(h));
+    if (g_snap_popover.open && g_snap_popover.window == h)
+    {
+        g_snap_popover = {};
+    }
+    if (g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+
     if (h < 32)
     {
         g_show_desktop_mask &= ~(1u << h);
@@ -2602,6 +2734,10 @@ void WindowDrawAllOrdered()
         const WindowHandle h = g_z_order[i];
         if (!g_windows[h].alive || !g_windows[h].visible)
             continue;
+        if (!BspWindowVisibleOnCurrentWorkspace(h))
+            continue;
+        if (WindowTabsIsGrouped(static_cast<u32>(h)) && !WindowTabsIsActiveTab(static_cast<u32>(h)))
+            continue;
         const bool is_active = (h == g_active_window);
         // Use the window's registered title colour when active,
         // a muted global grey otherwise. Copying the chrome
@@ -2634,8 +2770,13 @@ void WindowDrawAllOrdered()
         const ThemeId tid = ThemeCurrentId();
         const bool tactility = ThemeTactilityEffective();
         const bool aurora_glass = (th.glass_alpha != 0U && th.glass_alpha != 255U && tactility);
-        const u32 abi_accent = (g_windows[h].owner_pid > 0) ? ((th.accent_peer != 0U) ? th.accent_peer : 0x00FFC046U)
-                                                            : th.focus_glow_colour;
+        const bool aero_theme = IsDuetAeroTheme(tid);
+        const AeroGlassTokens aero_tok = AeroGlassTokensForTheme(tid);
+        const u32 abi_accent =
+            aero_theme
+                ? ShellAbiAccentColor(static_cast<ShellAbiKind>(ClassifyWindowAbiLocked(h)), aero_tok.light_surface)
+                : ((g_windows[h].owner_pid > 0) ? ((th.accent_peer != 0U) ? th.accent_peer : 0x00FFC046U)
+                                                : th.focus_glow_colour);
 
         const bool only_window = (g_z_order_count == 1);
         const bool deep_cast = (is_active || only_window);
@@ -2647,9 +2788,18 @@ void WindowDrawAllOrdered()
         }
         if (atlas_opacity > 0)
         {
-            const u32 radius = deep_cast ? 24U : 16U;
-            RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
-                             atlas_opacity, 0x000000U);
+            if (aero_theme)
+            {
+                const ShadowProfile aero_prof = SelectAeroShadowProfile(is_active, aero_tok.light_surface);
+                RenderShadowProfile(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, aero_prof,
+                                    ThemeIntensityEffective(255U), 0x000000U);
+            }
+            else
+            {
+                const u32 radius = deep_cast ? 24U : 16U;
+                RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
+                                 atlas_opacity, 0x000000U);
+            }
             // Active Aurora window focus halo (teal for native, amber for Win32 PE).
             if (is_active && aurora_glass && abi_accent != 0U)
             {
@@ -2701,8 +2851,7 @@ void WindowDrawAllOrdered()
         const bool blur_body = (g_windows[h].content_fn == nullptr);
         WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
 
-        // Title text. White ink on flat palettes; luma-matched ink on dark and
-        // light Aurora glass so active/inactive titles stay crisp on every theme.
+        // Title text (or Cross-ABI tab strip when grouped).
         u32 title_pixel_w = 0;
         const u32 ttscale_raw = th.title_text_scale;
         const u32 ttscale = (ttscale_raw == 0) ? 1u : ttscale_raw;
@@ -2710,7 +2859,13 @@ void WindowDrawAllOrdered()
         const u32 tbh_eff_for_title = EffectiveTitleHeight(drawn);
         const u32 title_y = drawn.y + ((tbh_eff_for_title > cell_h) ? (tbh_eff_for_title - cell_h) / 2 : 0);
         const bool light_aurora = aurora_glass && (ChromeRgbLuma(LightenRgb(th.desktop_bg, 10)) > 128U);
-        if (g_windows[h].title != nullptr)
+        const bool tab_grouped = WindowTabsIsGrouped(static_cast<u32>(h));
+        if (tab_grouped)
+        {
+            WindowTabsRenderStrip(drawn.x, drawn.y, drawn.w, tbh_eff_for_title, static_cast<u32>(h), is_active,
+                                  aero_tok.light_surface);
+        }
+        else if (g_windows[h].title != nullptr)
         {
             const ChromeTextWeight title_weight = is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
             const u32 title_ink = aurora_glass ? (light_aurora ? (is_active ? 0x00111A24u : 0x004B5765u)
@@ -3113,6 +3268,11 @@ void WindowDrawAllOrdered()
                                     : drawn.colour_border;
             FramebufferDrawRoundRect(drawn.x, drawn.y, drawn.w, drawn.h, corner_r, rim_rgb);
         }
+        if (aero_theme || ShellStyleCurrent().abi_accents_enabled)
+        {
+            WindowChromeRenderAeroAccent(drawn.x, drawn.y, drawn.w, tbh_eff_for_title, ClassifyWindowAbiLocked(h),
+                                         is_active, aero_tok.light_surface);
+        }
     }
 }
 
@@ -3280,6 +3440,17 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // list, so an open window correctly occludes them.
     DesktopIconsPaint();
     DesktopGadgetsPaint();
+    (void)QuakeShellStepAnim();
+    TopStripSetActiveWorkspace(g_bsp_mgr.ActiveWorkspace());
+    TopStripSetTilingMode(g_bsp_mgr.IsAutoBspEnabled());
+    if (g_active_window != kWindowInvalid && WindowValid(g_active_window))
+    {
+        TopStripSetActiveWindow(g_windows[g_active_window].title, ClassifyWindowAbiLocked(g_active_window));
+    }
+    else
+    {
+        TopStripSetActiveWindow("Desktop", static_cast<u8>(ShellAbiKind::Duet));
+    }
     WindowDrawAllOrdered();
     for (u32 i = 0; i < g_widget_count; ++i)
     {
@@ -3311,12 +3482,24 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     // looking at the desktop snap target, not staring at a
     // covered taskbar). No-op when no zone is armed.
     SnapPreviewCompose();
+    if (g_snap_popover.open)
+    {
+        const AeroGlassTokens pop_tok = AeroGlassTokensForTheme(ThemeCurrentId());
+        SnapGridRenderPopover(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w, g_snap_popover.btn_h,
+                              g_snap_popover.hover_cell, pop_tok.light_surface);
+    }
+    TopStripRedraw();
     TaskbarRedraw();
+    if (AeroStartMenuIsOpen())
+    {
+        AeroStartMenuRedraw();
+    }
     MenuRedraw();
     CalendarRedraw();
     NetPanelRedraw();
     VolumeFlyoutRedraw();
     TrayFlyoutRedraw();
+    QuakeShellRedraw();
     NotifyRedraw();
     MagnifierRedraw();
     // DnD ghost — paints just below the cursor during an
@@ -4133,28 +4316,47 @@ void WindowSetVisible(WindowHandle h, bool visible)
     {
         return;
     }
+    const bool was_visible = g_windows[h].visible;
     g_windows[h].visible = visible;
     if (!visible && !g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
         g_widgets[g_tooltip_widget].owner == h)
     {
         g_tooltip_widget = kWidgetInvalid;
     }
+    if (!visible && g_snap_popover.open && g_snap_popover.window == h)
+    {
+        g_snap_popover = {};
+    }
+    if (!visible && WindowTabsIsGrouped(static_cast<u32>(h)))
+    {
+        WindowTabsRemoveWindow(static_cast<u32>(h));
+    }
     // If we just hid the active window, promote the next
-    // visible + alive window so focus doesn't dangle on a
-    // hidden slot.
+    // visible + alive window (preferring any newly promoted
+    // tab peer in the same group) so focus doesn't dangle.
     if (!visible && g_active_window == h)
     {
         g_active_window = kWindowInvalid;
         for (u32 i = g_z_order_count; i > 0; --i)
         {
             const WindowHandle candidate = g_z_order[i - 1];
-            if (candidate != h && WindowValid(candidate) && g_windows[candidate].visible)
+            if (candidate != h && WindowValid(candidate) && g_windows[candidate].visible &&
+                BspWindowVisibleOnCurrentWorkspace(candidate))
             {
                 g_active_window = candidate;
                 break;
             }
         }
     }
+    if (was_visible != visible && g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+}
+
+u32 WindowEffectiveTitleHeight(WindowHandle h)
+{
+    return WindowValid(h) ? EffectiveTitleHeight(g_windows[h].chrome) : 0u;
 }
 
 bool WindowSetTitle(WindowHandle h, const char* ascii_src)
@@ -4164,6 +4366,10 @@ bool WindowSetTitle(WindowHandle h, const char* ascii_src)
         return false;
     }
     StoreTitle(g_windows[h], ascii_src);
+    (void)WindowTabsUpdateTitle(static_cast<u32>(h), ascii_src);
+    const u8 abi = ClassifyWindowAbiLocked(h);
+    (void)WindowTabsUpdateAbi(static_cast<u32>(h), abi);
+    TaskbarSetWindowAbi(static_cast<u32>(h), abi);
     return true;
 }
 
@@ -5035,6 +5241,411 @@ bool WindowGetRequestedCursorShape(WindowHandle h, u8* shape_out)
         *shape_out = g_windows[h].requested_cursor;
     }
     return true;
+}
+
+u8 WindowClassifyAbi(WindowHandle h)
+{
+    return ClassifyWindowAbiLocked(h);
+}
+
+u32 WindowDesktopTopReserve()
+{
+    return ShellTopStripHeight();
+}
+
+void DesktopApplyBspTiling()
+{
+    const SnapRect wa = CurrentWorkAreaRect();
+    const BspWorkArea bsp_wa{wa.x, wa.y, wa.w, wa.h};
+    u32 visible_handles[kBspMaxTiledWindows]{};
+    u32 count = 0u;
+
+    u32 managed[kBspMaxWindows]{};
+    const u32 managed_count = g_bsp_mgr.CollectActiveWorkspaceWindows(managed, kBspMaxWindows);
+    for (u32 i = 0u; i < managed_count && count < kBspMaxTiledWindows; ++i)
+    {
+        const WindowHandle h = static_cast<WindowHandle>(managed[i]);
+        if (!WindowValid(h) || !g_windows[h].visible)
+        {
+            continue;
+        }
+        if (WindowTabsIsGrouped(managed[i]) && !WindowTabsIsActiveTab(managed[i]))
+        {
+            continue;
+        }
+        visible_handles[count++] = managed[i];
+    }
+    for (u32 i = 0u; i < g_z_order_count && count < kBspMaxTiledWindows; ++i)
+    {
+        const WindowHandle h = g_z_order[i];
+        const u32 raw = static_cast<u32>(h);
+        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        {
+            continue;
+        }
+        if (WindowTabsIsGrouped(raw) && !WindowTabsIsActiveTab(raw))
+        {
+            continue;
+        }
+        bool seen = false;
+        for (u32 j = 0u; j < count; ++j)
+        {
+            if (visible_handles[j] == raw)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+        {
+            visible_handles[count++] = raw;
+        }
+    }
+
+    if (count == 0u)
+    {
+        return;
+    }
+
+    BspSlotOut slots[kBspMaxTiledWindows]{};
+    const u32 placed = ComputeBspLayout(bsp_wa, visible_handles, count, g_bsp_mgr.GapPx(), slots, kBspMaxTiledWindows,
+                                        g_bsp_mgr.RatioPermille());
+    for (u32 i = 0u; i < placed; ++i)
+    {
+        const WindowHandle h = static_cast<WindowHandle>(slots[i].handle);
+        if (!WindowValid(h))
+        {
+            continue;
+        }
+        FinishNonMinimizeAnimation(g_windows[h]);
+        g_windows[h].maximized = false;
+        g_windows[h].snapped = false;
+        g_windows[h].chrome.x = slots[i].rect.x;
+        g_windows[h].chrome.y = slots[i].rect.y;
+        g_windows[h].chrome.w = slots[i].rect.w;
+        g_windows[h].chrome.h = slots[i].rect.h;
+        g_windows[h].dirty = true;
+    }
+}
+
+void DesktopSetActiveWorkspace(u32 ws)
+{
+    if (ws >= kBspMaxWorkspaces)
+    {
+        return;
+    }
+    if (!g_bsp_mgr.SetActiveWorkspace(static_cast<u8>(ws)))
+    {
+        return;
+    }
+    g_snap_popover = {};
+    TopStripSetActiveWorkspace(ws);
+    WindowHandle top = kWindowInvalid;
+    for (u32 i = g_z_order_count; i > 0u; --i)
+    {
+        const WindowHandle h = g_z_order[i - 1u];
+        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        {
+            continue;
+        }
+        if (WindowTabsIsGrouped(static_cast<u32>(h)) && !WindowTabsIsActiveTab(static_cast<u32>(h)))
+        {
+            continue;
+        }
+        top = h;
+        break;
+    }
+    g_active_window = top;
+    if (g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+}
+
+u32 DesktopActiveWorkspace()
+{
+    return static_cast<u32>(g_bsp_mgr.ActiveWorkspace());
+}
+
+bool DesktopMoveWindowToWorkspace(WindowHandle h, u32 ws)
+{
+    if (!WindowValid(h) || ws >= kBspMaxWorkspaces)
+    {
+        return false;
+    }
+    const bool ok = g_bsp_mgr.SetWindowWorkspace(static_cast<u32>(h), static_cast<u8>(ws));
+    if (ok && g_bsp_mgr.IsAutoBspEnabled())
+    {
+        DesktopApplyBspTiling();
+    }
+    return ok;
+}
+
+void DesktopSetWindowPinned(WindowHandle h, bool pinned)
+{
+    if (!WindowValid(h))
+    {
+        return;
+    }
+    g_windows[h].pinned = pinned;
+    (void)g_bsp_mgr.SetWindowPinned(static_cast<u32>(h), pinned);
+}
+
+void DesktopToggleBspTiling()
+{
+    const bool enabled = g_bsp_mgr.ToggleAutoBsp();
+    ShellStyleConfig s = ShellStyleCurrent();
+    s.tiling_mode = enabled ? ShellTilingMode::AutoBsp : ShellTilingMode::Floating;
+    ShellStyleSet(s);
+    TopStripSetTilingMode(enabled);
+    if (enabled)
+    {
+        DesktopApplyBspTiling();
+    }
+}
+
+bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy)
+{
+    if (!WindowValid(h) || !IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        return false;
+    }
+    const u32 eff_tbh = EffectiveTitleHeight(g_windows[h].chrome);
+    const AeroTitlebarButtonRects btns =
+        ComputeAeroTitlebarButtons(g_windows[h].chrome.x, g_windows[h].chrome.y, g_windows[h].chrome.w, eff_tbh, false);
+    return btns.present && btns.tab_add_present && btns.tab_add.Contains(cx, cy);
+}
+
+namespace
+{
+void CopyWindowRectOnly(WindowChrome& dst, const WindowChrome& src)
+{
+    dst.x = src.x;
+    dst.y = src.y;
+    dst.w = src.w;
+    dst.h = src.h;
+}
+} // namespace
+
+bool DesktopWindowTabGroupAttachNext(WindowHandle host)
+{
+    if (!WindowValid(host))
+    {
+        return false;
+    }
+    WindowHandle candidate = kWindowInvalid;
+    for (u32 i = g_z_order_count; i > 0u; --i)
+    {
+        const WindowHandle h = g_z_order[i - 1u];
+        if (h == host || !WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        {
+            continue;
+        }
+        if (WindowTabsGroupLeader(static_cast<u32>(h)) == WindowTabsGroupLeader(static_cast<u32>(host)) &&
+            WindowTabsIsGrouped(static_cast<u32>(host)))
+        {
+            continue;
+        }
+        candidate = h;
+        break;
+    }
+    if (candidate == kWindowInvalid)
+    {
+        return false;
+    }
+    const bool ok = WindowTabsAttachWithHostInfo(static_cast<u32>(host), g_windows[host].title,
+                                                 ClassifyWindowAbiLocked(host), static_cast<u32>(candidate),
+                                                 g_windows[candidate].title, ClassifyWindowAbiLocked(candidate));
+    if (ok)
+    {
+        CopyWindowRectOnly(g_windows[candidate].chrome, g_windows[host].chrome);
+        (void)WindowTabsActivateTab(static_cast<u32>(host));
+        WindowRaise(host);
+    }
+    return ok;
+}
+
+bool DesktopWindowTabStripClick(WindowHandle h, u32 cx, u32 cy)
+{
+    if (!WindowValid(h) || !WindowTabsIsGrouped(static_cast<u32>(h)))
+    {
+        return false;
+    }
+    WindowTabItem items[kMaxTabsPerGroup]{};
+    u32 count = 0u;
+    if (!WindowTabsGetTabStrip(static_cast<u32>(h), items, kMaxTabsPerGroup, count) || count == 0u)
+    {
+        return false;
+    }
+    const WindowChrome& c = g_windows[h].chrome;
+    const u32 eff_tbh = EffectiveTitleHeight(c);
+    const AeroTitlebarButtonRects aero_btns = ComputeAeroTitlebarButtons(c.x, c.y, c.w, eff_tbh, false);
+    const TitlebarButtonRects std_btns = EffectiveTitlebarButtons(c);
+    const u32 ctrl_left = IsDuetAeroTheme(ThemeCurrentId()) ? aero_btns.controls_left_x
+                                                            : (std_btns.present ? std_btns.min.x : (c.x + c.w));
+    const TitlebarTabStripLayout strip = ComputeTitlebarTabStripLayout(c.x, c.y, c.w, eff_tbh, ctrl_left, items, count);
+    const TitlebarTabHit hit = HitTestTitlebarTabStrip(strip, cx, cy);
+    if (hit.kind == TitlebarTabHitKind::SelectTab)
+    {
+        const WindowHandle target = static_cast<WindowHandle>(hit.handle);
+        if (WindowValid(target))
+        {
+            CopyWindowRectOnly(g_windows[target].chrome, g_windows[h].chrome);
+            (void)WindowTabsActivateTab(hit.handle);
+            WindowRaise(target);
+            return true;
+        }
+    }
+    else if (hit.kind == TitlebarTabHitKind::DetachTab)
+    {
+        const WindowHandle target = static_cast<WindowHandle>(hit.handle);
+        if (WindowTabsDetach(hit.handle) && WindowValid(target))
+        {
+            const auto info = FramebufferGet();
+            const u32 fb_w = info.width ? info.width : 1024u;
+            const u32 fb_h = info.height ? info.height : 768u;
+            WindowMoveTo(target, (c.x + 24u + c.w <= fb_w) ? (c.x + 24u) : c.x,
+                         (c.y + 24u + c.h <= fb_h) ? (c.y + 24u) : c.y);
+            WindowRaise(target);
+            if (g_bsp_mgr.IsAutoBspEnabled())
+            {
+                DesktopApplyBspTiling();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DesktopWindowTabMergeDragged(WindowHandle dragged, u32 cx, u32 cy)
+{
+    if (!WindowValid(dragged))
+    {
+        return false;
+    }
+    const WindowChrome& dc = g_windows[dragged].chrome;
+    for (u32 i = g_z_order_count; i > 0u; --i)
+    {
+        const WindowHandle target = g_z_order[i - 1u];
+        if (target == dragged || !WindowValid(target) || !g_windows[target].visible ||
+            !BspWindowVisibleOnCurrentWorkspace(target))
+        {
+            continue;
+        }
+        if (WindowTabsIsGrouped(static_cast<u32>(target)) && !WindowTabsIsActiveTab(static_cast<u32>(target)))
+        {
+            continue;
+        }
+        const WindowChrome& tc = g_windows[target].chrome;
+        const u32 ttbh = EffectiveTitleHeight(tc);
+        if (ShouldMergeDraggedTitlebars(dc.x, dc.y, dc.w, tc.x, tc.y, tc.w, ttbh, cx, cy))
+        {
+            const bool ok = WindowTabsAttachWithHostInfo(static_cast<u32>(target), g_windows[target].title,
+                                                         ClassifyWindowAbiLocked(target), static_cast<u32>(dragged),
+                                                         g_windows[dragged].title, ClassifyWindowAbiLocked(dragged));
+            if (ok)
+            {
+                CopyWindowRectOnly(g_windows[dragged].chrome, tc);
+                (void)WindowTabsActivateTab(static_cast<u32>(dragged));
+                WindowRaise(dragged);
+            }
+            return ok;
+        }
+    }
+    return false;
+}
+
+void DesktopSnapGridShowForWindow(WindowHandle h, u32 max_btn_x, u32 max_btn_y, u32 max_btn_w, u32 max_btn_h)
+{
+    if (!WindowValid(h))
+    {
+        return;
+    }
+    g_snap_popover.open = true;
+    g_snap_popover.window = h;
+    g_snap_popover.btn_x = max_btn_x;
+    g_snap_popover.btn_y = max_btn_y;
+    g_snap_popover.btn_w = max_btn_w;
+    g_snap_popover.btn_h = max_btn_h;
+    g_snap_popover.hover_cell = SnapGridCell::None;
+}
+
+void DesktopSnapGridHide()
+{
+    g_snap_popover = {};
+}
+
+bool DesktopSnapGridIsOpen()
+{
+    return g_snap_popover.open && WindowValid(g_snap_popover.window);
+}
+
+WindowHandle DesktopSnapGridWindow()
+{
+    return DesktopSnapGridIsOpen() ? g_snap_popover.window : kWindowInvalid;
+}
+
+void DesktopSnapGridUpdateHover(u32 cx, u32 cy)
+{
+    if (!DesktopSnapGridIsOpen())
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    const u32 fb_w = info.width ? info.width : 1024u;
+    const u32 fb_h = info.height ? info.height : 768u;
+    const SnapRect pop = ComputeSnapGridPopoverRect(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w,
+                                                    g_snap_popover.btn_h, fb_w, fb_h);
+    const SnapGridPopoverLayout lay = ComputeSnapGridCellRects(pop);
+    g_snap_popover.hover_cell = HitTestSnapGridPopover(lay, cx, cy);
+}
+
+bool DesktopSnapGridHandleClick(u32 cx, u32 cy)
+{
+    if (!DesktopSnapGridIsOpen())
+    {
+        return false;
+    }
+    const auto info = FramebufferGet();
+    const u32 fb_w = info.width ? info.width : 1024u;
+    const u32 fb_h = info.height ? info.height : 768u;
+    const SnapRect pop = ComputeSnapGridPopoverRect(g_snap_popover.btn_x, g_snap_popover.btn_y, g_snap_popover.btn_w,
+                                                    g_snap_popover.btn_h, fb_w, fb_h);
+    const SnapGridPopoverLayout lay = ComputeSnapGridCellRects(pop);
+    const SnapGridCell cell = HitTestSnapGridPopover(lay, cx, cy);
+    const WindowHandle target = g_snap_popover.window;
+    g_snap_popover = {};
+    if (cell == SnapGridCell::None || !WindowValid(target))
+    {
+        return false;
+    }
+    DesktopApplySnapGridCell(target, static_cast<u8>(cell));
+    return true;
+}
+
+void DesktopApplySnapGridCell(WindowHandle h, u8 cell_raw)
+{
+    if (!WindowValid(h))
+    {
+        return;
+    }
+    const SnapGridCell cell = static_cast<SnapGridCell>(cell_raw);
+    if (cell == SnapGridCell::None)
+    {
+        return;
+    }
+    if (cell == SnapGridCell::MaximizeFull)
+    {
+        WindowMaximize(h);
+        WindowRaise(h);
+        return;
+    }
+    const SnapRect target = ComputeSnapGridTargetRect(cell, CurrentWorkAreaRect());
+    if (target.w > 0u && target.h > 0u)
+    {
+        WindowSnapToRect(h, target);
+        WindowRaise(h);
+    }
 }
 
 } // namespace duetos::drivers::video

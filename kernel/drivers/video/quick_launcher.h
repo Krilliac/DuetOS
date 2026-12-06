@@ -21,8 +21,13 @@ namespace duetos::drivers::video
 {
 
 /// Open the Quick-Search overlay, resetting the search query and
-/// snapshotting all alive windows + built-in apps + system actions.
+/// snapshotting all alive windows + built-in apps + system actions +
+/// Universal Command Palette paths/shell commands/actions.
 void QuickLauncherOpen();
+
+/// Explicit alias for opening the Universal Command Palette (Alt+Space),
+/// optionally seeded with an initial query string.
+void QuickLauncherOpenPalette(const char* initial_query = nullptr);
 
 /// Close the Quick-Search overlay, clearing input state and dropping the
 /// compositor snapshot so soft shadows clear cleanly.

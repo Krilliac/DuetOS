@@ -710,6 +710,33 @@ duetos::u8 AudioGetMasterVolume();
 void AudioSetMuted(bool muted);
 bool AudioIsMuted();
 
+/// Snapshot of an active audio producer stream for the Control Center
+/// per-PID mixer.
+struct AudioOwnerMixerEntry
+{
+    duetos::u64 pid;
+    char name[24];
+    duetos::u8 volume_pct; // 0..100
+    bool muted;
+    duetos::u8 abi_kind; // 0=Duet, 1=Pe64, 2=Elf
+};
+
+/// Optional label/ABI hint recorded for `owner_pid` (e.g. from window creation).
+void AudioRegisterOwnerLabel(duetos::u64 owner_pid, const char* name, duetos::u8 abi_kind);
+
+/// Populate `out[0..min(written, max_entries))` with active audio streams.
+duetos::u32 AudioListOwnerMixers(AudioOwnerMixerEntry* out, duetos::u32 max_entries);
+
+/// Set per-PID stream volume (`0..100`) combined multiplicatively with master volume.
+bool AudioSetOwnerVolume(duetos::u64 owner_pid, duetos::u8 volume_pct);
+
+/// Set or toggle per-PID stream mute flag.
+bool AudioSetOwnerMute(duetos::u64 owner_pid, bool muted);
+bool AudioToggleOwnerMute(duetos::u64 owner_pid);
+
+/// Query effective per-PID volume scaling `[0..100]` and mute state.
+duetos::u8 AudioEffectiveOwnerVolume(duetos::u64 owner_pid, bool* out_muted);
+
 /// Tear down: stop the stream, free DMA, clear state. Idempotent.
 ::duetos::core::Result<void> Shutdown();
 

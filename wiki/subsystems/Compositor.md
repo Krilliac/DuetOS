@@ -1286,6 +1286,21 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   to `WindowGetClientRect` rather than `WindowGetBounds` + a hardcoded
   22-px titlebar height, keeping click targets aligned across 22-px
   flat and 30-px Duet/Aurora titlebars.
+- **Duet Aero Studio (Wave 17)**: appends `ThemeId::DuetAero` (`duetaero`,
+  `10`) and `ThemeId::DuetAeroLight` (`duetaerolight`, `11`) cleanly at the end
+  of `ThemeId` (`kCount = 12`, keeping `ThemeId::Duet = 3` as boot default).
+  Adds runtime `ShellStyleConfig` toggles, O(1) pre-blurred Aurora wallpaper
+  backdrop caching (`AuroraWallpaperBlitPreblurredGlass`), 2px top triple-ABI
+  accent strips (`DUET`/`PE64`/`ELF`), Hover Snap 6-Grid on Maximize hover,
+  Cross-ABI Titlebar Tab-Stacking (`window_tabs.{h,cpp}`), `Win+T` dynamic BSP
+  auto-tiling across 4 virtual workspaces (`Win+1..4`, `bsp_tiling.h`), the
+  Concept D 36px circular Aero Start Orb + grounded 44px taskbar (`Left`/
+  `Centered` toggle + live hover thumbnails) + two-column Aero-Fluent Start Menu
+  (`aero_start_menu.{h,cpp}`), the toggleable 26px Cobalt Top Utility & Global
+  Menu Strip (`top_strip.{h,cpp}`), the `Alt+Space` Universal Command Palette
+  with zero-UB inline 64-bit integer arithmetic, the unified Control Center with
+  per-PID HDA audio mixer + S3 trigger, `Win+\`` Quake Shell (`quake_shell.{h,cpp}`),
+  and `Space` Quick Look preview in Files.
 
 ## Related Pages
 

@@ -12,6 +12,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 
 namespace duetos::apps::settings
 {
@@ -60,6 +61,26 @@ constinit BrightnessBtn g_pressed_bright_btn = BrightnessBtn::None;
 constinit bool g_hovered_bright_bar = false;
 constinit bool g_bright_bar_dragging = false;
 constinit u8 g_bright_drag_last_pct = duetos::drivers::power::kBacklightLevelUnknown;
+
+// Duet Aero Studio scrollable section (below DPMS row so legacy swatch/brightness
+// geometry tested by test_settings_theme_swatches.cpp & SettingsDisplaySelfTest stays exact).
+constexpr u32 kAeroSwatchCount = 2U;
+constexpr u32 kAeroToggleCount = 4U;
+constexpr u32 kAeroToggleH = 20U;
+constexpr u32 kAeroToggleGap = 6U;
+constexpr u32 kAeroStudioSectionH = 126U;
+
+constexpr ThemeSwatchCard kAeroSwatches[kAeroSwatchCount] = {
+    {static_cast<u8>(ThemeId::DuetAero), true, "Duet Aero", 0x00070D19U, 0x000F1624U, 0x001E3A5FU, 0x0038BDF8U,
+     0x002DD4BFU, 0x0007101FU, 0x00344A6CU},
+    {static_cast<u8>(ThemeId::DuetAeroLight), true, "Duet Aero Light", 0x00D8E8FAU, 0x00DCEAF8U, 0x00D6E6FAU,
+     0x000D9488U, 0x00D97706U, 0x00D0E2F8U, 0x0094A3B8U},
+};
+
+constinit u32 g_hovered_aero_swatch = kAeroSwatchCount;
+constinit u32 g_pressed_aero_swatch = kAeroSwatchCount;
+constinit u32 g_hovered_aero_toggle = kAeroToggleCount;
+constinit u32 g_pressed_aero_toggle = kAeroToggleCount;
 
 constexpr u32 kDispHeaderH = 14U;
 constexpr u32 kDispFooterH = 12U;
@@ -140,12 +161,49 @@ void DisplayBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
     *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
 }
 
-u32 DisplayTotalContentHeight()
+u32 AeroStudioVirtualY()
 {
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
     const u32 mode_rows = DisplayModesetAvailable() ? (DisplayModeCount() + 2U) : 1U;
-    return kModeListVirtualY + mode_rows * 12U + 22U;
+    return kModeListVirtualY + mode_rows * 12U + 28U;
+}
+
+u32 DisplayTotalContentHeight()
+{
+    return AeroStudioVirtualY() + kAeroStudioSectionH;
+}
+
+SwatchCardPlacement ComputeAeroSwatchRect(u32 x, u32 body_y0, u32 w, u32 idx, u32 scroll_y)
+{
+    if (idx >= kAeroSwatchCount || w <= kThemeSwatchScrollBarReserve + kThemeSwatchGapX + 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const u32 usable_w = w - kThemeSwatchScrollBarReserve;
+    const u32 card_w = (usable_w - kThemeSwatchGapX) / kAeroSwatchCount;
+    if (card_w < 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const i64 sx = static_cast<i64>(x) + static_cast<i64>(idx * (card_w + kThemeSwatchGapX));
+    const i64 sy =
+        static_cast<i64>(body_y0) + static_cast<i64>(AeroStudioVirtualY() + 16U) - static_cast<i64>(scroll_y);
+    return SwatchCardPlacement{static_cast<i32>(sx), static_cast<i32>(sy), card_w, kThemeSwatchCardH, true};
+}
+
+SwatchCardPlacement ComputeAeroToggleRect(u32 x, u32 body_y0, u32 w, u32 idx, u32 scroll_y)
+{
+    if (idx >= kAeroToggleCount || w <= kThemeSwatchScrollBarReserve + kAeroToggleGap + 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const u32 usable_w = w - kThemeSwatchScrollBarReserve;
+    const u32 btn_w = (usable_w - kAeroToggleGap) / 2U;
+    if (btn_w < 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const u32 row = idx / 2U;
+    const u32 col = idx % 2U;
+    const i64 sx = static_cast<i64>(x) + static_cast<i64>(col * (btn_w + kAeroToggleGap));
+    const i64 sy =
+        static_cast<i64>(body_y0) +
+        static_cast<i64>(AeroStudioVirtualY() + 16U + kThemeSwatchCardH + 8U + row * (kAeroToggleH + kAeroToggleGap)) -
+        static_cast<i64>(scroll_y);
+    return SwatchCardPlacement{static_cast<i32>(sx), static_cast<i32>(sy), btn_w, kAeroToggleH, true};
 }
 
 void ClipFillRect(u32 x, i32 y, u32 w, u32 h, u32 clip_y0, u32 clip_y1, u32 rgb)
@@ -673,6 +731,92 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     line[o] = '\0';
     draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, line, dim);
 
+    // Scrollable Duet Aero Studio section below DPMS: 2 Aero preset cards + 4 ShellStyleConfig toggles.
+    {
+        using duetos::drivers::video::ChromeTextMeasure;
+        using duetos::drivers::video::ChromeTextRoleHeight;
+        using duetos::drivers::video::FramebufferDrawRect;
+        using duetos::drivers::video::FramebufferDrawRoundRect;
+        using duetos::drivers::video::FramebufferFillRoundRect;
+        using duetos::drivers::video::ShellGlassMode;
+        using duetos::drivers::video::ShellStyleConfig;
+        using duetos::drivers::video::ShellStyleCurrent;
+        using duetos::drivers::video::ShellTaskbarAlign;
+        using duetos::drivers::video::ShellTilingMode;
+
+        const u32 aero_vy = AeroStudioVirtualY();
+        draw_scrolled_line(aero_vy, ChromeTextRole::Body, x, "DUET AERO STUDIO (theme + shell style):", surf.header_fg);
+
+        for (u32 i = 0U; i < kAeroSwatchCount; ++i)
+        {
+            const SwatchCardPlacement pl = ComputeAeroSwatchRect(x, body_y0, w, i, scroll_y);
+            const bool is_active = (kAeroSwatches[i].theme_id == active_tid);
+            const bool is_hovered = (g_hovered_aero_swatch == i);
+            const bool is_pressed = (g_pressed_aero_swatch == i);
+            DrawSwatchCard(kAeroSwatches[i], pl, surf, body_y0, body_y1, is_active, is_hovered, is_pressed);
+        }
+
+        const ShellStyleConfig& st = ShellStyleCurrent();
+        const char* glass_lbl =
+            (st.glass_refraction == ShellGlassMode::Preblurred)
+                ? "Glass: Preblur"
+                : ((st.glass_refraction == ShellGlassMode::LiveFrosted) ? "Glass: Frosted" : "Glass: Solid");
+        const char* toggle_labels[kAeroToggleCount] = {
+            st.top_strip_enabled ? "Top Strip: On" : "Top Strip: Off",
+            (st.taskbar_align == ShellTaskbarAlign::Centered) ? "Taskbar: Center" : "Taskbar: Left",
+            (st.tiling_mode == ShellTilingMode::AutoBsp) ? "Tiling: BSP" : "Tiling: Float",
+            glass_lbl,
+        };
+        const bool toggle_on[kAeroToggleCount] = {
+            st.top_strip_enabled,
+            st.taskbar_align == ShellTaskbarAlign::Centered,
+            st.tiling_mode == ShellTilingMode::AutoBsp,
+            st.glass_refraction != ShellGlassMode::Solid,
+        };
+
+        for (u32 i = 0U; i < kAeroToggleCount; ++i)
+        {
+            const SwatchCardPlacement r = ComputeAeroToggleRect(x, body_y0, w, i, scroll_y);
+            if (!r.valid)
+                continue;
+            const bool full_inside =
+                (r.y >= static_cast<i32>(body_y0) && static_cast<i64>(r.y) + static_cast<i64>(r.h) <= body_y1);
+            if (!full_inside)
+            {
+                ClipFillRect(static_cast<u32>(r.x), r.y, r.w, r.h, body_y0, body_y1, surf.surface_recess);
+                continue;
+            }
+            const u32 bx = static_cast<u32>(r.x);
+            const u32 by = static_cast<u32>(r.y);
+            const bool hov = (g_hovered_aero_toggle == i);
+            const bool prs = (g_pressed_aero_toggle == i);
+            u32 bbg = toggle_on[i] ? surf.sel_bg : surf.surface_recess;
+            if (prs)
+                bbg = BlendOver(bbg, 0x00000000U, 40U);
+            else if (hov)
+                bbg = BlendOver(bbg, surf.header_fg, 36U);
+            const u32 bborder = (toggle_on[i] || hov) ? surf.header_fg : surf.surface_line;
+            if (surf.aurora)
+            {
+                FramebufferFillRoundRect(bx, by, r.w, r.h, 4U, bbg);
+                FramebufferDrawRoundRect(bx, by, r.w, r.h, 4U, bborder);
+            }
+            else
+            {
+                ClipFillRect(bx, static_cast<i32>(by), r.w, r.h, body_y0, body_y1, bbg);
+                FramebufferDrawRect(bx, by, r.w, r.h, bborder, 1U);
+            }
+            const u32 bfg = PickContrastingInk(bbg, toggle_on[i] ? surf.sel_fg : surf.fg);
+            const u32 th_px = ChromeTextRoleHeight(ChromeTextRole::Caption);
+            const u32 ty = (r.h > th_px) ? (by + (r.h - th_px) / 2U) : by;
+            if (ChromeTextMeasure(ChromeTextRole::Caption, toggle_labels[i]) + 8U <= r.w)
+            {
+                ChromeTextDraw(ChromeTextRole::Caption, bx + 6U, ty, toggle_labels[i], bfg, bbg,
+                               toggle_on[i] ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
+            }
+        }
+    }
+
     // Vertical scroll indicator when Display content overflows the viewport.
     if (total_h > view_h && view_h > 8U && w >= 8U)
     {
@@ -708,12 +852,16 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_swatch = kThemeSwatchCount;
         g_hovered_bright_btn = BrightnessBtn::None;
         g_hovered_bright_bar = false;
+        g_hovered_aero_swatch = kAeroSwatchCount;
+        g_hovered_aero_toggle = kAeroToggleCount;
         if (release_edge)
         {
             g_pressed_swatch = kThemeSwatchCount;
             g_pressed_bright_btn = BrightnessBtn::None;
             g_bright_bar_dragging = false;
             g_bright_drag_last_pct = kBacklightLevelUnknown;
+            g_pressed_aero_swatch = kAeroSwatchCount;
+            g_pressed_aero_toggle = kAeroToggleCount;
         }
         return false;
     }
@@ -839,6 +987,103 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             const BacklightOpResult res =
                 (was_btn == BrightnessBtn::Plus) ? BacklightStepUp(&applied) : BacklightStepDown(&applied);
             ShowBrightnessToast(res, applied);
+            changed = true;
+        }
+    }
+
+    // Duet Aero Studio preset cards + ShellStyleConfig toggles (below DPMS row).
+    u32 hit_aero_swatch = kAeroSwatchCount;
+    u32 hit_aero_toggle = kAeroToggleCount;
+    if (cy >= body_y0 && cy < body_y1)
+    {
+        const i64 cxi = static_cast<i64>(cx);
+        const i64 cyi = static_cast<i64>(cy);
+        for (u32 i = 0U; i < kAeroSwatchCount; ++i)
+        {
+            const SwatchCardPlacement r = ComputeAeroSwatchRect(x, body_y0, w, i, scroll_y);
+            if (r.valid && cxi >= r.x && cxi < static_cast<i64>(r.x) + static_cast<i64>(r.w) && cyi >= r.y &&
+                cyi < static_cast<i64>(r.y) + static_cast<i64>(r.h))
+            {
+                hit_aero_swatch = i;
+                break;
+            }
+        }
+        if (hit_aero_swatch == kAeroSwatchCount)
+        {
+            for (u32 i = 0U; i < kAeroToggleCount; ++i)
+            {
+                const SwatchCardPlacement r = ComputeAeroToggleRect(x, body_y0, w, i, scroll_y);
+                if (r.valid && cxi >= r.x && cxi < static_cast<i64>(r.x) + static_cast<i64>(r.w) && cyi >= r.y &&
+                    cyi < static_cast<i64>(r.y) + static_cast<i64>(r.h))
+                {
+                    hit_aero_toggle = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (g_hovered_aero_swatch != hit_aero_swatch)
+    {
+        g_hovered_aero_swatch = hit_aero_swatch;
+        changed = true;
+    }
+    if (g_hovered_aero_toggle != hit_aero_toggle)
+    {
+        g_hovered_aero_toggle = hit_aero_toggle;
+        changed = true;
+    }
+    if (press_edge)
+    {
+        if (hit_aero_swatch < kAeroSwatchCount)
+        {
+            g_pressed_aero_swatch = hit_aero_swatch;
+            changed = true;
+        }
+        else if (hit_aero_toggle < kAeroToggleCount)
+        {
+            g_pressed_aero_toggle = hit_aero_toggle;
+            changed = true;
+        }
+    }
+    if (release_edge)
+    {
+        const u32 was_aero_sw = g_pressed_aero_swatch;
+        g_pressed_aero_swatch = kAeroSwatchCount;
+        if (was_aero_sw < kAeroSwatchCount && hit_aero_swatch == was_aero_sw)
+        {
+            const ThemeSwatchCard& card = kAeroSwatches[hit_aero_swatch];
+            duetos::drivers::video::ThemeSet(static_cast<ThemeId>(card.theme_id));
+            duetos::drivers::video::ThemeApplyToAll();
+            duetos::drivers::video::NotifyShow(card.label);
+            changed = true;
+        }
+
+        const u32 was_aero_tg = g_pressed_aero_toggle;
+        g_pressed_aero_toggle = kAeroToggleCount;
+        if (was_aero_tg < kAeroToggleCount && hit_aero_toggle == was_aero_tg)
+        {
+            switch (hit_aero_toggle)
+            {
+            case 0U:
+                duetos::drivers::video::ShellStyleToggleTopStrip();
+                duetos::drivers::video::NotifyShow("Top Strip toggled");
+                break;
+            case 1U:
+                duetos::drivers::video::ShellStyleToggleTaskbarAlign();
+                duetos::drivers::video::NotifyShow("Taskbar alignment toggled");
+                break;
+            case 2U:
+                duetos::drivers::video::DesktopToggleBspTiling();
+                duetos::drivers::video::NotifyShow("Tiling mode toggled");
+                break;
+            case 3U:
+                duetos::drivers::video::ShellStyleCycleGlassMode();
+                duetos::drivers::video::NotifyShow("Glass refraction cycled");
+                break;
+            default:
+                break;
+            }
             changed = true;
         }
     }
@@ -1020,6 +1265,10 @@ void SettingsDisplaySelfTest()
     g_hovered_bright_bar = false;
     g_bright_bar_dragging = false;
     g_bright_drag_last_pct = duetos::drivers::power::kBacklightLevelUnknown;
+    g_hovered_aero_swatch = kAeroSwatchCount;
+    g_pressed_aero_swatch = kAeroSwatchCount;
+    g_hovered_aero_toggle = kAeroToggleCount;
+    g_pressed_aero_toggle = kAeroToggleCount;
     SettingsSetPanelScrollY(Panel::Display, saved_scroll);
     duetos::drivers::video::ThemeSet(saved_theme);
     duetos::drivers::video::ThemeApplyToAll();

@@ -5,6 +5,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/theme.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 
@@ -36,6 +37,18 @@ constexpr Palette kDark = {
 constexpr Palette kLight = {
     0x00DFE5EE, 0x00EAEEF4, 0x00F2F5F9, 0x00091426, 13, 0x004B5765, 0x00182C50, 31,
 };
+
+// Duet Aero Studio wallpaper palettes (Wave 17 — deep cobalt night & daylight sky).
+constexpr Palette kAeroDark = {
+    0x00070D19, 0x000D1A30, 0x00091322, 0x00FFFFFF, 10, 0x008DA8CC, 0x00020612, 64,
+};
+
+constexpr Palette kAeroLight = {
+    0x00D2E4F8, 0x00E7F1FC, 0x00D8E8FA, 0x001E3A5F, 10, 0x00475569, 0x0014305C, 24,
+};
+
+constexpr u32 kPreblurredBlurRadius = 10U;
+constexpr u32 kPreblurredBlurPasses = 2U;
 
 // Q12 fixed point is used for every normalised coordinate below:
 // 4096 == 1.0. Chosen so a squared distance still fits comfortably in
@@ -72,12 +85,20 @@ i32 EllipseD2(i32 x, i32 y, i32 cx, i32 cy, i32 rx, i32 ry)
 
 constinit u32* g_cache = nullptr;
 constinit u64 g_cache_frames = 0;
+constinit u32* g_preblurred_cache = nullptr;
+constinit u64 g_preblurred_frames = 0;
 constinit u32 g_cache_w = 0;
 constinit u32 g_cache_h = 0;
 constinit u32 g_cache_accent = 0;
 constinit u32 g_cache_peer = 0;
 constinit bool g_cache_light = false;
+constinit bool g_cache_aero = false;
 constinit bool g_cache_valid = false;
+constinit bool g_preblurred_valid = false;
+
+// Fixed BSS scanline scratch shared between one-time preblur synthesis and
+// O(1) preblurred glass row blitting (compositor-thread only, zero heap).
+constinit u32 g_blur_line_scratch[kBackdropBlurMaxLine]{};
 
 // Blend `src` at `alpha` over the cache pixel at (x, y). Bounds are
 // the caller's responsibility — every loop below is already clipped
@@ -304,10 +325,44 @@ void PaintVignette(u32 w, u32 h, const Palette& pal)
     }
 }
 
-bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light)
+void BuildPreblurredCache(u32 w, u32 h)
+{
+    g_preblurred_valid = false;
+    if (g_cache == nullptr || w == 0U || h == 0U || w > kBackdropBlurMaxLine || h > kBackdropBlurMaxLine)
+    {
+        return;
+    }
+
+    const u64 pixels = static_cast<u64>(w) * static_cast<u64>(h);
+    if (g_preblurred_cache == nullptr)
+    {
+        const u64 bytes = pixels * 4ULL;
+        const u64 frames = (bytes + (mm::kPageSize - 1ULL)) >> mm::kPageSizeLog2;
+        auto phys = mm::AllocateContiguousFrames(frames);
+        if (!phys)
+        {
+            arch::SerialWrite("[video/aurora] preblurred cache alloc failed - fallback glass blend stands\n");
+            return;
+        }
+        g_preblurred_cache = static_cast<u32*>(mm::PhysToVirt(phys.value()));
+        g_preblurred_frames = frames;
+    }
+
+    for (u64 i = 0; i < pixels; ++i)
+    {
+        g_preblurred_cache[i] = g_cache[i];
+    }
+
+    const BackdropBlurRectResult res =
+        BackdropBlurAndTintRect(g_preblurred_cache, w, h, w, 0U, 0U, w, h, kPreblurredBlurRadius, kPreblurredBlurPasses,
+                                0U, g_blur_line_scratch, kBackdropBlurMaxLine);
+    g_preblurred_valid = res.applied;
+}
+
+bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light, bool aero_mode)
 {
     if (g_cache != nullptr && g_cache_w == w && g_cache_h == h && g_cache_accent == accent && g_cache_peer == peer &&
-        g_cache_light == light && g_cache_valid)
+        g_cache_light == light && g_cache_aero == aero_mode && g_cache_valid)
     {
         return true;
     }
@@ -320,6 +375,13 @@ bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light)
         mm::FreeContiguousFrames(mm::VirtToPhys(g_cache), g_cache_frames);
         g_cache = nullptr;
         g_cache_frames = 0;
+        if (g_preblurred_cache != nullptr)
+        {
+            mm::FreeContiguousFrames(mm::VirtToPhys(g_preblurred_cache), g_preblurred_frames);
+            g_preblurred_cache = nullptr;
+            g_preblurred_frames = 0;
+            g_preblurred_valid = false;
+        }
     }
 
     if (g_cache == nullptr)
@@ -341,36 +403,63 @@ bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light)
     g_cache_accent = accent;
     g_cache_peer = peer;
     g_cache_light = light;
+    g_cache_aero = aero_mode;
 
-    const Palette& pal = light ? kLight : kDark;
-    PaintBaseGradient(w, h, pal);
-    // README §1 layer 2: 46% 44% at 74% 20% accent 34%,
-    //                    42% 40% at 16% 86% accent-2 22%,
-    //                    34% 32% at 22% 14% accent 14%.
-    //
-    // Those percentages are NOT viewport percentages, which is why the
-    // literal transcription read as an overall teal-green field instead
-    // of the reference's near-black-with-two-glows. Two corrections, both
-    // read off the design's own CSS in `DuetOS Aurora.dc.html`:
-    //
-    //  * the blob layer is `inset:-10%`, so its box is 120 % of the
-    //    viewport on each axis. A centre at 74 % of that box is 74 x 1.2
-    //    - 10 = 79 % of the screen, and a radius is 1.2x what it looks.
-    //  * each gradient ends at `transparent 70%` (72 % for the amber),
-    //    not at 100 %, so the visible radius is 0.70x the stated size.
-    //
-    // Net: centre = pct x 1.2 - 10, radius = pct x 0.84. Peaks are the
-    // literal CSS alphas (.34/.22/.14 -> 87/56/36); the squared falloff
-    // tracks the CSS ramp closely enough in the mid-range that it needs
-    // no compensation once the geometry is right.
-    PaintBlob(w, h, accent, 79, 14, 39, 37, 87);
-    PaintBlob(w, h, peer, 9, 93, 36, 35, 56);
-    PaintBlob(w, h, accent, 16, 7, 29, 27, 36);
-    PaintGrid(w, h, pal);
-    PaintHexBand(w, h, pal);
-    PaintVignette(w, h, pal);
+    if (aero_mode)
+    {
+        const Palette& pal = light ? kAeroLight : kAeroDark;
+        PaintBaseGradient(w, h, pal);
+        // Duet Aero Studio radial aurora washes (teal + cobalt-sky + violet)
+        // tuned for clean frosted refraction behind pre-blurred glass windows.
+        if (light)
+        {
+            PaintBlob(w, h, 0x002DD4BFU, 20, 24, 44, 38, 86);
+            PaintBlob(w, h, 0x003B82F6U, 80, 22, 42, 38, 86);
+            PaintBlob(w, h, 0x008B5CF6U, 55, 88, 38, 34, 52);
+        }
+        else
+        {
+            PaintBlob(w, h, peer, 18, 22, 46, 38, 92);
+            PaintBlob(w, h, accent, 82, 28, 42, 36, 102);
+            PaintBlob(w, h, 0x007C3AEDU, 52, 88, 38, 34, 72);
+        }
+        PaintGrid(w, h, pal);
+        PaintHexBand(w, h, pal);
+        PaintVignette(w, h, pal);
+    }
+    else
+    {
+        const Palette& pal = light ? kLight : kDark;
+        PaintBaseGradient(w, h, pal);
+        // README §1 layer 2: 46% 44% at 74% 20% accent 34%,
+        //                    42% 40% at 16% 86% accent-2 22%,
+        //                    34% 32% at 22% 14% accent 14%.
+        //
+        // Those percentages are NOT viewport percentages, which is why the
+        // literal transcription read as an overall teal-green field instead
+        // of the reference's near-black-with-two-glows. Two corrections, both
+        // read off the design's own CSS in `DuetOS Aurora.dc.html`:
+        //
+        //  * the blob layer is `inset:-10%`, so its box is 120 % of the
+        //    viewport on each axis. A centre at 74 % of that box is 74 x 1.2
+        //    - 10 = 79 % of the screen, and a radius is 1.2x what it looks.
+        //  * each gradient ends at `transparent 70%` (72 % for the amber),
+        //    not at 100 %, so the visible radius is 0.70x the stated size.
+        //
+        // Net: centre = pct x 1.2 - 10, radius = pct x 0.84. Peaks are the
+        // literal CSS alphas (.34/.22/.14 -> 87/56/36); the squared falloff
+        // tracks the CSS ramp closely enough in the mid-range that it needs
+        // no compensation once the geometry is right.
+        PaintBlob(w, h, accent, 79, 14, 39, 37, 87);
+        PaintBlob(w, h, peer, 9, 93, 36, 35, 56);
+        PaintBlob(w, h, accent, 16, 7, 29, 27, 36);
+        PaintGrid(w, h, pal);
+        PaintHexBand(w, h, pal);
+        PaintVignette(w, h, pal);
+    }
 
     g_cache_valid = true;
+    BuildPreblurredCache(w, h);
     arch::SerialWrite("[video/aurora] backdrop cache built\n");
     return true;
 }
@@ -388,7 +477,8 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light)
     {
         return false;
     }
-    if (!EnsureCache(info.width, info.height, accent_native & 0x00FFFFFFu, accent_peer & 0x00FFFFFFu, light))
+    const bool aero_mode = IsDuetAeroTheme(ThemeCurrentId());
+    if (!EnsureCache(info.width, info.height, accent_native & 0x00FFFFFFu, accent_peer & 0x00FFFFFFu, light, aero_mode))
     {
         return false;
     }
@@ -454,6 +544,77 @@ void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius)
 void AuroraWallpaperInvalidate()
 {
     g_cache_valid = false;
+    g_preblurred_valid = false;
+}
+
+bool AuroraWallpaperHasPreblurred() noexcept
+{
+    return g_preblurred_cache != nullptr && g_preblurred_valid && g_cache_w > 0U && g_cache_h > 0U;
+}
+
+u32 AuroraWallpaperPreblurredSample(u32 x, u32 y) noexcept
+{
+    if (!AuroraWallpaperHasPreblurred())
+    {
+        return 0U;
+    }
+    const u32 cx = (x < g_cache_w) ? x : (g_cache_w - 1U);
+    const u32 cy = (y < g_cache_h) ? y : (g_cache_h - 1U);
+    return g_preblurred_cache[static_cast<u64>(cy) * static_cast<u64>(g_cache_w) + static_cast<u64>(cx)];
+}
+
+void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha) noexcept
+{
+    if (w == 0U || h == 0U || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto fb = FramebufferGet();
+    u32 cx = 0U;
+    u32 cy = 0U;
+    u32 cw = 0U;
+    u32 ch = 0U;
+    if (!BackdropBlurClipRect(fb.width, fb.height, x, y, w, h, &cx, &cy, &cw, &ch))
+    {
+        return;
+    }
+
+    if (!AuroraWallpaperHasPreblurred())
+    {
+        const u32 argb_a = (tint_argb >> 24) & 0xFFU;
+        const u8 eff_a = (argb_a == 0U || argb_a == 255U)
+                             ? glass_alpha
+                             : static_cast<u8>((argb_a * static_cast<u32>(glass_alpha) + 127U) / 255U);
+        if (eff_a != 0U)
+        {
+            FramebufferBlendFill(cx, cy, cw, ch, (static_cast<u32>(eff_a) << 24) | (tint_argb & 0x00FFFFFFU));
+        }
+        return;
+    }
+
+    u32 bx = 0U;
+    u32 by = 0U;
+    u32 bw = 0U;
+    u32 bh = 0U;
+    if (!BackdropBlurClipRect(g_cache_w, g_cache_h, cx, cy, cw, ch, &bx, &by, &bw, &bh))
+    {
+        return;
+    }
+
+    for (u32 ry = 0U; ry < bh; ++ry)
+    {
+        const u32* src_row =
+            g_preblurred_cache + static_cast<u64>(by + ry) * static_cast<u64>(g_cache_w) + static_cast<u64>(bx);
+        u32 off = 0U;
+        while (off < bw)
+        {
+            const u32 rem = bw - off;
+            const u32 chunk = (rem < kBackdropBlurMaxLine) ? rem : kBackdropBlurMaxLine;
+            AeroGlassBlendRow(g_blur_line_scratch, src_row + off, chunk, tint_argb, glass_alpha);
+            FramebufferBlit(bx + off, by + ry, g_blur_line_scratch, chunk, 1U, chunk);
+            off += chunk;
+        }
+    }
 }
 
 } // namespace duetos::drivers::video

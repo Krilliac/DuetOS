@@ -16,11 +16,15 @@ namespace duetos::drivers::video
 {
 
 inline constexpr u32 kQuickLauncherQueryCap = 48;
-inline constexpr u32 kQuickLauncherMaxEntries = 96;
+inline constexpr u32 kQuickLauncherMaxEntries = 128;
 inline constexpr u32 kQuickLauncherVisibleRows = 8;
 inline constexpr u32 kQuickLauncherTitleCap = 48;
 inline constexpr u32 kQuickLauncherSubtitleCap = 40;
 inline constexpr u32 kQuickLauncherKeywordsCap = 64;
+
+inline constexpr u32 kQuickLauncherMathSentinel = 0xFFFFFFFFU;
+inline constexpr u32 kQuickLauncherShellSentinel = 0xFFFFFFFEU;
+inline constexpr u32 kQuickLauncherPathSentinel = 0xFFFFFFFDU;
 
 // Key constants matching drivers/input/ps2kbd.h (static_asserted in
 // quick_launcher.cpp to stay invariant without pulling in driver headers).
@@ -44,6 +48,9 @@ enum class QuickLaunchKind : u8
     App = 1,
     Window = 2,
     Action = 3,
+    Path = 4,
+    ShellCmd = 5,
+    MathResult = 6,
 };
 
 enum class QuickLaunchCommand : u16
@@ -72,6 +79,17 @@ enum class QuickLaunchCommand : u16
     LockScreen = 15,
     TileLeft = 16,
     TileRight = 17,
+    // Wave 17 Universal Command Palette commands.
+    OpenPath = 20,
+    RunShellCommand = 21,
+    CopyMathResult = 22,
+    ThemeDuetAero = 23,
+    ThemeDuetAeroLight = 24,
+    ToggleBspTiling = 25,
+    SwitchWorkspace = 26, // target = 0..3 for Workspace 1..4
+    ToggleQuakeShell = 27,
+    ToggleControlCenter = 28,
+    SleepS3 = 29,
 };
 
 struct QuickLaunchAction
@@ -80,6 +98,7 @@ struct QuickLaunchAction
     QuickLaunchCommand cmd = QuickLaunchCommand::None;
     u32 target = 0;
     u32 menu_action_id = 0;
+    i64 math_value = 0;
     char label[kQuickLauncherTitleCap] = {};
 
     [[nodiscard]] constexpr bool IsValid() const
@@ -190,6 +209,57 @@ inline constexpr u32 kQuickLaunchBuiltInAppCount =
     static_cast<u32>(sizeof(kQuickLaunchBuiltInApps) / sizeof(kQuickLaunchBuiltInApps[0]));
 inline constexpr u32 kQuickLaunchSystemActionCount =
     static_cast<u32>(sizeof(kQuickLaunchSystemActions) / sizeof(kQuickLaunchSystemActions[0]));
+
+// Wave 17 Universal Command Palette catalogs (loaded by OpenCommandPalette /
+// AddCommandPaletteExtras so OpenWithBuiltInCatalog stays exact for legacy tests).
+inline constexpr QuickLauncherCatalogSpec kCommandPalettePaths[] = {
+    {"/duetfs/home", "DuetFS Path", "path home user directory files", QuickLaunchCommand::OpenPath, 0U, 0U},
+    {"/duetfs/etc", "DuetFS Path", "path etc config system settings", QuickLaunchCommand::OpenPath, 1U, 0U},
+    {"/duetfs/apps", "DuetFS Path", "path apps programs binaries", QuickLaunchCommand::OpenPath, 2U, 0U},
+    {"/duetfs/var/log", "DuetFS Path", "path var log logs diagnostics", QuickLaunchCommand::OpenPath, 3U, 0U},
+    {"/duetfs/projects", "DuetFS Path", "path projects source code duetos", QuickLaunchCommand::OpenPath, 4U, 0U},
+    {"/duetfs/snapshots", "DuetFS Path", "path snapshots cow backup", QuickLaunchCommand::OpenPath, 5U, 0U},
+    {"/duetfs/bin", "DuetFS Path", "path bin tools executables", QuickLaunchCommand::OpenPath, 6U, 0U},
+    {"/duetfs/tmp", "DuetFS Path", "path tmp scratch temporary", QuickLaunchCommand::OpenPath, 7U, 0U},
+};
+
+inline constexpr QuickLauncherCatalogSpec kCommandPaletteShellCmds[] = {
+    {">uname", "Shell Command", "shell kernel version arch uname", QuickLaunchCommand::RunShellCommand, 0U, 0U},
+    {">ps", "Shell Command", "shell processes tasks pid abi ps", QuickLaunchCommand::RunShellCommand, 1U, 0U},
+    {">guard status", "Shell Command", "shell security guard enforcing status", QuickLaunchCommand::RunShellCommand, 2U,
+     0U},
+    {">wg status", "Shell Command", "shell wireguard vpn tunnel wg0 status", QuickLaunchCommand::RunShellCommand, 3U,
+     0U},
+    {">tile bsp", "Shell Command", "shell layout bsp tiling window", QuickLaunchCommand::RunShellCommand, 4U, 0U},
+    {">theme duetaero", "Shell Command", "shell theme aero glass dark", QuickLaunchCommand::RunShellCommand, 5U, 0U},
+    {">mem", "Shell Command", "shell memory ram frames heap", QuickLaunchCommand::RunShellCommand, 6U, 0U},
+    {">uptime", "Shell Command", "shell uptime ticks boot clock", QuickLaunchCommand::RunShellCommand, 7U, 0U},
+};
+
+inline constexpr QuickLauncherCatalogSpec kCommandPaletteExtraActions[] = {
+    {"Theme: Duet Aero", "Aero Studio", "appearance aero studio dark glass theme", QuickLaunchCommand::ThemeDuetAero,
+     10U, 0U},
+    {"Theme: Duet Aero Light", "Aero Studio", "appearance aero light daylight mica theme",
+     QuickLaunchCommand::ThemeDuetAeroLight, 11U, 0U},
+    {"Toggle BSP Auto-Tiling", "Window Action", "bsp tile layout auto win+t floating",
+     QuickLaunchCommand::ToggleBspTiling, 0U, 0U},
+    {"Workspace 1", "Workspace", "workspace virtual desktop 1 win+1", QuickLaunchCommand::SwitchWorkspace, 0U, 0U},
+    {"Workspace 2", "Workspace", "workspace virtual desktop 2 win+2", QuickLaunchCommand::SwitchWorkspace, 1U, 0U},
+    {"Workspace 3", "Workspace", "workspace virtual desktop 3 win+3", QuickLaunchCommand::SwitchWorkspace, 2U, 0U},
+    {"Workspace 4", "Workspace", "workspace virtual desktop 4 win+4", QuickLaunchCommand::SwitchWorkspace, 3U, 0U},
+    {"Quake Shell Dropdown", "Aero Studio", "quake shell terminal dropdown win+grave",
+     QuickLaunchCommand::ToggleQuakeShell, 0U, 0U},
+    {"Control Center", "Aero Studio", "control center mixer audio brightness guard",
+     QuickLaunchCommand::ToggleControlCenter, 0U, 0U},
+    {"Sleep (ACPI S3)", "Power Action", "sleep suspend s3 power acpi", QuickLaunchCommand::SleepS3, 0U, 0U},
+};
+
+inline constexpr u32 kCommandPalettePathCount =
+    static_cast<u32>(sizeof(kCommandPalettePaths) / sizeof(kCommandPalettePaths[0]));
+inline constexpr u32 kCommandPaletteShellCmdCount =
+    static_cast<u32>(sizeof(kCommandPaletteShellCmds) / sizeof(kCommandPaletteShellCmds[0]));
+inline constexpr u32 kCommandPaletteExtraActionCount =
+    static_cast<u32>(sizeof(kCommandPaletteExtraActions) / sizeof(kCommandPaletteExtraActions[0]));
 
 namespace detail
 {
@@ -445,6 +515,406 @@ constexpr void StrCopy(char* dst, u32 cap, const char* src)
     return 0;
 }
 
+namespace detail
+{
+
+inline constexpr i64 kEvalI64Max = 9223372036854775807LL;
+inline constexpr i64 kEvalI64Min = -kEvalI64Max - 1LL;
+inline constexpr u32 kEvalMaxDepth = 32U;
+
+[[nodiscard]] constexpr bool CheckedAddI64(i64 a, i64 b, i64& out) noexcept
+{
+    if (b > 0 && a > kEvalI64Max - b)
+    {
+        return false;
+    }
+    if (b < 0 && a < kEvalI64Min - b)
+    {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedSubI64(i64 a, i64 b, i64& out) noexcept
+{
+    if (b < 0 && a > kEvalI64Max + b)
+    {
+        return false;
+    }
+    if (b > 0 && a < kEvalI64Min + b)
+    {
+        return false;
+    }
+    out = a - b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedNegI64(i64 a, i64& out) noexcept
+{
+    if (a == kEvalI64Min)
+    {
+        return false;
+    }
+    out = -a;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedMulI64(i64 a, i64 b, i64& out) noexcept
+{
+    if (a == 0 || b == 0)
+    {
+        out = 0;
+        return true;
+    }
+    if ((a == kEvalI64Min && b == -1) || (b == kEvalI64Min && a == -1))
+    {
+        return false;
+    }
+    const bool neg = (a < 0) != (b < 0);
+    const u64 ua = (a < 0) ? (0ULL - static_cast<u64>(a)) : static_cast<u64>(a);
+    const u64 ub = (b < 0) ? (0ULL - static_cast<u64>(b)) : static_cast<u64>(b);
+    const u64 limit = neg ? (static_cast<u64>(kEvalI64Max) + 1ULL) : static_cast<u64>(kEvalI64Max);
+    if (ua > limit / ub)
+    {
+        return false;
+    }
+    const u64 prod = ua * ub;
+    if (neg)
+    {
+        out = (prod == static_cast<u64>(kEvalI64Max) + 1ULL) ? kEvalI64Min : -static_cast<i64>(prod);
+    }
+    else
+    {
+        out = static_cast<i64>(prod);
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedDivI64(i64 a, i64 b, i64& out) noexcept
+{
+    if (b == 0 || (a == kEvalI64Min && b == -1))
+    {
+        return false;
+    }
+    out = a / b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedModI64(i64 a, i64 b, i64& out) noexcept
+{
+    if (b == 0 || (a == kEvalI64Min && b == -1))
+    {
+        return false;
+    }
+    out = a % b;
+    return true;
+}
+
+struct InlineMathParser
+{
+    const char* s = nullptr;
+    u32 pos = 0;
+    u32 depth = 0;
+    bool saw_op = false;
+    bool saw_hex = false;
+    bool saw_paren = false;
+
+    constexpr void SkipWs() noexcept
+    {
+        while (s[pos] == ' ' || s[pos] == '\t')
+        {
+            ++pos;
+        }
+    }
+
+    [[nodiscard]] constexpr bool ParseExpr(i64& out) noexcept
+    {
+        i64 lhs = 0;
+        if (!ParseTerm(lhs))
+        {
+            return false;
+        }
+        for (;;)
+        {
+            SkipWs();
+            const char op = s[pos];
+            if (op != '+' && op != '-')
+            {
+                break;
+            }
+            ++pos;
+            saw_op = true;
+            i64 rhs = 0;
+            if (!ParseTerm(rhs))
+            {
+                return false;
+            }
+            const bool ok = (op == '+') ? CheckedAddI64(lhs, rhs, lhs) : CheckedSubI64(lhs, rhs, lhs);
+            if (!ok)
+            {
+                return false;
+            }
+        }
+        out = lhs;
+        return true;
+    }
+
+    [[nodiscard]] constexpr bool ParseTerm(i64& out) noexcept
+    {
+        i64 lhs = 0;
+        if (!ParseUnary(lhs))
+        {
+            return false;
+        }
+        for (;;)
+        {
+            SkipWs();
+            const char op = s[pos];
+            if (op != '*' && op != '/' && op != '%')
+            {
+                break;
+            }
+            ++pos;
+            saw_op = true;
+            i64 rhs = 0;
+            if (!ParseUnary(rhs))
+            {
+                return false;
+            }
+            bool ok = false;
+            if (op == '*')
+            {
+                ok = CheckedMulI64(lhs, rhs, lhs);
+            }
+            else if (op == '/')
+            {
+                ok = CheckedDivI64(lhs, rhs, lhs);
+            }
+            else
+            {
+                ok = CheckedModI64(lhs, rhs, lhs);
+            }
+            if (!ok)
+            {
+                return false;
+            }
+        }
+        out = lhs;
+        return true;
+    }
+
+    [[nodiscard]] constexpr bool ParseUnary(i64& out) noexcept
+    {
+        SkipWs();
+        if (s[pos] == '+' || s[pos] == '-')
+        {
+            if (depth >= kEvalMaxDepth)
+            {
+                return false;
+            }
+            const char op = s[pos++];
+            saw_op = true;
+            ++depth;
+            i64 val = 0;
+            const bool ok = ParseUnary(val);
+            --depth;
+            if (!ok)
+            {
+                return false;
+            }
+            if (op == '-')
+            {
+                return CheckedNegI64(val, out);
+            }
+            out = val;
+            return true;
+        }
+        return ParsePrimary(out);
+    }
+
+    [[nodiscard]] constexpr bool ParsePrimary(i64& out) noexcept
+    {
+        SkipWs();
+        if (s[pos] == '(')
+        {
+            if (depth >= kEvalMaxDepth)
+            {
+                return false;
+            }
+            ++pos;
+            saw_paren = true;
+            ++depth;
+            i64 val = 0;
+            const bool ok = ParseExpr(val);
+            --depth;
+            if (!ok)
+            {
+                return false;
+            }
+            SkipWs();
+            if (s[pos] != ')')
+            {
+                return false;
+            }
+            ++pos;
+            out = val;
+            return true;
+        }
+        return ParseNumber(out);
+    }
+
+    [[nodiscard]] constexpr bool ParseNumber(i64& out) noexcept
+    {
+        SkipWs();
+        const u64 max_u = static_cast<u64>(kEvalI64Max);
+        if (s[pos] == '0' && (s[pos + 1U] == 'x' || s[pos + 1U] == 'X'))
+        {
+            pos += 2U;
+            saw_hex = true;
+            u64 acc = 0;
+            u32 digits = 0;
+            for (;;)
+            {
+                const char c = s[pos];
+                u64 d = 0;
+                if (c >= '0' && c <= '9')
+                {
+                    d = static_cast<u64>(c - '0');
+                }
+                else if (c >= 'a' && c <= 'f')
+                {
+                    d = static_cast<u64>(c - 'a' + 10);
+                }
+                else if (c >= 'A' && c <= 'F')
+                {
+                    d = static_cast<u64>(c - 'A' + 10);
+                }
+                else
+                {
+                    break;
+                }
+                if (acc > (max_u - d) / 16ULL)
+                {
+                    return false;
+                }
+                acc = acc * 16ULL + d;
+                ++pos;
+                ++digits;
+            }
+            if (digits == 0U)
+            {
+                return false;
+            }
+            out = static_cast<i64>(acc);
+            return true;
+        }
+        if (s[pos] < '0' || s[pos] > '9')
+        {
+            return false;
+        }
+        u64 acc = 0;
+        while (s[pos] >= '0' && s[pos] <= '9')
+        {
+            const u64 d = static_cast<u64>(s[pos] - '0');
+            if (acc > (max_u - d) / 10ULL)
+            {
+                return false;
+            }
+            acc = acc * 10ULL + d;
+            ++pos;
+        }
+        out = static_cast<i64>(acc);
+        return true;
+    }
+};
+
+constexpr void FormatI64Dec(i64 val, char* dst, u32 cap) noexcept
+{
+    if (dst == nullptr || cap == 0U)
+    {
+        return;
+    }
+    u32 out = 0U;
+    u64 mag = 0ULL;
+    if (val < 0)
+    {
+        if (out + 1U < cap)
+        {
+            dst[out++] = '-';
+        }
+        mag = 0ULL - static_cast<u64>(val);
+    }
+    else
+    {
+        mag = static_cast<u64>(val);
+    }
+    char tmp[24] = {};
+    u32 n = 0U;
+    if (mag == 0ULL)
+    {
+        tmp[n++] = '0';
+    }
+    else
+    {
+        while (mag > 0ULL && n < sizeof(tmp))
+        {
+            tmp[n++] = static_cast<char>('0' + (mag % 10ULL));
+            mag /= 10ULL;
+        }
+    }
+    while (n > 0U && out + 1U < cap)
+    {
+        dst[out++] = tmp[--n];
+    }
+    dst[out] = '\0';
+}
+
+} // namespace detail
+
+/// Zero-UB signed 64-bit integer arithmetic evaluator for the Universal
+/// Command Palette. Supports `+`, `-`, `*`, `/`, `%`, parentheses, unary
+/// `+/-`, optional leading `=`, decimal and `0x` hex literals. Rejects
+/// div/mod by zero, 64-bit signed overflow, unbalanced parentheses,
+/// non-math tokens, or bare decimal numbers without an operator/`=`/`0x`.
+[[nodiscard]] constexpr bool EvaluateInlineArithmetic(const char* expr, i64& out_val) noexcept
+{
+    if (expr == nullptr)
+    {
+        return false;
+    }
+    detail::InlineMathParser p{};
+    p.s = expr;
+    p.SkipWs();
+    bool leading_eq = false;
+    if (p.s[p.pos] == '=')
+    {
+        leading_eq = true;
+        ++p.pos;
+        p.SkipWs();
+    }
+    if (p.s[p.pos] == '\0')
+    {
+        return false;
+    }
+    i64 result = 0;
+    if (!p.ParseExpr(result))
+    {
+        return false;
+    }
+    p.SkipWs();
+    if (p.s[p.pos] != '\0')
+    {
+        return false;
+    }
+    if (!leading_eq && !p.saw_op && !p.saw_hex && !p.saw_paren)
+    {
+        return false;
+    }
+    out_val = result;
+    return true;
+}
+
 struct QuickLauncherLayout
 {
     u32 panel_x = 0;
@@ -539,6 +1009,31 @@ struct QuickLauncherLayout
 
     l.footer_y = l.list_y + body_h + 4U;
     l.footer_h = kFooterH;
+    return l;
+}
+
+/// Aero Studio wide Command Palette layout (`600px` centered HUD when
+/// `aero_wide` is true; delegates to `ComputeQuickLauncherLayout` otherwise).
+[[nodiscard]] constexpr QuickLauncherLayout ComputeCommandPaletteLayout(u32 screen_w, u32 screen_h, u32 visible_rows,
+                                                                        bool aero_wide)
+{
+    if (!aero_wide)
+    {
+        return ComputeQuickLauncherLayout(screen_w, screen_h, visible_rows);
+    }
+    QuickLauncherLayout l = ComputeQuickLauncherLayout(screen_w, screen_h, visible_rows);
+    if (l.panel_w == 0U)
+    {
+        return l;
+    }
+    constexpr u32 kPad = 14U;
+    const u32 max_w = (screen_w > 48U) ? (screen_w - 48U) : screen_w;
+    l.panel_w = (max_w > 600U) ? 600U : max_w;
+    l.panel_x = (screen_w - l.panel_w) / 2U;
+    l.input_x = l.panel_x + kPad;
+    l.input_w = (l.panel_w > 2U * kPad) ? (l.panel_w - 2U * kPad) : l.panel_w;
+    l.list_x = l.input_x;
+    l.list_w = l.input_w;
     return l;
 }
 
@@ -637,8 +1132,83 @@ class QuickLauncherCoreState
 
     constexpr void OpenWithBuiltInCatalog()
     {
+        palette_mode_ = false;
         ResetCatalog();
         FinalizeOpen();
+    }
+
+    constexpr void AddCommandPaletteExtras()
+    {
+        palette_mode_ = true;
+        for (u32 i = 0; i < kCommandPalettePathCount && item_count_ < kQuickLauncherMaxEntries; ++i)
+        {
+            const auto& spec = kCommandPalettePaths[i];
+            QuickLaunchItem& it = items_[item_count_++];
+            it = {};
+            it.kind = QuickLaunchKind::Path;
+            it.cmd = spec.cmd;
+            it.target = spec.target;
+            it.menu_action_id = spec.menu_action_id;
+            detail::StrCopy(it.title, kQuickLauncherTitleCap, spec.title);
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, spec.subtitle);
+            detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, spec.keywords);
+        }
+        for (u32 i = 0; i < kCommandPaletteShellCmdCount && item_count_ < kQuickLauncherMaxEntries; ++i)
+        {
+            const auto& spec = kCommandPaletteShellCmds[i];
+            QuickLaunchItem& it = items_[item_count_++];
+            it = {};
+            it.kind = QuickLaunchKind::ShellCmd;
+            it.cmd = spec.cmd;
+            it.target = spec.target;
+            it.menu_action_id = spec.menu_action_id;
+            detail::StrCopy(it.title, kQuickLauncherTitleCap, spec.title);
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, spec.subtitle);
+            detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, spec.keywords);
+        }
+        for (u32 i = 0; i < kCommandPaletteExtraActionCount && item_count_ < kQuickLauncherMaxEntries; ++i)
+        {
+            const auto& spec = kCommandPaletteExtraActions[i];
+            QuickLaunchItem& it = items_[item_count_++];
+            it = {};
+            it.kind = QuickLaunchKind::Action;
+            it.cmd = spec.cmd;
+            it.target = spec.target;
+            it.menu_action_id = spec.menu_action_id;
+            detail::StrCopy(it.title, kQuickLauncherTitleCap, spec.title);
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, spec.subtitle);
+            detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, spec.keywords);
+        }
+    }
+
+    constexpr void SetQuery(const char* initial_query)
+    {
+        query_len_ = 0;
+        query_[0] = '\0';
+        if (initial_query != nullptr && initial_query[0] != '\0')
+        {
+            while (initial_query[query_len_] != '\0' && query_len_ + 1u < kQuickLauncherQueryCap)
+            {
+                query_[query_len_] = initial_query[query_len_];
+                ++query_len_;
+            }
+            query_[query_len_] = '\0';
+        }
+        selected_idx_ = 0;
+        scroll_offset_ = 0;
+        hover_row_ = -1;
+        RebuildMatches();
+    }
+
+    constexpr void OpenCommandPalette(const char* initial_query = nullptr)
+    {
+        ResetCatalog();
+        AddCommandPaletteExtras();
+        FinalizeOpen();
+        if (initial_query != nullptr && initial_query[0] != '\0')
+        {
+            SetQuery(initial_query);
+        }
     }
 
     constexpr void FinalizeOpen()
@@ -670,7 +1240,34 @@ class QuickLauncherCoreState
     constexpr void RebuildMatches()
     {
         match_count_ = 0;
+        has_math_result_ = false;
+        math_value_ = 0;
         const bool empty_query = IsTrimmedQueryEmpty();
+        bool has_exact_shell = false;
+        bool has_exact_path = false;
+
+        if (!empty_query && EvaluateInlineArithmetic(query_, math_value_))
+        {
+            has_math_result_ = true;
+            math_item_ = {};
+            math_item_.kind = QuickLaunchKind::MathResult;
+            math_item_.cmd = QuickLaunchCommand::CopyMathResult;
+            char num_buf[28] = {};
+            detail::FormatI64Dec(math_value_, num_buf, sizeof(num_buf));
+            char title_buf[kQuickLauncherTitleCap] = {};
+            title_buf[0] = '=';
+            title_buf[1] = ' ';
+            u32 tpos = 2U;
+            for (u32 k = 0; num_buf[k] != '\0' && tpos + 1U < kQuickLauncherTitleCap; ++k)
+            {
+                title_buf[tpos++] = num_buf[k];
+            }
+            title_buf[tpos] = '\0';
+            detail::StrCopy(math_item_.title, kQuickLauncherTitleCap, title_buf);
+            detail::StrCopy(math_item_.subtitle, kQuickLauncherSubtitleCap, "Inline Math - Enter to Copy");
+            matches_[match_count_++] = QuickLaunchMatch{kQuickLauncherMathSentinel, 1200, QuickLaunchKind::MathResult};
+        }
+
         for (u32 i = 0; i < item_count_; ++i)
         {
             const QuickLaunchItem& it = items_[i];
@@ -685,22 +1282,77 @@ class QuickLauncherCoreState
                 {
                     score = 50;
                 }
-                else
+                else if (it.kind == QuickLaunchKind::Action)
                 {
                     score = 30;
+                }
+                else if (it.kind == QuickLaunchKind::Path)
+                {
+                    score = 20;
+                }
+                else
+                {
+                    score = 15;
                 }
             }
             else
             {
                 score = QuickLaunchFuzzyScore(query_, it.title, it.keywords);
+                if (score == 1000)
+                {
+                    if (it.kind == QuickLaunchKind::ShellCmd)
+                    {
+                        has_exact_shell = true;
+                    }
+                    else if (it.kind == QuickLaunchKind::Path)
+                    {
+                        has_exact_path = true;
+                    }
+                }
             }
-            if (score > 0)
+            if (score > 0 && match_count_ < kQuickLauncherMaxMatches)
             {
                 matches_[match_count_++] = QuickLaunchMatch{i, score, it.kind};
             }
         }
 
-        // Stable insertion sort: highest score -> Window > App > Action -> catalog order.
+        if (palette_mode_ && !empty_query && match_count_ < kQuickLauncherMaxMatches)
+        {
+            u32 qs = 0;
+            while (qs < query_len_ && (query_[qs] == ' ' || query_[qs] == '\t'))
+            {
+                ++qs;
+            }
+            if (query_[qs] == '>' && !has_exact_shell)
+            {
+                u32 cmd_s = qs + 1U;
+                while (cmd_s < query_len_ && (query_[cmd_s] == ' ' || query_[cmd_s] == '\t'))
+                {
+                    ++cmd_s;
+                }
+                if (cmd_s < query_len_)
+                {
+                    dynamic_shell_item_ = {};
+                    dynamic_shell_item_.kind = QuickLaunchKind::ShellCmd;
+                    dynamic_shell_item_.cmd = QuickLaunchCommand::RunShellCommand;
+                    detail::StrCopy(dynamic_shell_item_.title, kQuickLauncherTitleCap, &query_[qs]);
+                    detail::StrCopy(dynamic_shell_item_.subtitle, kQuickLauncherSubtitleCap, "Run Kernel Shell Cmd");
+                    matches_[match_count_++] =
+                        QuickLaunchMatch{kQuickLauncherShellSentinel, 960, QuickLaunchKind::ShellCmd};
+                }
+            }
+            else if (query_[qs] == '/' && query_len_ > qs + 1U && !has_exact_path)
+            {
+                dynamic_path_item_ = {};
+                dynamic_path_item_.kind = QuickLaunchKind::Path;
+                dynamic_path_item_.cmd = QuickLaunchCommand::OpenPath;
+                detail::StrCopy(dynamic_path_item_.title, kQuickLauncherTitleCap, &query_[qs]);
+                detail::StrCopy(dynamic_path_item_.subtitle, kQuickLauncherSubtitleCap, "Open Path in Files");
+                matches_[match_count_++] = QuickLaunchMatch{kQuickLauncherPathSentinel, 950, QuickLaunchKind::Path};
+            }
+        }
+
+        // Stable insertion sort: highest score -> Math > Window > App > Action > Path > ShellCmd -> catalog order.
         for (u32 i = 1; i < match_count_; ++i)
         {
             const QuickLaunchMatch key = matches_[i];
@@ -820,14 +1472,14 @@ class QuickLauncherCoreState
         return false;
     }
 
-    constexpr bool FeedMouse(u32 x, u32 y, bool press_edge, u32 screen_w, u32 screen_h)
+    constexpr bool FeedMouse(u32 x, u32 y, bool press_edge, u32 screen_w, u32 screen_h, bool aero_wide = false)
     {
         if (!open_)
         {
             return false;
         }
         const u32 vis = VisibleRowCount();
-        const QuickLauncherLayout layout = ComputeQuickLauncherLayout(screen_w, screen_h, vis);
+        const QuickLauncherLayout layout = ComputeCommandPaletteLayout(screen_w, screen_h, vis, aero_wide);
         const i32 row = layout.HitTestRow(x, y);
 
         if (!press_edge)
@@ -903,8 +1555,25 @@ class QuickLauncherCoreState
         {
             return nullptr;
         }
-        return &items_[matches_[match_idx].catalog_index];
+        const u32 cat_idx = matches_[match_idx].catalog_index;
+        if (cat_idx == kQuickLauncherMathSentinel)
+        {
+            return &math_item_;
+        }
+        if (cat_idx == kQuickLauncherShellSentinel)
+        {
+            return &dynamic_shell_item_;
+        }
+        if (cat_idx == kQuickLauncherPathSentinel)
+        {
+            return &dynamic_path_item_;
+        }
+        return &items_[cat_idx];
     }
+
+    [[nodiscard]] constexpr bool HasMathResult() const { return has_math_result_; }
+
+    [[nodiscard]] constexpr i64 MathResultValue() const { return math_value_; }
 
     [[nodiscard]] constexpr i32 MatchedScore(u32 match_idx) const
     {
@@ -916,15 +1585,23 @@ class QuickLauncherCoreState
     }
 
   private:
+    static constexpr u32 kQuickLauncherMaxMatches = kQuickLauncherMaxEntries + 4U;
+
     [[nodiscard]] static constexpr u32 KindRank(QuickLaunchKind k)
     {
         switch (k)
         {
+        case QuickLaunchKind::MathResult:
+            return 6U;
         case QuickLaunchKind::Window:
-            return 3U;
+            return 5U;
         case QuickLaunchKind::App:
-            return 2U;
+            return 4U;
         case QuickLaunchKind::Action:
+            return 3U;
+        case QuickLaunchKind::Path:
+            return 2U;
+        case QuickLaunchKind::ShellCmd:
             return 1U;
         default:
             return 0U;
@@ -1015,24 +1692,38 @@ class QuickLauncherCoreState
         {
             return;
         }
-        const QuickLaunchItem& it = items_[matches_[match_idx].catalog_index];
+        const QuickLaunchItem* it = MatchedItem(match_idx);
+        if (it == nullptr)
+        {
+            return;
+        }
         QuickLaunchAction act{};
-        act.kind = it.kind;
-        act.cmd = it.cmd;
-        act.target = it.target;
-        act.menu_action_id = it.menu_action_id;
-        detail::StrCopy(act.label, kQuickLauncherTitleCap, it.title);
+        act.kind = it->kind;
+        act.cmd = it->cmd;
+        act.target = it->target;
+        act.menu_action_id = it->menu_action_id;
+        if (it->kind == QuickLaunchKind::MathResult)
+        {
+            act.math_value = math_value_;
+        }
+        detail::StrCopy(act.label, kQuickLauncherTitleCap, it->title);
         pending_action_ = act;
         Close(false);
     }
 
     bool open_ = false;
+    bool palette_mode_ = false;
+    bool has_math_result_ = false;
+    i64 math_value_ = 0;
     u32 query_len_ = 0;
     char query_[kQuickLauncherQueryCap] = {};
     u32 item_count_ = 0;
     QuickLaunchItem items_[kQuickLauncherMaxEntries] = {};
+    QuickLaunchItem math_item_ = {};
+    QuickLaunchItem dynamic_shell_item_ = {};
+    QuickLaunchItem dynamic_path_item_ = {};
     u32 match_count_ = 0;
-    QuickLaunchMatch matches_[kQuickLauncherMaxEntries] = {};
+    QuickLaunchMatch matches_[kQuickLauncherMaxMatches] = {};
     u32 selected_idx_ = 0;
     u32 scroll_offset_ = 0;
     i32 hover_row_ = -1;

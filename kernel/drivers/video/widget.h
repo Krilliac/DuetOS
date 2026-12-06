@@ -1203,6 +1203,47 @@ DisplayMode GetDisplayMode();
 /// the console (ConsoleSetOrigin / ConsoleSetColours) to fit the
 /// new mode, then trigger a DesktopCompose so the new layout
 /// appears on screen. This function is pure state — no paint.
+/// Set display mode (Desktop vs full-screen TTY).
 void SetDisplayMode(DisplayMode mode);
+
+// ---------------------------------------------------------------
+// Wave 17: Duet Aero Studio Compositor / BSP / Workspaces / Tabs
+// ---------------------------------------------------------------
+
+/// Classify a window's ABI (`0 = DUET`, `1 = PE64`, `2 = ELF`).
+u8 WindowClassifyAbi(WindowHandle h);
+
+/// Effective title bar height for window `h` (honors per-window compact chrome).
+u32 WindowEffectiveTitleHeight(WindowHandle h);
+
+/// Desktop work area top reserve (`26px` when Top Utility Strip active, `0` otherwise).
+u32 WindowDesktopTopReserve();
+
+/// Switch active virtual workspace (`0..3`), updating TopStrip and applying BSP if active.
+void DesktopSetActiveWorkspace(u32 ws);
+u32 DesktopActiveWorkspace();
+
+/// Move a window to virtual workspace `0..3` or toggle its sticky/pinned visibility.
+bool DesktopMoveWindowToWorkspace(WindowHandle h, u32 ws);
+void DesktopSetWindowPinned(WindowHandle h, bool pinned);
+
+/// Toggle (`Win+T`) or apply Dynamic BSP Auto-Tiling on the active workspace.
+void DesktopToggleBspTiling();
+void DesktopApplyBspTiling();
+
+/// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
+bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);
+bool DesktopWindowTabGroupAttachNext(WindowHandle host);
+bool DesktopWindowTabStripClick(WindowHandle h, u32 cx, u32 cy);
+bool DesktopWindowTabMergeDragged(WindowHandle dragged, u32 cx, u32 cy);
+
+/// Hover Snap 6-Grid popover helpers under `CompositorLock()`.
+void DesktopSnapGridShowForWindow(WindowHandle h, u32 max_btn_x, u32 max_btn_y, u32 max_btn_w, u32 max_btn_h);
+void DesktopSnapGridHide();
+bool DesktopSnapGridIsOpen();
+WindowHandle DesktopSnapGridWindow();
+void DesktopSnapGridUpdateHover(u32 cx, u32 cy);
+bool DesktopSnapGridHandleClick(u32 cx, u32 cy);
+void DesktopApplySnapGridCell(WindowHandle h, u8 cell_raw);
 
 } // namespace duetos::drivers::video

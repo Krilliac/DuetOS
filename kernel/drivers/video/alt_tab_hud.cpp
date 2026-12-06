@@ -66,8 +66,12 @@ AltTabHudLayout CurrentLayout()
     return AltTabHudComputeLayout(fb.width, fb.height, TaskbarHeight(), g_hud.count, g_hud.scroll_first);
 }
 
-u32 AbiPillColour(AltTabAbi abi, const Theme& theme)
+u32 AbiPillColour(AltTabAbi abi, const Theme& theme, bool aero_mode, bool aero_light)
 {
+    if (aero_mode)
+    {
+        return AltTabAeroAbiAccentRgb(abi, aero_light);
+    }
     switch (abi)
     {
     case AltTabAbi::Win32:
@@ -303,6 +307,11 @@ void AltTabHudPruneMinimized()
     }
 }
 
+bool AltTabHudUsesAeroStyle()
+{
+    return IsDuetAeroTheme(ThemeCurrentId());
+}
+
 void AltTabHudRedraw()
 {
     if (!g_hud.open || g_hud.count == 0)
@@ -321,17 +330,28 @@ void AltTabHudRedraw()
     }
 
     const Theme& theme = ThemeCurrent();
+    const ThemeId tid = ThemeCurrentId();
+    const bool aero_mode = IsDuetAeroTheme(tid);
+    const bool aero_light = (tid == ThemeId::DuetAeroLight);
+    const AltTabAeroPalette aero = ResolveAltTabAeroPalette(aero_light);
+
     const bool tactility = ThemeTactilityEffective();
-    const bool aurora_glass = tactility && (theme.surface_radius > 0);
-    const u32 panel_bg = theme.taskbar_bg;
-    const u32 panel_border = theme.taskbar_border;
-    const u32 panel_fg = theme.taskbar_fg;
-    const u32 muted_fg = BlendOver(panel_bg, panel_fg, 165u);
+    const bool aurora_glass = tactility && (aero_mode || theme.surface_radius > 0);
+    const u32 panel_bg = aero_mode ? aero.panel_bg : theme.taskbar_bg;
+    const u32 panel_border = aero_mode ? aero.panel_border : theme.taskbar_border;
+    const u32 panel_fg = aero_mode ? aero.title_fg : theme.taskbar_fg;
+    const u32 muted_fg = aero_mode ? aero.muted_fg : BlendOver(panel_bg, panel_fg, 165u);
     const u32 accent = theme.taskbar_accent;
-    const u32 radius = aurora_glass ? theme.surface_radius : 0u;
+    const u32 radius = aurora_glass ? (aero_mode ? kAltTabAeroPanelRadius : theme.surface_radius) : 0u;
 
     const u8 atlas_opacity = tactility ? ThemeIntensityEffective(theme.shadow_intensity_active) : u8{0};
-    if (atlas_opacity > 0)
+    if (aero_mode && tactility)
+    {
+        const ShadowProfile sp = SelectAeroShadowProfile(true, aero_light);
+        RenderSoftShadow(static_cast<i32>(layout.panel_x), static_cast<i32>(layout.panel_y) + sp.offset_y,
+                         layout.panel_w, layout.panel_h, sp.radius, sp.opacity, sp.colour);
+    }
+    else if (atlas_opacity > 0)
     {
         RenderSoftShadow(static_cast<i32>(layout.panel_x), static_cast<i32>(layout.panel_y), layout.panel_w,
                          layout.panel_h, 16u, atlas_opacity, 0x00000000u);
@@ -343,15 +363,21 @@ void AltTabHudRedraw()
 
     if (aurora_glass)
     {
-        const u8 bg_alpha = (theme.glass_alpha > 218u) ? theme.glass_alpha : u8{218u};
+        const u8 bg_alpha =
+            aero_mode ? aero.panel_glass_alpha : ((theme.glass_alpha > 218u) ? theme.glass_alpha : u8{218u});
         const u32 glass_argb = (static_cast<u32>(bg_alpha) << 24) | (panel_bg & 0x00FFFFFFu);
         FramebufferApplyBackdropBlur(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, 5u, 2u, glass_argb,
                                      radius);
         FramebufferDrawRoundRect(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, radius, panel_border);
-        if (layout.panel_w > 2u * radius && theme.sheen_alpha > 0)
+        if (layout.panel_w > 2u * radius)
         {
-            FramebufferBlendFill(layout.panel_x + radius, layout.panel_y + 1u, layout.panel_w - 2u * radius, 1u,
-                                 (static_cast<u32>(theme.sheen_alpha) << 24) | 0x00FFFFFFu);
+            const u32 spec_argb =
+                aero_mode ? aero.panel_specular_argb : ((static_cast<u32>(theme.sheen_alpha) << 24) | 0x00FFFFFFu);
+            if (((spec_argb >> 24) & 0xFFu) > 0u)
+            {
+                FramebufferBlendFill(layout.panel_x + radius, layout.panel_y + 1u, layout.panel_w - 2u * radius, 1u,
+                                     spec_argb);
+            }
         }
     }
     else
@@ -374,7 +400,7 @@ void AltTabHudRedraw()
     }
 
     // Cards.
-    const u32 card_radius = aurora_glass ? 6u : 0u;
+    const u32 card_radius = aurora_glass ? (aero_mode ? kAltTabAeroCardRadius : 6u) : 0u;
     const u8 hover_alpha = tactility ? ThemeIntensityEffective(theme.hover_lift_alpha) : u8{0};
     for (u32 i = 0; i < layout.visible_count; ++i)
     {
@@ -390,17 +416,28 @@ void AltTabHudRedraw()
         const AltTabHudItem& item = g_hud.items[idx];
         const bool is_sel = (idx == g_hud.selected);
         const bool is_hov = (g_hud.hovered >= 0 && static_cast<u32>(g_hud.hovered) == idx);
+        const u32 abi_rgb = AbiPillColour(item.abi, theme, aero_mode, aero_light);
 
-        u32 card_fill = BlendOver(panel_bg, theme.taskbar_tab_inactive, 130u);
-        if (is_sel)
+        u32 card_fill = 0u;
+        u32 card_border = 0u;
+        if (aero_mode)
         {
-            card_fill = BlendOver(panel_bg, accent, 82u);
+            card_fill = is_sel ? aero.card_fill_selected : (is_hov ? aero.card_fill_hovered : aero.card_fill);
+            card_border = is_sel ? aero.card_border_selected : (is_hov ? aero.card_border_hovered : aero.card_border);
         }
-        else if (is_hov && hover_alpha > 0)
+        else
         {
-            card_fill = BlendOver(card_fill, 0x00FFFFFFu, static_cast<u8>(hover_alpha / 2u));
+            card_fill = BlendOver(panel_bg, theme.taskbar_tab_inactive, 130u);
+            if (is_sel)
+            {
+                card_fill = BlendOver(panel_bg, accent, 82u);
+            }
+            else if (is_hov && hover_alpha > 0)
+            {
+                card_fill = BlendOver(card_fill, 0x00FFFFFFu, static_cast<u8>(hover_alpha / 2u));
+            }
+            card_border = is_sel ? accent : (is_hov ? BlendOver(panel_border, panel_fg, 80u) : panel_border);
         }
-        const u32 card_border = is_sel ? accent : (is_hov ? BlendOver(panel_border, panel_fg, 80u) : panel_border);
 
         if (card_radius > 0)
         {
@@ -417,6 +454,16 @@ void AltTabHudRedraw()
             FramebufferDrawRect(cx, cy, cw, ch, card_border, is_sel ? 2u : 1u);
         }
 
+        // Aero Studio 2px top ABI accent stripe on every card.
+        if (aero_mode && cw > 2u * card_radius && ch > 4u)
+        {
+            const u32 stripe_x = cx + card_radius;
+            const u32 stripe_w = cw - 2u * card_radius;
+            const u8 stripe_alpha = is_sel ? u8{235u} : u8{175u};
+            FramebufferBlendFill(stripe_x, cy + 1u, stripe_w, aero.abi_stripe_height,
+                                 (static_cast<u32>(stripe_alpha) << 24) | (abi_rgb & 0x00FFFFFFu));
+        }
+
         // Window title (clipped gracefully to card width).
         char title_buf[kAltTabTitleCap];
         const u32 text_max_w = (cw > 20u) ? (cw - 20u) : cw;
@@ -429,7 +476,6 @@ void AltTabHudRedraw()
         // Second row: ABI badge + optional [MIN] badge.
         const char* abi_str = AltTabAbiBadge(item.abi);
         const u32 badge_y = cy + 36u;
-        const u32 abi_rgb = AbiPillColour(item.abi, theme);
         DrawPillBadge(cx + 10u, badge_y, abi_str, abi_rgb, card_fill, card_radius > 0);
         if (item.minimized)
         {

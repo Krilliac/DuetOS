@@ -9,6 +9,7 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/tray_flyout.h"
+#include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
 #include "util/string.h"
 
@@ -1066,9 +1067,209 @@ constexpr Theme kHighContrast = {
     .glass_alpha = 0,
 };
 
+// DuetAero — Deep Cobalt Slate Aero Dark (Wave 17 Duet Aero Studio).
+// Combines Fluent+ clarity, Cobalt Studio density, and Aero Neo glass
+// materiality: 10-px rounded frosted panels, 1-px top specular highlight
+// (0x38FFFFFF), grounded 44-px full-width glass taskbar, sky-cobalt accent
+// (#38BDF8) paired with Duet native teal (#2DD4BF), and 34/40-px right-side
+// window controls.
+constexpr Theme kDuetAero = {
+    .name = "duetaero",
+
+    .desktop_bg = 0x00070D19,
+    .banner_fg = 0x00E6EDF7,
+
+    .taskbar_bg = 0x0007101F,
+    .taskbar_fg = 0x00E2E8F0,
+    .taskbar_accent = 0x0038BDF8,
+    .taskbar_tab_inactive = 0x000F172A,
+    .taskbar_border = 0x001E3A5F,
+
+    .window_border = 0x0038BDF8,
+    .window_close = 0x00E81123,
+
+    .role_title =
+        {
+            0x001E3A5F, // Calculator   — Aero cobalt header
+            0x003B2F1B, // Notes        — warm amber-slate document tint
+            0x00183D4C, // TaskManager  — teal-cobalt telemetry header
+            0x000F172A, // LogView      — deep slate mono header
+            0x00332A19, // Files        — warm slate storage header
+            0x00111827, // Clock        — deep cobalt-slate header
+            0x004A1D5E, // GfxDemo      — deep violet-magenta marker
+            0x001E3A5F, // Settings     — Aero cobalt studio header
+            0x00193752, // ImageView    — deep sky-slate viewer header
+            0x001E3A5F, // About        — Aero cobalt header
+            0x001E3A5F, // Help         — Aero cobalt header
+            0x001B3B64, // Browser      — bright cobalt online header
+            0x001E3A5F, // Calendar     — Aero cobalt header
+            0x00193752, // NotifyCenter — sky-cobalt header
+            0x00163B47, // Sysmon       — teal-cobalt monitor header
+            0x001F2937, // HexView      — cobalt-slate tool header
+            0x002B2248, // CharMap      — violet-cobalt utility header
+            0x000F172A, // Terminal     — deep obsidian-cobalt console header
+        },
+    .role_client =
+        {
+            0x000B1120, // Calculator   — Deep Cobalt glass base (0xE60B1120)
+            0x00F4F1E8, // Notes        — warm paper client
+            0x000B1120, // TaskManager
+            0x00070B14, // LogView      — deeper contrast for logs
+            0x000B1120, // Files
+            0x00070B14, // Clock
+            0x00000000, // GfxDemo      — black; overpainted every frame
+            0x000B1120, // Settings
+            0x00070B14, // ImageView    — deep contrast ground
+            0x000B1120, // About
+            0x000B1120, // Help
+            0x000B1120, // Browser
+            0x000B1120, // Calendar
+            0x000B1120, // NotifyCenter
+            0x000B1120, // Sysmon
+            0x000B1120, // HexView
+            0x000B1120, // CharMap
+            0x00070B14, // Terminal
+        },
+
+    .console_fg = 0x00E6EDF7,
+    .console_bg = 0x000B1120,
+
+    .cursor_outline = 0x00040914,
+    .cursor_fill = 0x00F0F7FF,
+
+    .title_bar_height = 30,
+    .taskbar_height = 44,
+    .title_button_width = 34,
+    .title_close_button_width = 40,
+    .title_text_scale = 2,
+    .font_kind = Theme::FontKind::Ttf,
+
+    // chrome tactility (Pass A)
+    .tactility_enabled = true,
+    .shadow_intensity_active = 255,
+    .shadow_intensity_inactive = 140,
+    .hover_lift_alpha = 255,
+    .press_alpha = 255,
+    .focus_glow_colour = 0x0038BDF8,
+    .cursor_microshadow_enabled = true,
+
+    // Pass B - full ambient motion
+    .motion_intensity = 255,
+
+    // Duet Aero Studio materiality tokens (grounded 44-px bar, 10-px radius)
+    .window_radius = 10,
+    .surface_radius = 10,
+    .sheen_alpha = 56,
+    .gloss_alpha = 36,
+    .taskbar_island = false,
+    .taskbar_inset = 0,
+    .accent_peer = 0x002DD4BF,
+    .aurora_wallpaper = true,
+    .glass_alpha = 230,
+};
+
+// DuetAeroLight — Alabaster Frosted Aero Light (Wave 17 daylight mica sibling).
+// Bright sky-alabaster frosted glass (0xE0DCEAF8) with crisp slate-900 ink,
+// luminous white 1-px top specular highlight, grounded 44-px light glass
+// taskbar, deep cobalt primary accent (#0284C7), and deep teal peer (#0D9488).
+constexpr Theme kDuetAeroLight = {
+    .name = "duetaerolight",
+
+    .desktop_bg = 0x00D8E8FA,
+    .banner_fg = 0x000F172A,
+
+    .taskbar_bg = 0x00DCEAF8,
+    .taskbar_fg = 0x000F172A,
+    .taskbar_accent = 0x000284C7,
+    .taskbar_tab_inactive = 0x00CFE2F6,
+    .taskbar_border = 0x00A8C3E0,
+
+    .window_border = 0x0094B8DC,
+    .window_close = 0x00E81123,
+
+    .role_title =
+        {
+            0x00DCEAF8, // Calculator   — frosted sky-alabaster header
+            0x00F4E9D6, // Notes        — warm alabaster document header
+            0x00D6EEF0, // TaskManager  — soft teal-mica telemetry header
+            0x00E2EBF6, // LogView      — neutral frosted slate header
+            0x00F2E8D8, // Files        — warm alabaster storage header
+            0x00E4ECF6, // Clock        — soft frosted header
+            0x00E9DCF6, // GfxDemo      — soft violet-mica marker
+            0x00DCEAF8, // Settings     — frosted sky-alabaster header
+            0x00D8EAF8, // ImageView    — cool sky viewer header
+            0x00E4EFFB, // About        — luminous alabaster header
+            0x00E4EFFB, // Help         — luminous alabaster header
+            0x00D6E8FA, // Browser      — sky-cobalt frosted header
+            0x00E4EFFB, // Calendar     — luminous alabaster header
+            0x00D8EAF8, // NotifyCenter — sky frosted header
+            0x00D4ECEE, // Sysmon       — soft teal monitor header
+            0x00E2E8F2, // HexView      — cool slate tool header
+            0x00E7E0F6, // CharMap      — soft violet utility header
+            0x00DCE6F2, // Terminal     — cool frosted slate header
+        },
+    .role_client =
+        {
+            0x00F4F8FD, // Calculator   — alabaster frosted panel
+            0x00FBF8EE, // Notes        — warm cream paper
+            0x00F4F8FD, // TaskManager
+            0x00EDF4FC, // LogView
+            0x00F4F8FD, // Files
+            0x00E8F1FC, // Clock
+            0x00000000, // GfxDemo      — black; overpainted every frame
+            0x00F4F8FD, // Settings
+            0x000F172A, // ImageView    — dark contrast ground for images
+            0x00F4F8FD, // About
+            0x00F4F8FD, // Help
+            0x00F4F8FD, // Browser
+            0x00F4F8FD, // Calendar
+            0x00F4F8FD, // NotifyCenter
+            0x00F4F8FD, // Sysmon
+            0x00F4F8FD, // HexView
+            0x00F4F8FD, // CharMap
+            0x000F172A, // Terminal     — dark contrast ground for VT output
+        },
+
+    .console_fg = 0x000F172A,
+    .console_bg = 0x00EDF4FC,
+
+    .cursor_outline = 0x000F172A,
+    .cursor_fill = 0x000284C7,
+
+    .title_bar_height = 30,
+    .taskbar_height = 44,
+    .title_button_width = 34,
+    .title_close_button_width = 40,
+    .title_text_scale = 2,
+    .font_kind = Theme::FontKind::Ttf,
+
+    // chrome tactility (Pass A)
+    .tactility_enabled = true,
+    .shadow_intensity_active = 128,
+    .shadow_intensity_inactive = 64,
+    .hover_lift_alpha = 210,
+    .press_alpha = 210,
+    .focus_glow_colour = 0x000284C7,
+    .cursor_microshadow_enabled = true,
+
+    // Pass B - full ambient motion
+    .motion_intensity = 255,
+
+    // Duet Aero Studio daylight mica tokens (grounded 44-px bar, 10-px radius)
+    .window_radius = 10,
+    .surface_radius = 10,
+    .sheen_alpha = 242,
+    .gloss_alpha = 28,
+    .taskbar_island = false,
+    .taskbar_inset = 0,
+    .accent_peer = 0x000D9488,
+    .aurora_wallpaper = true,
+    .glass_alpha = 224,
+};
+
 const Theme* const kThemes[static_cast<u32>(ThemeId::kCount)] = {
-    &kClassic,  &kSlate10,    &kAmber,     &kDuet,        &kDuetLight,
-    &kDuetBlue, &kDuetViolet, &kDuetGreen, &kDuetClassic, &kHighContrast,
+    &kClassic,    &kSlate10,   &kAmber,       &kDuet,         &kDuetLight, &kDuetBlue,
+    &kDuetViolet, &kDuetGreen, &kDuetClassic, &kHighContrast, &kDuetAero,  &kDuetAeroLight,
 };
 
 // ---------------------------------------------------------------
@@ -1084,6 +1285,8 @@ const Theme* const kThemes[static_cast<u32>(ThemeId::kCount)] = {
 // but a fresh boot lands in the dual-accent slate world the
 // prototype calls home.
 constinit ThemeId g_current = ThemeId::Duet;
+constinit ShellStyleConfig g_shell_style = DefaultShellStyleForTheme(ThemeId::Duet);
+constinit ThemeId g_shell_style_theme = ThemeId::Duet;
 
 // Role -> window handle table. Every slot MUST start at
 // `kWindowInvalid`; a brace-elided tail would zero-fill instead, and
@@ -1128,12 +1331,16 @@ void ThemeSet(ThemeId id)
         return;
     }
     g_current = id;
+    ShellStyleResetForTheme(id);
+    AuroraWallpaperInvalidate();
 }
 
 void ThemeCycle()
 {
     const u32 next = (static_cast<u32>(g_current) + 1) % static_cast<u32>(ThemeId::kCount);
     g_current = static_cast<ThemeId>(next);
+    ShellStyleResetForTheme(g_current);
+    AuroraWallpaperInvalidate();
 }
 
 bool ThemeIdFromName(const char* s, ThemeId* out)
@@ -1205,6 +1412,10 @@ void ThemeRegisterWindow(ThemeRole role, WindowHandle h)
 
 void ThemeApplyToAll()
 {
+    if (g_shell_style_theme != g_current)
+    {
+        ShellStyleResetForTheme(g_current);
+    }
     const Theme& t = ThemeCurrent();
 
     // Windows: each registered role gets its chrome re-published.
@@ -1256,10 +1467,8 @@ void ThemeApplyToAll()
         // as a constant here rather than threading another field
         // through Theme.
         const ThemeId tid = ThemeCurrentId();
-        const bool is_duet_family = tid == ThemeId::Duet || tid == ThemeId::DuetLight || tid == ThemeId::DuetBlue ||
-                                    tid == ThemeId::DuetViolet || tid == ThemeId::DuetGreen ||
-                                    tid == ThemeId::DuetClassic;
-        const u32 accent_2 = is_duet_family ? 0x00F5B73A : t.taskbar_accent;
+        const bool is_duet_family = IsDuetFamilyTheme(tid);
+        const u32 accent_2 = IsDuetAeroTheme(tid) ? t.accent_peer : (is_duet_family ? 0x00F5B73A : t.taskbar_accent);
         TrayFlyoutSetColours(t.taskbar_tab_inactive, t.taskbar_border, t.taskbar_fg,
                              // Dim ink — derived from `taskbar_fg` by mixing toward
                              // the chrome bg. Same approximation the prototype uses
@@ -1284,6 +1493,8 @@ void ThemeSelfTest()
 
     s_theme_passed = false;
     const ThemeId saved = g_current;
+    const ShellStyleConfig saved_style = g_shell_style;
+    const ThemeId saved_style_theme = g_shell_style_theme;
     bool pass = true;
     u32 failed_step = 0;
     auto mark_fail = [&](u32 step)
@@ -1370,6 +1581,8 @@ void ThemeSelfTest()
     }
 
     g_current = saved;
+    g_shell_style = saved_style;
+    g_shell_style_theme = saved_style_theme;
 
     // Tactility-matrix invariants (chrome tactility, Pass A spec §8.2).
     // Every theme that advertises tactility_enabled must populate the
@@ -1534,7 +1747,7 @@ void ThemeSelfTest()
     if (pass)
     {
         SerialWrite("[theme] self-test OK (palette table + name round-trip + cycle)\n");
-        SerialWrite("[theme-selftest] tactility-matrix PASS (10/10, hc-amber-opt-out=verified)\n");
+        SerialWrite("[theme-selftest] tactility-matrix PASS (12/12, hc-amber-opt-out=verified)\n");
         SerialWrite("[theme-selftest] motion-intensity PASS (hc-double-gate + classic-subdued + others-full)\n");
         SerialWrite("[theme-selftest] aurora-tokens PASS (flat-themes-opt-out + island-radius-inset + accent-pair)\n");
         s_theme_passed = true;
@@ -1636,6 +1849,57 @@ u8 ThemeEffectiveMotionIntensity()
         return t.motion_intensity;
     }
     return t.motion_intensity;
+}
+
+const ShellStyleConfig& ShellStyleCurrent() noexcept
+{
+    return g_shell_style;
+}
+
+void ShellStyleSet(const ShellStyleConfig& style) noexcept
+{
+    g_shell_style = style;
+    g_shell_style_theme = g_current;
+}
+
+void ShellStyleResetForTheme(ThemeId id) noexcept
+{
+    g_shell_style = DefaultShellStyleForTheme(id);
+    g_shell_style_theme = id;
+}
+
+void ShellStyleToggleTopStrip() noexcept
+{
+    ShellStyleApplyToggleTopStrip(g_shell_style);
+    g_shell_style_theme = g_current;
+}
+
+void ShellStyleToggleTaskbarAlign() noexcept
+{
+    ShellStyleApplyToggleTaskbarAlign(g_shell_style);
+    g_shell_style_theme = g_current;
+}
+
+void ShellStyleToggleTilingMode() noexcept
+{
+    ShellStyleApplyToggleTilingMode(g_shell_style);
+    g_shell_style_theme = g_current;
+}
+
+void ShellStyleCycleGlassMode() noexcept
+{
+    ShellStyleApplyCycleGlassMode(g_shell_style);
+    g_shell_style_theme = g_current;
+}
+
+bool ShellTopStripEffective() noexcept
+{
+    return g_shell_style.top_strip_enabled;
+}
+
+u32 ShellTopStripHeight() noexcept
+{
+    return ShellTopStripReservedHeight(g_current, g_shell_style);
 }
 
 } // namespace duetos::drivers::video

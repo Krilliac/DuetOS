@@ -147,4 +147,21 @@ void TerminalSelfTest();
 /// chrome header / footer bind + paint) without error.
 bool TerminalSelfTestPassed();
 
+/// Snapshot up to `max_lines` most recent terminal lines (trimmed of
+/// trailing spaces, NUL-terminated) into `out_buf`, where row `i` sits at
+/// `out_buf + i * line_stride`. Safe to call from Quake Shell overlay even
+/// before the windowed Terminal has been drawn. Returns rows written.
+duetos::u32 TerminalSnapshotRecentLines(char* out_buf, duetos::u32 max_lines, duetos::u32 line_stride);
+
+/// Direct character and navigation-key input hooks for the Win+` Quake
+/// Shell overlay (routes cleanly to the same live kernel shell session).
+bool TerminalFeedCharDirect(char c);
+bool TerminalFeedKeyDirect(duetos::u16 keycode);
+
+/// Count of shell commands submitted through Terminal / Quake Shell.
+duetos::u32 TerminalCommandCount();
+
+/// Query current live terminal cursor column/row when available.
+bool TerminalGetCursor(duetos::u32* out_col, duetos::u32* out_row);
+
 } // namespace duetos::apps::terminal

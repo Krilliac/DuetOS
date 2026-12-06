@@ -3044,3 +3044,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/nat.cpp"
 )
 
+add_host_test(aero_glass_theme_wave17)
+add_host_test(chrome_snap_bsp_wave17)
+target_compile_definitions(test_chrome_snap_bsp_wave17 PRIVATE DUETOS_HOST_TEST=1)
+add_host_test(taskbar_orb_topstrip_wave17)
+add_host_test(palette_cc_quake_ql_wave17)
+

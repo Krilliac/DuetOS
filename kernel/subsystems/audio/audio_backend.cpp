@@ -361,6 +361,136 @@ namespace
 duetos::u8 g_master_volume = 100;
 bool g_muted = false;
 
+constexpr duetos::u32 kAudioMaxOwnerMixers = 16;
+
+struct OwnerMixerSlot
+{
+    bool used;
+    duetos::u64 pid;
+    duetos::u8 volume_pct;
+    bool muted;
+    duetos::u8 abi_kind;
+    char name[24];
+};
+
+constinit OwnerMixerSlot g_owner_mixers[kAudioMaxOwnerMixers] = {};
+
+void CopyMixerName(char (&dst)[24], const char* src)
+{
+    duetos::u32 i = 0;
+    if (src != nullptr)
+    {
+        for (; src[i] != '\0' && i + 1 < 24; ++i)
+        {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = '\0';
+}
+
+void FormatDefaultPidName(char (&dst)[24], duetos::u64 pid, bool is_tag)
+{
+    const char* prefix = is_tag ? "Tag #" : "PID #";
+    duetos::u32 pos = 0;
+    for (duetos::u32 i = 0; prefix[i] != '\0' && pos + 1 < 24; ++i)
+    {
+        dst[pos++] = prefix[i];
+    }
+    duetos::u64 v = pid;
+    char tmp[20]{};
+    duetos::u32 ti = 0;
+    if (v == 0)
+    {
+        tmp[ti++] = '0';
+    }
+    else
+    {
+        while (v != 0 && ti < 20)
+        {
+            tmp[ti++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (ti > 0 && pos + 1 < 24)
+    {
+        dst[pos++] = tmp[--ti];
+    }
+    dst[pos] = '\0';
+}
+
+OwnerMixerSlot* FindOrAllocOwnerMixerLocked(duetos::u64 pid, bool create)
+{
+    duetos::i32 free_idx = -1;
+    duetos::i32 stale_idx = -1;
+    for (duetos::u32 i = 0; i < kAudioMaxOwnerMixers; ++i)
+    {
+        if (g_owner_mixers[i].used)
+        {
+            if (g_owner_mixers[i].pid == pid)
+            {
+                return &g_owner_mixers[i];
+            }
+            if (stale_idx < 0)
+            {
+                bool has_active_producer = false;
+                for (duetos::u32 p = 0; p < kMaxAudioProducers; ++p)
+                {
+                    const AudioProducerSlot& ps = g_cursor_table.slots[p];
+                    if (!ps.active)
+                    {
+                        continue;
+                    }
+                    const duetos::u64 ps_pid = ps.owner_bound ? ps.owner_pid : static_cast<duetos::u64>(ps.owner_tag);
+                    if (ps_pid == g_owner_mixers[i].pid)
+                    {
+                        has_active_producer = true;
+                        break;
+                    }
+                }
+                if (!has_active_producer)
+                {
+                    stale_idx = static_cast<duetos::i32>(i);
+                }
+            }
+        }
+        else if (free_idx < 0)
+        {
+            free_idx = static_cast<duetos::i32>(i);
+        }
+    }
+    if (!create)
+    {
+        return nullptr;
+    }
+    const duetos::i32 target_idx = (free_idx >= 0) ? free_idx : stale_idx;
+    if (target_idx < 0)
+    {
+        return nullptr;
+    }
+    OwnerMixerSlot& s = g_owner_mixers[static_cast<duetos::u32>(target_idx)];
+    s = {};
+    s.used = true;
+    s.pid = pid;
+    s.volume_pct = 100u;
+    s.muted = false;
+    s.abi_kind = (pid != 0) ? 1u : 0u;
+    FormatDefaultPidName(s.name, pid, false);
+    return &s;
+}
+
+inline duetos::u8 ResolveEffectiveOwnerVolLocked(duetos::u64 owner_pid, duetos::u8 master_vol, bool master_muted,
+                                                 bool* out_muted)
+{
+    const OwnerMixerSlot* s = FindOrAllocOwnerMixerLocked(owner_pid, false);
+    const duetos::u8 own_vol = (s != nullptr) ? s->volume_pct : 100u;
+    const bool own_muted = (s != nullptr) ? s->muted : false;
+    if (out_muted != nullptr)
+    {
+        *out_muted = master_muted || own_muted;
+    }
+    return static_cast<duetos::u8>((static_cast<duetos::u32>(master_vol) * static_cast<duetos::u32>(own_vol)) / 100u);
+}
+
 inline duetos::i16 ApplyMasterGain(duetos::i16 sample)
 {
     const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
@@ -468,9 +598,17 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
-    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    const bool master_muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    const bool has_slot = (producer_id < kMaxAudioProducers && g_cursor_table.slots[producer_id].active);
+    const duetos::u64 slot_pid = has_slot
+                                     ? (g_cursor_table.slots[producer_id].owner_bound
+                                            ? g_cursor_table.slots[producer_id].owner_pid
+                                            : static_cast<duetos::u64>(g_cursor_table.slots[producer_id].owner_tag))
+                                     : 0u;
+    bool eff_muted = master_muted;
+    const duetos::u8 eff_vol = has_slot ? ResolveEffectiveOwnerVolLocked(slot_pid, vol, master_muted, &eff_muted) : vol;
     const duetos::u32 written = CursorTableWritePcm(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt), producer_id,
-                                                    samples, frame_count, lpib, vol, muted);
+                                                    samples, frame_count, lpib, eff_vol, eff_muted);
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
@@ -489,9 +627,11 @@ duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, 
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
-    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    const bool master_muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    bool eff_muted = master_muted;
+    const duetos::u8 eff_vol = ResolveEffectiveOwnerVolLocked(owner_pid, vol, master_muted, &eff_muted);
     const duetos::u32 written = CursorTableWriteForOwner(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt),
-                                                         owner_pid, samples, frame_count, lpib, vol, muted);
+                                                         owner_pid, samples, frame_count, lpib, eff_vol, eff_muted);
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
@@ -500,6 +640,13 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
 {
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     const duetos::u32 released = CursorTableReleaseForOwner(&g_cursor_table, owner_pid);
+    for (duetos::u32 i = 0; i < kAudioMaxOwnerMixers; ++i)
+    {
+        if (g_owner_mixers[i].used && g_owner_mixers[i].pid == owner_pid)
+        {
+            g_owner_mixers[i] = {};
+        }
+    }
     sync::SpinLockRelease(g_mixer_lock, flags);
     return released;
 }
@@ -797,6 +944,127 @@ void AudioSetMuted(bool muted)
 bool AudioIsMuted()
 {
     return __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+}
+
+void AudioRegisterOwnerLabel(duetos::u64 owner_pid, const char* name, duetos::u8 abi_kind)
+{
+    if (owner_pid == 0 || name == nullptr || name[0] == '\0')
+    {
+        return;
+    }
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    OwnerMixerSlot* slot = FindOrAllocOwnerMixerLocked(owner_pid, true);
+    if (slot != nullptr)
+    {
+        CopyMixerName(slot->name, name);
+        slot->abi_kind = abi_kind;
+    }
+    sync::SpinLockRelease(g_mixer_lock, flags);
+}
+
+duetos::u32 AudioListOwnerMixers(AudioOwnerMixerEntry* out, duetos::u32 max_entries)
+{
+    if (out == nullptr || max_entries == 0)
+    {
+        return 0;
+    }
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    duetos::u32 count = 0;
+    for (duetos::u32 i = 0; i < kMaxAudioProducers && count < max_entries; ++i)
+    {
+        const AudioProducerSlot& ps = g_cursor_table.slots[i];
+        if (!ps.active)
+        {
+            continue;
+        }
+        const duetos::u64 pid = ps.owner_bound ? ps.owner_pid : static_cast<duetos::u64>(ps.owner_tag);
+        bool duplicate = false;
+        for (duetos::u32 j = 0; j < count; ++j)
+        {
+            if (out[j].pid == pid)
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+        {
+            continue;
+        }
+        OwnerMixerSlot* mix = FindOrAllocOwnerMixerLocked(pid, false);
+        AudioOwnerMixerEntry& dst = out[count++];
+        dst = {};
+        dst.pid = pid;
+        if (mix != nullptr)
+        {
+            dst.volume_pct = mix->volume_pct;
+            dst.muted = mix->muted;
+            dst.abi_kind = mix->abi_kind;
+            CopyMixerName(dst.name, mix->name);
+        }
+        else
+        {
+            dst.volume_pct = 100u;
+            dst.muted = false;
+            dst.abi_kind = ps.owner_bound ? 1u : 0u;
+            FormatDefaultPidName(dst.name, pid, !ps.owner_bound);
+        }
+    }
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return count;
+}
+
+bool AudioSetOwnerVolume(duetos::u64 owner_pid, duetos::u8 volume_pct)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    OwnerMixerSlot* slot = FindOrAllocOwnerMixerLocked(owner_pid, true);
+    if (slot == nullptr)
+    {
+        sync::SpinLockRelease(g_mixer_lock, flags);
+        return false;
+    }
+    slot->volume_pct = (volume_pct > 100u) ? 100u : volume_pct;
+    slot->muted = false;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return true;
+}
+
+bool AudioSetOwnerMute(duetos::u64 owner_pid, bool muted)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    OwnerMixerSlot* slot = FindOrAllocOwnerMixerLocked(owner_pid, true);
+    if (slot == nullptr)
+    {
+        sync::SpinLockRelease(g_mixer_lock, flags);
+        return false;
+    }
+    slot->muted = muted;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return true;
+}
+
+bool AudioToggleOwnerMute(duetos::u64 owner_pid)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    OwnerMixerSlot* slot = FindOrAllocOwnerMixerLocked(owner_pid, true);
+    if (slot == nullptr)
+    {
+        sync::SpinLockRelease(g_mixer_lock, flags);
+        return false;
+    }
+    slot->muted = !slot->muted;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return true;
+}
+
+duetos::u8 AudioEffectiveOwnerVolume(duetos::u64 owner_pid, bool* out_muted)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::u8 master_vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+    const bool master_muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    const duetos::u8 eff = ResolveEffectiveOwnerVolLocked(owner_pid, master_vol, master_muted, out_muted);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return eff;
 }
 
 namespace

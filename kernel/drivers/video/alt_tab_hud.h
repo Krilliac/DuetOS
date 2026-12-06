@@ -72,4 +72,8 @@ bool AltTabHudIsMinimized(u32 public_hwnd);
 /// Clear minimized markers for windows that are now visible or dead.
 void AltTabHudPruneMinimized();
 
+/// True iff the active theme renders the Duet Aero Studio frosted Alt+Tab
+/// card treatment (2px ABI top accent stripe + Aero glass border tokens).
+bool AltTabHudUsesAeroStyle();
+
 } // namespace duetos::drivers::video

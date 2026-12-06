@@ -148,6 +148,7 @@ constinit auto g_term_chrome = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
 constinit bool g_term_chrome_bound = false;
 constinit bool g_terminal_self_test_passed = false;
+constinit u32 g_terminal_command_count = 0u;
 
 AppLabel& TermHeader()
 {
@@ -956,6 +957,7 @@ bool TerminalFeedChar(char c)
     ScrollSnapLive();
     if (c == '\r' || c == '\n')
     {
+        ++g_terminal_command_count;
         duetos::core::ShellSubmit();
         return true;
     }
@@ -1376,6 +1378,136 @@ void TerminalSelfTest()
 bool TerminalSelfTestPassed()
 {
     return g_terminal_self_test_passed;
+}
+
+u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
+{
+    if (out_buf == nullptr || max_lines == 0u || line_stride < 2u)
+    {
+        return 0u;
+    }
+
+    // Fallback to framebuffer console shell buffer when Terminal grid has not
+    // yet been sized by a window draw pass.
+    if (g_state.rows == 0u || g_state.cols == 0u)
+    {
+        using duetos::drivers::video::ConsoleShellCharAt;
+        using duetos::drivers::video::kConsoleCols;
+        using duetos::drivers::video::kConsoleRows;
+        u32 last_non_empty = 0u;
+        bool any = false;
+        for (u32 r = 0u; r < kConsoleRows; ++r)
+        {
+            for (u32 c = 0u; c < kConsoleCols; ++c)
+            {
+                const char ch = ConsoleShellCharAt(r, c);
+                if (ch != '\0' && ch != ' ')
+                {
+                    last_non_empty = r;
+                    any = true;
+                }
+            }
+        }
+        if (!any)
+        {
+            return 0u;
+        }
+        const u32 total = last_non_empty + 1u;
+        const u32 start = (total > max_lines) ? (total - max_lines) : 0u;
+        u32 written = 0u;
+        for (u32 r = start; r < total && written < max_lines; ++r)
+        {
+            char* dst = out_buf + written * line_stride;
+            u32 len = 0u;
+            u32 trim = 0u;
+            for (u32 c = 0u; c < kConsoleCols && len + 1u < line_stride; ++c)
+            {
+                const char raw = ConsoleShellCharAt(r, c);
+                const char ch = (raw >= 0x20 && raw < 0x7F) ? raw : ' ';
+                dst[len++] = ch;
+                if (ch != ' ')
+                {
+                    trim = len;
+                }
+            }
+            dst[trim] = '\0';
+            ++written;
+        }
+        return written;
+    }
+
+    // Live grid has rows [0 .. active_rows-1] plus scrollback_count retired rows.
+    const u32 active_rows = (g_state.cur_y + 1u <= g_state.rows) ? (g_state.cur_y + 1u) : g_state.rows;
+    const u32 total_avail = g_state.scrollback_count + active_rows;
+    const u32 take = (total_avail < max_lines) ? total_avail : max_lines;
+    const u32 first_virtual = total_avail - take;
+
+    for (u32 i = 0u; i < take; ++i)
+    {
+        const u32 vrow = first_virtual + i;
+        const Cell* row_src = nullptr;
+        u32 grid_y = 0u;
+        if (vrow < g_state.scrollback_count)
+        {
+            const u32 lines_back = g_state.scrollback_count - 1u - vrow;
+            row_src = ScrollbackRow(lines_back);
+        }
+        else
+        {
+            grid_y = vrow - g_state.scrollback_count;
+            if (grid_y >= g_state.rows)
+            {
+                grid_y = g_state.rows - 1u;
+            }
+        }
+        char* dst = out_buf + i * line_stride;
+        u32 len = 0u;
+        u32 trim = 0u;
+        for (u32 x = 0u; x < g_state.cols && len + 1u < line_stride; ++x)
+        {
+            const Cell& c = (row_src != nullptr) ? row_src[x] : At(x, grid_y);
+            const char ch = (c.cp == 0u) ? ' ' : CpToAscii(c.cp);
+            dst[len++] = ch;
+            if (ch != ' ')
+            {
+                trim = len;
+            }
+        }
+        dst[trim] = '\0';
+    }
+    return take;
+}
+
+bool TerminalFeedCharDirect(char c)
+{
+    return TerminalFeedChar(c);
+}
+
+bool TerminalFeedKeyDirect(u16 keycode)
+{
+    return TerminalFeedArrow(keycode);
+}
+
+u32 TerminalCommandCount()
+{
+    return g_terminal_command_count;
+}
+
+bool TerminalGetCursor(u32* out_col, u32* out_row)
+{
+    if (g_state.rows == 0u || g_state.cols == 0u)
+    {
+        return false;
+    }
+    if (out_col != nullptr)
+    {
+        *out_col = g_state.cur_x;
+    }
+    if (out_row != nullptr)
+    {
+        *out_row = g_state.cur_y;
+    }
+    return true;
 }
 
 } // namespace duetos::apps::terminal

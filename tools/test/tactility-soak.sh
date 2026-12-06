@@ -21,7 +21,8 @@
 #   tools/test/tactility-soak.sh [theme] [seconds]
 #     theme    -- one of: classic slate10 amber duet duetlight
 #                 duetblue duetviolet duetgreen duetclassic
-#                 highcontrast (default: duet)
+#                 highcontrast duetaero duetaerolight
+#                 (default: duet)
 #     seconds  -- soak duration in seconds (default: 60)
 #
 # ENV
@@ -42,7 +43,7 @@ THEME="${1:-duet}"
 SECONDS_RUN="${2:-60}"
 
 case "${THEME}" in
-    classic|slate10|amber|duet|duetlight|duetblue|duetviolet|duetgreen|duetclassic|highcontrast)
+    classic|slate10|amber|duet|duetlight|duetblue|duetviolet|duetgreen|duetclassic|highcontrast|duetaero|duetaerolight)
         ;;
     *)
         echo "ERROR: unknown theme '${THEME}'" >&2

@@ -433,6 +433,9 @@ struct State
     u32 crumb_hover_1;
     ux::CrumbSegment crumb_segs[ux::kCrumbMaxSegments];
     u32 crumb_seg_count;
+
+    // Inline Space Quick Look inspector state.
+    QuickLookState quick_look;
 };
 
 constinit State g_state = {};
@@ -2504,6 +2507,367 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
     }
 }
 
+// ---------------------------------------------------------------
+// Space Quick Look Inspector pane / modal card (Wave 17).
+// ---------------------------------------------------------------
+
+u32 QuickLookPaneW(u32 avail_w)
+{
+    if (!g_state.quick_look.open || avail_w < 260U)
+        return 0U;
+    u32 w = (avail_w * 38U) / 100U;
+    if (w < 156U)
+        w = 156U;
+    if (w > 224U)
+        w = 224U;
+    return w;
+}
+
+void FormatQuickLookSize(u64 bytes, char* out, u32 cap)
+{
+    if (out == nullptr || cap < 2U)
+        return;
+    u32 o = 0U;
+    if (bytes >= 1024ULL * 1024ULL)
+    {
+        ux::AppendU32Dec(out, cap, &o, static_cast<u32>(bytes / (1024ULL * 1024ULL)));
+        ux::AppendLiteral(out, cap, &o, " MB");
+    }
+    else if (bytes >= 1024ULL)
+    {
+        ux::AppendU32Dec(out, cap, &o, static_cast<u32>(bytes / 1024ULL));
+        ux::AppendLiteral(out, cap, &o, " KB");
+    }
+    else
+    {
+        ux::AppendU32Dec(out, cap, &o, static_cast<u32>(bytes));
+        ux::AppendLiteral(out, cap, &o, " B");
+    }
+    out[o] = '\0';
+}
+
+struct QuickLookCacheKey
+{
+    bool valid = false;
+    Mode mode = Mode::Ramfs;
+    u32 sel = 0U;
+    u32 vis_n = 0U;
+    u32 filter_len = 0U;
+    const duetos::fs::RamfsNode* ramfs_dir = nullptr;
+    char crumb[128] = {};
+};
+constinit QuickLookCacheKey g_ql_cache = {};
+
+bool QuickLookStrEqual(const char* a, const char* b)
+{
+    u32 i = 0U;
+    while (i < 127U && a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+void InvalidateQuickLookCache()
+{
+    g_ql_cache.valid = false;
+}
+
+void RefreshQuickLookSnapshot(bool force = false)
+{
+    u8 sample[128] = {};
+    u32 sample_len = 0U;
+    const u32 vis_n = ModeCount();
+    const u32 sel = ModeSelection();
+    const char* cur_path = (g_crumb_path[0] != '\0') ? g_crumb_path : "/";
+    const duetos::fs::RamfsNode* cur_ramfs = (g_state.mode == Mode::Ramfs) ? RamfsCur() : nullptr;
+
+    if (!force && g_ql_cache.valid && g_ql_cache.mode == g_state.mode && g_ql_cache.sel == sel &&
+        g_ql_cache.vis_n == vis_n && g_ql_cache.filter_len == g_state.filter.len && g_ql_cache.ramfs_dir == cur_ramfs &&
+        QuickLookStrEqual(g_ql_cache.crumb, cur_path))
+    {
+        return;
+    }
+
+    g_ql_cache.valid = true;
+    g_ql_cache.mode = g_state.mode;
+    g_ql_cache.sel = sel;
+    g_ql_cache.vis_n = vis_n;
+    g_ql_cache.filter_len = g_state.filter.len;
+    g_ql_cache.ramfs_dir = cur_ramfs;
+    u32 ci = 0U;
+    while (ci + 1U < sizeof(g_ql_cache.crumb) && cur_path[ci] != '\0')
+    {
+        g_ql_cache.crumb[ci] = cur_path[ci];
+        ++ci;
+    }
+    g_ql_cache.crumb[ci] = '\0';
+
+    if (vis_n == 0U || sel >= vis_n)
+    {
+        g_state.quick_look.Populate("(no selection)", cur_path, "Disk", false, 0U, nullptr, 0U);
+        return;
+    }
+
+    const u32 raw_idx = FilteredToRaw(sel);
+
+    if (g_state.mode == Mode::Ramfs)
+    {
+        const duetos::fs::RamfsNode* cur = RamfsCur();
+        if (cur == nullptr)
+        {
+            g_state.quick_look.Populate("(none)", cur_path, "Ramfs", false, 0U, nullptr, 0U);
+            return;
+        }
+        if (IsWritableRamfsDir(cur))
+        {
+            duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+            u32 snap_n = 0U;
+            if (duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n) && raw_idx < snap_n)
+            {
+                const auto& entry = snap[raw_idx];
+                u64 nlen = 0U;
+                while (nlen < duetos::fs::kRamfsDynamicNameMax && entry.name[nlen] != '\0')
+                    ++nlen;
+                const duetos::fs::RamfsNode* wsel = duetos::fs::RamfsFindWritableChild(entry.name, nlen);
+                if (wsel != nullptr && !entry.is_dir)
+                {
+                    sample_len = static_cast<u32>(duetos::fs::RamfsCopyFileBytes(wsel, 0U, sample, sizeof(sample)));
+                }
+                g_state.quick_look.Populate(entry.name, cur_path, "Ramfs", entry.is_dir, entry.file_size, sample,
+                                            sample_len);
+                return;
+            }
+        }
+        else if (cur->children != nullptr && raw_idx < CountChildren(cur))
+        {
+            const duetos::fs::RamfsNode* node = cur->children[raw_idx];
+            if (node != nullptr)
+            {
+                const bool is_dir = (node->type == duetos::fs::RamfsNodeType::kDir);
+                if (!is_dir && node->file_bytes != nullptr && node->file_size > 0U)
+                {
+                    sample_len =
+                        (node->file_size < sizeof(sample)) ? static_cast<u32>(node->file_size) : sizeof(sample);
+                    for (u32 i = 0U; i < sample_len; ++i)
+                        sample[i] = node->file_bytes[i];
+                }
+                g_state.quick_look.Populate(node->name, cur_path, "Ramfs", is_dir, node->file_size, sample, sample_len);
+                return;
+            }
+        }
+        g_state.quick_look.Populate("(none)", cur_path, "Ramfs", false, 0U, nullptr, 0U);
+        return;
+    }
+
+    if (g_state.mode == Mode::Fat32 || g_state.mode == Mode::Trash)
+    {
+        const bool is_trash = (g_state.mode == Mode::Trash);
+        const u32 count = is_trash ? g_state.trash_count : g_state.fat_count;
+        const auto* entries = is_trash ? g_state.trash_entries : g_state.fat_entries;
+        if (raw_idx < count)
+        {
+            const auto& e = entries[raw_idx];
+            const bool is_dir = (e.attributes & 0x10U) != 0U;
+            if (!is_dir && e.size_bytes > 0U)
+            {
+                const auto* vol = duetos::fs::fat32::Fat32Volume(0);
+                if (vol != nullptr)
+                {
+                    const u64 to_read = (e.size_bytes < sizeof(sample)) ? e.size_bytes : sizeof(sample);
+                    const i64 got = duetos::fs::fat32::Fat32ReadAt(vol, &e, 0U, sample, to_read);
+                    if (got > 0)
+                        sample_len = static_cast<u32>(got);
+                }
+            }
+            g_state.quick_look.Populate(e.name, cur_path, is_trash ? "Trash" : "Disk", is_dir, e.size_bytes, sample,
+                                        sample_len);
+            return;
+        }
+        g_state.quick_look.Populate("(none)", cur_path, is_trash ? "Trash" : "Disk", false, 0U, nullptr, 0U);
+        return;
+    }
+
+    // DuetFS view.
+    if (raw_idx < g_state.duet_count)
+    {
+        namespace df = duetos::fs::duetfs;
+        const auto& e = g_state.duet_entries[raw_idx];
+        char nm[64] = {};
+        const u32 nl = (e.name_len < 63U) ? e.name_len : 63U;
+        for (u32 k = 0U; k < nl; ++k)
+            nm[k] = static_cast<char>(e.name[k]);
+        nm[nl] = '\0';
+        const bool is_dir = (e.kind == df::kKindDir);
+        if (!is_dir && e.size_bytes > 0U)
+        {
+            const df::Device dev = df::DeviceForMountHandle(df::BootHandle());
+            duetos::usize got = 0U;
+            const duetos::usize to_read = (e.size_bytes < sizeof(sample)) ? e.size_bytes : sizeof(sample);
+            if (df::duetfs_read_file(&dev, e.node_id, 0U, sample, to_read, &got) == df::kStatusOk)
+                sample_len = static_cast<u32>(got);
+        }
+        g_state.quick_look.Populate(nm, cur_path, "DuetFS", is_dir, e.size_bytes, sample, sample_len);
+        return;
+    }
+    g_state.quick_look.Populate("(none)", cur_path, "DuetFS", false, 0U, nullptr, 0U);
+}
+
+void DrawQuickLookCard(u32 x, u32 y, u32 w, u32 h)
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::ChromeTextDraw;
+    using duetos::drivers::video::ChromeTextMeasure;
+    using duetos::drivers::video::FramebufferDrawChar;
+    using duetos::drivers::video::FramebufferDrawRect;
+    using duetos::drivers::video::FramebufferDrawRoundRect;
+    using duetos::drivers::video::FramebufferFillRect;
+    using duetos::drivers::video::FramebufferFillRoundRect;
+
+    if (w < 64U || h < 64U)
+        return;
+
+    const auto p = Pal();
+    const u32 bg = p.aurora ? p.recess : 0x00121A2AU;
+    const u32 box_bg = p.aurora ? p.body : 0x000A101CU;
+    const u32 ink = p.aurora ? p.ink : kInkFg;
+    const u32 muted = p.aurora ? p.ink_3 : kInkDim;
+    const u32 accent = p.aurora ? p.accent : 0x002DD4BFU;
+    const u32 border = p.aurora ? p.line : 0x0032445EU;
+
+    if (p.aurora)
+    {
+        FramebufferFillRoundRect(x, y, w, h, 6U, bg);
+        FramebufferDrawRoundRect(x, y, w, h, 6U, border);
+    }
+    else
+    {
+        FramebufferFillRect(x, y, w, h, bg);
+        FramebufferDrawRect(x, y, w, h, border, 1U);
+    }
+    if (w > 12U)
+        FramebufferFillRect(x + 6U, y + 1U, w - 12U, 2U, accent);
+
+    const u32 pad = 8U;
+    const u32 inner_x = x + pad;
+    const u32 inner_w = (w > 2U * pad) ? (w - 2U * pad) : 0U;
+    const u32 y_limit = y + h - 4U;
+    u32 cy = y + 6U;
+
+    auto draw_fit =
+        [&](ChromeTextRole role, u32 lx, u32 ly, u32 mw, const char* txt, u32 fg, u32 lbg, ChromeTextWeight wgt)
+    {
+        if (txt == nullptr || txt[0] == '\0' || mw < 8U || ly + 10U > y_limit)
+            return;
+        char buf[64] = {};
+        u32 len = 0U;
+        while (txt[len] != '\0' && len + 1U < sizeof(buf))
+        {
+            buf[len] = txt[len];
+            ++len;
+        }
+        buf[len] = '\0';
+        while (len > 1U && ChromeTextMeasure(role, buf, wgt) > mw)
+        {
+            --len;
+            buf[len] = '\0';
+        }
+        ChromeTextDraw(role, lx, ly, buf, fg, lbg, wgt);
+    };
+
+    // Header row: QUICK LOOK + [Space] cue.
+    draw_fit(ChromeTextRole::Caption, inner_x, cy, inner_w, "QUICK LOOK  [Space]", accent, bg, ChromeTextWeight::Bold);
+    cy += 14U;
+
+    // Selected filename.
+    draw_fit(ChromeTextRole::Body, inner_x, cy, inner_w, g_state.quick_look.name, ink, bg, ChromeTextWeight::Bold);
+    cy += 15U;
+
+    // Volume + Signature badges.
+    if (cy + 14U <= y_limit)
+    {
+        const char* kind_lbl = QuickLookKindName(g_state.quick_look.kind);
+        u32 badge_tint = accent;
+        if (g_state.quick_look.kind == QuickLookKind::Pe64)
+            badge_tint = 0x00F59E0BU;
+        else if (g_state.quick_look.kind == QuickLookKind::Elf64)
+            badge_tint = 0x00A78BFAU;
+        else if (g_state.quick_look.kind == QuickLookKind::Png || g_state.quick_look.kind == QuickLookKind::Bmp)
+            badge_tint = 0x0038BDF8U;
+
+        const u32 kw = ChromeTextMeasure(ChromeTextRole::Caption, kind_lbl, ChromeTextWeight::Bold) + 8U;
+        const u32 kbg = BlendOver(bg, badge_tint, 56U);
+        if (kw <= inner_w)
+        {
+            FramebufferFillRoundRect(inner_x, cy, kw, 13U, 3U, kbg);
+            ChromeTextDraw(ChromeTextRole::Caption, inner_x + 4U, cy + 2U, kind_lbl, badge_tint, kbg,
+                           ChromeTextWeight::Bold);
+        }
+        const u32 vx = inner_x + kw + 6U;
+        if (vx + 24U < inner_x + inner_w)
+        {
+            draw_fit(ChromeTextRole::Caption, vx, cy + 2U, inner_x + inner_w - vx, g_state.quick_look.volume, muted, bg,
+                     ChromeTextWeight::Regular);
+        }
+        cy += 17U;
+    }
+
+    // Path + formatted size line.
+    if (cy + 12U <= y_limit)
+    {
+        char size_str[24] = {};
+        if (g_state.quick_look.is_dir)
+        {
+            u32 o = 0U;
+            ux::AppendLiteral(size_str, sizeof(size_str), &o, "Folder");
+        }
+        else
+        {
+            FormatQuickLookSize(g_state.quick_look.size_bytes, size_str, sizeof(size_str));
+        }
+        draw_fit(ChromeTextRole::Caption, inner_x, cy, inner_w, size_str, ink, bg, ChromeTextWeight::Regular);
+        cy += 12U;
+    }
+    if (cy + 12U <= y_limit)
+    {
+        draw_fit(ChromeTextRole::Caption, inner_x, cy, inner_w, g_state.quick_look.path, muted, bg,
+                 ChromeTextWeight::Regular);
+        cy += 14U;
+    }
+
+    // Monospace ASCII/hex preview box.
+    if (cy + 20U < y_limit && inner_w > 16U)
+    {
+        const u32 box_h = y_limit - cy;
+        FramebufferFillRoundRect(inner_x, cy, inner_w, box_h, 4U, box_bg);
+        FramebufferDrawRoundRect(inner_x, cy, inner_w, box_h, 4U, border);
+
+        const u32 px0 = inner_x + 4U;
+        const u32 py0 = cy + 4U;
+        const u32 max_cols = (inner_w > 8U) ? ((inner_w - 8U) / kGlyphW) : 0U;
+        const u32 max_lines = (box_h > 8U) ? ((box_h - 8U) / 10U) : 0U;
+        const char* src = g_state.quick_look.preview;
+        u32 row = 0U;
+        u32 col = 0U;
+        for (u32 i = 0U; src[i] != '\0' && row < max_lines; ++i)
+        {
+            if (src[i] == '\n')
+            {
+                ++row;
+                col = 0U;
+                continue;
+            }
+            if (col < max_cols)
+            {
+                FramebufferDrawChar(px0 + col * kGlyphW, py0 + row * 10U, src[i], ink, box_bg);
+                ++col;
+            }
+        }
+    }
+}
+
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     using duetos::drivers::video::FramebufferFillRect;
@@ -2552,14 +2916,29 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 lw = (cw > rail) ? cw - rail : 0U;
     if (lw == 0)
         return;
+    const u32 ql_w = QuickLookPaneW(lw);
+    const u32 list_w = (lw > ql_w) ? (lw - ql_w) : lw;
     if (g_state.mode == Mode::Fat32)
-        DrawFat32(lx, my, lw, mh);
+        DrawFat32(lx, my, list_w, mh);
     else if (g_state.mode == Mode::Trash)
-        DrawTrash(lx, my, lw, mh);
+        DrawTrash(lx, my, list_w, mh);
     else if (g_state.mode == Mode::DuetFs)
-        DrawDuetFs(lx, my, lw, mh);
+        DrawDuetFs(lx, my, list_w, mh);
     else
-        DrawRamfs(lx, my, lw, mh);
+        DrawRamfs(lx, my, list_w, mh);
+    // Quick Look side pane (or compact modal overlay when client is narrow).
+    if (g_state.quick_look.open)
+    {
+        RefreshQuickLookSnapshot();
+        if (ql_w > 0U)
+        {
+            DrawQuickLookCard(lx + list_w, my, ql_w, mh);
+        }
+        else if (lw > 80U && mh > 76U)
+        {
+            DrawQuickLookCard(lx + 6U, my + 6U, lw - 12U, mh - 12U);
+        }
+    }
     // Last: the breadcrumb's text, now that the list header has named
     // this frame's location.
     if (p.aurora)
@@ -2971,6 +3350,7 @@ void ClickModeDrive()
 }
 void ClickRefresh()
 {
+    InvalidateQuickLookCache();
     // Refresh is mode-dependent: disk view rescans FAT32, trash
     // view rescans the bin; other views have no backend to re-read.
     if (g_state.mode == Mode::Fat32)
@@ -3643,6 +4023,30 @@ bool FilesSearchIsActive()
     return g_state.filter.active || g_state.filter.focused || (g_state.filter.len > 0);
 }
 
+bool FilesIsQuickLookOpen()
+{
+    return g_state.quick_look.open;
+}
+
+void FilesToggleQuickLook()
+{
+    g_state.quick_look.Toggle();
+    if (g_state.quick_look.open)
+    {
+        RefreshQuickLookSnapshot(true);
+    }
+    else
+    {
+        InvalidateQuickLookCache();
+    }
+}
+
+void FilesCloseQuickLook()
+{
+    g_state.quick_look.Close();
+    InvalidateQuickLookCache();
+}
+
 bool FilesFeedKey(duetos::u16 code)
 {
     if (code == duetos::drivers::input::kKeyEsc)
@@ -3653,6 +4057,11 @@ bool FilesFeedKey(duetos::u16 code)
         {
             g_state.pending = Pending::None;
             duetos::drivers::video::NotifyShow("cancelled");
+            return true;
+        }
+        if (g_state.quick_look.open)
+        {
+            g_state.quick_look.Close();
             return true;
         }
         return false;
@@ -3737,6 +4146,11 @@ bool FilesFeedChar(char c)
     if (c == '/')
     {
         FilesFocusSearch();
+        return true;
+    }
+    if (c == ' ' && !duetos::drivers::video::DialogIsActive())
+    {
+        FilesToggleQuickLook();
         return true;
     }
     if (static_cast<u8>(c) == 0x08) // Backspace — navigate up (back to parent dir)
@@ -4704,8 +5118,12 @@ duetos::i32 FilesRowAt(duetos::u32 sx, duetos::u32 sy)
     // The list starts right of the quick-access rail. Same RailW()
     // the paint used, so a click in the rail can never be read as a
     // click on row 0 of the list.
-    const duetos::u32 list_x = content_x + RailW(content_w);
-    if (sx < list_x || sx >= content_x + content_w)
+    const duetos::u32 rail = RailW(content_w);
+    const duetos::u32 list_x = content_x + rail;
+    const duetos::u32 avail_w = (content_w > rail) ? (content_w - rail) : 0U;
+    const duetos::u32 ql_w = QuickLookPaneW(avail_w);
+    const duetos::u32 list_right = list_x + ((avail_w > ql_w) ? (avail_w - ql_w) : avail_w);
+    if (sx < list_x || sx >= list_right)
         return -1;
     // Row pitch, first-row origin and the visible-row count all come
     // from ListGeomFor — the SAME call every Draw* path makes with the

@@ -73,4 +73,39 @@ constexpr u32 BlendOverArgb(u32 dst_rgb, u32 src_argb)
     return BlendOver(dst_rgb, src_argb & 0x00FFFFFFU, static_cast<u8>((src_argb >> 24) & 0xFFU));
 }
 
+// Composite a frosted-glass tint over a pre-blurred wallpaper pixel.
+//
+//   blurred_rgb : 0x00RRGGBB sampled from the pre-blurred backdrop cache
+//   tint_argb   : 0x00RRGGBB (uses `tint_alpha` directly) or 0xAARRGGBB
+//                 (modulates the ARGB alpha byte by `tint_alpha / 255`)
+//   tint_alpha  : 0..255 glass opacity / modulation factor (0 = pure backdrop)
+//   returns     : 0x00RRGGBB composited pixel
+constexpr u32 BlendPreblurredTintPixel(u32 blurred_rgb, u32 tint_argb, u8 tint_alpha) noexcept
+{
+    if (tint_alpha == 0U)
+    {
+        return blurred_rgb & 0x00FFFFFFU;
+    }
+    const u32 argb_a = (tint_argb >> 24) & 0xFFU;
+    const u8 eff_a = (argb_a == 0U || argb_a == 255U)
+                         ? tint_alpha
+                         : static_cast<u8>((argb_a * static_cast<u32>(tint_alpha) + 127U) / 255U);
+    return BlendOver(blurred_rgb & 0x00FFFFFFU, tint_argb & 0x00FFFFFFU, eff_a);
+}
+
+// Blend one scanline of `count` pre-blurred backdrop pixels with a frosted
+// glass tint (`tint_argb`, `tint_alpha`) into `dst_row`.
+// O(count), zero heap allocation, safe on null pointers or count == 0.
+constexpr void AeroGlassBlendRow(u32* dst_row, const u32* blurred_row, u32 count, u32 tint_argb, u8 tint_alpha) noexcept
+{
+    if (dst_row == nullptr || blurred_row == nullptr || count == 0U)
+    {
+        return;
+    }
+    for (u32 i = 0U; i < count; ++i)
+    {
+        dst_row[i] = BlendPreblurredTintPixel(blurred_row[i], tint_argb, tint_alpha);
+    }
+}
+
 } // namespace duetos::drivers::video
