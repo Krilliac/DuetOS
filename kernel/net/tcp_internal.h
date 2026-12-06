@@ -2,6 +2,7 @@
 
 #include "net/tcp.h"
 #include "net/tcp_accecn.h"
+#include "net/tcp_bbr.h"
 #include "net/tcp_sack.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -221,6 +222,12 @@ struct Tcb
         u64 epoch_start;      // tick at epoch start; 0 = not in epoch
         bool enabled;         // false → fall back to NewReno
     } cubic;
+
+    // Opt-in congestion-control selector. Zero-initialized to CcAlgo::Cubic
+    // so existing TCP connections and tests remain 100% unchanged; CcAlgo::Bbr
+    // routes ACK/loss updates through integer-only BBR v1 (tcp_bbr.{h,cpp}).
+    CcAlgo cc_algo;
+    BbrState bbr;
 
     // RTT estimator (RFC-6298). All in ticks (100 Hz).
     bool rtt_have_sample;
@@ -505,6 +512,10 @@ void CubicUpdate(Tcb& t, u32 cwnd_pkts, u32 acked_pkts);
 // Loss reaction: returns new ssthresh (pkts), updates last_max_cwnd,
 // ends the epoch. beta=717/1024 with fast-convergence.
 u32 CubicRecalcSsthresh(Tcb& t, u32 cwnd_pkts);
+
+// Opt-in congestion-control selector for a TCB (caller holds g_tcb_lock).
+// Defaults to CcAlgo::Cubic; CcAlgo::Bbr initializes t.bbr via BbrInit.
+void SetTcbCcAlgo(Tcb& t, CcAlgo algo);
 
 } // namespace internal
 

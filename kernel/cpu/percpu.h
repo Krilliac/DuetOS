@@ -53,6 +53,13 @@ inline constexpr u32 kPerCpuMaxHeldLocks = 8;
 // without pulling sched/sched.h's Task definition into percpu.h.
 inline constexpr u32 kSchedBands = 4;
 
+// B2-followup Step 3a: depth of the per-CPU context-switch lock-pass stack.
+// Step 4 migrates sched.cpp from the single `ctxsw_lock_to_release` slot to
+// pushing up to two locks (e.g. `g_sched_lock` + a per-CPU runqueue lock)
+// across ContextSwitch and releasing them in LIFO order inside
+// `SchedFinishTaskSwitch`.
+inline constexpr u32 kCtxswLockStackMax = 2;
+
 struct PerCpu
 {
     u32 cpu_id;                   // 0 = BSP; APs number 1..N in bring-up order
@@ -392,6 +399,17 @@ struct PerCpu
     u32 critical_max_nesting;
     u32 _pad_critical[1];
 
+    // B2-followup Step 3a: 2-deep context-switch lock-pass stack.
+    // Appended at the tail of PerCpu so every existing field offset (and the
+    // asm-offset static_asserts below) remains bit-for-bit identical and
+    // sched.cpp continues using `ctxsw_lock_to_release` untouched until Step 4.
+    // Default member initializers keep `constinit PerCpu g_bsp_percpu = {...};`
+    // in percpu.cpp warning-free under -Wmissing-field-initializers.
+    void* ctxsw_lock_stack[kCtxswLockStackMax] = {};
+    u64 ctxsw_lock_flags_stack[kCtxswLockStackMax] = {};
+    u32 ctxsw_lock_depth = 0;
+    u32 _pad_ctxsw_stack = 0;
+
     // Everything below this line will grow as SMP matures:
     //   - per-CPU runqueue spinlock (today: shared g_sched_lock)
     //   - per-CPU heap magazine (when the heap grows per-CPU caching)
@@ -415,6 +433,56 @@ static_assert(__builtin_offsetof(PerCpu, kernel_rsp) == kPerCpuKernelRsp,
               "PerCpu.kernel_rsp offset must match kPerCpuKernelRsp (subsystems/linux/syscall_entry.S)");
 static_assert(__builtin_offsetof(PerCpu, user_rsp_scratch) == kPerCpuUserRspScratch,
               "PerCpu.user_rsp_scratch offset must match kPerCpuUserRspScratch (subsystems/linux/syscall_entry.S)");
+static_assert(kCtxswLockStackMax == 2, "B2-followup Step 3a requires a 2-deep ctxsw lock-pass stack");
+
+/// Push a lock pointer + diagnostic IRQ-flags breadcrumb onto `pcpu`'s 2-deep
+/// context-switch lock-pass stack (B2-followup Step 3a). Returns false if
+/// `pcpu` or `lock` is null or the stack is already full (`depth >= 2`).
+inline bool PerCpuPushCtxswLock(PerCpu* pcpu, void* lock, u64 flags)
+{
+    if (pcpu == nullptr || lock == nullptr || pcpu->ctxsw_lock_depth >= kCtxswLockStackMax)
+    {
+        return false;
+    }
+    const u32 idx = pcpu->ctxsw_lock_depth;
+    pcpu->ctxsw_lock_stack[idx] = lock;
+    pcpu->ctxsw_lock_flags_stack[idx] = flags;
+    pcpu->ctxsw_lock_depth = idx + 1u;
+    return true;
+}
+
+/// Pop the topmost lock pointer + diagnostic IRQ-flags breadcrumb (LIFO) from
+/// `pcpu`'s 2-deep context-switch lock-pass stack. Returns false if `pcpu` is
+/// null, the stack is empty, or `ctxsw_lock_depth` is out of bounds. Always
+/// scrubs the popped slot so stale lock pointers cannot survive across switches.
+inline bool PerCpuPopCtxswLock(PerCpu* pcpu, void** out_lock, u64* out_flags = nullptr)
+{
+    if (pcpu == nullptr || pcpu->ctxsw_lock_depth == 0 || pcpu->ctxsw_lock_depth > kCtxswLockStackMax)
+    {
+        if (out_lock != nullptr)
+        {
+            *out_lock = nullptr;
+        }
+        if (out_flags != nullptr)
+        {
+            *out_flags = 0;
+        }
+        return false;
+    }
+    const u32 idx = pcpu->ctxsw_lock_depth - 1u;
+    if (out_lock != nullptr)
+    {
+        *out_lock = pcpu->ctxsw_lock_stack[idx];
+    }
+    if (out_flags != nullptr)
+    {
+        *out_flags = pcpu->ctxsw_lock_flags_stack[idx];
+    }
+    pcpu->ctxsw_lock_stack[idx] = nullptr;
+    pcpu->ctxsw_lock_flags_stack[idx] = 0;
+    pcpu->ctxsw_lock_depth = idx;
+    return true;
+}
 
 /// Install the BSP's PerCpu struct and write its address to GSBASE.
 /// Called once from kernel_main before SchedInit so that CurrentCpu()

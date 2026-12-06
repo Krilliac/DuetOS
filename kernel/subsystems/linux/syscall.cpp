@@ -71,6 +71,7 @@
 #include "util/random.h"
 #include "cpu/percpu.h"
 #include "fs/fat32.h"
+#include "fs/io_uring.h"
 #include "fs/vfs.h"
 #include "loader/elf_loader.h"
 #include "mm/address_space.h"
@@ -1377,10 +1378,17 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoBrk(frame->rdi);
         break;
     case kSysMmap:
+    {
         // Linux: addr, len, prot, flags, fd, offset — rdi..r9.
-        rv = DoMmap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
+        const i64 uring_rv = fs::IoUringTryMmap(core::CurrentProcess(), frame->rdi, frame->rsi, frame->rdx, frame->r10,
+                                                frame->r8, frame->r9);
+        rv = (uring_rv != fs::kIoUringMmapNotMine)
+                 ? uring_rv
+                 : DoMmap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
         break;
+    }
     case kSysMunmap:
+        (void)fs::IoUringUnmapRange(core::CurrentProcess(), frame->rdi, frame->rsi);
         rv = DoMunmap(frame->rdi, frame->rsi);
         break;
     case kSysArchPrctl:
@@ -2416,6 +2424,7 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         LinuxOnThreadExitClearTid();
         if (proc != nullptr && (nr == kSysExitGroup || sched::SchedProcessReadyForExec(proc)))
         {
+            fs::IoUringDetachProcess(proc->pid);
             core::Process* parent = proc->linux_parent;
             if (parent != nullptr)
             {

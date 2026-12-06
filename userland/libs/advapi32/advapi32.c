@@ -40,6 +40,12 @@
  * Build: tools/build/build-advapi32-dll.sh.
  */
 
+#include "../common/duet_security_acl.h"
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+
 typedef int BOOL;
 typedef unsigned int DWORD;
 typedef void* HANDLE;
@@ -72,6 +78,55 @@ static void adv_set_last_error(DWORD err)
 {
     long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10), "D"((long)err) : "memory");
+}
+
+static void* adv_heap_alloc(size_t bytes)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    return (void*)rv;
+}
+
+static void adv_heap_free(void* ptr)
+{
+    if (!ptr)
+        return;
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)ptr) : "memory");
+    (void)discard;
+}
+
+static uint64_t adv_now_ns(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) : "memory");
+    return (uint64_t)rv;
+}
+
+static const DuetSecOps k_adv_sec_ops = {adv_heap_alloc, adv_heap_free, adv_now_ns};
+static DuetTokenState g_adv_token;
+static int g_adv_token_ready = 0;
+static DuetEtwState* g_adv_etw = (DuetEtwState*)0;
+
+static DuetTokenState* adv_get_token_state(void)
+{
+    if (!g_adv_token_ready)
+    {
+        duet_sec_token_init_from_caps(&g_adv_token, DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE, 1u);
+        g_adv_token_ready = 1;
+    }
+    return &g_adv_token;
+}
+
+static DuetEtwState* adv_get_etw_state(void)
+{
+    if (!g_adv_etw)
+    {
+        g_adv_etw = (DuetEtwState*)adv_heap_alloc(sizeof(DuetEtwState));
+        if (g_adv_etw)
+            duet_etw_init(g_adv_etw);
+    }
+    return g_adv_etw;
 }
 
 /* Standard predefined HKEY values (per Win32 API). Casting a
@@ -924,30 +979,66 @@ __declspec(dllexport) BOOL AdjustTokenPrivileges(HANDLE token, BOOL disable_all,
                                                  void* prev_state, DWORD* ret_len)
 {
     (void)token; /* SYS_TOKEN_ADJUST acts on the calling process. */
-    (void)buf_len;
-    /* GAP: PreviousState is not reported — the kernel call returns no
-     * prior-state blob, so a caller cannot restore exactly what it
-     * changed. Report zero length rather than leaving a stale count. */
-    if (prev_state != (void*)0 && ret_len != (DWORD*)0)
-        *ret_len = 0;
-    else if (ret_len != (DWORD*)0)
-        *ret_len = 0;
-
-    /* The blob goes to the kernel verbatim. SYS_TOKEN_ADJUST maps each
-     * LUID to a capability and refuses to ADD one the process does not
-     * already hold, so the only directions authority can move here are
-     * "unchanged" and "less". */
+    const unsigned long long prev_cap = prev_state ? (unsigned long long)buf_len : 0ULL;
+    const unsigned long long new_ptr = disable_all ? 0ULL : (unsigned long long)(UINT_PTR)new_state;
+    unsigned long long new_len = 0ULL;
+    if (!disable_all && new_state)
+    {
+        const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
+        if (cnt > 64u)
+        {
+            adv_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        new_len = 4ULL + (unsigned long long)cnt * 12ULL;
+    }
     long long rv;
+    register long long r10_prev_state __asm__("r10") = (long long)(UINT_PTR)prev_state;
+    register long long r8_prev_cap __asm__("r8") = (long long)prev_cap;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)169), /* SYS_TOKEN_ADJUST */
-                       "D"((long long)(disable_all ? 1 : 0)), "S"((long long)(disable_all ? 0 : (long long)new_state))
+                       "D"((long long)(disable_all ? 1 : 0)), "S"((long long)new_ptr), "d"((long long)new_len),
+                       "r"(r10_prev_state), "r"(r8_prev_cap)
                      : "memory");
+    if (ret_len != (DWORD*)0)
+        *ret_len = (rv == 0 || rv == 1) ? (DWORD)prev_cap : 0u;
     if (rv < 0)
     {
         adv_set_last_error(ERROR_NOT_SUPPORTED);
         return 0;
     }
+    /* Mirror privilege disable/removal into the process token snapshot. */
+    DuetTokenState* tok = adv_get_token_state();
+    if (disable_all)
+    {
+        tok->cap_mask &=
+            ~(DUET_CAP_BIT_DEBUG | DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE | DUET_CAP_BIT_SCHED_PRIORITY);
+        tok->integrity_rid = 0x1000u;
+    }
+    else if (new_state && new_len >= 4ULL)
+    {
+        const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
+        const uint8_t* p = (const uint8_t*)new_state + 4u;
+        for (uint32_t i = 0; i < cnt && 4ULL + (unsigned long long)(i + 1u) * 12ULL <= new_len; ++i)
+        {
+            const uint32_t luid_low = duet_sec_rd32(p + i * 12u);
+            const uint32_t attrs = duet_sec_rd32(p + i * 12u + 8u);
+            if (attrs == 0u || (attrs & DUET_SE_PRIVILEGE_REMOVED) != 0u)
+            {
+                if (luid_low == 14u)
+                    tok->cap_mask &= ~DUET_CAP_BIT_SCHED_PRIORITY;
+                else if (luid_low == 17u)
+                    tok->cap_mask &= ~DUET_CAP_BIT_FS_READ;
+                else if (luid_low == 18u)
+                    tok->cap_mask &= ~DUET_CAP_BIT_FS_WRITE;
+                else if (luid_low == 20u)
+                    tok->cap_mask &= ~DUET_CAP_BIT_DEBUG;
+            }
+        }
+    }
+    if (rv == 1)
+        adv_set_last_error(1300UL /* ERROR_NOT_ALL_ASSIGNED */);
     return 1;
 }
 
@@ -1031,29 +1122,22 @@ __declspec(dllexport) BOOL SystemFunction036(void* buf, DWORD len)
     return 1;
 }
 
-/* SID + token helpers. v0 has no security model, so each entry
- * point either accepts as success (mutators) or returns "no
- * info" (queries). The constants returned (8-byte LUIDs etc.)
- * are deterministic, not hostile-resistant. */
+/* SID helpers backed by shared duet_security_acl.h engine. */
 __declspec(dllexport) BOOL IsValidSid(void* sid)
 {
-    return sid != (void*)0;
+    return duet_sec_sid_is_valid(sid);
 }
 
 __declspec(dllexport) BOOL EqualSid(void* a, void* b)
 {
-    return a == b;
+    return duet_sec_sid_equal(a, b);
 }
 
 __declspec(dllexport) DWORD GetLengthSid(void* sid)
 {
     if (sid == (void*)0)
         return 8;
-    /* SID layout: byte 1 is SubAuthorityCount; total length is
-     * 8 + 4 * count. Return that for any well-formed SID; fall
-     * back to 8 (zero-sub-auth) on a NULL byte 1. */
-    const unsigned char* b = (const unsigned char*)sid;
-    return (DWORD)(8u + 4u * (unsigned)b[1]);
+    return duet_sec_sid_length(sid);
 }
 
 /* GetSidLengthRequired — caller-asked size for AllocateAndInitializeSid. */
@@ -1062,9 +1146,6 @@ __declspec(dllexport) DWORD GetSidLengthRequired(unsigned char sub_count)
     return (DWORD)(8u + 4u * (unsigned)sub_count);
 }
 
-/* GetSidIdentifierAuthority — return pointer to the 6-byte
- * authority field at offset 2 in the SID. Win32 returns the same
- * pointer (no copy), so no allocation needed. NULL in → NULL out. */
 __declspec(dllexport) void* GetSidIdentifierAuthority(void* sid)
 {
     if (sid == (void*)0)
@@ -1072,9 +1153,6 @@ __declspec(dllexport) void* GetSidIdentifierAuthority(void* sid)
     return (void*)((unsigned char*)sid + 2);
 }
 
-/* GetSidSubAuthorityCount — pointer to the count byte at offset 1.
- * Win32 returns a pointer (so the caller can in-place modify),
- * not the value. */
 __declspec(dllexport) unsigned char* GetSidSubAuthorityCount(void* sid)
 {
     if (sid == (void*)0)
@@ -1082,9 +1160,6 @@ __declspec(dllexport) unsigned char* GetSidSubAuthorityCount(void* sid)
     return (unsigned char*)sid + 1;
 }
 
-/* GetSidSubAuthority — pointer to the n-th 4-byte sub-authority
- * starting at offset 8. Caller is responsible for not indexing
- * past `*GetSidSubAuthorityCount()`. */
 __declspec(dllexport) DWORD* GetSidSubAuthority(void* sid, DWORD n)
 {
     if (sid == (void*)0)
@@ -1094,36 +1169,35 @@ __declspec(dllexport) DWORD* GetSidSubAuthority(void* sid, DWORD n)
 
 __declspec(dllexport) BOOL CopySid(DWORD dst_len, void* dst, void* src)
 {
-    (void)dst_len;
-    if (!dst || !src)
+    if (!duet_sec_sid_copy(dst_len, dst, src))
+    {
+        adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
-    unsigned char* d = (unsigned char*)dst;
-    unsigned char* s = (unsigned char*)src;
-    for (DWORD i = 0; i < 8 && i < dst_len; ++i)
-        d[i] = s[i];
+    }
     return 1;
 }
 
 __declspec(dllexport) void* FreeSid(void* sid)
 {
-    (void)sid;
+    adv_heap_free(sid);
     return (void*)0; /* Win32 contract: returns NULL on success. */
 }
 
-/* AllocateAndInitializeSid — Win32 SID layout:
- *   byte 0:    revision (always 1)
- *   byte 1:    SubAuthorityCount (caller-provided, ≤ 15)
- *   bytes 2-7: IdentifierAuthority (6 bytes)
- *   bytes 8+:  SubAuthority[SubAuthorityCount] (4 bytes each)
- *
- * Total size = 8 + 4*sub_count bytes. We pull the auth bytes from
- * the caller's SID_IDENTIFIER_AUTHORITY (6 raw bytes) and the
- * sub-authorities from sa0..sa7 in order, capped by sub_count.
- * Allocated from the process heap via SYS_HEAP_ALLOC; the caller
- * pairs with FreeSid which is a no-op (heap not yet wired to free
- * for this DLL). The smoke test passes IsValidSid afterward — that
- * checks revision == 1 and SubAuthorityCount in [0, 15], which is
- * true for any sub_count we propagate. */
+__declspec(dllexport) BOOL InitializeSid(void* sid, void* auth, unsigned char sub_count)
+{
+    if (!sid || sub_count > 15)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsigned char* b = (unsigned char*)sid;
+    b[0] = 1;
+    b[1] = sub_count;
+    for (int i = 0; i < 6; ++i)
+        b[2 + i] = auth ? ((const unsigned char*)auth)[i] : 0;
+    return 1;
+}
+
 __declspec(dllexport) BOOL AllocateAndInitializeSid(void* auth, unsigned char sub_count, DWORD sa0, DWORD sa1,
                                                     DWORD sa2, DWORD sa3, DWORD sa4, DWORD sa5, DWORD sa6, DWORD sa7,
                                                     void** sid)
@@ -1134,151 +1208,162 @@ __declspec(dllexport) BOOL AllocateAndInitializeSid(void* auth, unsigned char su
     if (sub_count > 15)
         return 0;
     const DWORD bytes = (DWORD)(8u + 4u * (unsigned)sub_count);
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
-    if (rv == 0)
+    unsigned char* b = (unsigned char*)adv_heap_alloc(bytes);
+    if (!b)
         return 0;
-    unsigned char* b = (unsigned char*)rv;
-    b[0] = 1;         /* revision */
-    b[1] = sub_count; /* sub-authority count */
-    /* IdentifierAuthority: 6 raw bytes. SECURITY_NT_AUTHORITY,
-     * SECURITY_WORLD_SID_AUTHORITY, etc. all live in this layout. */
-    if (auth != (void*)0)
-    {
-        const unsigned char* a = (const unsigned char*)auth;
-        for (int i = 0; i < 6; ++i)
-            b[2 + i] = a[i];
-    }
-    else
-    {
-        for (int i = 0; i < 6; ++i)
-            b[2 + i] = 0;
-    }
-    /* SubAuthority array — DWORDs little-endian. */
+    (void)InitializeSid(b, auth, sub_count);
     const DWORD subs[8] = {sa0, sa1, sa2, sa3, sa4, sa5, sa6, sa7};
-    unsigned char* sa_dst = b + 8;
     for (unsigned ci = 0; ci < (unsigned)sub_count && ci < 8; ++ci)
-    {
-        sa_dst[ci * 4 + 0] = (unsigned char)((subs[ci] >> 0) & 0xFF);
-        sa_dst[ci * 4 + 1] = (unsigned char)((subs[ci] >> 8) & 0xFF);
-        sa_dst[ci * 4 + 2] = (unsigned char)((subs[ci] >> 16) & 0xFF);
-        sa_dst[ci * 4 + 3] = (unsigned char)((subs[ci] >> 24) & 0xFF);
-    }
-    *sid = (void*)rv;
+        duet_sec_wr32(b + 8u + ci * 4u, subs[ci]);
+    for (unsigned ci = 8; ci < (unsigned)sub_count; ++ci)
+        duet_sec_wr32(b + 8u + ci * 4u, 0u);
+    *sid = (void*)b;
     return 1;
 }
 
 __declspec(dllexport) BOOL ConvertStringSidToSidA(const char* str, void** sid)
 {
-    if (str == (const char*)0 || sid == (void**)0)
-        return 0;
-    /* Allocate an 8-byte SID via SYS_HEAP_ALLOC: rev(1) + count(1) +
-     * auth(6). Ignores the actual string content for v0 — the
-     * smoke test just checks we return non-NULL. */
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)8) : "memory");
-    if (rv == 0)
+    if (!str || !sid)
     {
-        *sid = (void*)0;
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsigned char* b = (unsigned char*)rv;
-    b[0] = 1; /* revision */
-    b[1] = 0; /* sub-auth count */
-    for (int i = 2; i < 8; ++i)
-        b[i] = 0;
-    *sid = (void*)rv;
+    *sid = (void*)0;
+    uint8_t tmp[DUET_SID_MAX_BYTES];
+    uint32_t slen = 0;
+    if (!duet_sec_parse_sid_a(str, tmp, &slen))
+    {
+        adv_set_last_error(DUET_ERR_INVALID_SID);
+        return 0;
+    }
+    void* mem = adv_heap_alloc(slen);
+    if (!mem)
+    {
+        adv_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    duet_sec_copy(mem, tmp, slen);
+    *sid = mem;
     return 1;
 }
+
 __declspec(dllexport) BOOL ConvertStringSidToSidW(const wchar_t16* str, void** sid)
 {
-    (void)str;
-    if (sid)
-        *sid = (void*)0;
-    return 0;
+    if (!str || !sid)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    char abuf[192];
+    duet_sec_w_to_a(str, abuf, (uint32_t)sizeof(abuf));
+    return ConvertStringSidToSidA(abuf, sid);
 }
 
 __declspec(dllexport) BOOL ConvertSidToStringSidA(void* sid, char** str)
 {
-    (void)sid;
-    if (str)
-        *str = (char*)0;
-    return 0;
+    if (!str)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *str = (char*)0;
+    char tmp[192];
+    if (!duet_sec_format_sid_a(sid, tmp, (uint32_t)sizeof(tmp), 0))
+    {
+        adv_set_last_error(DUET_ERR_INVALID_SID);
+        return 0;
+    }
+    const uint32_t n = duet_sec_strlen_a(tmp) + 1u;
+    char* out = (char*)adv_heap_alloc(n);
+    if (!out)
+    {
+        adv_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    duet_sec_copy(out, tmp, n);
+    *str = out;
+    return 1;
 }
+
 __declspec(dllexport) BOOL ConvertSidToStringSidW(void* sid, wchar_t16** str)
 {
-    (void)sid;
-    if (str)
-        *str = (wchar_t16*)0;
-    return 0;
+    if (!str)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *str = (wchar_t16*)0;
+    char tmp[192];
+    if (!duet_sec_format_sid_a(sid, tmp, (uint32_t)sizeof(tmp), 0))
+    {
+        adv_set_last_error(DUET_ERR_INVALID_SID);
+        return 0;
+    }
+    const uint32_t n = duet_sec_strlen_a(tmp) + 1u;
+    wchar_t16* out = (wchar_t16*)adv_heap_alloc((size_t)n * sizeof(wchar_t16));
+    if (!out)
+    {
+        adv_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = (wchar_t16)(unsigned char)tmp[i];
+    *str = out;
+    return 1;
 }
 
 /* Defined with the well-known SID table at the end of this file. */
 static void sid_emit(unsigned char* buf, unsigned char authority, unsigned char count, const DWORD* subs);
 
-/* The one interactive account. DuetOS has a single user (see
- * GetUserNameW) and no account database, so its SID is a fixed
- * synthetic one rather than a per-install random machine SID.
- * This is the ONLY spelling of it — GetTokenInformation hands it
- * out and LookupAccountSidW resolves it, so they cannot drift. */
 static const DWORD k_local_user_subs[5] = {21, 1, 1, 1, 1000}; /* S-1-5-21-1-1-1-1000 */
 #define DUETOS_LOCAL_USER_SID_BYTES (8u + 4u * 5u)
 static const char k_local_domain[] = "DUETOS";
 static const char k_local_user[] = "user";
 
-#define TokenUser 1UL
-
 __declspec(dllexport) BOOL GetTokenInformation(HANDLE token, DWORD info_class, void* info, DWORD info_len, DWORD* used)
 {
     (void)token;
-
-    if (info_class == TokenUser)
-    {
-        /* TOKEN_USER is a SID_AND_ATTRIBUTES { PSID Sid; DWORD
-         * Attributes; } — 16 bytes on x64 — followed, by
-         * convention, by the SID itself in the same buffer, which
-         * is what the Sid pointer must point at. Callers such as
-         * whoami round-trip that pointer straight into
-         * LookupAccountSid / ConvertSidToStringSid, so it has to be
-         * a real SID, not a zero-filled hole. */
-        const DWORD need = 16u + DUETOS_LOCAL_USER_SID_BYTES;
-        if (used != (DWORD*)0)
-            *used = need;
-        if (info == (void*)0 || info_len < need)
-        {
-            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-            return 0;
-        }
-        unsigned char* b = (unsigned char*)info;
-        for (DWORD i = 0; i < need; ++i)
-            b[i] = 0;
-        sid_emit(b + 16, 5, 5, k_local_user_subs);
-        *(void**)(b + 0) = (void*)(b + 16); /* SID_AND_ATTRIBUTES.Sid */
-        *(DWORD*)(b + 8) = 0;               /* .Attributes */
-        return 1;
-    }
-
-    // STUB: groups, privileges, integrity level, and elevation state have no
-    // Win32-token projection in DuetOS (authority is kernel-owned via kCap*).
-    // Fail closed with ERROR_NOT_SUPPORTED instead of returning a zero-filled
-    // buffer with TRUE.
+    uint32_t ret_len = 0;
+    uint32_t err = 0;
+    const int ok = duet_sec_get_token_info(adv_get_token_state(), info_class, info, info_len, &ret_len, &err);
     if (used != (DWORD*)0)
-        *used = 0u;
-    adv_set_last_error(ERROR_NOT_SUPPORTED);
-    return 0;
+        *used = ret_len;
+    if (!ok)
+        adv_set_last_error(err);
+    return ok;
 }
 
-// STUB: DuetOS process authority is kernel-owned (kCap*) and immutable
-// through the Win32 token facade; fail closed instead of claiming privilege
-// or integrity updates succeeded.
+/* SetTokenInformation: enforces kernel-owned authority boundaries.
+ * SessionId is queryable; privilege/elevation/integrity mutations cannot
+ * escalate beyond the kernel CapSet and are refused with ERROR_ACCESS_DENIED. */
 __declspec(dllexport) BOOL SetTokenInformation(HANDLE token, DWORD info_class, void* info, DWORD info_len)
 {
     (void)token;
-    (void)info_class;
-    (void)info;
-    (void)info_len;
-    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    if (!info)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (info_class == DUET_TOKEN_SESSION_ID && info_len >= 4u)
+    {
+        adv_get_token_state()->session_id = duet_sec_rd32((const uint8_t*)info);
+        return 1;
+    }
+    adv_set_last_error(ERROR_ACCESS_DENIED);
     return 0;
+}
+
+__declspec(dllexport) BOOL CheckTokenMembership(HANDLE token, void* sid, BOOL* is_member)
+{
+    (void)token;
+    int member = 0;
+    if (!duet_sec_check_token_membership(adv_get_token_state(), sid, &member))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *is_member = member ? 1 : 0;
+    return 1;
 }
 
 __declspec(dllexport) BOOL DuplicateToken(HANDLE token, DWORD level, HANDLE* dup)
@@ -1417,52 +1502,83 @@ __declspec(dllexport) BOOL CloseServiceHandle(HANDLE h)
     return 1;
 }
 
-/* Security descriptor + ACL — minimal valid headers. */
-typedef struct
-{
-    unsigned char Revision;
-    unsigned char Sbz1;
-    unsigned short Control;
-    void* Owner;
-    void* Group;
-    void* Sacl;
-    void* Dacl;
-} DUETOS_SECURITY_DESCRIPTOR;
+/* Security descriptor + ACL backed by shared duet_security_acl.h engine. */
+typedef DuetSecurityDescriptorAbs DUETOS_SECURITY_DESCRIPTOR;
+typedef DuetAclHeader DUETOS_ACL;
 
 __declspec(dllexport) BOOL InitializeSecurityDescriptor(DUETOS_SECURITY_DESCRIPTOR* sd, DWORD revision)
 {
-    if (sd == (DUETOS_SECURITY_DESCRIPTOR*)0)
+    if (!duet_sec_sd_init(sd, revision))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
-    unsigned char* b = (unsigned char*)sd;
-    for (unsigned long i = 0; i < sizeof(*sd); ++i)
-        b[i] = 0;
-    sd->Revision = (unsigned char)revision;
+    }
     return 1;
 }
 
 __declspec(dllexport) BOOL IsValidSecurityDescriptor(const DUETOS_SECURITY_DESCRIPTOR* sd)
 {
-    return (sd != (const DUETOS_SECURITY_DESCRIPTOR*)0 && sd->Revision == 1) ? 1 : 0;
+    return duet_sec_sd_is_valid(sd);
 }
-
-typedef struct
-{
-    unsigned char AclRevision;
-    unsigned char Sbz1;
-    unsigned short AclSize;
-    unsigned short AceCount;
-    unsigned short Sbz2;
-} DUETOS_ACL;
 
 __declspec(dllexport) BOOL InitializeAcl(DUETOS_ACL* acl, DWORD acl_size, DWORD revision)
 {
-    if (acl == (DUETOS_ACL*)0 || acl_size < sizeof(DUETOS_ACL))
+    if (!duet_sec_acl_init(acl, acl_size, revision))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
-    acl->AclRevision = (unsigned char)revision;
-    acl->Sbz1 = 0;
-    acl->AclSize = (unsigned short)acl_size;
-    acl->AceCount = 0;
-    acl->Sbz2 = 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL IsValidAcl(const DUETOS_ACL* acl)
+{
+    return duet_sec_acl_is_valid(acl);
+}
+
+__declspec(dllexport) BOOL AddAccessAllowedAce(DUETOS_ACL* acl, DWORD revision, DWORD access_mask, void* sid)
+{
+    uint32_t err = 0;
+    if (!duet_sec_acl_add_ace(acl, revision, DUET_ACCESS_ALLOWED_ACE_TYPE, 0u, access_mask, sid, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL AddAccessAllowedAceEx(DUETOS_ACL* acl, DWORD revision, DWORD flags, DWORD access_mask,
+                                                 void* sid)
+{
+    uint32_t err = 0;
+    if (!duet_sec_acl_add_ace(acl, revision, DUET_ACCESS_ALLOWED_ACE_TYPE, (uint8_t)flags, access_mask, sid, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL AddAccessDeniedAce(DUETOS_ACL* acl, DWORD revision, DWORD access_mask, void* sid)
+{
+    uint32_t err = 0;
+    if (!duet_sec_acl_add_ace(acl, revision, DUET_ACCESS_DENIED_ACE_TYPE, 0u, access_mask, sid, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL AddAccessDeniedAceEx(DUETOS_ACL* acl, DWORD revision, DWORD flags, DWORD access_mask,
+                                                void* sid)
+{
+    uint32_t err = 0;
+    if (!duet_sec_acl_add_ace(acl, revision, DUET_ACCESS_DENIED_ACE_TYPE, (uint8_t)flags, access_mask, sid, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
     return 1;
 }
 
@@ -1528,117 +1644,115 @@ __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsig
  * facades and the parsing has to become real first.
  * ================================================================== */
 
-/* ACE header + the fixed part of an ACCESS_ALLOWED_ACE, which is
- * where GetAce indexes. */
-typedef struct
-{
-    unsigned char AceType;
-    unsigned char AceFlags;
-    unsigned short AceSize;
-} DUETOS_ACE_HEADER;
-
-/* SetSecurityDescriptorDacl / GetSecurityDescriptorDacl /
- * SetSecurityDescriptorOwner — field accessors over the absolute
- * SECURITY_DESCRIPTOR that InitializeSecurityDescriptor produces.
- * The stores and loads are exact, including the SE_DACL_PRESENT /
- * SE_OWNER_DEFAULTED control bits Win32 callers round-trip. */
-#define SE_OWNER_DEFAULTED 0x0001
-#define SE_DACL_PRESENT 0x0004
-#define SE_DACL_DEFAULTED 0x0008
-
 __declspec(dllexport) BOOL SetSecurityDescriptorDacl(DUETOS_SECURITY_DESCRIPTOR* sd, BOOL dacl_present, void* dacl,
                                                      BOOL dacl_defaulted)
 {
-    if (!IsValidSecurityDescriptor(sd))
+    if (!duet_sec_sd_set_dacl(sd, dacl_present, dacl, dacl_defaulted))
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (dacl_present)
-    {
-        sd->Control = (unsigned short)(sd->Control | SE_DACL_PRESENT);
-        sd->Dacl = dacl;
-    }
-    else
-    {
-        /* Win32 clears the pointer with the flag: "no DACL present"
-         * is not the same as "present but NULL". */
-        sd->Control = (unsigned short)(sd->Control & (unsigned short)~SE_DACL_PRESENT);
-        sd->Dacl = (void*)0;
-    }
-    if (dacl_defaulted)
-        sd->Control = (unsigned short)(sd->Control | SE_DACL_DEFAULTED);
-    else
-        sd->Control = (unsigned short)(sd->Control & (unsigned short)~SE_DACL_DEFAULTED);
     return 1;
 }
 
 __declspec(dllexport) BOOL GetSecurityDescriptorDacl(DUETOS_SECURITY_DESCRIPTOR* sd, BOOL* dacl_present, void** dacl,
                                                      BOOL* dacl_defaulted)
 {
-    if (!IsValidSecurityDescriptor(sd) || dacl_present == (BOOL*)0 || dacl == (void**)0 || dacl_defaulted == (BOOL*)0)
+    if (!duet_sec_sd_get_dacl(sd, dacl_present, dacl, dacl_defaulted))
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *dacl_present = (sd->Control & SE_DACL_PRESENT) ? 1 : 0;
-    *dacl = *dacl_present ? sd->Dacl : (void*)0;
-    *dacl_defaulted = (sd->Control & SE_DACL_DEFAULTED) ? 1 : 0;
     return 1;
 }
 
 __declspec(dllexport) BOOL SetSecurityDescriptorOwner(DUETOS_SECURITY_DESCRIPTOR* sd, void* owner, BOOL owner_defaulted)
 {
-    if (!IsValidSecurityDescriptor(sd))
+    if (!duet_sec_sd_set_owner(sd, owner, owner_defaulted))
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    sd->Owner = owner;
-    if (owner_defaulted)
-        sd->Control = (unsigned short)(sd->Control | SE_OWNER_DEFAULTED);
-    else
-        sd->Control = (unsigned short)(sd->Control & (unsigned short)~SE_OWNER_DEFAULTED);
     return 1;
 }
 
-/* GetAce — hand back a pointer to the index'th ACE. InitializeAcl
- * produces an ACL with AceCount == 0, so every index is out of
- * range and the ERROR_INVALID_PARAMETER return below is the
- * correct, real answer for it. When an ACL does carry ACEs (one a
- * caller built by hand), the walk is a genuine one: each ACE
- * header carries its own size, so stepping AceSize bytes at a time
- * is how Windows itself iterates. */
+__declspec(dllexport) BOOL GetSecurityDescriptorOwner(const void* sd, void** owner, BOOL* owner_defaulted)
+{
+    if (!duet_sec_sd_get_owner(sd, owner, owner_defaulted))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetSecurityDescriptorGroup(DUETOS_SECURITY_DESCRIPTOR* sd, void* group, BOOL group_defaulted)
+{
+    if (!duet_sec_sd_set_group(sd, group, group_defaulted))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetSecurityDescriptorGroup(const void* sd, void** group, BOOL* group_defaulted)
+{
+    if (!duet_sec_sd_get_group(sd, group, group_defaulted))
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL MakeSelfRelativeSD(const void* abs_sd, void* rel_sd, DWORD* buf_len)
+{
+    uint32_t err = 0;
+    if (!duet_sec_make_self_relative_sd(abs_sd, rel_sd, buf_len, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) void MapGenericMask(DWORD* access_mask, const DuetGenericMapping* gm)
+{
+    duet_sec_map_generic_mask(access_mask, gm);
+}
+
+__declspec(dllexport) BOOL AccessCheck(const void* sd, HANDLE client_token, DWORD desired_access,
+                                       const DuetGenericMapping* gm, void* priv_set, DWORD* priv_set_len,
+                                       DWORD* granted_access, BOOL* access_status)
+{
+    (void)client_token;
+    if (priv_set && priv_set_len && *priv_set_len >= 8u)
+    {
+        duet_sec_wr32((uint8_t*)priv_set, 0u);
+        duet_sec_wr32((uint8_t*)priv_set + 4u, 0u);
+        *priv_set_len = 8u;
+    }
+    uint32_t err = 0;
+    int status = 0;
+    if (!duet_sec_access_check(sd, adv_get_token_state(), desired_access, gm, granted_access, &status, &err))
+    {
+        adv_set_last_error(err);
+        return 0;
+    }
+    *access_status = status ? 1 : 0;
+    if (!status)
+        adv_set_last_error(err);
+    return 1;
+}
+
 __declspec(dllexport) BOOL GetAce(DUETOS_ACL* acl, DWORD ace_index, void** ace)
 {
-    if (acl == (DUETOS_ACL*)0 || ace == (void**)0 || acl->AclRevision == 0 || ace_index >= acl->AceCount)
+    if (!duet_sec_acl_get_ace(acl, ace_index, ace))
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    unsigned char* p = (unsigned char*)acl + sizeof(DUETOS_ACL);
-    unsigned char* end = (unsigned char*)acl + acl->AclSize;
-    for (DWORD i = 0; i < ace_index; ++i)
-    {
-        if (p + sizeof(DUETOS_ACE_HEADER) > end)
-        {
-            adv_set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        const unsigned short sz = ((DUETOS_ACE_HEADER*)p)->AceSize;
-        if (sz == 0 || p + sz > end)
-        {
-            adv_set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        p += sz;
-    }
-    if (p + sizeof(DUETOS_ACE_HEADER) > end)
-    {
-        adv_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    *ace = (void*)p;
     return 1;
 }
 
@@ -1937,9 +2051,19 @@ __declspec(dllexport) BOOL LookupAccountNameW(const wchar_t16* lpSystemName, con
     return lookup_emit_w(domain, ReferencedDomainName, cchReferencedDomainName);
 }
 
-// STUB: SDDL parsing is not implemented. Fail closed with ERROR_NOT_SUPPORTED
-// and a NULL descriptor rather than allocating an empty NULL-DACL
-// SECURITY_DESCRIPTOR that callers mistake for a parsed restrictive ACL.
+__declspec(dllexport) BOOL ConvertStringSecurityDescriptorToSecurityDescriptorA(const char* StringSecurityDescriptor,
+                                                                                DWORD StringSDRevision,
+                                                                                void** SecurityDescriptor,
+                                                                                DWORD* SecurityDescriptorSize)
+{
+    uint32_t err = 0;
+    const int ok = duet_sec_sddl_to_sd_a(StringSecurityDescriptor, StringSDRevision, SecurityDescriptor,
+                                         SecurityDescriptorSize, &k_adv_sec_ops, &err);
+    if (!ok)
+        adv_set_last_error(err);
+    return ok;
+}
+
 __declspec(dllexport) BOOL
 ConvertStringSecurityDescriptorToSecurityDescriptorW(const wchar_t16* StringSecurityDescriptor, DWORD StringSDRevision,
                                                      void** SecurityDescriptor, DWORD* SecurityDescriptorSize)
@@ -1948,29 +2072,168 @@ ConvertStringSecurityDescriptorToSecurityDescriptorW(const wchar_t16* StringSecu
         *SecurityDescriptor = (void*)0;
     if (SecurityDescriptorSize != (DWORD*)0)
         *SecurityDescriptorSize = 0u;
-    if (StringSecurityDescriptor == (const wchar_t16*)0 || SecurityDescriptor == (void**)0 || StringSDRevision != 1u)
+    if (!StringSecurityDescriptor || !SecurityDescriptor || StringSDRevision != 1u)
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    adv_set_last_error(ERROR_NOT_SUPPORTED);
-    return 0;
+    uint32_t wlen = 0;
+    while (StringSecurityDescriptor[wlen] != 0)
+        ++wlen;
+    char* abuf = (char*)adv_heap_alloc((size_t)wlen + 1u);
+    if (!abuf)
+    {
+        adv_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    duet_sec_w_to_a(StringSecurityDescriptor, abuf, wlen + 1u);
+    const BOOL ok = ConvertStringSecurityDescriptorToSecurityDescriptorA(abuf, StringSDRevision, SecurityDescriptor,
+                                                                         SecurityDescriptorSize);
+    adv_heap_free(abuf);
+    return ok;
 }
 
-// STUB: the EXPLICIT_ACCESS array is not encoded into an ACL. Returning
-// ERROR_NOT_SUPPORTED and a NULL ACL is the loud answer — a caller that
-// checks the return value learns its ACL was not built, instead of
-// attaching an empty ACL it believes carries its entries. The marker stays
-// until ACE construction lands alongside a consumer that reads ACEs.
+__declspec(dllexport) BOOL ConvertSecurityDescriptorToStringSecurityDescriptorA(const void* SecurityDescriptor,
+                                                                                DWORD RequestedStringSDRevision,
+                                                                                DWORD SecurityInformation,
+                                                                                char** StringSecurityDescriptor,
+                                                                                DWORD* StringSecurityDescriptorLen)
+{
+    uint32_t err = 0;
+    const int ok = duet_sec_sd_to_sddl_a(SecurityDescriptor, RequestedStringSDRevision, SecurityInformation,
+                                         StringSecurityDescriptor, StringSecurityDescriptorLen, &k_adv_sec_ops, &err);
+    if (!ok)
+        adv_set_last_error(err);
+    return ok;
+}
+
+__declspec(dllexport) BOOL ConvertSecurityDescriptorToStringSecurityDescriptorW(const void* SecurityDescriptor,
+                                                                                DWORD RequestedStringSDRevision,
+                                                                                DWORD SecurityInformation,
+                                                                                wchar_t16** StringSecurityDescriptor,
+                                                                                DWORD* StringSecurityDescriptorLen)
+{
+    if (StringSecurityDescriptor)
+        *StringSecurityDescriptor = (wchar_t16*)0;
+    if (StringSecurityDescriptorLen)
+        *StringSecurityDescriptorLen = 0u;
+    if (!StringSecurityDescriptor)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    char* astr = (char*)0;
+    uint32_t alen = 0u;
+    if (!ConvertSecurityDescriptorToStringSecurityDescriptorA(SecurityDescriptor, RequestedStringSDRevision,
+                                                              SecurityInformation, &astr, &alen))
+        return 0;
+    wchar_t16* wstr = (wchar_t16*)adv_heap_alloc(((size_t)alen + 1u) * sizeof(wchar_t16));
+    if (!wstr)
+    {
+        adv_heap_free(astr);
+        adv_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    for (uint32_t i = 0; i <= alen; ++i)
+        wstr[i] = (wchar_t16)(unsigned char)astr[i];
+    adv_heap_free(astr);
+    *StringSecurityDescriptor = wstr;
+    if (StringSecurityDescriptorLen)
+        *StringSecurityDescriptorLen = alen;
+    return 1;
+}
+
+__declspec(dllexport) DWORD SetEntriesInAclA(DWORD cCountOfExplicitEntries, void* pListOfExplicitEntries, void* OldAcl,
+                                             void** NewAcl)
+{
+    return duet_sec_set_entries_in_acl_common(cCountOfExplicitEntries, pListOfExplicitEntries, 0, OldAcl, NewAcl,
+                                              &k_adv_sec_ops);
+}
+
 __declspec(dllexport) DWORD SetEntriesInAclW(DWORD cCountOfExplicitEntries, void* pListOfExplicitEntries, void* OldAcl,
                                              void** NewAcl)
 {
-    (void)cCountOfExplicitEntries;
-    (void)pListOfExplicitEntries;
-    (void)OldAcl;
-    if (NewAcl != (void**)0)
-        *NewAcl = (void*)0;
-    return ERROR_NOT_SUPPORTED;
+    return duet_sec_set_entries_in_acl_common(cCountOfExplicitEntries, pListOfExplicitEntries, 1, OldAcl, NewAcl,
+                                              &k_adv_sec_ops);
+}
+
+/* ==================================================================
+ * In-process ETW provider/session/event ring (real implementation)
+ * ================================================================== */
+
+__declspec(dllexport) DWORD EventRegister(const void* provider_id, void* callback, void* context,
+                                          unsigned long long* handle)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    return duet_etw_register(st, provider_id, (DuetEtwEnableCallback)callback, context, handle);
+}
+
+__declspec(dllexport) DWORD EventUnregister(unsigned long long handle)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return ERROR_INVALID_HANDLE;
+    return duet_etw_unregister(st, handle);
+}
+
+__declspec(dllexport) BOOL EventEnabled(unsigned long long handle, const void* descriptor)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return 0;
+    return duet_etw_event_enabled(st, handle, (const DuetEtwEventDescriptor*)descriptor);
+}
+
+__declspec(dllexport) DWORD EventWriteTransfer(unsigned long long handle, const void* descriptor, const void* activity,
+                                               const void* related, DWORD count, void* data)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return ERROR_INVALID_HANDLE;
+    return duet_etw_write_transfer(st, handle, (const DuetEtwEventDescriptor*)descriptor, activity, related, count,
+                                   (const DuetEtwDataDescriptor*)data, adv_now_ns);
+}
+
+__declspec(dllexport) DWORD EventWrite(unsigned long long handle, const void* descriptor, DWORD count, void* data)
+{
+    return EventWriteTransfer(handle, descriptor, (const void*)0, (const void*)0, count, data);
+}
+
+__declspec(dllexport) DWORD StartTraceW(unsigned long long* session_handle, const wchar_t16* instance_name,
+                                        void* properties)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    char aname[64];
+    duet_sec_w_to_a(instance_name, aname, (uint32_t)sizeof(aname));
+    return duet_etw_start_trace_a(st, session_handle, aname, properties);
+}
+
+__declspec(dllexport) DWORD ControlTraceW(unsigned long long session_handle, const wchar_t16* instance_name,
+                                          void* properties, DWORD control_code)
+{
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return DUET_ERR_WMI_INSTANCE_NOT_FOUND;
+    char aname[64];
+    duet_sec_w_to_a(instance_name, aname, (uint32_t)sizeof(aname));
+    return duet_etw_control_trace_a(st, session_handle, aname, properties, control_code);
+}
+
+__declspec(dllexport) DWORD EnableTraceEx2(unsigned long long trace_handle, const void* provider_id, DWORD control_code,
+                                           unsigned char level, unsigned long long match_any_keyword,
+                                           unsigned long long match_all_keyword, DWORD timeout, void* enable_params)
+{
+    (void)timeout;
+    (void)enable_params;
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+        return ERROR_INVALID_HANDLE;
+    return duet_etw_enable_trace_ex2(st, trace_handle, provider_id, control_code, level, match_any_keyword,
+                                     match_all_keyword);
 }
 
 /* ==================================================================
@@ -2165,8 +2428,7 @@ __declspec(dllexport) LSTATUS RegDeleteKeyExW(HANDLE hKey, const wchar_t16* lpSu
 
 __declspec(dllexport) DWORD GetSecurityDescriptorLength(const void* pSecurityDescriptor)
 {
-    (void)pSecurityDescriptor;
-    return (DWORD)sizeof(DUETOS_SECURITY_DESCRIPTOR);
+    return duet_sec_sd_length(pSecurityDescriptor);
 }
 
 __declspec(dllexport) HANDLE OpenServiceW(HANDLE hSCManager, const wchar_t16* lpServiceName, DWORD dwDesiredAccess)
@@ -2487,3 +2749,7 @@ __declspec(dllexport) BOOL GetCurrentHwProfileA(void* lpHwProfileInfo)
         p[43 + i] = (unsigned char)kProf[i];
     return 1;
 }
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif

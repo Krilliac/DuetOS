@@ -11,6 +11,7 @@
  *   memfd_create       — anonymous memory file (LinuxFd state 14)
  *   close_range        — close a contiguous range of fds
  *   statfs / fstatfs   — filesystem info
+ *   io_uring_*         — async I/O ring (LinuxFd state 16, kernel/fs/io_uring)
  *
  * No-ops returning success (caller's behavior unchanged):
  *   set_mempolicy / get_mempolicy / mbind / migrate_pages /
@@ -22,7 +23,6 @@
  *
  * Honest -ENOSYS / -EINVAL:
  *   userfaultfd       — no userfault engine
- *   io_uring_*        — no async-I/O ring
  *   pkey_*            — no PKU; -EINVAL is the canonical "no key
  *                        slots" return
  *   name_to_handle_at /
@@ -33,10 +33,12 @@
  *   mount_setattr     — modern mount API; static topology
  */
 
+#include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "fs/io_uring.h"
 #include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "mm/address_space.h"
@@ -1471,31 +1473,215 @@ i64 DoUserfaultfd(u64 flags)
     return kENOSYS;
 }
 
+namespace
+{
+
+i64 UringOpRead(void*, i32 fd, u64 addr, u32 len, u64 off)
+{
+    if (fd < 0)
+        return kEBADF;
+    if (off == ~u64{0})
+        return DoRead(static_cast<u64>(fd), addr, len);
+    if (static_cast<i64>(off) < 0)
+        return kEINVAL;
+    return DoPread64(static_cast<u64>(fd), addr, len, static_cast<i64>(off));
+}
+
+i64 UringOpWrite(void*, i32 fd, u64 addr, u32 len, u64 off)
+{
+    if (fd < 0)
+        return kEBADF;
+    if (off == ~u64{0})
+        return DoWrite(static_cast<u64>(fd), addr, len);
+    if (static_cast<i64>(off) < 0)
+        return kEINVAL;
+    return DoPwrite64(static_cast<u64>(fd), addr, len, static_cast<i64>(off));
+}
+
+i64 UringOpReadv(void*, i32 fd, u64 addr, u32 len, u64 off)
+{
+    if (fd < 0)
+        return kEBADF;
+    if (off == ~u64{0})
+        return DoReadv(static_cast<u64>(fd), addr, len);
+    if (static_cast<i64>(off) < 0)
+        return kEINVAL;
+    return DoPreadv(static_cast<u64>(fd), addr, len, static_cast<i64>(off));
+}
+
+i64 UringOpWritev(void*, i32 fd, u64 addr, u32 len, u64 off)
+{
+    if (fd < 0)
+        return kEBADF;
+    if (off == ~u64{0})
+        return DoWritev(static_cast<u64>(fd), addr, len);
+    if (static_cast<i64>(off) < 0)
+        return kEINVAL;
+    return DoPwritev(static_cast<u64>(fd), addr, len, static_cast<i64>(off));
+}
+
+i64 UringOpFsync(void*, i32 fd, u32 fsync_flags)
+{
+    if (fd < 0)
+        return kEBADF;
+    return (fsync_flags & fs::kIoUringFsyncDatasync) != 0 ? DoFdatasync(static_cast<u64>(fd))
+                                                          : DoFsync(static_cast<u64>(fd));
+}
+
+i64 UringOpOpenat(void*, i32 dirfd, u64 path_addr, u32 open_flags, u32 mode)
+{
+    return DoOpenat(static_cast<i64>(dirfd), path_addr, open_flags, mode);
+}
+
+i64 UringOpCloseFd(void*, i32 fd)
+{
+    if (fd < 0)
+        return kEBADF;
+    return DoClose(static_cast<u64>(fd));
+}
+
+i64 UringOpStatx(void*, i32 dirfd, u64 path_addr, u32 flags, u32 mask, u64 buf_addr)
+{
+    return DoStatx(static_cast<u64>(static_cast<i64>(dirfd)), path_addr, flags, mask, buf_addr);
+}
+
+i64 UringOpPollProbe(void* ctx, i32 fd, u32 interest_mask)
+{
+    auto* p = static_cast<core::Process*>(ctx);
+    if (p == nullptr || fd < 0 || fd >= 16)
+        return kEBADF;
+    const u32 masked = static_cast<u32>(util::MaskedIndex(static_cast<u64>(fd), 16));
+    core::LinuxFdAcquired target{};
+    if (!core::LinuxFdAcquire(p, masked, 0, &target))
+        return kEBADF;
+    constexpr u32 kPollErr = 0x008u;
+    constexpr u32 kPollHup = 0x010u;
+    const u32 want = (interest_mask & 0x005u) | kPollErr | kPollHup;
+    const u32 got = LinuxFdEpollReady(target, want, p);
+    core::LinuxFdAcquiredRelease(&target);
+    return static_cast<i64>(got);
+}
+
+bool UringOpCopyTimespec(void*, u64 addr, fs::IoUringTimespec* out)
+{
+    if (addr == 0 || out == nullptr)
+        return false;
+    return mm::CopyFromUser(out, reinterpret_cast<const void*>(addr), sizeof(*out));
+}
+
+u64 UringOpNowTicks(void*)
+{
+    return sched::SchedNowTicks();
+}
+
+} // namespace
+
 i64 DoIoUringSetup(u64 entries, u64 user_params)
 {
-    (void)entries;
-    (void)user_params;
-    return kENOSYS;
+    if (user_params == 0)
+        return kEFAULT;
+    if (entries == 0 || entries > 0xFFFFFFFFULL)
+        return kEINVAL;
+
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+
+    fs::IoUringParams params{};
+    if (!mm::CopyFromUser(&params, reinterpret_cast<const void*>(user_params), sizeof(params)))
+        return kEFAULT;
+
+    u32 slot_idx = fs::kIoUringPoolCap;
+    const i64 rc = fs::IoUringCreateRing(p, static_cast<u32>(entries), &params, &slot_idx);
+    if (rc < 0)
+        return rc;
+
+    auto kfile_result = ipc::KFileCreate(ipc::KFileKind::None, slot_idx, &fs::IoUringCloseFd, nullptr, 0);
+    if (!kfile_result.has_value())
+    {
+        fs::IoUringCloseFd(slot_idx);
+        return kENOMEM;
+    }
+
+    core::Process::LinuxFd payload{};
+    payload.state = fs::kLinuxFdStateIoUring;
+    payload.first_cluster = slot_idx;
+    core::LinuxFdPrepared prepared{};
+    if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, 0))
+    {
+        ipc::KObjectRelease(&kfile_result.value()->base);
+        return kENFILE;
+    }
+
+    const i32 fd = core::LinuxFdBindLowest(p, 3, &prepared, /*cloexec=*/true);
+    if (fd < 0)
+    {
+        core::LinuxFdPreparedRelease(&prepared);
+        return kEMFILE;
+    }
+
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_params), &params, sizeof(params)))
+    {
+        core::LinuxFdDetached detached{};
+        if (core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
+            core::LinuxFdDetachedRelease(&detached);
+        return kEFAULT;
+    }
+    return static_cast<i64>(fd);
 }
 
 i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_sig, u64 sigsz)
 {
-    (void)fd;
-    (void)to_submit;
-    (void)min_complete;
-    (void)flags;
-    (void)user_sig;
-    (void)sigsz;
-    return kENOSYS;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    if (to_submit > 0xFFFFFFFFULL || min_complete > 0xFFFFFFFFULL || flags > 0xFFFFFFFFULL)
+        return kEINVAL;
+
+    const u32 masked_fd = static_cast<u32>(util::MaskedIndex(fd, 16));
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, masked_fd, fs::kLinuxFdStateIoUring, &acquired))
+        return kEBADF;
+
+    const u32 slot_idx = acquired.snapshot.first_cluster;
+
+    fs::IoUringBackendOps ops{};
+    ops.ctx = p;
+    ops.read = &UringOpRead;
+    ops.write = &UringOpWrite;
+    ops.readv = &UringOpReadv;
+    ops.writev = &UringOpWritev;
+    ops.fsync = &UringOpFsync;
+    ops.openat = &UringOpOpenat;
+    ops.close_fd = &UringOpCloseFd;
+    ops.statx = &UringOpStatx;
+    ops.poll_probe = &UringOpPollProbe;
+    ops.copy_timespec = &UringOpCopyTimespec;
+    ops.now_ticks = &UringOpNowTicks;
+
+    const i64 rc = fs::IoUringEnterRing(p, slot_idx, static_cast<u32>(to_submit), static_cast<u32>(min_complete),
+                                        static_cast<u32>(flags), user_sig, sigsz, ops);
+    core::LinuxFdAcquiredRelease(&acquired);
+    return rc;
 }
 
 i64 DoIoUringRegister(u64 fd, u64 op, u64 user_arg, u64 nr_args)
 {
-    (void)fd;
-    (void)op;
-    (void)user_arg;
-    (void)nr_args;
-    return kENOSYS;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    if (op > 0xFFFFFFFFULL || nr_args > 0xFFFFFFFFULL)
+        return kEINVAL;
+
+    const u32 masked_fd = static_cast<u32>(util::MaskedIndex(fd, 16));
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, masked_fd, fs::kLinuxFdStateIoUring, &acquired))
+        return kEBADF;
+
+    const u32 slot_idx = acquired.snapshot.first_cluster;
+    const i64 rc = fs::IoUringRegisterRing(p, slot_idx, static_cast<u32>(op), user_arg, static_cast<u32>(nr_args));
+    core::LinuxFdAcquiredRelease(&acquired);
+    return rc;
 }
 
 i64 DoPkeyAlloc(u64 flags, u64 init_val)

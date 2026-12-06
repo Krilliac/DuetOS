@@ -139,6 +139,8 @@
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
 #include "crypto/ed25519.h"
+#include "crypto/blake2s.h"
+#include "crypto/chacha20_poly1305.h"
 #include "net/wireless/eapol.h"
 #include "net/wireless/fourway.h"
 #include "net/wireless/gcmp.h"
@@ -168,10 +170,13 @@
 #include "drivers/usb/xhci.h"
 #include "net/net_smoke.h"
 #include "net/firewall.h"
+#include "net/nat.h"
 #include "net/stack.h"
 #include "net/tcp.h"
+#include "net/tcp_bbr.h"
 #include "net/tls.h"
 #include "net/tls_socket.h"
+#include "net/wireguard.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
 #include "drivers/storage/ahci.h"
@@ -185,6 +190,7 @@
 #include "fs/file_route.h"
 #include "fs/gpt.h"
 #include "fs/installer.h"
+#include "fs/io_uring.h"
 #include "fs/ntfs.h"
 #include "fs/updater.h"
 #include "apps/calculator.h"
@@ -2441,6 +2447,9 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha256SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha512SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Ed25519SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::ChaCha20Poly1305SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::Blake2sSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::wireguard::WireGuardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::HmacSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Pbkdf2SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::PrfSelfTest());
@@ -2643,6 +2652,9 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::env::EnvironmentMonitorStart();
 
     DUETOS_BOOT_SELFTEST(duetos::net::firewall::FwSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::nat::NatSelfTest());
+    duetos::net::nat::NatInit();
+    duetos::net::firewall::FwRegisterNatHook(&duetos::net::nat::NatFirewallHook);
 #ifdef DUETOS_DRSH_AUTOSTART
     // Red-team fixture only.  The `true` external-policy argument is
     // required because QEMU user-mode host forwarding arrives from the
@@ -2670,6 +2682,8 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::security::MePspGuardActivate();
     DUETOS_BOOT_SELFTEST(duetos::security::MePspGuardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::tcp::SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::tcp::TcpBbrSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::IoUringSelfTest());
     // Wireless data plane: full "join SSID → DHCP → ping gateway"
     // over a GCMP-encrypted link. Runs here because it needs the
     // IP stack (NetStackInit, above) live.

@@ -446,6 +446,16 @@ DUETOS_NO_SANITIZE_WRAP bool EcnOnEce(Tcb& t)
     // window edge after an ECN reduction.
     if (t.in_fast_recovery || static_cast<i32>(t.snd_una - t.ecn_react_seq) < 0)
         return false;
+    if (t.cc_algo == CcAlgo::Bbr)
+    {
+        const u32 mss = t.mss_send ? t.mss_send : 1u;
+        t.cwnd = BbrOnLoss(t.bbr, t.cwnd, mss);
+        t.ssthresh = t.cwnd;
+        if (t.accecn.mode != AccEcnMode::Accurate)
+            t.sent_cwr = true;
+        t.ecn_react_seq = t.snd_nxt;
+        return true;
+    }
     // Same CA hooks as the loss path: CUBIC beta-reduction when
     // enabled, Reno halving otherwise — but no retransmit (ECE/CE is
     // congestion-equivalent to loss without the drop).
@@ -872,10 +882,30 @@ void DropTcb(u32 idx)
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
     const u8 gen = u8(t.generation + 1);
+    t.cc_algo = CcAlgo::Cubic;
+    t.bbr = BbrState{};
     t.in_use = false;
     t.generation = gen;
     t.state = State::Closed;
     ++g_stats.closes;
+}
+
+void SetTcbCcAlgo(Tcb& t, CcAlgo algo)
+{
+    t.cc_algo = algo;
+    if (algo == CcAlgo::Bbr)
+    {
+        const u32 mss = t.mss_send ? t.mss_send : kDefaultMss;
+        BbrInit(t.bbr, mss, NowTicks());
+    }
+    else if (algo == CcAlgo::Cubic)
+    {
+        t.cubic.enabled = true;
+    }
+    else
+    {
+        t.cubic.enabled = false;
+    }
 }
 
 // -------------------------------------------------------------------
@@ -963,6 +993,8 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
     if (t.rtx_queue == nullptr)
         return 0;
     u32 acked = 0;
+    u32 bbr_rtt_ticks = 0;
+    const u64 ack_now = NowTicks();
     for (u32 i = 0; i < kRtxQueueMax; ++i)
     {
         SegmentBuf& sb = t.rtx_queue[i];
@@ -973,16 +1005,24 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
         {
             // Fully acked.
             acked += sb.len;
+            if (ack_now >= sb.ticks_sent)
+            {
+                const u32 seg_rtt = u32(ack_now - sb.ticks_sent);
+                if (seg_rtt > 0 && (bbr_rtt_ticks == 0 || seg_rtt < bbr_rtt_ticks))
+                    bbr_rtt_ticks = seg_rtt;
+            }
             // RTT sample — RFC-6298 §3 + Karn's algorithm: only
             // sample segments that were never retransmitted.
             // Approximation: trust the timestamp echo if present.
             if (has_timestamp && tsecr != 0)
             {
-                const u64 now = NowTicks();
+                const u64 now = ack_now;
                 const u64 sent = u64(tsecr);
                 if (now >= sent)
                 {
                     const u32 rtt = u32(now - sent);
+                    if (rtt > 0 && (bbr_rtt_ticks == 0 || rtt < bbr_rtt_ticks))
+                        bbr_rtt_ticks = rtt;
                     // CUBIC needs the minimum observed RTT (delay_min).
                     if (t.cubic.delay_min_ticks == 0 || rtt < t.cubic.delay_min_ticks)
                         t.cubic.delay_min_ticks = rtt;
@@ -1026,7 +1066,22 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
         // kill switch (cubic.enabled) reverts to pure NewReno.
         if (grow_cwnd)
         {
-            if (t.cwnd < t.ssthresh)
+            if (t.cc_algo == CcAlgo::Bbr)
+            {
+                const u32 mss = t.mss_send ? t.mss_send : kDefaultMss;
+                u32 interval_ticks = 0;
+                if (t.bbr.last_delivery_ticks != 0 && ack_now > t.bbr.last_delivery_ticks)
+                    interval_ticks = u32(ack_now - t.bbr.last_delivery_ticks);
+                else if (bbr_rtt_ticks > 0)
+                    interval_ticks = bbr_rtt_ticks;
+                else
+                    interval_ticks = 1u;
+                t.bbr.last_delivery_ticks = ack_now;
+                const u32 inflight = t.snd_nxt - t.snd_una;
+                const BbrRateSample rs{acked, interval_ticks, bbr_rtt_ticks, inflight, mss, t.sndbuf_count == 0, false};
+                t.cwnd = BbrOnAck(t.bbr, rs, t.cwnd, ack_now);
+            }
+            else if (t.cwnd < t.ssthresh)
                 t.cwnd += t.mss_send;
             else
             {
@@ -1436,7 +1491,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 if (t.dup_acks == 3 && !t.in_fast_recovery)
                 {
                     t.in_fast_recovery = true;
-                    if (t.cubic.enabled)
+                    if (t.cc_algo == CcAlgo::Bbr)
+                    {
+                        const u32 mss = t.mss_send ? t.mss_send : 1u;
+                        t.ssthresh = BbrOnLoss(t.bbr, t.cwnd, mss);
+                    }
+                    else if (t.cubic.enabled)
                     {
                         // CUBIC loss reaction: ssthresh = cwnd*beta (0.7),
                         // record W_max with fast-convergence, end the epoch.
@@ -1708,6 +1768,8 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
         return;
     }
     child.initializing = false;
+    child.cc_algo = CcAlgo::Cubic;
+    child.bbr = BbrState{};
     child.is_listener = false;
     child.state = State::SynRcvd;
     child.interface_binding = interface.binding;

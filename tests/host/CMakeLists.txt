@@ -824,6 +824,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
@@ -870,6 +871,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
@@ -1141,6 +1143,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
@@ -1272,6 +1275,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
@@ -1529,6 +1533,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
@@ -1568,6 +1573,7 @@ add_library(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
@@ -3012,4 +3018,29 @@ target_sources(
 # Wave 15: Device Manager full VirtIO class table + capability-gated Eject,
 # tactility-soak theme=duet alignment, and Wiki reconciliation invariants.
 add_host_test(apps_ux_wave15)
+
+# Wave 16: Linux io_uring (425/426/427) + B2-followup Step 3a per-CPU lockdep/soft_lockup/ctxsw-stack.
+add_host_test(iouring_b2_wave16)
+
+# Wave 16: DXBC SM4/SM5 shader VM, HLSL compiler + programmable Z/texture/blend rasterizer,
+# D3D11/D3D12 shader wiring, and 32-bit opengl32_32 3D software rasterizer.
+add_host_test(dxbc_d3d_opengl_wave16)
+
+# Wave 16: Win32 advapi32/advapi32_32 SID/ACL/SDDL/AccessCheck/Token/ETW,
+# rpcrt4 NDR/binding/UUID, ole32 MS-CFB v3/monikers/IMalloc, and iphlpapi MIB/LPM routes.
+add_host_test(win32_advapi_rpc_ole_wave16)
+
+# Wave 16: ChaCha20-Poly1305/XChaCha20 + BLAKE2s, WireGuard Noise_IKpsk2,
+# TCP BBR v1 integer congestion control, and stateful NAT/conntrack + RFC 1624 checksums.
+add_host_test(net_wireguard_bbr_nat_wave16)
+target_sources(
+    test_net_wireguard_bbr_nat_wave16
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/nat.cpp"
+)
 

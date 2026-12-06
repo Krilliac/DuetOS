@@ -179,8 +179,8 @@ named export is real. Page-level limits:
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
-| `advapi32_32` | 72 | `userland/libs/advapi32_32/` |
-| `advapi32` | 122 | `userland/libs/advapi32/` |
+| `advapi32_32` | 92 | `userland/libs/advapi32_32/` |
+| `advapi32` | 147 | `userland/libs/advapi32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
@@ -216,7 +216,7 @@ named export is real. Page-level limits:
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
-| `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
+| `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
 | `kernel32_32` | 239 | `userland/libs/kernel32_32/` |
 | `kernel32` | 622 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
@@ -229,14 +229,14 @@ named export is real. Page-level limits:
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 620 | `userland/libs/ntdll/` |
 | `ole32_32` | 24 | `userland/libs/ole32_32/` |
-| `ole32` | 39 | `userland/libs/ole32/` |
+| `ole32` | 52 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
 | `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `opengl32` | 111 | `userland/libs/opengl32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
-| `rpcrt4` | 22 | `userland/libs/rpcrt4/` |
+| `rpcrt4` | 35 | `userland/libs/rpcrt4/` |
 | `secur32` | 34 | `userland/libs/secur32/` |
 | `setupapi` | 45 | `userland/libs/setupapi/` |
 | `shcore` | 6 | `userland/libs/shcore/` |

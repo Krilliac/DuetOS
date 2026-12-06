@@ -44,6 +44,18 @@
 #define DUETOS_DX_RASTER_H
 
 #include "dx_shared.h"
+#include "dx_dxbc_vm.h"
+
+#if defined(__clang__)
+#define DXR_COLD __attribute__((noinline, minsize))
+#define DXR_MAYBE_UNUSED __attribute__((unused))
+#elif defined(__GNUC__)
+#define DXR_COLD __attribute__((noinline))
+#define DXR_MAYBE_UNUSED __attribute__((unused))
+#else
+#define DXR_COLD inline
+#define DXR_MAYBE_UNUSED
+#endif
 
 /* ---------------------------------------------------------------- *
  * Pixel write helpers                                              *
@@ -560,6 +572,496 @@ static DX_NO_BUILTIN inline DWORD dxr_read_color_rgba_f(const void* buf, UINT st
     float c[4];
     dx_memcpy(c, p, 16);
     return dxr_pack_rgba(c[0], c[1], c[2], c[3]);
+}
+
+/* ---------------------------------------------------------------- *
+ * Wave 16 Programmable Pipeline Rasterizer                         *
+ *                                                                  *
+ * Perspective-correct barycentric interpolation, 32-bit float      *
+ * Z-buffer with all 8 D3D11_COMPARISON_* modes + write mask,       *
+ * configurable alpha blending, 2D texture sampling (SRV + Sampler),*
+ * and real VS + PS dx_dxbc_vm execution.                           *
+ * ---------------------------------------------------------------- */
+
+#define DXR_CMP_NEVER 1u
+#define DXR_CMP_LESS 2u
+#define DXR_CMP_EQUAL 3u
+#define DXR_CMP_LESS_EQUAL 4u
+#define DXR_CMP_GREATER 5u
+#define DXR_CMP_NOT_EQUAL 6u
+#define DXR_CMP_GREATER_EQUAL 7u
+#define DXR_CMP_ALWAYS 8u
+
+#define DXR_BLEND_ZERO 1u
+#define DXR_BLEND_ONE 2u
+#define DXR_BLEND_SRC_COLOR 3u
+#define DXR_BLEND_INV_SRC_COLOR 4u
+#define DXR_BLEND_SRC_ALPHA 5u
+#define DXR_BLEND_INV_SRC_ALPHA 6u
+#define DXR_BLEND_DEST_ALPHA 7u
+#define DXR_BLEND_INV_DEST_ALPHA 8u
+#define DXR_BLEND_DEST_COLOR 9u
+#define DXR_BLEND_INV_DEST_COLOR 10u
+
+#define DXR_BLEND_OP_ADD 1u
+#define DXR_BLEND_OP_SUBTRACT 2u
+#define DXR_BLEND_OP_REV_SUBTRACT 3u
+#define DXR_BLEND_OP_MIN 4u
+#define DXR_BLEND_OP_MAX 5u
+
+#define DXR_MAX_ATTRS 7u
+
+typedef struct DxrDepthState
+{
+    BOOL enable;
+    BOOL write_enable;
+    UINT func; /* DXR_CMP_* (1..8; 0 defaults to DXR_CMP_LESS) */
+} DxrDepthState;
+
+typedef struct DxrBlendState
+{
+    BOOL enable;
+    UINT src_blend;
+    UINT dst_blend;
+    UINT blend_op;
+    UINT src_blend_alpha;
+    UINT dst_blend_alpha;
+    UINT blend_op_alpha;
+} DxrBlendState;
+
+typedef struct DxrPipelineState
+{
+    const DxbcProgram* vs;
+    const DxbcProgram* ps;
+    DxbcConstBuf vs_cb[DXBC_MAX_CB_SLOTS];
+    DxbcConstBuf ps_cb[DXBC_MAX_CB_SLOTS];
+    DxbcTexture2D ps_tex[DXBC_MAX_TEXTURES];
+    DxbcSampler ps_samp[DXBC_MAX_SAMPLERS];
+    DxrDepthState depth;
+    DxrBlendState blend;
+    int vp_x;
+    int vp_y;
+    int vp_w;
+    int vp_h;
+    int cull_mode; /* 0 = none, 1 = back, 2 = front */
+} DxrPipelineState;
+
+typedef struct DxrShaderVert
+{
+    DxbcVec4 pos; /* clip-space SV_Position (o0) */
+    DxbcVec4 attr[DXR_MAX_ATTRS];
+    UINT attr_count;
+} DxrShaderVert;
+
+static DXR_MAYBE_UNUSED inline int dxr_depth_compare(float z, float ref, UINT func)
+{
+    if (func == 0u)
+        func = DXR_CMP_LESS;
+    switch (func)
+    {
+    case DXR_CMP_NEVER:
+        return 0;
+    case DXR_CMP_LESS:
+        return z < ref;
+    case DXR_CMP_EQUAL:
+        return z == ref;
+    case DXR_CMP_LESS_EQUAL:
+        return z <= ref;
+    case DXR_CMP_GREATER:
+        return z > ref;
+    case DXR_CMP_NOT_EQUAL:
+        return z != ref;
+    case DXR_CMP_GREATER_EQUAL:
+        return z >= ref;
+    case DXR_CMP_ALWAYS:
+        return 1;
+    default:
+        return z <= ref;
+    }
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, float sa, float dc, float da)
+{
+    switch (factor)
+    {
+    case DXR_BLEND_ZERO:
+        return 0.0f;
+    case DXR_BLEND_ONE:
+        return 1.0f;
+    case DXR_BLEND_SRC_COLOR:
+        return sc;
+    case DXR_BLEND_INV_SRC_COLOR:
+        return 1.0f - sc;
+    case DXR_BLEND_SRC_ALPHA:
+        return sa;
+    case DXR_BLEND_INV_SRC_ALPHA:
+        return 1.0f - sa;
+    case DXR_BLEND_DEST_ALPHA:
+        return da;
+    case DXR_BLEND_INV_DEST_ALPHA:
+        return 1.0f - da;
+    case DXR_BLEND_DEST_COLOR:
+        return dc;
+    case DXR_BLEND_INV_DEST_COLOR:
+        return 1.0f - dc;
+    default:
+        return 1.0f;
+    }
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_combine(UINT op, float a, float b)
+{
+    switch (op)
+    {
+    case DXR_BLEND_OP_SUBTRACT:
+        return a - b;
+    case DXR_BLEND_OP_REV_SUBTRACT:
+        return b - a;
+    case DXR_BLEND_OP_MIN:
+        return a < b ? a : b;
+    case DXR_BLEND_OP_MAX:
+        return a > b ? a : b;
+    case DXR_BLEND_OP_ADD:
+    default:
+        return a + b;
+    }
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD dst_bgra, const DxrBlendState* bs)
+{
+    float sr = dxbc_clamp01(src->c[0]);
+    float sg = dxbc_clamp01(src->c[1]);
+    float sb = dxbc_clamp01(src->c[2]);
+    float sa = dxbc_clamp01(src->c[3]);
+    if (!bs || !bs->enable)
+        return dxr_pack_rgba(sr, sg, sb, sa);
+
+    const float inv255 = 1.0f / 255.0f;
+    float da = (float)((dst_bgra >> 24) & 0xFFu) * inv255;
+    float dr = (float)((dst_bgra >> 16) & 0xFFu) * inv255;
+    float dg = (float)((dst_bgra >> 8) & 0xFFu) * inv255;
+    float db = (float)(dst_bgra & 0xFFu) * inv255;
+
+    UINT sbf = bs->src_blend ? bs->src_blend : DXR_BLEND_SRC_ALPHA;
+    UINT dbf = bs->dst_blend ? bs->dst_blend : DXR_BLEND_INV_SRC_ALPHA;
+    UINT bop = bs->blend_op ? bs->blend_op : DXR_BLEND_OP_ADD;
+    UINT sbfa = bs->src_blend_alpha ? bs->src_blend_alpha : DXR_BLEND_ONE;
+    UINT dbfa = bs->dst_blend_alpha ? bs->dst_blend_alpha : DXR_BLEND_INV_SRC_ALPHA;
+    UINT bopa = bs->blend_op_alpha ? bs->blend_op_alpha : DXR_BLEND_OP_ADD;
+
+    float rr =
+        dxr_blend_combine(bop, sr * dxr_blend_factor(sbf, sr, sa, dr, da), dr * dxr_blend_factor(dbf, sr, sa, dr, da));
+    float rg =
+        dxr_blend_combine(bop, sg * dxr_blend_factor(sbf, sg, sa, dg, da), dg * dxr_blend_factor(dbf, sg, sa, dg, da));
+    float rb =
+        dxr_blend_combine(bop, sb * dxr_blend_factor(sbf, sb, sa, db, da), db * dxr_blend_factor(dbf, sb, sa, db, da));
+    float ra = dxr_blend_combine(bopa, sa * dxr_blend_factor(sbfa, sa, sa, da, da),
+                                 da * dxr_blend_factor(dbfa, sa, sa, da, da));
+    return dxr_pack_rgba(rr, rg, rb, ra);
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED int dxr_run_vs(const DxrPipelineState* pipe, const DxbcVec4* inputs, UINT input_count,
+                                                DxrShaderVert* out_v)
+{
+    if (!pipe || !out_v)
+        return 0;
+    dx_memzero(out_v, sizeof(*out_v));
+    if (pipe->vs && pipe->vs->valid)
+    {
+        DxbcState st;
+        dx_memzero(&st, sizeof(st));
+        UINT n = input_count < DXBC_MAX_INPUTS ? input_count : DXBC_MAX_INPUTS;
+        for (UINT i = 0u; i < n; ++i)
+            st.v[i] = inputs[i];
+        for (UINT i = 0u; i < DXBC_MAX_CB_SLOTS; ++i)
+            st.cb[i] = pipe->vs_cb[i];
+        if (dxbc_exec(pipe->vs, &st) != DXBC_EXEC_OK)
+            return 0;
+        out_v->pos = st.o[0];
+        UINT ac = pipe->vs->output_count > 1u ? (pipe->vs->output_count - 1u) : 2u;
+        if (ac > DXR_MAX_ATTRS)
+            ac = DXR_MAX_ATTRS;
+        out_v->attr_count = ac;
+        for (UINT i = 0u; i < ac; ++i)
+            out_v->attr[i] = st.o[i + 1u];
+        return 1;
+    }
+    /* Pass-through when no VS bytecode is bound */
+    if (input_count > 0u)
+        out_v->pos = inputs[0];
+    else
+        out_v->pos.c[3] = 1.0f;
+    UINT ac = input_count > 1u ? (input_count - 1u) : 0u;
+    if (ac > DXR_MAX_ATTRS)
+        ac = DXR_MAX_ATTRS;
+    out_v->attr_count = ac;
+    for (UINT i = 0u; i < ac; ++i)
+        out_v->attr[i] = inputs[i + 1u];
+    return 1;
+}
+
+static DXR_MAYBE_UNUSED inline float dxr_clip_dist(const DxrShaderVert* v, int plane)
+{
+    switch (plane)
+    {
+    case 0:
+        return v->pos.c[3] - 0.001f;
+    case 1:
+        return v->pos.c[2];
+    case 2:
+        return v->pos.c[3] - v->pos.c[2];
+    case 3:
+        return v->pos.c[3] + v->pos.c[0];
+    case 4:
+        return v->pos.c[3] - v->pos.c[0];
+    case 5:
+        return v->pos.c[3] + v->pos.c[1];
+    default:
+        return v->pos.c[3] - v->pos.c[1];
+    }
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED int dxr_clip_shader_poly(const DxrShaderVert* in_v, int in_n, DxrShaderVert* out_v,
+                                                          int plane)
+{
+    if (in_n <= 0)
+        return 0;
+    int out_n = 0;
+    const DxrShaderVert* prev = &in_v[in_n - 1];
+    float prev_d = dxr_clip_dist(prev, plane);
+    for (int i = 0; i < in_n; ++i)
+    {
+        const DxrShaderVert* cur = &in_v[i];
+        float cur_d = dxr_clip_dist(cur, plane);
+        int prev_in = (prev_d >= 0.0f);
+        int cur_in = (cur_d >= 0.0f);
+        if (prev_in != cur_in && out_n < 12)
+        {
+            float denom = prev_d - cur_d;
+            float t = (dxbc_fabsf(denom) > 1e-8f) ? dxbc_clamp01(prev_d / denom) : 0.0f;
+            DxrShaderVert* iv = &out_v[out_n++];
+            iv->attr_count = prev->attr_count;
+            for (int k = 0; k < 4; ++k)
+                iv->pos.c[k] = prev->pos.c[k] + t * (cur->pos.c[k] - prev->pos.c[k]);
+            for (UINT a = 0u; a < prev->attr_count && a < DXR_MAX_ATTRS; ++a)
+                for (int k = 0; k < 4; ++k)
+                    iv->attr[a].c[k] = prev->attr[a].c[k] + t * (cur->attr[a].c[k] - prev->attr[a].c[k]);
+        }
+        if (cur_in && out_n < 12)
+            dx_memcpy(&out_v[out_n++], cur, sizeof(DxrShaderVert));
+        prev = cur;
+        prev_d = cur_d;
+    }
+    return out_n;
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer* bb, const DxrPipelineState* pipe,
+                                                                    const DxrShaderVert* v0, const DxrShaderVert* v1,
+                                                                    const DxrShaderVert* v2)
+{
+    if (!bb || !bb->pixels || !pipe)
+        return;
+    if (v0->pos.c[3] <= 0.0001f || v1->pos.c[3] <= 0.0001f || v2->pos.c[3] <= 0.0001f)
+        return;
+
+    float iw0 = 1.0f / v0->pos.c[3];
+    float iw1 = 1.0f / v1->pos.c[3];
+    float iw2 = 1.0f / v2->pos.c[3];
+
+    float sx0 = (float)pipe->vp_x + (v0->pos.c[0] * iw0 * 0.5f + 0.5f) * (float)pipe->vp_w;
+    float sy0 = (float)pipe->vp_y + (1.0f - (v0->pos.c[1] * iw0 * 0.5f + 0.5f)) * (float)pipe->vp_h;
+    float sz0 = dxbc_clamp01(v0->pos.c[2] * iw0);
+
+    float sx1 = (float)pipe->vp_x + (v1->pos.c[0] * iw1 * 0.5f + 0.5f) * (float)pipe->vp_w;
+    float sy1 = (float)pipe->vp_y + (1.0f - (v1->pos.c[1] * iw1 * 0.5f + 0.5f)) * (float)pipe->vp_h;
+    float sz1 = dxbc_clamp01(v1->pos.c[2] * iw1);
+
+    float sx2 = (float)pipe->vp_x + (v2->pos.c[0] * iw2 * 0.5f + 0.5f) * (float)pipe->vp_w;
+    float sy2 = (float)pipe->vp_y + (1.0f - (v2->pos.c[1] * iw2 * 0.5f + 0.5f)) * (float)pipe->vp_h;
+    float sz2 = dxbc_clamp01(v2->pos.c[2] * iw2);
+
+    const DxrShaderVert* pv0 = v0;
+    const DxrShaderVert* pv1 = v1;
+    const DxrShaderVert* pv2 = v2;
+
+    float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+    if (area > -1e-4f && area < 1e-4f)
+        return;
+    if (area < 0.0f)
+    {
+        if (pipe->cull_mode == 1)
+            return;
+        float tx = sx1;
+        sx1 = sx2;
+        sx2 = tx;
+        float ty = sy1;
+        sy1 = sy2;
+        sy2 = ty;
+        float tz = sz1;
+        sz1 = sz2;
+        sz2 = tz;
+        float tiw = iw1;
+        iw1 = iw2;
+        iw2 = tiw;
+        const DxrShaderVert* tp = pv1;
+        pv1 = pv2;
+        pv2 = tp;
+        area = -area;
+    }
+    else if (pipe->cull_mode == 2)
+    {
+        return;
+    }
+
+    int min_x = (int)dxbc_floorf(sx0 < sx1 ? (sx0 < sx2 ? sx0 : sx2) : (sx1 < sx2 ? sx1 : sx2));
+    int min_y = (int)dxbc_floorf(sy0 < sy1 ? (sy0 < sy2 ? sy0 : sy2) : (sy1 < sy2 ? sy1 : sy2));
+    int max_x = (int)dxbc_ceilf(sx0 > sx1 ? (sx0 > sx2 ? sx0 : sx2) : (sx1 > sx2 ? sx1 : sx2));
+    int max_y = (int)dxbc_ceilf(sy0 > sy1 ? (sy0 > sy2 ? sy0 : sy2) : (sy1 > sy2 ? sy1 : sy2));
+
+    if (min_x < 0)
+        min_x = 0;
+    if (min_y < 0)
+        min_y = 0;
+    if (max_x >= (int)bb->width)
+        max_x = (int)bb->width - 1;
+    if (max_y >= (int)bb->height)
+        max_y = (int)bb->height - 1;
+    if (min_x > max_x || min_y > max_y)
+        return;
+
+    float inv_area = 1.0f / area;
+    DWORD* px = (DWORD*)bb->pixels;
+    float* zbuf = pipe->depth.enable ? bb->depth : NULL;
+    UINT pitch = bb->width;
+    UINT ac = pv0->attr_count;
+    if (ac > DXR_MAX_ATTRS)
+        ac = DXR_MAX_ATTRS;
+
+    DxbcState ps_st;
+    int has_ps = (pipe->ps && pipe->ps->valid) ? 1 : 0;
+    if (has_ps)
+    {
+        dx_memzero(&ps_st, sizeof(ps_st));
+        for (UINT i = 0u; i < DXBC_MAX_CB_SLOTS; ++i)
+            ps_st.cb[i] = pipe->ps_cb[i];
+        for (UINT i = 0u; i < DXBC_MAX_TEXTURES; ++i)
+            ps_st.tex[i] = pipe->ps_tex[i];
+        for (UINT i = 0u; i < DXBC_MAX_SAMPLERS; ++i)
+            ps_st.samp[i] = pipe->ps_samp[i];
+    }
+
+    for (int y = min_y; y <= max_y; ++y)
+    {
+        float py = (float)y + 0.5f;
+        UINT row_idx = (UINT)y * pitch;
+        for (int x = min_x; x <= max_x; ++x)
+        {
+            float px_f = (float)x + 0.5f;
+            float e0 = (sx1 - px_f) * (sy2 - py) - (sy1 - py) * (sx2 - px_f);
+            float e1 = (sx2 - px_f) * (sy0 - py) - (sy2 - py) * (sx0 - px_f);
+            float e2 = (sx0 - px_f) * (sy1 - py) - (sy0 - py) * (sx1 - px_f);
+            if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f)
+                continue;
+
+            float b0 = e0 * inv_area;
+            float b1 = e1 * inv_area;
+            float b2 = e2 * inv_area;
+            float z = b0 * sz0 + b1 * sz1 + b2 * sz2;
+
+            UINT idx = row_idx + (UINT)x;
+            if (zbuf && !dxr_depth_compare(z, zbuf[idx], pipe->depth.func))
+                continue;
+
+            float pw0 = b0 * iw0;
+            float pw1 = b1 * iw1;
+            float pw2 = b2 * iw2;
+            float pw_sum = pw0 + pw1 + pw2;
+            float inv_pw = (pw_sum > 1e-12f) ? (1.0f / pw_sum) : 1.0f;
+
+            DxbcVec4 out_col = {{1.0f, 1.0f, 1.0f, 1.0f}};
+            if (has_ps)
+            {
+                ps_st.v[0].c[0] = px_f;
+                ps_st.v[0].c[1] = py;
+                ps_st.v[0].c[2] = z;
+                ps_st.v[0].c[3] = pw_sum;
+                for (UINT a = 0u; a < ac && a + 1u < DXBC_MAX_INPUTS; ++a)
+                {
+                    for (int k = 0; k < 4; ++k)
+                        ps_st.v[a + 1u].c[k] =
+                            (pw0 * pv0->attr[a].c[k] + pw1 * pv1->attr[a].c[k] + pw2 * pv2->attr[a].c[k]) * inv_pw;
+                }
+                if (dxbc_exec(pipe->ps, &ps_st) != DXBC_EXEC_OK || ps_st.discarded)
+                    continue;
+                out_col = ps_st.o[0];
+            }
+            else
+            {
+                if (ac > 0u)
+                {
+                    for (int k = 0; k < 4; ++k)
+                        out_col.c[k] =
+                            (pw0 * pv0->attr[0].c[k] + pw1 * pv1->attr[0].c[k] + pw2 * pv2->attr[0].c[k]) * inv_pw;
+                }
+                if (pipe->ps_tex[0].pixels && ac > 1u)
+                {
+                    float u = (pw0 * pv0->attr[1].c[0] + pw1 * pv1->attr[1].c[0] + pw2 * pv2->attr[1].c[0]) * inv_pw;
+                    float v = (pw0 * pv0->attr[1].c[1] + pw1 * pv1->attr[1].c[1] + pw2 * pv2->attr[1].c[1]) * inv_pw;
+                    DxbcVec4 tc = dxbc_sample_2d(&pipe->ps_tex[0], &pipe->ps_samp[0], u, v);
+                    for (int k = 0; k < 4; ++k)
+                        out_col.c[k] *= tc.c[k];
+                }
+            }
+
+            if (zbuf && pipe->depth.write_enable)
+                zbuf[idx] = z;
+            px[idx] = dxr_blend_rgba(&out_col, px[idx], &pipe->blend);
+        }
+    }
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_shader_tri(DxBackBuffer* bb, const DxrPipelineState* pipe,
+                                                            const DxrShaderVert* a, const DxrShaderVert* b,
+                                                            const DxrShaderVert* c)
+{
+    if (!bb || !bb->pixels || !pipe || !a || !b || !c)
+        return;
+    /* Trivial frustum reject */
+    if ((a->pos.c[3] <= 0.001f && b->pos.c[3] <= 0.001f && c->pos.c[3] <= 0.001f) ||
+        (a->pos.c[2] < 0.0f && b->pos.c[2] < 0.0f && c->pos.c[2] < 0.0f) ||
+        (a->pos.c[2] > a->pos.c[3] && b->pos.c[2] > b->pos.c[3] && c->pos.c[2] > c->pos.c[3]))
+        return;
+
+    int inside = (a->pos.c[3] > 0.001f && b->pos.c[3] > 0.001f && c->pos.c[3] > 0.001f && a->pos.c[2] >= 0.0f &&
+                  b->pos.c[2] >= 0.0f && c->pos.c[2] >= 0.0f && a->pos.c[2] <= a->pos.c[3] &&
+                  b->pos.c[2] <= b->pos.c[3] && c->pos.c[2] <= c->pos.c[3] && a->pos.c[0] >= -a->pos.c[3] &&
+                  b->pos.c[0] >= -b->pos.c[3] && c->pos.c[0] >= -c->pos.c[3] && a->pos.c[0] <= a->pos.c[3] &&
+                  b->pos.c[0] <= b->pos.c[3] && c->pos.c[0] <= c->pos.c[3] && a->pos.c[1] >= -a->pos.c[3] &&
+                  b->pos.c[1] >= -b->pos.c[3] && c->pos.c[1] >= -c->pos.c[3] && a->pos.c[1] <= a->pos.c[3] &&
+                  b->pos.c[1] <= b->pos.c[3] && c->pos.c[1] <= c->pos.c[3]);
+    if (inside)
+    {
+        dxr_raster_clipped_shader_tri(bb, pipe, a, b, c);
+        return;
+    }
+
+    DxrShaderVert buf_a[12];
+    DxrShaderVert buf_b[12];
+    dx_memcpy(&buf_a[0], a, sizeof(DxrShaderVert));
+    dx_memcpy(&buf_a[1], b, sizeof(DxrShaderVert));
+    dx_memcpy(&buf_a[2], c, sizeof(DxrShaderVert));
+    int n = 3;
+    const DxrShaderVert* src = buf_a;
+    DxrShaderVert* dst = buf_b;
+    for (int p = 0; p < 7 && n >= 3; ++p)
+    {
+        n = dxr_clip_shader_poly(src, n, dst, p);
+        const DxrShaderVert* tmp_s = dst;
+        dst = (dst == buf_b) ? buf_a : buf_b;
+        src = tmp_s;
+    }
+    for (int i = 1; i + 1 < n; ++i)
+        dxr_raster_clipped_shader_tri(bb, pipe, &src[0], &src[i], &src[i + 1]);
 }
 
 #endif /* DUETOS_DX_RASTER_H */

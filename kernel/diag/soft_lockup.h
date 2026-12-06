@@ -92,6 +92,21 @@ void SoftLockupEnable();
 /// Non-zero is a kernel bug to triage.
 u64 SoftLockupWarningsEmitted();
 
+/// Clamp a raw CPU id into a valid per-CPU soft-lockup slot (`[0, max_cpus)`).
+/// Out-of-range IDs fail safe to slot 0 (BSP).
+inline constexpr u32 SoftLockupClampCpuSlot(u32 cpu_id, u32 max_cpus)
+{
+    return (max_cpus > 0 && cpu_id < max_cpus) ? cpu_id : 0u;
+}
+
+/// Diagnostic read of a specific CPU slot's current consecutive-tick streak
+/// (clamped `< acpi::kMaxCpus`).
+u64 SoftLockupCpuStreak(u32 cpu_id);
+
+/// Diagnostic read of a specific CPU slot's last observed running TID
+/// (clamped `< acpi::kMaxCpus`).
+u64 SoftLockupCpuLastTid(u32 cpu_id);
+
 /// Boot-time self-test. Drives the state machine directly with
 /// synthesised tick + TID inputs:
 ///   - Same TID for `kSoftLockupThresholdTicks + 1` consecutive

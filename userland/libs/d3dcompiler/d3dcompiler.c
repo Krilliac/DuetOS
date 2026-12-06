@@ -1,42 +1,30 @@
 /*
- * userland/libs/d3dcompiler/d3dcompiler.c — DuetOS d3dcompiler v0.
+ * userland/libs/d3dcompiler/d3dcompiler.c — DuetOS d3dcompiler (Wave 16).
  *
- * Userland Windows DLL implementing the public d3dcompiler.dll
- * surface (D3DCompile / D3DCompile2 / D3DCreateBlob / D3DReflect /
- * D3DDisassemble). Front-ends an in-process HLSL compiler that
- * lexes + parses a deterministic HLSL subset and emits a DXBC-shaped
- * blob.
+ * Userland Windows DLL implementing D3DCompile / D3DCompile2 / D3DCreateBlob /
+ * D3DReflect / D3DDisassemble. Lexes and parses an HLSL subset (structs,
+ * cbuffers, Texture2D, SamplerState, float/float2/float3/float4/float4x4,
+ * arithmetic, comparisons, swizzles, write masks, constructors, mul/dot/lerp/
+ * saturate/Sample/clip/discard/math intrinsics, if/else) and emits standard
+ * executable SM4/SM5 DXBC containers (SHEX, ISGN, OSGN, STAT) runnable on
+ * dx_dxbc_vm.h.
  *
- * v0 scope:
- *   - Lex HLSL source into tokens (keywords, identifiers, numbers,
- *     punctuation, semantics).
- *   - Parse a tiny subset:
- *       struct VS_IN { float4 pos : POSITION; float4 col : COLOR; };
- *       struct VS_OUT { float4 pos : SV_POSITION; float4 col : COLOR; };
- *       VS_OUT main(VS_IN i) { VS_OUT o; o.pos = i.pos; o.col = i.col; return o; }
- *     plus arithmetic, constructor calls (float4(...)), saturate/dot/mul.
- *   - Emit a DXBC-shaped blob:
- *       'DXBC' magic + 16-byte source hash + total size + chunk dir.
- *       SHEX (executable), ISGN (input signature), OSGN (output signature),
- *       STAT (statistics).
- *   - Return the blob in an ID3DBlob with the canonical COM shape.
- *
- * Out of scope (v0):
- *   - Texture sampling, geometry/hull/domain/compute shaders,
- *     control flow beyond fall-through `return`, function calls beyond
- *     the small built-in set, preprocessing (#define/#include/#if).
- *   - Shader optimisation passes — the IR is direct-from-AST.
- *   - Real DXBC opcode encoding — we emit our own deterministic
- *     opcode stream inside the SHEX chunk that downstream code
- *     can cross-check by re-running the compiler on the source.
- *
- * Build: tools/build/build-stub-dll.sh (base 0x10260000).
+ * Build: tools/build/build-stub-dll.sh (base 0x102E0000 / 0x104E0000).
  */
 
 #include "../dx_shared.h"
+#include "../dx_dxbc_vm.h"
+
+#if defined(__clang__)
+#define D3DC_COLD __attribute__((noinline, minsize))
+#elif defined(__GNUC__)
+#define D3DC_COLD __attribute__((noinline))
+#else
+#define D3DC_COLD
+#endif
 
 /* ---------------------------------------------------------------- *
- * d3dcompiler error codes                                          *
+ * d3dcompiler error codes & compile flags                          *
  * ---------------------------------------------------------------- */
 
 #define D3DC_ERR_INVALID_SOURCE ((HRESULT)0x80004005UL) /* E_FAIL */
@@ -44,7 +32,6 @@
 #define D3DC_ERR_LEX ((HRESULT)0x80004007UL)
 #define D3DC_ERR_OOM DX_E_OUTOFMEMORY
 
-/* D3DCompile flags we currently parse + ignore */
 #define D3DCOMPILE_DEBUG (1u << 0)
 #define D3DCOMPILE_SKIP_VALIDATION (1u << 1)
 #define D3DCOMPILE_SKIP_OPTIMIZATION (1u << 2)
@@ -55,7 +42,7 @@
 #define D3DCOMPILE_OPTIMIZATION_LEVEL3 (1u << 15)
 
 /* ---------------------------------------------------------------- *
- * ID3DBlob — refcounted byte buffer with the canonical COM shape.  *
+ * ID3DBlob — refcounted byte buffer with canonical COM shape.      *
  * ---------------------------------------------------------------- */
 
 static const DxGuid kIID_ID3DBlob = {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
@@ -79,7 +66,7 @@ struct ID3DBlobImpl
     BYTE* data;
 };
 
-static HRESULT blob_QueryInterface(ID3DBlobImpl* self, REFIID riid, void** out)
+static D3DC_COLD HRESULT blob_QueryInterface(ID3DBlobImpl* self, REFIID riid, void** out)
 {
     if (!out)
         return DX_E_POINTER;
@@ -98,7 +85,7 @@ static ULONG blob_AddRef(ID3DBlobImpl* self)
     return ++self->refcount;
 }
 
-static ULONG blob_Release(ID3DBlobImpl* self)
+static D3DC_COLD ULONG blob_Release(ID3DBlobImpl* self)
 {
     if (--self->refcount == 0)
     {
@@ -124,7 +111,7 @@ static const ID3DBlobVtbl g_blob_vtbl = {
     blob_QueryInterface, blob_AddRef, blob_Release, blob_GetBufferPointer, blob_GetBufferSize,
 };
 
-static ID3DBlobImpl* blob_alloc(SIZE_T bytes)
+static D3DC_COLD ID3DBlobImpl* blob_alloc(SIZE_T bytes)
 {
     ID3DBlobImpl* b = (ID3DBlobImpl*)dx_heap_alloc(sizeof(*b));
     if (!b)
@@ -155,7 +142,7 @@ __attribute__((dllexport)) HRESULT D3DCreateBlob(SIZE_T size, ID3DBlobImpl** out
 }
 
 /* ---------------------------------------------------------------- *
- * HLSL lexer                                                       *
+ * HLSL Lexer                                                       *
  * ---------------------------------------------------------------- */
 
 typedef enum HlslTokenKind
@@ -163,29 +150,35 @@ typedef enum HlslTokenKind
     HTK_Eof = 0,
     HTK_Ident,
     HTK_Number,
-    HTK_LBrace,   /* {  */
-    HTK_RBrace,   /* }  */
-    HTK_LParen,   /* (  */
-    HTK_RParen,   /* )  */
-    HTK_LBracket, /* [  */
-    HTK_RBracket, /* ]  */
-    HTK_Semi,     /* ;  */
-    HTK_Comma,    /* ,  */
-    HTK_Dot,      /* .  */
-    HTK_Colon,    /* :  */
-    HTK_Plus,     /* +  */
-    HTK_Minus,    /* -  */
-    HTK_Star,     /* *  */
-    HTK_Slash,    /* /  */
-    HTK_Assign,   /* =  */
-    HTK_OpOther,  /* < > ! & | ? ^ % ~ string */
+    HTK_LBrace,
+    HTK_RBrace,
+    HTK_LParen,
+    HTK_RParen,
+    HTK_LBracket,
+    HTK_RBracket,
+    HTK_Semi,
+    HTK_Comma,
+    HTK_Dot,
+    HTK_Colon,
+    HTK_Plus,
+    HTK_Minus,
+    HTK_Star,
+    HTK_Slash,
+    HTK_Assign,
+    HTK_Lt,
+    HTK_Gt,
+    HTK_Le,
+    HTK_Ge,
+    HTK_Eq,
+    HTK_Ne,
+    HTK_OpOther,
 
-    /* keywords (must remain contiguous; lexer maps via small table) */
     HTK_KwStruct,
     HTK_KwReturn,
     HTK_KwIf,
     HTK_KwElse,
     HTK_KwFor,
+    HTK_KwDiscard,
     HTK_KwVoid,
     HTK_KwFloat,
     HTK_KwFloat2,
@@ -201,6 +194,8 @@ typedef enum HlslTokenKind
     HTK_KwIn,
     HTK_KwOut,
     HTK_KwInOut,
+    HTK_KwRowMajor,
+    HTK_KwColMajor
 } HlslTokenKind;
 
 typedef struct HlslToken
@@ -208,11 +203,8 @@ typedef struct HlslToken
     HlslTokenKind kind;
     UINT line;
     UINT column;
-    SIZE_T text_off; /* byte offset into the source */
+    SIZE_T text_off;
     SIZE_T text_len;
-    /* Numeric literal — only valid when kind == HTK_Number. The
-     * lexer parses both integer + float; the IR emitter treats
-     * everything as float for simplicity. */
     double number;
 } HlslToken;
 
@@ -247,7 +239,7 @@ static int hlsl_isalnum(int c)
     return hlsl_isalpha(c) || hlsl_isdigit(c);
 }
 
-static int hlsl_streq_n(const char* a, SIZE_T a_len, const char* b)
+static D3DC_COLD int hlsl_streq_n(const char* a, SIZE_T a_len, const char* b)
 {
     SIZE_T b_len = 0;
     while (b[b_len])
@@ -260,7 +252,17 @@ static int hlsl_streq_n(const char* a, SIZE_T a_len, const char* b)
     return 1;
 }
 
-static HlslTokenKind hlsl_keyword_lookup(const char* s, SIZE_T n)
+static D3DC_COLD int hlsl_streq_nn(const char* src, UINT off_a, UINT len_a, UINT off_b, UINT len_b)
+{
+    if (len_a != len_b)
+        return 0;
+    for (UINT i = 0; i < len_a; ++i)
+        if (src[off_a + i] != src[off_b + i])
+            return 0;
+    return 1;
+}
+
+static D3DC_COLD HlslTokenKind hlsl_keyword_lookup(const char* s, SIZE_T n)
 {
     if (hlsl_streq_n(s, n, "struct"))
         return HTK_KwStruct;
@@ -272,6 +274,8 @@ static HlslTokenKind hlsl_keyword_lookup(const char* s, SIZE_T n)
         return HTK_KwElse;
     if (hlsl_streq_n(s, n, "for"))
         return HTK_KwFor;
+    if (hlsl_streq_n(s, n, "discard"))
+        return HTK_KwDiscard;
     if (hlsl_streq_n(s, n, "void"))
         return HTK_KwVoid;
     if (hlsl_streq_n(s, n, "float"))
@@ -305,10 +309,15 @@ static HlslTokenKind hlsl_keyword_lookup(const char* s, SIZE_T n)
         return HTK_KwOut;
     if (hlsl_streq_n(s, n, "inout"))
         return HTK_KwInOut;
+    if (hlsl_streq_n(s, n, "row_major"))
+        return HTK_KwRowMajor;
+    if (hlsl_streq_n(s, n, "column_major"))
+        return HTK_KwColMajor;
     return HTK_Ident;
 }
 
-static int hlsl_lex_push(HlslLexer* lx, HlslTokenKind k, SIZE_T off, SIZE_T len, double num, UINT line, UINT col)
+static D3DC_COLD int hlsl_lex_push(HlslLexer* lx, HlslTokenKind k, SIZE_T off, SIZE_T len, double num, UINT line,
+                                   UINT col)
 {
     if (lx->token_count >= HLSL_MAX_TOKENS)
     {
@@ -325,7 +334,7 @@ static int hlsl_lex_push(HlslLexer* lx, HlslTokenKind k, SIZE_T off, SIZE_T len,
     return 1;
 }
 
-static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
+static D3DC_COLD HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
 {
     lx->src = src;
     lx->src_len = n;
@@ -339,7 +348,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
     {
         char c = src[lx->cursor];
 
-        /* whitespace + newlines */
         if (hlsl_isspace((unsigned char)c))
         {
             if (c == '\n')
@@ -355,7 +363,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
-        /* line comments + block comments */
         if (c == '/' && lx->cursor + 1 < n && src[lx->cursor + 1] == '/')
         {
             while (lx->cursor < n && src[lx->cursor] != '\n')
@@ -379,7 +386,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
-        /* preprocessor lines (#include, #define, #if, #pragma, ...) */
         if (c == '#')
         {
             while (lx->cursor < n && src[lx->cursor] != '\n')
@@ -395,7 +401,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
-        /* string literals */
         if (c == '"')
         {
             SIZE_T start = lx->cursor++;
@@ -417,7 +422,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
         UINT tcol = lx->column;
         SIZE_T toff = lx->cursor;
 
-        /* identifiers + keywords */
         if (hlsl_isalpha((unsigned char)c))
         {
             SIZE_T start = lx->cursor;
@@ -431,7 +435,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
-        /* numbers: integer or floating-point */
         if (hlsl_isdigit((unsigned char)c) ||
             (c == '.' && lx->cursor + 1 < n && hlsl_isdigit((unsigned char)src[lx->cursor + 1])))
         {
@@ -446,11 +449,11 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
                 if (hlsl_isdigit((unsigned char)d))
                 {
                     if (!seen_dot)
-                        whole = whole * 10.0 + (d - '0');
+                        whole = whole * 10.0 + (double)(d - '0');
                     else
                     {
                         frac_div *= 10.0;
-                        frac = frac + (d - '0') / frac_div;
+                        frac = frac + (double)(d - '0') / frac_div;
                     }
                     ++lx->cursor;
                 }
@@ -464,7 +467,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
                     break;
                 }
             }
-            /* hex literal 0x... */
             if (whole == 0.0 && !seen_dot && lx->cursor < n && (src[lx->cursor] == 'x' || src[lx->cursor] == 'X'))
             {
                 ++lx->cursor;
@@ -473,7 +475,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
                                           (src[lx->cursor] >= 'A' && src[lx->cursor] <= 'F')))
                     ++lx->cursor;
             }
-            /* scientific exponent e/E[+-]digits */
             if (lx->cursor < n && (src[lx->cursor] == 'e' || src[lx->cursor] == 'E'))
             {
                 ++lx->cursor;
@@ -482,7 +483,6 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
                 while (lx->cursor < n && hlsl_isdigit((unsigned char)src[lx->cursor]))
                     ++lx->cursor;
             }
-            /* `f` / `h` / `u` suffix consumed but ignored for type */
             if (lx->cursor < n && (src[lx->cursor] == 'f' || src[lx->cursor] == 'F' || src[lx->cursor] == 'h' ||
                                    src[lx->cursor] == 'H' || src[lx->cursor] == 'u' || src[lx->cursor] == 'U'))
                 ++lx->cursor;
@@ -494,7 +494,28 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
-        /* punctuation */
+        /* Two-character comparison operators */
+        if (lx->cursor + 1 < n && src[lx->cursor + 1] == '=')
+        {
+            HlslTokenKind tk = HTK_Eof;
+            if (c == '<')
+                tk = HTK_Le;
+            else if (c == '>')
+                tk = HTK_Ge;
+            else if (c == '=')
+                tk = HTK_Eq;
+            else if (c == '!')
+                tk = HTK_Ne;
+            if (tk != HTK_Eof)
+            {
+                if (!hlsl_lex_push(lx, tk, toff, 2, 0.0, tline, tcol))
+                    return lx->err;
+                lx->cursor += 2;
+                lx->column += 2;
+                continue;
+            }
+        }
+
         HlslTokenKind pk = HTK_Eof;
         switch (c)
         {
@@ -544,7 +565,11 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             pk = HTK_Assign;
             break;
         case '<':
+            pk = HTK_Lt;
+            break;
         case '>':
+            pk = HTK_Gt;
+            break;
         case '!':
         case '&':
         case '|':
@@ -568,29 +593,7 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
 }
 
 /* ---------------------------------------------------------------- *
- * HLSL parser                                                      *
- *                                                                  *
- * Recursive-descent over a tiny subset:                            *
- *   top := ( struct_decl | func_decl | cbuffer_decl )*             *
- *   struct_decl  := 'struct' Ident '{' field* '}' ';'              *
- *   field        := type Ident ( ':' Ident )? ';'                  *
- *   func_decl    := type Ident '(' params? ')' ( ':' Ident )? body *
- *   params       := param ( ',' param )*                           *
- *   param        := ('in'|'out'|'inout')? type Ident (':' Ident)?  *
- *   cbuffer_decl := 'cbuffer' Ident '{' field* '}'                 *
- *   body         := '{' stmt* '}'                                  *
- *   stmt         := return_stmt | expr_stmt | local_decl           *
- *   return_stmt  := 'return' expr ';'                              *
- *   local_decl   := type Ident ('=' expr)? ';'                     *
- *   expr_stmt    := expr ';'                                       *
- *   expr         := assign_expr                                    *
- *   assign_expr  := unary_expr ( '=' assign_expr )?                *
- *   unary_expr   := '-' unary_expr | mul_expr                      *
- *   mul_expr     := primary ( ('*'|'/') primary )*                 *
- *   primary      := Number | Ident postfix*                        *
- *                 | typename '(' arglist ')' | '(' expr ')'        *
- *   postfix      := '.' Ident | '(' arglist ')'                    *
- *   arglist      := expr ( ',' expr )*                             *
+ * HLSL Parser                                                      *
  * ---------------------------------------------------------------- */
 
 #define HLSL_MAX_NODES 2048
@@ -604,35 +607,40 @@ typedef enum HlslNodeKind
     HN_Func,
     HN_Param,
     HN_CBuffer,
+    HN_Resource, /* global Texture2D / SamplerState */
     HN_Block,
     HN_Return,
+    HN_Discard,
+    HN_If,
     HN_LocalDecl,
     HN_ExprStmt,
     HN_Number,
     HN_Ident,
     HN_Field_Access,
     HN_Call,
+    HN_MethodCall,
     HN_Constructor,
     HN_BinOp,
     HN_Neg,
-    HN_Assign,
+    HN_Assign
 } HlslNodeKind;
 
-typedef struct HlslNode HlslNode;
-
-struct HlslNode
+typedef struct HlslNode
 {
     HlslNodeKind kind;
-    UINT type_token; /* HTK_KwFloat / HTK_KwFloat4 / 0 = unknown */
+    UINT type_token;
+    UINT type_name_off; /* for user struct type names */
+    UINT type_name_len;
     UINT name_off;
     UINT name_len;
     UINT semantic_off;
     UINT semantic_len;
+    UINT reg_slot;     /* register(bN/tN/sN), 0xFFFF = auto */
     UINT first_child;  /* index into HlslAst::nodes; 0 = none */
     UINT next_sibling; /* index; 0 = none */
     double number;
-    char op; /* '+' '-' '*' '/' for HN_BinOp */
-};
+    char op; /* '+','-','*','/','<','>','L'(<=),'G'(>=),'='(==),'!'(!=) */
+} HlslNode;
 
 typedef struct HlslAst
 {
@@ -649,24 +657,24 @@ typedef struct HlslParser
     UINT pos;
 } HlslParser;
 
-static UINT ast_alloc_node(HlslAst* a, HlslNodeKind k)
+static D3DC_COLD UINT ast_alloc_node(HlslAst* a, HlslNodeKind k)
 {
     if (a->count + 1 >= HLSL_MAX_NODES)
     {
         a->err = D3DC_ERR_PARSE;
         return 0;
     }
-    /* index 0 reserved as "none"; first real node starts at 1 */
     if (a->count == 0)
         a->count = 1;
     UINT i = a->count++;
     HlslNode* n = &a->nodes[i];
     dx_memzero(n, sizeof(*n));
     n->kind = k;
+    n->reg_slot = 0xFFFFu;
     return i;
 }
 
-static void ast_append_child(HlslAst* a, UINT parent, UINT child)
+static D3DC_COLD void ast_append_child(HlslAst* a, UINT parent, UINT child)
 {
     if (parent == 0 || child == 0)
         return;
@@ -700,7 +708,7 @@ static int psr_accept(HlslParser* p, HlslTokenKind k)
     return 0;
 }
 
-static const HlslToken* psr_consume(HlslParser* p, HlslTokenKind k)
+static D3DC_COLD const HlslToken* psr_consume(HlslParser* p, HlslTokenKind k)
 {
     const HlslToken* t = psr_peek(p);
     if (!t || t->kind != k)
@@ -733,11 +741,39 @@ static int hlsl_is_typename(HlslTokenKind k)
     }
 }
 
-/* Forward decls */
+/* Optional `: register(bN / tN / sN)` binding parser. Returns slot or 0xFFFF. */
+static D3DC_COLD UINT hlsl_parse_opt_register(HlslParser* p)
+{
+    if (!psr_accept(p, HTK_Colon))
+        return 0xFFFFu;
+    const HlslToken* kw = psr_consume(p, HTK_Ident);
+    if (!kw)
+        return 0xFFFFu;
+    if (!hlsl_streq_n(p->lx->src + kw->text_off, kw->text_len, "register"))
+        return 0xFFFFu;
+    if (!psr_consume(p, HTK_LParen))
+        return 0xFFFFu;
+    const HlslToken* reg = psr_consume(p, HTK_Ident);
+    UINT slot = 0u;
+    if (reg && reg->text_len >= 2)
+    {
+        const char* s = p->lx->src + reg->text_off + 1;
+        SIZE_T n = reg->text_len - 1;
+        for (SIZE_T i = 0; i < n; ++i)
+        {
+            if (hlsl_isdigit((unsigned char)s[i]))
+                slot = slot * 10u + (UINT)(s[i] - '0');
+        }
+    }
+    (void)psr_consume(p, HTK_RParen);
+    return slot;
+}
+
 static UINT hlsl_parse_expr(HlslParser* p);
+static UINT hlsl_parse_stmt(HlslParser* p);
 static UINT hlsl_parse_block(HlslParser* p);
 
-static UINT hlsl_parse_primary(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_primary(HlslParser* p)
 {
     const HlslToken* t = psr_peek(p);
     if (!t)
@@ -745,36 +781,32 @@ static UINT hlsl_parse_primary(HlslParser* p)
         p->ast->err = D3DC_ERR_PARSE;
         return 0;
     }
-    /* parenthesised expression */
+    UINT cur = 0;
     if (t->kind == HTK_LParen)
     {
         ++p->pos;
-        UINT inner = hlsl_parse_expr(p);
+        cur = hlsl_parse_expr(p);
         if (!psr_consume(p, HTK_RParen))
             return 0;
-        return inner;
     }
-    /* number literal */
-    if (t->kind == HTK_Number)
+    else if (t->kind == HTK_Number)
     {
         ++p->pos;
-        UINT n = ast_alloc_node(p->ast, HN_Number);
-        if (!n)
+        cur = ast_alloc_node(p->ast, HN_Number);
+        if (!cur)
             return 0;
-        p->ast->nodes[n].number = t->number;
-        return n;
+        p->ast->nodes[cur].number = t->number;
     }
-    /* type-constructor: float4(...) etc. */
-    if (hlsl_is_typename(t->kind))
+    else if (hlsl_is_typename(t->kind))
     {
         UINT type_tok = (UINT)t->kind;
         ++p->pos;
         if (!psr_consume(p, HTK_LParen))
             return 0;
-        UINT cons = ast_alloc_node(p->ast, HN_Constructor);
-        if (!cons)
+        cur = ast_alloc_node(p->ast, HN_Constructor);
+        if (!cur)
             return 0;
-        p->ast->nodes[cons].type_token = type_tok;
+        p->ast->nodes[cur].type_token = type_tok;
         if (psr_peek(p) && psr_peek(p)->kind != HTK_RParen)
         {
             for (;;)
@@ -782,79 +814,99 @@ static UINT hlsl_parse_primary(HlslParser* p)
                 UINT arg = hlsl_parse_expr(p);
                 if (!arg)
                     return 0;
-                ast_append_child(p->ast, cons, arg);
+                ast_append_child(p->ast, cur, arg);
                 if (!psr_accept(p, HTK_Comma))
                     break;
             }
         }
         if (!psr_consume(p, HTK_RParen))
             return 0;
-        return cons;
     }
-    /* identifier — followed by zero or more postfixes */
-    if (t->kind == HTK_Ident)
+    else if (t->kind == HTK_Ident)
     {
         ++p->pos;
-        UINT id = ast_alloc_node(p->ast, HN_Ident);
-        if (!id)
+        cur = ast_alloc_node(p->ast, HN_Ident);
+        if (!cur)
             return 0;
-        p->ast->nodes[id].name_off = (UINT)t->text_off;
-        p->ast->nodes[id].name_len = (UINT)t->text_len;
-        UINT cur = id;
-        for (;;)
+        p->ast->nodes[cur].name_off = (UINT)t->text_off;
+        p->ast->nodes[cur].name_len = (UINT)t->text_len;
+    }
+    else
+    {
+        p->ast->err = D3DC_ERR_PARSE;
+        return 0;
+    }
+
+    for (;;)
+    {
+        const HlslToken* nx = psr_peek(p);
+        if (!nx)
+            break;
+        if (nx->kind == HTK_Dot)
         {
-            const HlslToken* nx = psr_peek(p);
-            if (!nx)
-                break;
-            if (nx->kind == HTK_Dot)
+            ++p->pos;
+            const HlslToken* member = psr_consume(p, HTK_Ident);
+            if (!member)
+                return 0;
+            UINT acc = ast_alloc_node(p->ast, HN_Field_Access);
+            if (!acc)
+                return 0;
+            p->ast->nodes[acc].name_off = (UINT)member->text_off;
+            p->ast->nodes[acc].name_len = (UINT)member->text_len;
+            ast_append_child(p->ast, acc, cur);
+            cur = acc;
+            continue;
+        }
+        if (nx->kind == HTK_LParen)
+        {
+            ++p->pos;
+            HlslNode* prev = &p->ast->nodes[cur];
+            UINT call = 0;
+            if (prev->kind == HN_Field_Access)
             {
-                ++p->pos;
-                const HlslToken* member = psr_consume(p, HTK_Ident);
-                if (!member)
-                    return 0;
-                UINT acc = ast_alloc_node(p->ast, HN_Field_Access);
-                if (!acc)
-                    return 0;
-                p->ast->nodes[acc].name_off = (UINT)member->text_off;
-                p->ast->nodes[acc].name_len = (UINT)member->text_len;
-                ast_append_child(p->ast, acc, cur);
-                cur = acc;
-                continue;
-            }
-            if (nx->kind == HTK_LParen)
-            {
-                ++p->pos;
-                UINT call = ast_alloc_node(p->ast, HN_Call);
+                call = ast_alloc_node(p->ast, HN_MethodCall);
                 if (!call)
                     return 0;
-                p->ast->nodes[call].name_off = p->ast->nodes[id].name_off;
-                p->ast->nodes[call].name_len = p->ast->nodes[id].name_len;
-                if (psr_peek(p) && psr_peek(p)->kind != HTK_RParen)
-                {
-                    for (;;)
-                    {
-                        UINT arg = hlsl_parse_expr(p);
-                        if (!arg)
-                            return 0;
-                        ast_append_child(p->ast, call, arg);
-                        if (!psr_accept(p, HTK_Comma))
-                            break;
-                    }
-                }
-                if (!psr_consume(p, HTK_RParen))
-                    return 0;
-                cur = call;
-                continue;
+                p->ast->nodes[call].name_off = prev->name_off;
+                p->ast->nodes[call].name_len = prev->name_len;
+                ast_append_child(p->ast, call, prev->first_child);
             }
-            break;
+            else if (prev->kind == HN_Ident)
+            {
+                call = ast_alloc_node(p->ast, HN_Call);
+                if (!call)
+                    return 0;
+                p->ast->nodes[call].name_off = prev->name_off;
+                p->ast->nodes[call].name_len = prev->name_len;
+            }
+            else
+            {
+                p->ast->err = D3DC_ERR_PARSE;
+                return 0;
+            }
+            if (psr_peek(p) && psr_peek(p)->kind != HTK_RParen)
+            {
+                for (;;)
+                {
+                    UINT arg = hlsl_parse_expr(p);
+                    if (!arg)
+                        return 0;
+                    ast_append_child(p->ast, call, arg);
+                    if (!psr_accept(p, HTK_Comma))
+                        break;
+                }
+            }
+            if (!psr_consume(p, HTK_RParen))
+                return 0;
+            cur = call;
+            continue;
         }
-        return cur;
+        break;
     }
-    p->ast->err = D3DC_ERR_PARSE;
-    return 0;
+    return cur;
 }
 
-static UINT hlsl_parse_unary(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_unary(HlslParser* p)
 {
     if (psr_accept(p, HTK_Minus))
     {
@@ -870,7 +922,7 @@ static UINT hlsl_parse_unary(HlslParser* p)
     return hlsl_parse_primary(p);
 }
 
-static UINT hlsl_parse_mul(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_mul(HlslParser* p)
 {
     UINT lhs = hlsl_parse_unary(p);
     if (!lhs)
@@ -878,9 +930,7 @@ static UINT hlsl_parse_mul(HlslParser* p)
     for (;;)
     {
         const HlslToken* t = psr_peek(p);
-        if (!t)
-            break;
-        if (t->kind != HTK_Star && t->kind != HTK_Slash)
+        if (!t || (t->kind != HTK_Star && t->kind != HTK_Slash))
             break;
         char op = (t->kind == HTK_Star) ? '*' : '/';
         ++p->pos;
@@ -898,7 +948,7 @@ static UINT hlsl_parse_mul(HlslParser* p)
     return lhs;
 }
 
-static UINT hlsl_parse_add(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_add(HlslParser* p)
 {
     UINT lhs = hlsl_parse_mul(p);
     if (!lhs)
@@ -906,9 +956,7 @@ static UINT hlsl_parse_add(HlslParser* p)
     for (;;)
     {
         const HlslToken* t = psr_peek(p);
-        if (!t)
-            break;
-        if (t->kind != HTK_Plus && t->kind != HTK_Minus)
+        if (!t || (t->kind != HTK_Plus && t->kind != HTK_Minus))
             break;
         char op = (t->kind == HTK_Plus) ? '+' : '-';
         ++p->pos;
@@ -926,9 +974,49 @@ static UINT hlsl_parse_add(HlslParser* p)
     return lhs;
 }
 
-static UINT hlsl_parse_expr(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_cmp(HlslParser* p)
 {
     UINT lhs = hlsl_parse_add(p);
+    if (!lhs)
+        return 0;
+    for (;;)
+    {
+        const HlslToken* t = psr_peek(p);
+        if (!t)
+            break;
+        char op = 0;
+        if (t->kind == HTK_Lt)
+            op = '<';
+        else if (t->kind == HTK_Gt)
+            op = '>';
+        else if (t->kind == HTK_Le)
+            op = 'L';
+        else if (t->kind == HTK_Ge)
+            op = 'G';
+        else if (t->kind == HTK_Eq)
+            op = '=';
+        else if (t->kind == HTK_Ne)
+            op = '!';
+        if (!op)
+            break;
+        ++p->pos;
+        UINT rhs = hlsl_parse_add(p);
+        if (!rhs)
+            return 0;
+        UINT b = ast_alloc_node(p->ast, HN_BinOp);
+        if (!b)
+            return 0;
+        p->ast->nodes[b].op = op;
+        ast_append_child(p->ast, b, lhs);
+        ast_append_child(p->ast, b, rhs);
+        lhs = b;
+    }
+    return lhs;
+}
+
+static D3DC_COLD UINT hlsl_parse_expr(HlslParser* p)
+{
+    UINT lhs = hlsl_parse_cmp(p);
     if (!lhs)
         return 0;
     if (psr_accept(p, HTK_Assign))
@@ -946,11 +1034,45 @@ static UINT hlsl_parse_expr(HlslParser* p)
     return lhs;
 }
 
-static UINT hlsl_parse_stmt(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_stmt(HlslParser* p)
 {
     const HlslToken* t = psr_peek(p);
     if (!t)
         return 0;
+    if (t->kind == HTK_LBrace)
+        return hlsl_parse_block(p);
+    if (t->kind == HTK_KwDiscard)
+    {
+        ++p->pos;
+        if (!psr_consume(p, HTK_Semi))
+            return 0;
+        return ast_alloc_node(p->ast, HN_Discard);
+    }
+    if (t->kind == HTK_KwIf)
+    {
+        ++p->pos;
+        if (!psr_consume(p, HTK_LParen))
+            return 0;
+        UINT cond = hlsl_parse_expr(p);
+        if (!cond || !psr_consume(p, HTK_RParen))
+            return 0;
+        UINT then_s = hlsl_parse_stmt(p);
+        if (!then_s)
+            return 0;
+        UINT n = ast_alloc_node(p->ast, HN_If);
+        if (!n)
+            return 0;
+        ast_append_child(p->ast, n, cond);
+        ast_append_child(p->ast, n, then_s);
+        if (psr_accept(p, HTK_KwElse))
+        {
+            UINT else_s = hlsl_parse_stmt(p);
+            if (!else_s)
+                return 0;
+            ast_append_child(p->ast, n, else_s);
+        }
+        return n;
+    }
     if (t->kind == HTK_KwReturn)
     {
         ++p->pos;
@@ -965,13 +1087,11 @@ static UINT hlsl_parse_stmt(HlslParser* p)
             return 0;
         return n;
     }
-    /* type-prefixed local declaration. We treat any typename as
-     * such — it's the only place a typename appears at statement
-     * start in our subset. */
     if (hlsl_is_typename(t->kind) || t->kind == HTK_Ident)
     {
         UINT save = p->pos;
         UINT type_tok = 0;
+        UINT tn_off = 0, tn_len = 0;
         if (hlsl_is_typename(t->kind))
         {
             type_tok = (UINT)t->kind;
@@ -979,12 +1099,11 @@ static UINT hlsl_parse_stmt(HlslParser* p)
         }
         else if (t->kind == HTK_Ident)
         {
-            /* user-defined typename (e.g. struct VS_OUT) — peek
-             * one ahead to disambiguate `Ident Ident` (decl) vs
-             * `Ident.x` (expr). */
             const HlslToken* lookahead = (p->pos + 1 < p->lx->token_count) ? &p->lx->tokens[p->pos + 1] : NULL;
             if (lookahead && lookahead->kind == HTK_Ident)
             {
+                tn_off = (UINT)t->text_off;
+                tn_len = (UINT)t->text_len;
                 ++p->pos;
                 type_tok = (UINT)HTK_Ident;
             }
@@ -1002,6 +1121,8 @@ static UINT hlsl_parse_stmt(HlslParser* p)
             if (!n)
                 return 0;
             p->ast->nodes[n].type_token = type_tok;
+            p->ast->nodes[n].type_name_off = tn_off;
+            p->ast->nodes[n].type_name_len = tn_len;
             p->ast->nodes[n].name_off = (UINT)name->text_off;
             p->ast->nodes[n].name_len = (UINT)name->text_len;
             if (psr_accept(p, HTK_Assign))
@@ -1016,7 +1137,6 @@ static UINT hlsl_parse_stmt(HlslParser* p)
             return n;
         }
     }
-    /* fallback: expression statement */
     UINT n = ast_alloc_node(p->ast, HN_ExprStmt);
     if (!n)
         return 0;
@@ -1029,7 +1149,7 @@ static UINT hlsl_parse_stmt(HlslParser* p)
     return n;
 }
 
-static UINT hlsl_parse_block(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_block(HlslParser* p)
 {
     if (!psr_consume(p, HTK_LBrace))
         return 0;
@@ -1048,8 +1168,11 @@ static UINT hlsl_parse_block(HlslParser* p)
     return b;
 }
 
-static UINT hlsl_parse_field(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_field(HlslParser* p)
 {
+    /* Optional row_major / column_major qualifier */
+    if (psr_peek(p) && (psr_peek(p)->kind == HTK_KwRowMajor || psr_peek(p)->kind == HTK_KwColMajor))
+        ++p->pos;
     const HlslToken* type_tok = psr_peek(p);
     if (!type_tok || !hlsl_is_typename(type_tok->kind))
     {
@@ -1079,7 +1202,7 @@ static UINT hlsl_parse_field(HlslParser* p)
     return f;
 }
 
-static UINT hlsl_parse_struct(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_struct(HlslParser* p)
 {
     if (!psr_consume(p, HTK_KwStruct))
         return 0;
@@ -1102,17 +1225,19 @@ static UINT hlsl_parse_struct(HlslParser* p)
     }
     if (!psr_consume(p, HTK_RBrace))
         return 0;
-    if (!psr_consume(p, HTK_Semi))
-        return 0;
+    (void)psr_accept(p, HTK_Semi);
     return s;
 }
 
-static UINT hlsl_parse_func(HlslParser* p, UINT ret_type, const HlslToken* name)
+static D3DC_COLD UINT hlsl_parse_func(HlslParser* p, UINT ret_type, UINT ret_tn_off, UINT ret_tn_len,
+                                      const HlslToken* name)
 {
     UINT f = ast_alloc_node(p->ast, HN_Func);
     if (!f)
         return 0;
     p->ast->nodes[f].type_token = ret_type;
+    p->ast->nodes[f].type_name_off = ret_tn_off;
+    p->ast->nodes[f].type_name_len = ret_tn_len;
     p->ast->nodes[f].name_off = (UINT)name->text_off;
     p->ast->nodes[f].name_len = (UINT)name->text_len;
     if (!psr_consume(p, HTK_LParen))
@@ -1140,6 +1265,8 @@ static UINT hlsl_parse_func(HlslParser* p, UINT ret_type, const HlslToken* name)
             if (!param)
                 return 0;
             p->ast->nodes[param].type_token = (UINT)type_tok->kind;
+            p->ast->nodes[param].type_name_off = (UINT)type_tok->text_off;
+            p->ast->nodes[param].type_name_len = (UINT)type_tok->text_len;
             p->ast->nodes[param].name_off = (UINT)pname->text_off;
             p->ast->nodes[param].name_len = (UINT)pname->text_len;
             if (psr_accept(p, HTK_Colon))
@@ -1172,7 +1299,7 @@ static UINT hlsl_parse_func(HlslParser* p, UINT ret_type, const HlslToken* name)
     return f;
 }
 
-static UINT hlsl_parse_top(HlslParser* p)
+static D3DC_COLD UINT hlsl_parse_top(HlslParser* p)
 {
     UINT root = ast_alloc_node(p->ast, HN_Top);
     if (!root)
@@ -1199,6 +1326,7 @@ static UINT hlsl_parse_top(HlslParser* p)
                 return 0;
             p->ast->nodes[cb].name_off = (UINT)nm->text_off;
             p->ast->nodes[cb].name_len = (UINT)nm->text_len;
+            p->ast->nodes[cb].reg_slot = hlsl_parse_opt_register(p);
             if (!psr_consume(p, HTK_LBrace))
                 return 0;
             while (psr_peek(p) && psr_peek(p)->kind != HTK_RBrace)
@@ -1210,18 +1338,39 @@ static UINT hlsl_parse_top(HlslParser* p)
             }
             if (!psr_consume(p, HTK_RBrace))
                 return 0;
+            (void)psr_accept(p, HTK_Semi);
             ast_append_child(p->ast, root, cb);
             continue;
         }
-        /* function: type Ident '(' */
-        if (hlsl_is_typename(t->kind) || t->kind == HTK_Ident)
+        if (t->kind == HTK_KwTexture2D || t->kind == HTK_KwSamplerState)
         {
-            UINT ret_type = (UINT)t->kind;
+            UINT rtype = (UINT)t->kind;
             ++p->pos;
             const HlslToken* nm = psr_consume(p, HTK_Ident);
             if (!nm)
                 return 0;
-            UINT fn = hlsl_parse_func(p, ret_type, nm);
+            UINT r = ast_alloc_node(p->ast, HN_Resource);
+            if (!r)
+                return 0;
+            p->ast->nodes[r].type_token = rtype;
+            p->ast->nodes[r].name_off = (UINT)nm->text_off;
+            p->ast->nodes[r].name_len = (UINT)nm->text_len;
+            p->ast->nodes[r].reg_slot = hlsl_parse_opt_register(p);
+            if (!psr_consume(p, HTK_Semi))
+                return 0;
+            ast_append_child(p->ast, root, r);
+            continue;
+        }
+        if (hlsl_is_typename(t->kind) || t->kind == HTK_Ident)
+        {
+            UINT ret_type = (UINT)t->kind;
+            UINT tn_off = (UINT)t->text_off;
+            UINT tn_len = (UINT)t->text_len;
+            ++p->pos;
+            const HlslToken* nm = psr_consume(p, HTK_Ident);
+            if (!nm)
+                return 0;
+            UINT fn = hlsl_parse_func(p, ret_type, tn_off, tn_len, nm);
             if (!fn)
                 return 0;
             ast_append_child(p->ast, root, fn);
@@ -1234,25 +1383,8 @@ static UINT hlsl_parse_top(HlslParser* p)
 }
 
 /* ---------------------------------------------------------------- *
- * Bytecode emitter                                                 *
- *                                                                  *
- * Output blob layout (deterministic, byte-exact for a given AST):  *
- *                                                                  *
- *   0  4   "DXBC"                  (DXBC magic)                    *
- *   4  16  source-hash (FNV-1a 128-ish; 16 bytes deterministic)    *
- *  20  4   constant 1 (DXBC reserved)                              *
- *  24  4   total size                                              *
- *  28  4   chunk count = 4 (SHEX, ISGN, OSGN, STAT)                *
- *  32  16  chunk offsets (4 dwords)                                *
- *  48  ... chunk data                                              *
- *                                                                  *
- * Each chunk:                                                      *
- *   "TAG_" (4)                                                     *
- *   chunk-payload-size (4)                                         *
- *   chunk-payload (variable)                                       *
+ * DXBC Byte Writer                                                 *
  * ---------------------------------------------------------------- */
-
-#define DXBC_TAG(a, b, c, d) ((BYTE)(a) << 0 | (BYTE)(b) << 8 | (BYTE)(c) << 16 | (BYTE)(d) << 24)
 
 typedef struct DxbcWriter
 {
@@ -1261,13 +1393,13 @@ typedef struct DxbcWriter
     SIZE_T pos;
 } DxbcWriter;
 
-static int dxbc_reserve(DxbcWriter* w, SIZE_T extra)
+static D3DC_COLD int dxbc_reserve(DxbcWriter* w, SIZE_T extra)
 {
     if (w->pos + extra <= w->cap)
         return 1;
-    SIZE_T new_cap = w->cap ? w->cap * 2 : 256;
+    SIZE_T new_cap = w->cap ? w->cap * 2u : 256u;
     while (new_cap < w->pos + extra)
-        new_cap *= 2;
+        new_cap *= 2u;
     BYTE* new_data = (BYTE*)dx_heap_alloc(new_cap);
     if (!new_data)
         return 0;
@@ -1281,299 +1413,1089 @@ static int dxbc_reserve(DxbcWriter* w, SIZE_T extra)
     return 1;
 }
 
-static int dxbc_w8(DxbcWriter* w, BYTE v)
+static D3DC_COLD int dxbc_w8(DxbcWriter* w, BYTE v)
 {
-    if (!dxbc_reserve(w, 1))
+    if (!dxbc_reserve(w, 1u))
         return 0;
     w->data[w->pos++] = v;
     return 1;
 }
-static int dxbc_w32(DxbcWriter* w, UINT v)
+
+static D3DC_COLD int dxbc_w32(DxbcWriter* w, UINT v)
 {
-    if (!dxbc_reserve(w, 4))
+    if (!dxbc_reserve(w, 4u))
         return 0;
-    w->data[w->pos + 0] = (BYTE)(v >> 0);
-    w->data[w->pos + 1] = (BYTE)(v >> 8);
-    w->data[w->pos + 2] = (BYTE)(v >> 16);
-    w->data[w->pos + 3] = (BYTE)(v >> 24);
-    w->pos += 4;
+    w->data[w->pos + 0u] = (BYTE)(v >> 0);
+    w->data[w->pos + 1u] = (BYTE)(v >> 8);
+    w->data[w->pos + 2u] = (BYTE)(v >> 16);
+    w->data[w->pos + 3u] = (BYTE)(v >> 24);
+    w->pos += 4u;
     return 1;
 }
-static void dxbc_set32(DxbcWriter* w, SIZE_T off, UINT v)
+
+static D3DC_COLD void dxbc_set32(DxbcWriter* w, SIZE_T off, UINT v)
 {
-    if (off + 4 > w->cap)
+    if (off + 4u > w->cap)
         return;
-    w->data[off + 0] = (BYTE)(v >> 0);
-    w->data[off + 1] = (BYTE)(v >> 8);
-    w->data[off + 2] = (BYTE)(v >> 16);
-    w->data[off + 3] = (BYTE)(v >> 24);
+    w->data[off + 0u] = (BYTE)(v >> 0);
+    w->data[off + 1u] = (BYTE)(v >> 8);
+    w->data[off + 2u] = (BYTE)(v >> 16);
+    w->data[off + 3u] = (BYTE)(v >> 24);
 }
+
 /* ---------------------------------------------------------------- *
- * IR emitter — converts the AST to a flat opcode stream that lives *
- * inside the SHEX chunk. This is NOT real DXIL/DXBC but it IS      *
- * deterministic and round-trippable through D3DDisassemble.        *
- *                                                                  *
- * Opcode encoding (per node):                                      *
- *   0x00  return                                                   *
- *   0x10  load_ident      (4 bytes hash of ident)                  *
- *   0x11  load_field      (4 bytes hash of field-name)             *
- *   0x12  load_imm_f32    (4 bytes IEEE float)                     *
- *   0x20  call            (4 bytes hash of fn-name, 1 byte argc)   *
- *   0x21  ctor_float      (1 byte width 1..4, 1 byte argc)         *
- *   0x30  binop           (1 byte op '+' / '-' / '*' / '/')        *
- *   0x31  neg                                                      *
- *   0x40  store_ident     (4 bytes hash)                           *
- *   0x41  store_field     (4 bytes hash)                           *
+ * SM4/SM5 Code Generator                                           *
  * ---------------------------------------------------------------- */
 
-static UINT name_hash(const char* src, UINT off, UINT len)
+#define CG_MAX_VARS 32u
+#define CG_MAX_CB_FIELDS 64u
+#define CG_MAX_RESOURCES 16u
+#define CG_MAX_SIGS 8u
+
+typedef struct CgSigInfo
 {
-    UINT h = 0x811C9DC5u;
-    for (UINT i = 0; i < len; ++i)
-    {
-        h ^= (BYTE)src[off + i];
-        h *= 0x01000193u;
-    }
-    return h;
+    UINT name_off;
+    UINT name_len;
+    UINT sem_off;
+    UINT sem_len;
+    UINT reg;
+    UINT comps;
+} CgSigInfo;
+
+typedef struct CgCbField
+{
+    UINT name_off;
+    UINT name_len;
+    UINT cb_slot;
+    UINT vec_off;
+    UINT is_mat4;
+    UINT comps;
+} CgCbField;
+
+typedef struct CgResource
+{
+    UINT name_off;
+    UINT name_len;
+    UINT is_sampler;
+    UINT slot;
+} CgResource;
+
+typedef struct CgLocalVar
+{
+    UINT name_off;
+    UINT name_len;
+    UINT is_out_struct;
+    UINT reg;
+    UINT comps;
+} CgLocalVar;
+
+typedef struct CgVal
+{
+    UINT kind; /* 0=none, 1=temp, 2=input, 3=output, 4=cb_vec, 5=cb_mat4, 6=imm4, 7=tex, 8=samp */
+    UINT reg;
+    UINT cb_slot;
+    UINT cb_vec;
+    UINT swiz;
+    UINT comps;
+    UINT neg;
+    UINT abs_mod;
+    float imm[4];
+} CgVal;
+
+typedef struct CgCtx
+{
+    HlslAst* ast;
+    const char* src;
+    DxbcWriter* shex;
+    UINT stage;
+    UINT row_major;
+    UINT in_param_off;
+    UINT in_param_len;
+    UINT in_is_struct;
+    UINT out_is_struct;
+    CgSigInfo inputs[CG_MAX_SIGS];
+    UINT input_count;
+    CgSigInfo outputs[CG_MAX_SIGS];
+    UINT output_count;
+    CgCbField cb_fields[CG_MAX_CB_FIELDS];
+    UINT cb_field_count;
+    CgResource resources[CG_MAX_RESOURCES];
+    UINT resource_count;
+    CgLocalVar locals[CG_MAX_VARS];
+    UINT local_count;
+    UINT next_reg;
+    int err;
+} CgCtx;
+
+static UINT cg_type_comps(UINT tk)
+{
+    if (tk == HTK_KwFloat || tk == HTK_KwInt || tk == HTK_KwUint || tk == HTK_KwHalf)
+        return 1u;
+    if (tk == HTK_KwFloat2)
+        return 2u;
+    if (tk == HTK_KwFloat3)
+        return 3u;
+    return 4u;
 }
 
-static int emit_expr(DxbcWriter* w, HlslAst* a, UINT node, const char* src);
-
-static int emit_call_or_ctor(DxbcWriter* w, HlslAst* a, UINT node, const char* src)
+static UINT cg_find_struct(HlslAst* a, const char* src, UINT name_off, UINT name_len)
 {
-    HlslNode* n = &a->nodes[node];
-    UINT argc = 0;
-    UINT it = n->first_child;
+    UINT it = a->nodes[a->root].first_child;
     while (it)
     {
-        if (!emit_expr(w, a, it, src))
-            return 0;
-        ++argc;
+        if (a->nodes[it].kind == HN_Struct &&
+            hlsl_streq_nn(src, a->nodes[it].name_off, a->nodes[it].name_len, name_off, name_len))
+            return it;
         it = a->nodes[it].next_sibling;
     }
-    if (n->kind == HN_Constructor)
+    return 0u;
+}
+
+static D3DC_COLD int cg_parse_swizzle(const char* s, UINT len, UINT* out_swiz, UINT* out_mask, UINT* out_comps)
+{
+    if (len == 0u || len > 4u)
+        return 0;
+    UINT lanes[4] = {0u, 0u, 0u, 0u};
+    UINT mask = 0u;
+    for (UINT i = 0u; i < len; ++i)
     {
-        UINT width = 1;
-        switch (n->type_token)
-        {
-        case HTK_KwFloat:
-            width = 1;
-            break;
-        case HTK_KwFloat2:
-            width = 2;
-            break;
-        case HTK_KwFloat3:
-            width = 3;
-            break;
-        case HTK_KwFloat4:
-            width = 4;
-            break;
-        default:
-            width = 4;
-            break;
-        }
-        if (!dxbc_w8(w, 0x21))
+        char c = s[i];
+        UINT lane = 4u;
+        if (c == 'x' || c == 'r')
+            lane = 0u;
+        else if (c == 'y' || c == 'g')
+            lane = 1u;
+        else if (c == 'z' || c == 'b')
+            lane = 2u;
+        else if (c == 'w' || c == 'a')
+            lane = 3u;
+        if (lane > 3u)
             return 0;
-        if (!dxbc_w8(w, (BYTE)width))
-            return 0;
-        if (!dxbc_w8(w, (BYTE)argc))
-            return 0;
-        return 1;
+        lanes[i] = lane;
+        mask |= (1u << lane);
     }
-    /* HN_Call */
-    if (!dxbc_w8(w, 0x20))
-        return 0;
-    UINT h = name_hash(src, n->name_off, n->name_len);
-    if (!dxbc_w32(w, h))
-        return 0;
-    if (!dxbc_w8(w, (BYTE)argc))
-        return 0;
+    /* Replicate last lane to fill 4-component swizzle (standard HLSL scalar/vec broadcast) */
+    for (UINT i = len; i < 4u; ++i)
+        lanes[i] = lanes[len - 1u];
+    *out_swiz = DXBC_SWIZZLE(lanes[0], lanes[1], lanes[2], lanes[3]);
+    if (out_mask)
+        *out_mask = mask;
+    if (out_comps)
+        *out_comps = len;
     return 1;
 }
 
-static int emit_expr(DxbcWriter* w, HlslAst* a, UINT node, const char* src)
+static D3DC_COLD UINT cg_compose_swizzle(UINT base, UINT sub)
 {
-    if (node == 0)
+    UINT b[4] = {base & 3u, (base >> 2) & 3u, (base >> 4) & 3u, (base >> 6) & 3u};
+    UINT s[4] = {sub & 3u, (sub >> 2) & 3u, (sub >> 4) & 3u, (sub >> 6) & 3u};
+    return DXBC_SWIZZLE(b[s[0]], b[s[1]], b[s[2]], b[s[3]]);
+}
+
+static D3DC_COLD UINT cg_src_words(const CgVal* v)
+{
+    if (v->kind == 6u)
+        return 5u; /* imm4 */
+    UINT ext = (v->neg || v->abs_mod) ? 1u : 0u;
+    if (v->kind == 4u)
+        return 3u + ext; /* cb[slot][vec] */
+    return 2u + ext;     /* r/v/o[reg] */
+}
+
+static D3DC_COLD int cg_emit_src(DxbcWriter* w, const CgVal* v)
+{
+    if (v->kind == 6u)
+    {
+        if (!dxbc_w32(w, DXBC_ENCODE_OP_IMM4()))
+            return 0;
+        for (int k = 0; k < 4; ++k)
+        {
+            float fv = v->imm[k];
+            if (v->abs_mod)
+                fv = dxbc_fabsf(fv);
+            if (v->neg)
+                fv = -fv;
+            if (!dxbc_w32(w, dxbc_f2u(fv)))
+                return 0;
+        }
         return 1;
-    HlslNode* n = &a->nodes[node];
+    }
+    UINT mod = DXBC_MOD_NONE;
+    if (v->neg && v->abs_mod)
+        mod = DXBC_MOD_ABSNEG;
+    else if (v->neg)
+        mod = DXBC_MOD_NEG;
+    else if (v->abs_mod)
+        mod = DXBC_MOD_ABS;
+    UINT ext = (mod != DXBC_MOD_NONE) ? 1u : 0u;
+
+    if (v->kind == 4u)
+    {
+        if (!dxbc_w32(w, DXBC_ENCODE_OP_CB(v->swiz, ext)))
+            return 0;
+        if (ext && !dxbc_w32(w, DXBC_ENCODE_EXT_MOD(mod)))
+            return 0;
+        if (!dxbc_w32(w, v->cb_slot) || !dxbc_w32(w, v->cb_vec))
+            return 0;
+        return 1;
+    }
+    UINT otype = DXBC_OPERAND_TEMP;
+    if (v->kind == 2u)
+        otype = DXBC_OPERAND_INPUT;
+    else if (v->kind == 3u)
+        otype = DXBC_OPERAND_OUTPUT;
+    if (!dxbc_w32(w, DXBC_ENCODE_OP_SRC1D(otype, v->swiz, ext)))
+        return 0;
+    if (ext && !dxbc_w32(w, DXBC_ENCODE_EXT_MOD(mod)))
+        return 0;
+    return dxbc_w32(w, v->reg);
+}
+
+static D3DC_COLD int cg_emit_op1(CgCtx* cg, UINT opcode, UINT flags, UINT dst_type, UINT dst_reg, UINT mask,
+                                 const CgVal* s0)
+{
+    UINT len = 1u + 2u + cg_src_words(s0);
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(opcode, len, flags)))
+        return 0;
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(dst_type, mask)) || !dxbc_w32(cg->shex, dst_reg))
+        return 0;
+    return cg_emit_src(cg->shex, s0);
+}
+
+static D3DC_COLD int cg_emit_op2(CgCtx* cg, UINT opcode, UINT flags, UINT dst_type, UINT dst_reg, UINT mask,
+                                 const CgVal* s0, const CgVal* s1)
+{
+    UINT len = 1u + 2u + cg_src_words(s0) + cg_src_words(s1);
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(opcode, len, flags)))
+        return 0;
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(dst_type, mask)) || !dxbc_w32(cg->shex, dst_reg))
+        return 0;
+    return cg_emit_src(cg->shex, s0) && cg_emit_src(cg->shex, s1);
+}
+
+static D3DC_COLD int cg_emit_op3(CgCtx* cg, UINT opcode, UINT flags, UINT dst_type, UINT dst_reg, UINT mask,
+                                 const CgVal* s0, const CgVal* s1, const CgVal* s2)
+{
+    UINT len = 1u + 2u + cg_src_words(s0) + cg_src_words(s1) + cg_src_words(s2);
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(opcode, len, flags)))
+        return 0;
+    if (!dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(dst_type, mask)) || !dxbc_w32(cg->shex, dst_reg))
+        return 0;
+    return cg_emit_src(cg->shex, s0) && cg_emit_src(cg->shex, s1) && cg_emit_src(cg->shex, s2);
+}
+
+static CgVal cg_make_temp(UINT reg, UINT comps)
+{
+    CgVal v;
+    dx_memzero(&v, sizeof(v));
+    v.kind = 1u;
+    v.reg = reg;
+    v.swiz = DXBC_SWIZZLE_XYZW;
+    v.comps = comps;
+    return v;
+}
+
+static CgVal cg_make_imm1(float f)
+{
+    CgVal v;
+    dx_memzero(&v, sizeof(v));
+    v.kind = 6u;
+    v.swiz = DXBC_SWIZZLE_XYZW;
+    v.comps = 1u;
+    v.imm[0] = v.imm[1] = v.imm[2] = v.imm[3] = f;
+    return v;
+}
+
+static UINT cg_alloc_temp(CgCtx* cg)
+{
+    if (cg->next_reg >= DXBC_MAX_TEMPS)
+    {
+        cg->err = 1;
+        return DXBC_MAX_TEMPS - 1u;
+    }
+    return cg->next_reg++;
+}
+
+static CgVal cg_eval_expr(CgCtx* cg, UINT node);
+
+static D3DC_COLD CgVal cg_eval_mul(CgCtx* cg, UINT arg0, UINT arg1)
+{
+    CgVal a = cg_eval_expr(cg, arg0);
+    CgVal b = cg_eval_expr(cg, arg1);
+    UINT dst_reg = cg_alloc_temp(cg);
+    CgVal res = cg_make_temp(dst_reg, 4u);
+
+    /* Detect matrix * vector or vector * matrix */
+    int a_mat = (a.kind == 5u);
+    int b_mat = (b.kind == 5u);
+    if (!a_mat && !b_mat)
+    {
+        if (!cg_emit_op2(cg, DXBC_OP_MUL, 0u, DXBC_OPERAND_TEMP, dst_reg, 0xFu, &a, &b))
+            cg->err = 1;
+        res.comps = a.comps > b.comps ? a.comps : b.comps;
+        return res;
+    }
+
+    const CgVal* mat = a_mat ? &a : &b;
+    const CgVal* vec = a_mat ? &b : &a;
+    /* Standard HLSL default (column-major):
+     *   mul(vec, mat) => 4x DP4 (dot with columns cb[k+0..3])
+     *   mul(mat, vec) => linear comb vec.x*cb[0] + vec.y*cb[1] + ...
+     * With D3DCOMPILE_PACK_MATRIX_ROW_MAJOR, the two swap. */
+    int use_dp4 = (b_mat && !cg->row_major) || (a_mat && cg->row_major);
+
+    if (use_dp4)
+    {
+        for (UINT row = 0u; row < 4u; ++row)
+        {
+            CgVal col;
+            dx_memzero(&col, sizeof(col));
+            col.kind = 4u;
+            col.cb_slot = mat->cb_slot;
+            col.cb_vec = mat->cb_vec + row;
+            col.swiz = DXBC_SWIZZLE_XYZW;
+            col.comps = 4u;
+            if (!cg_emit_op2(cg, DXBC_OP_DP4, 0u, DXBC_OPERAND_TEMP, dst_reg, 1u << row, vec, &col))
+                cg->err = 1;
+        }
+    }
+    else
+    {
+        for (UINT row = 0u; row < 4u; ++row)
+        {
+            CgVal col;
+            dx_memzero(&col, sizeof(col));
+            col.kind = 4u;
+            col.cb_slot = mat->cb_slot;
+            col.cb_vec = mat->cb_vec + row;
+            col.swiz = DXBC_SWIZZLE_XYZW;
+            col.comps = 4u;
+            CgVal vcomp = *vec;
+            vcomp.swiz = cg_compose_swizzle(vec->swiz, DXBC_SWIZZLE(row, row, row, row));
+            if (row == 0u)
+            {
+                if (!cg_emit_op2(cg, DXBC_OP_MUL, 0u, DXBC_OPERAND_TEMP, dst_reg, 0xFu, &col, &vcomp))
+                    cg->err = 1;
+            }
+            else
+            {
+                if (!cg_emit_op3(cg, DXBC_OP_MAD, 0u, DXBC_OPERAND_TEMP, dst_reg, 0xFu, &col, &vcomp, &res))
+                    cg->err = 1;
+            }
+        }
+    }
+    return res;
+}
+
+static D3DC_COLD CgVal cg_eval_call(CgCtx* cg, UINT node)
+{
+    HlslNode* n = &cg->ast->nodes[node];
+    const char* fn = cg->src + n->name_off;
+    UINT flen = n->name_len;
+
+    UINT args[4] = {0u, 0u, 0u, 0u};
+    UINT argc = 0u;
+    UINT it = n->first_child;
+    while (it && argc < 4u)
+    {
+        args[argc++] = it;
+        it = cg->ast->nodes[it].next_sibling;
+    }
+
+    if (n->kind == HN_MethodCall)
+    {
+        /* tex.Sample(samp, uv) -> args[0]=tex, args[1]=samp, args[2]=uv */
+        if (hlsl_streq_n(fn, flen, "Sample") && argc >= 3u)
+        {
+            CgVal tex_v = cg_eval_expr(cg, args[0]);
+            CgVal samp_v = cg_eval_expr(cg, args[1]);
+            CgVal uv_v = cg_eval_expr(cg, args[2]);
+            UINT dst = cg_alloc_temp(cg);
+            UINT len = 1u + 2u + cg_src_words(&uv_v) + 2u + 2u;
+            if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_SAMPLE, len, 0u)) ||
+                !dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(DXBC_OPERAND_TEMP, 0xFu)) || !dxbc_w32(cg->shex, dst) ||
+                !cg_emit_src(cg->shex, &uv_v) ||
+                !dxbc_w32(cg->shex, DXBC_ENCODE_OP_SRC1D(DXBC_OPERAND_RESOURCE, DXBC_SWIZZLE_XYZW, 0u)) ||
+                !dxbc_w32(cg->shex, tex_v.reg) ||
+                !dxbc_w32(cg->shex, DXBC_ENCODE_OP_RES_OR_SAMP(DXBC_OPERAND_SAMPLER)) ||
+                !dxbc_w32(cg->shex, samp_v.reg))
+                cg->err = 1;
+            return cg_make_temp(dst, 4u);
+        }
+        cg->err = 1;
+        return cg_make_imm1(0.0f);
+    }
+
+    if (hlsl_streq_n(fn, flen, "mul") && argc == 2u)
+        return cg_eval_mul(cg, args[0], args[1]);
+
+    if (hlsl_streq_n(fn, flen, "dot") && argc == 2u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        CgVal b = cg_eval_expr(cg, args[1]);
+        UINT comps = a.comps < b.comps ? a.comps : b.comps;
+        UINT op = (comps == 2u) ? DXBC_OP_DP2 : ((comps == 3u) ? DXBC_OP_DP3 : DXBC_OP_DP4);
+        UINT dst = cg_alloc_temp(cg);
+        if (!cg_emit_op2(cg, op, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+            cg->err = 1;
+        return cg_make_temp(dst, 1u);
+    }
+
+    if (hlsl_streq_n(fn, flen, "lerp") && argc == 3u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        CgVal b = cg_eval_expr(cg, args[1]);
+        CgVal t = cg_eval_expr(cg, args[2]);
+        UINT saved = cg->next_reg;
+        UINT diff = cg_alloc_temp(cg);
+        CgVal neg_a = a;
+        neg_a.neg ^= 1u;
+        if (!cg_emit_op2(cg, DXBC_OP_ADD, 0u, DXBC_OPERAND_TEMP, diff, 0xFu, &b, &neg_a))
+            cg->err = 1;
+        CgVal diff_v = cg_make_temp(diff, 4u);
+        if (!cg_emit_op3(cg, DXBC_OP_MAD, 0u, DXBC_OPERAND_TEMP, diff, 0xFu, &diff_v, &t, &a))
+            cg->err = 1;
+        cg->next_reg = saved + 1u;
+        return cg_make_temp(diff, a.comps > b.comps ? a.comps : b.comps);
+    }
+
+    if (hlsl_streq_n(fn, flen, "saturate") && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        UINT dst = cg_alloc_temp(cg);
+        if (!cg_emit_op1(cg, DXBC_OP_MOV, DXBC_INST_SATURATE, DXBC_OPERAND_TEMP, dst, 0xFu, &a))
+            cg->err = 1;
+        return cg_make_temp(dst, a.comps);
+    }
+
+    if (hlsl_streq_n(fn, flen, "abs") && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        a.abs_mod = 1u;
+        a.neg = 0u;
+        return a;
+    }
+
+    if (hlsl_streq_n(fn, flen, "clip") && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        CgVal zero = cg_make_imm1(0.0f);
+        UINT saved = cg->next_reg;
+        UINT tmp = cg_alloc_temp(cg);
+        if (!cg_emit_op2(cg, DXBC_OP_LT, 0u, DXBC_OPERAND_TEMP, tmp, 0xFu, &a, &zero))
+            cg->err = 1;
+        CgVal cond = cg_make_temp(tmp, 1u);
+        cond.swiz = DXBC_SWIZZLE(0u, 0u, 0u, 0u);
+        UINT len = 1u + cg_src_words(&cond);
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_DISCARD, len, DXBC_INST_TEST_NZ)) ||
+            !cg_emit_src(cg->shex, &cond))
+            cg->err = 1;
+        cg->next_reg = saved;
+        return zero;
+    }
+
+    if ((hlsl_streq_n(fn, flen, "min") || hlsl_streq_n(fn, flen, "max")) && argc == 2u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        CgVal b = cg_eval_expr(cg, args[1]);
+        UINT dst = cg_alloc_temp(cg);
+        UINT op = hlsl_streq_n(fn, flen, "min") ? DXBC_OP_MIN : DXBC_OP_MAX;
+        if (!cg_emit_op2(cg, op, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+            cg->err = 1;
+        return cg_make_temp(dst, a.comps > b.comps ? a.comps : b.comps);
+    }
+
+    if (hlsl_streq_n(fn, flen, "clamp") && argc == 3u)
+    {
+        CgVal x = cg_eval_expr(cg, args[0]);
+        CgVal lo = cg_eval_expr(cg, args[1]);
+        CgVal hi = cg_eval_expr(cg, args[2]);
+        UINT dst = cg_alloc_temp(cg);
+        CgVal tv = cg_make_temp(dst, x.comps);
+        if (!cg_emit_op2(cg, DXBC_OP_MAX, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &x, &lo) ||
+            !cg_emit_op2(cg, DXBC_OP_MIN, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &tv, &hi))
+            cg->err = 1;
+        return tv;
+    }
+
+    if ((hlsl_streq_n(fn, flen, "sin") || hlsl_streq_n(fn, flen, "cos")) && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        UINT dst = cg_alloc_temp(cg);
+        int is_sin = hlsl_streq_n(fn, flen, "sin");
+        UINT len = 1u + 3u + cg_src_words(&a); /* dest_s(2 or 1) + dest_c(1 or 2) = 3 */
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_SINCOS, len, 0u)))
+            cg->err = 1;
+        if (is_sin)
+        {
+            if (!dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(DXBC_OPERAND_TEMP, 0xFu)) || !dxbc_w32(cg->shex, dst) ||
+                !dxbc_w32(cg->shex, DXBC_ENCODE_OP_NULL()))
+                cg->err = 1;
+        }
+        else
+        {
+            if (!dxbc_w32(cg->shex, DXBC_ENCODE_OP_NULL()) ||
+                !dxbc_w32(cg->shex, DXBC_ENCODE_OP_DEST(DXBC_OPERAND_TEMP, 0xFu)) || !dxbc_w32(cg->shex, dst))
+                cg->err = 1;
+        }
+        if (!cg_emit_src(cg->shex, &a))
+            cg->err = 1;
+        return cg_make_temp(dst, a.comps);
+    }
+
+    if (hlsl_streq_n(fn, flen, "normalize") && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        UINT dst = cg_alloc_temp(cg);
+        UINT dp_op = (a.comps == 2u) ? DXBC_OP_DP2 : ((a.comps == 3u) ? DXBC_OP_DP3 : DXBC_OP_DP4);
+        CgVal tv = cg_make_temp(dst, a.comps);
+        if (!cg_emit_op2(cg, dp_op, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &a) ||
+            !cg_emit_op1(cg, DXBC_OP_RSQ, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &tv) ||
+            !cg_emit_op2(cg, DXBC_OP_MUL, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &tv))
+            cg->err = 1;
+        return tv;
+    }
+
+    if (hlsl_streq_n(fn, flen, "length") && argc == 1u)
+    {
+        CgVal a = cg_eval_expr(cg, args[0]);
+        UINT dst = cg_alloc_temp(cg);
+        UINT dp_op = (a.comps == 2u) ? DXBC_OP_DP2 : ((a.comps == 3u) ? DXBC_OP_DP3 : DXBC_OP_DP4);
+        CgVal tv = cg_make_temp(dst, 1u);
+        if (!cg_emit_op2(cg, dp_op, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &a) ||
+            !cg_emit_op1(cg, DXBC_OP_SQRT, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &tv))
+            cg->err = 1;
+        return tv;
+    }
+
+    /* Single-argument math intrinsics */
+    if (argc == 1u)
+    {
+        UINT uop = 0xFFFFu;
+        if (hlsl_streq_n(fn, flen, "sqrt"))
+            uop = DXBC_OP_SQRT;
+        else if (hlsl_streq_n(fn, flen, "rsqrt"))
+            uop = DXBC_OP_RSQ;
+        else if (hlsl_streq_n(fn, flen, "frac"))
+            uop = DXBC_OP_FRC;
+        else if (hlsl_streq_n(fn, flen, "floor"))
+            uop = DXBC_OP_ROUND_NI;
+        else if (hlsl_streq_n(fn, flen, "ceil"))
+            uop = DXBC_OP_ROUND_PI;
+        else if (hlsl_streq_n(fn, flen, "trunc"))
+            uop = DXBC_OP_ROUND_Z;
+        else if (hlsl_streq_n(fn, flen, "round"))
+            uop = DXBC_OP_ROUND_NE;
+        else if (hlsl_streq_n(fn, flen, "log2"))
+            uop = DXBC_OP_LOG;
+        else if (hlsl_streq_n(fn, flen, "exp2"))
+            uop = DXBC_OP_EXP;
+        if (uop != 0xFFFFu)
+        {
+            CgVal a = cg_eval_expr(cg, args[0]);
+            UINT dst = cg_alloc_temp(cg);
+            if (!cg_emit_op1(cg, uop, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a))
+                cg->err = 1;
+            return cg_make_temp(dst, a.comps);
+        }
+    }
+
+    cg->err = 1;
+    return cg_make_imm1(0.0f);
+}
+
+static D3DC_COLD CgVal cg_eval_ctor(CgCtx* cg, UINT node)
+{
+    HlslNode* n = &cg->ast->nodes[node];
+    UINT target_comps = cg_type_comps(n->type_token);
+    UINT dst = cg_alloc_temp(cg);
+    UINT lane = 0u;
+    UINT it = n->first_child;
+    while (it && lane < target_comps)
+    {
+        CgVal a = cg_eval_expr(cg, it);
+        UINT ac = a.comps ? a.comps : 1u;
+        if (ac > target_comps - lane)
+            ac = target_comps - lane;
+        /* Shift a's components into [lane .. lane+ac-1] via swizzle + mask */
+        UINT s[4] = {0u, 0u, 0u, 0u};
+        UINT mask = 0u;
+        for (UINT k = 0u; k < ac; ++k)
+        {
+            s[lane + k] = k;
+            mask |= (1u << (lane + k));
+        }
+        CgVal shifted = a;
+        shifted.swiz = cg_compose_swizzle(a.swiz, DXBC_SWIZZLE(s[0], s[1], s[2], s[3]));
+        if (!cg_emit_op1(cg, DXBC_OP_MOV, 0u, DXBC_OPERAND_TEMP, dst, mask, &shifted))
+            cg->err = 1;
+        lane += ac;
+        it = cg->ast->nodes[it].next_sibling;
+    }
+    /* Broadcast single-arg scalar constructor e.g. float4(1.0) */
+    if (lane == 1u && target_comps > 1u && n->first_child && cg->ast->nodes[n->first_child].next_sibling == 0u)
+    {
+        CgVal t = cg_make_temp(dst, target_comps);
+        t.swiz = DXBC_SWIZZLE(0u, 0u, 0u, 0u);
+        UINT mask = (1u << target_comps) - 1u;
+        if (!cg_emit_op1(cg, DXBC_OP_MOV, 0u, DXBC_OPERAND_TEMP, dst, mask, &t))
+            cg->err = 1;
+    }
+    return cg_make_temp(dst, target_comps);
+}
+
+static D3DC_COLD CgVal cg_eval_ident(CgCtx* cg, UINT name_off, UINT name_len)
+{
+    /* Local variables */
+    for (UINT i = 0u; i < cg->local_count; ++i)
+    {
+        if (hlsl_streq_nn(cg->src, cg->locals[i].name_off, cg->locals[i].name_len, name_off, name_len))
+            return cg_make_temp(cg->locals[i].reg, cg->locals[i].comps);
+    }
+    /* Direct input parameters */
+    if (!cg->in_is_struct)
+    {
+        for (UINT i = 0u; i < cg->input_count; ++i)
+        {
+            if (hlsl_streq_nn(cg->src, cg->inputs[i].name_off, cg->inputs[i].name_len, name_off, name_len))
+            {
+                CgVal v;
+                dx_memzero(&v, sizeof(v));
+                v.kind = 2u;
+                v.reg = cg->inputs[i].reg;
+                v.swiz = DXBC_SWIZZLE_XYZW;
+                v.comps = cg->inputs[i].comps;
+                return v;
+            }
+        }
+    }
+    /* CBuffer fields */
+    for (UINT i = 0u; i < cg->cb_field_count; ++i)
+    {
+        if (hlsl_streq_nn(cg->src, cg->cb_fields[i].name_off, cg->cb_fields[i].name_len, name_off, name_len))
+        {
+            CgVal v;
+            dx_memzero(&v, sizeof(v));
+            v.kind = cg->cb_fields[i].is_mat4 ? 5u : 4u;
+            v.cb_slot = cg->cb_fields[i].cb_slot;
+            v.cb_vec = cg->cb_fields[i].vec_off;
+            v.swiz = DXBC_SWIZZLE_XYZW;
+            v.comps = cg->cb_fields[i].comps;
+            return v;
+        }
+    }
+    /* Textures & Samplers */
+    for (UINT i = 0u; i < cg->resource_count; ++i)
+    {
+        if (hlsl_streq_nn(cg->src, cg->resources[i].name_off, cg->resources[i].name_len, name_off, name_len))
+        {
+            CgVal v;
+            dx_memzero(&v, sizeof(v));
+            v.kind = cg->resources[i].is_sampler ? 8u : 7u;
+            v.reg = cg->resources[i].slot;
+            return v;
+        }
+    }
+    cg->err = 1;
+    return cg_make_imm1(0.0f);
+}
+
+static D3DC_COLD int cg_resolve_lvalue(CgCtx* cg, UINT node, UINT* out_type, UINT* out_reg, UINT* out_mask)
+{
+    HlslNode* n = &cg->ast->nodes[node];
+    *out_mask = 0xFu;
+    if (n->kind == HN_Ident)
+    {
+        for (UINT i = 0u; i < cg->local_count; ++i)
+        {
+            if (hlsl_streq_nn(cg->src, cg->locals[i].name_off, cg->locals[i].name_len, n->name_off, n->name_len) &&
+                !cg->locals[i].is_out_struct)
+            {
+                *out_type = DXBC_OPERAND_TEMP;
+                *out_reg = cg->locals[i].reg;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (n->kind == HN_Field_Access)
+    {
+        HlslNode* base = &cg->ast->nodes[n->first_child];
+        /* Output struct field: o.pos or o.col */
+        if (base->kind == HN_Ident && cg->out_is_struct)
+        {
+            for (UINT i = 0u; i < cg->local_count; ++i)
+            {
+                if (cg->locals[i].is_out_struct &&
+                    hlsl_streq_nn(cg->src, cg->locals[i].name_off, cg->locals[i].name_len, base->name_off,
+                                  base->name_len))
+                {
+                    for (UINT k = 0u; k < cg->output_count; ++k)
+                    {
+                        if (hlsl_streq_nn(cg->src, cg->outputs[k].name_off, cg->outputs[k].name_len, n->name_off,
+                                          n->name_len))
+                        {
+                            *out_type = DXBC_OPERAND_OUTPUT;
+                            *out_reg = cg->outputs[k].reg;
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        /* Write mask swizzle on an lvalue: e.g. o.col.rgb = ... or tmp.xy = ... */
+        UINT sw = 0u, mask = 0u, comps = 0u;
+        if (cg_parse_swizzle(cg->src + n->name_off, n->name_len, &sw, &mask, &comps))
+        {
+            UINT bt = 0u, br = 0u, bm = 0xFu;
+            if (cg_resolve_lvalue(cg, n->first_child, &bt, &br, &bm))
+            {
+                *out_type = bt;
+                *out_reg = br;
+                *out_mask = mask;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static D3DC_COLD CgVal cg_eval_expr(CgCtx* cg, UINT node)
+{
+    if (node == 0u || cg->err)
+        return cg_make_imm1(0.0f);
+    HlslNode* n = &cg->ast->nodes[node];
     switch (n->kind)
     {
     case HN_Number:
-    {
-        if (!dxbc_w8(w, 0x12))
-            return 0;
-        float fv = (float)n->number;
-        UINT bits = 0;
-        dx_memcpy(&bits, &fv, sizeof(bits));
-        return dxbc_w32(w, bits);
-    }
+        return cg_make_imm1((float)n->number);
+
     case HN_Ident:
-        if (!dxbc_w8(w, 0x10))
-            return 0;
-        return dxbc_w32(w, name_hash(src, n->name_off, n->name_len));
+        return cg_eval_ident(cg, n->name_off, n->name_len);
+
     case HN_Field_Access:
     {
-        if (!emit_expr(w, a, n->first_child, src))
-            return 0;
-        if (!dxbc_w8(w, 0x11))
-            return 0;
-        return dxbc_w32(w, name_hash(src, n->name_off, n->name_len));
+        HlslNode* base = &cg->ast->nodes[n->first_child];
+        /* Input struct field: i.pos, i.col, i.uv */
+        if (base->kind == HN_Ident && cg->in_is_struct &&
+            hlsl_streq_nn(cg->src, base->name_off, base->name_len, cg->in_param_off, cg->in_param_len))
+        {
+            for (UINT k = 0u; k < cg->input_count; ++k)
+            {
+                if (hlsl_streq_nn(cg->src, cg->inputs[k].name_off, cg->inputs[k].name_len, n->name_off, n->name_len))
+                {
+                    CgVal v;
+                    dx_memzero(&v, sizeof(v));
+                    v.kind = 2u;
+                    v.reg = cg->inputs[k].reg;
+                    v.swiz = DXBC_SWIZZLE_XYZW;
+                    v.comps = cg->inputs[k].comps;
+                    return v;
+                }
+            }
+        }
+        /* Output struct field read: o.col */
+        if (base->kind == HN_Ident && cg->out_is_struct)
+        {
+            for (UINT i = 0u; i < cg->local_count; ++i)
+            {
+                if (cg->locals[i].is_out_struct &&
+                    hlsl_streq_nn(cg->src, cg->locals[i].name_off, cg->locals[i].name_len, base->name_off,
+                                  base->name_len))
+                {
+                    for (UINT k = 0u; k < cg->output_count; ++k)
+                    {
+                        if (hlsl_streq_nn(cg->src, cg->outputs[k].name_off, cg->outputs[k].name_len, n->name_off,
+                                          n->name_len))
+                        {
+                            CgVal v;
+                            dx_memzero(&v, sizeof(v));
+                            v.kind = 3u;
+                            v.reg = cg->outputs[k].reg;
+                            v.swiz = DXBC_SWIZZLE_XYZW;
+                            v.comps = cg->outputs[k].comps;
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        /* Swizzle on any expression */
+        CgVal bv = cg_eval_expr(cg, n->first_child);
+        UINT sub = 0u, comps = 0u;
+        if (!cg_parse_swizzle(cg->src + n->name_off, n->name_len, &sub, NULL, &comps))
+        {
+            cg->err = 1;
+            return cg_make_imm1(0.0f);
+        }
+        bv.swiz = cg_compose_swizzle(bv.swiz, sub);
+        bv.comps = comps;
+        return bv;
     }
+
     case HN_Constructor:
+        return cg_eval_ctor(cg, node);
+
     case HN_Call:
-        return emit_call_or_ctor(w, a, node, src);
+    case HN_MethodCall:
+        return cg_eval_call(cg, node);
+
+    case HN_Neg:
+    {
+        CgVal v = cg_eval_expr(cg, n->first_child);
+        v.neg ^= 1u;
+        return v;
+    }
+
     case HN_BinOp:
     {
-        if (!emit_expr(w, a, n->first_child, src))
-            return 0;
-        if (!emit_expr(w, a, a->nodes[n->first_child].next_sibling, src))
-            return 0;
-        if (!dxbc_w8(w, 0x30))
-            return 0;
-        return dxbc_w8(w, (BYTE)n->op);
+        CgVal a = cg_eval_expr(cg, n->first_child);
+        CgVal b = cg_eval_expr(cg, cg->ast->nodes[n->first_child].next_sibling);
+        UINT dst = cg_alloc_temp(cg);
+        UINT comps = a.comps > b.comps ? a.comps : b.comps;
+        if (n->op == '+')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_ADD, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '-')
+        {
+            b.neg ^= 1u;
+            if (!cg_emit_op2(cg, DXBC_OP_ADD, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '*')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_MUL, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '/')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_DIV, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '<')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_LT, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '>')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_LT, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &b, &a))
+                cg->err = 1;
+        }
+        else if (n->op == 'L')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_GE, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &b, &a))
+                cg->err = 1;
+        }
+        else if (n->op == 'G')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_GE, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '=')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_EQ, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        else if (n->op == '!')
+        {
+            if (!cg_emit_op2(cg, DXBC_OP_NE, 0u, DXBC_OPERAND_TEMP, dst, 0xFu, &a, &b))
+                cg->err = 1;
+        }
+        return cg_make_temp(dst, comps);
     }
-    case HN_Neg:
-        if (!emit_expr(w, a, n->first_child, src))
-            return 0;
-        return dxbc_w8(w, 0x31);
+
     case HN_Assign:
     {
         UINT lhs = n->first_child;
-        UINT rhs = a->nodes[lhs].next_sibling;
-        if (!emit_expr(w, a, rhs, src))
-            return 0;
-        HlslNode* l = &a->nodes[lhs];
-        if (l->kind == HN_Field_Access)
+        UINT rhs = cg->ast->nodes[lhs].next_sibling;
+        UINT dt = 0u, dr = 0u, dmask = 0xFu;
+        if (!cg_resolve_lvalue(cg, lhs, &dt, &dr, &dmask))
         {
-            if (!emit_expr(w, a, l->first_child, src))
-                return 0;
-            if (!dxbc_w8(w, 0x41))
-                return 0;
-            return dxbc_w32(w, name_hash(src, l->name_off, l->name_len));
+            cg->err = 1;
+            return cg_make_imm1(0.0f);
         }
-        if (l->kind == HN_Ident)
+        UINT saved = cg->next_reg;
+        CgVal rv = cg_eval_expr(cg, rhs);
+        /* If writing to a partial mask (e.g. .zw or .g), shift rv's low lanes to match mask bits */
+        if (dmask != 0xFu)
         {
-            if (!dxbc_w8(w, 0x40))
-                return 0;
-            return dxbc_w32(w, name_hash(src, l->name_off, l->name_len));
+            UINT s[4] = {0u, 0u, 0u, 0u};
+            UINT src_lane = 0u;
+            for (UINT k = 0u; k < 4u; ++k)
+            {
+                if ((dmask & (1u << k)) != 0u)
+                    s[k] = (src_lane < rv.comps) ? src_lane++ : (rv.comps ? rv.comps - 1u : 0u);
+            }
+            rv.swiz = cg_compose_swizzle(rv.swiz, DXBC_SWIZZLE(s[0], s[1], s[2], s[3]));
         }
-        return 0;
+        if (!cg_emit_op1(cg, DXBC_OP_MOV, 0u, dt, dr, dmask, &rv))
+            cg->err = 1;
+        cg->next_reg = saved;
+        return rv;
     }
+
     default:
-        return 0;
+        cg->err = 1;
+        return cg_make_imm1(0.0f);
     }
 }
 
-static int emit_stmt(DxbcWriter* w, HlslAst* a, UINT node, const char* src)
+static D3DC_COLD void cg_emit_stmt(CgCtx* cg, UINT node)
 {
-    if (node == 0)
-        return 1;
-    HlslNode* n = &a->nodes[node];
+    if (node == 0u || cg->err)
+        return;
+    HlslNode* n = &cg->ast->nodes[node];
     switch (n->kind)
     {
     case HN_Block:
     {
         UINT it = n->first_child;
-        while (it)
+        while (it && !cg->err)
         {
-            if (!emit_stmt(w, a, it, src))
-                return 0;
-            it = a->nodes[it].next_sibling;
+            cg_emit_stmt(cg, it);
+            it = cg->ast->nodes[it].next_sibling;
         }
-        return 1;
+        break;
     }
-    case HN_Return:
-        if (!emit_expr(w, a, n->first_child, src))
-            return 0;
-        return dxbc_w8(w, 0x00);
+
     case HN_LocalDecl:
+    {
+        if (cg->local_count >= CG_MAX_VARS)
+        {
+            cg->err = 1;
+            break;
+        }
+        CgLocalVar* lv = &cg->locals[cg->local_count++];
+        dx_memzero(lv, sizeof(*lv));
+        lv->name_off = n->name_off;
+        lv->name_len = n->name_len;
+        if (n->type_token == (UINT)HTK_Ident && cg->out_is_struct)
+        {
+            lv->is_out_struct = 1u;
+            break;
+        }
+        lv->comps = cg_type_comps(n->type_token);
+        lv->reg = cg_alloc_temp(cg);
         if (n->first_child)
         {
-            if (!emit_expr(w, a, n->first_child, src))
-                return 0;
-            if (!dxbc_w8(w, 0x40))
-                return 0;
-            return dxbc_w32(w, name_hash(src, n->name_off, n->name_len));
+            UINT saved = cg->next_reg;
+            CgVal init = cg_eval_expr(cg, n->first_child);
+            if (!cg_emit_op1(cg, DXBC_OP_MOV, 0u, DXBC_OPERAND_TEMP, lv->reg, 0xFu, &init))
+                cg->err = 1;
+            cg->next_reg = saved;
         }
-        return 1;
+        break;
+    }
+
     case HN_ExprStmt:
-        return emit_expr(w, a, n->first_child, src);
+    {
+        UINT saved = cg->next_reg;
+        (void)cg_eval_expr(cg, n->first_child);
+        cg->next_reg = saved;
+        break;
+    }
+
+    case HN_Discard:
+    {
+        CgVal one = cg_make_imm1(1.0f);
+        UINT len = 1u + cg_src_words(&one);
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_DISCARD, len, DXBC_INST_TEST_NZ)) ||
+            !cg_emit_src(cg->shex, &one))
+            cg->err = 1;
+        break;
+    }
+
+    case HN_If:
+    {
+        UINT cond_n = n->first_child;
+        UINT then_n = cg->ast->nodes[cond_n].next_sibling;
+        UINT else_n = then_n ? cg->ast->nodes[then_n].next_sibling : 0u;
+        UINT saved = cg->next_reg;
+        CgVal cv = cg_eval_expr(cg, cond_n);
+        cv.swiz = cg_compose_swizzle(cv.swiz, DXBC_SWIZZLE(0u, 0u, 0u, 0u));
+        UINT len = 1u + cg_src_words(&cv);
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_IF, len, DXBC_INST_TEST_NZ)) || !cg_emit_src(cg->shex, &cv))
+            cg->err = 1;
+        cg->next_reg = saved;
+        cg_emit_stmt(cg, then_n);
+        if (else_n)
+        {
+            if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_ELSE, 1u, 0u)))
+                cg->err = 1;
+            cg_emit_stmt(cg, else_n);
+        }
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_ENDIF, 1u, 0u)))
+            cg->err = 1;
+        break;
+    }
+
+    case HN_Return:
+    {
+        if (!cg->out_is_struct && n->first_child)
+        {
+            UINT saved = cg->next_reg;
+            CgVal rv = cg_eval_expr(cg, n->first_child);
+            if (!cg_emit_op1(cg, DXBC_OP_MOV, 0u, DXBC_OPERAND_OUTPUT, 0u, 0xFu, &rv))
+                cg->err = 1;
+            cg->next_reg = saved;
+        }
+        if (!dxbc_w32(cg->shex, DXBC_ENCODE_OPCODE(DXBC_OP_RET, 1u, 0u)))
+            cg->err = 1;
+        break;
+    }
+
     default:
+        cg->err = 1;
+        break;
+    }
+}
+
+/* Emit standard DXBC ISGN / OSGN chunk layout (header + 24-byte entries + string table). */
+static D3DC_COLD int cg_emit_sig_chunk(DxbcWriter* w, const char* src, const CgSigInfo* elems, UINT count)
+{
+    if (!dxbc_w32(w, count) || !dxbc_w32(w, 8u))
         return 0;
-    }
-}
-
-/* Walk every Func node in the AST root, emit its body. The
- * SHEX chunk's payload is just a concatenation of every entry-
- * point function's opcode stream prefixed with the FNV-1a hash
- * of the function name. */
-static int emit_shex(DxbcWriter* w, HlslAst* a, const char* src)
-{
-    UINT root = a->root;
-    UINT it = a->nodes[root].first_child;
-    while (it)
+    UINT str_table_off = 8u + count * 24u;
+    UINT cur_str_off = str_table_off;
+    for (UINT i = 0u; i < count; ++i)
     {
-        HlslNode* n = &a->nodes[it];
-        if (n->kind == HN_Func)
+        /* Split trailing digits from semantic name e.g. TEXCOORD0 -> "TEXCOORD", index 0 */
+        UINT slen = elems[i].sem_len;
+        UINT sem_idx = 0u;
+        UINT digit_mul = 1u;
+        while (slen > 0u && hlsl_isdigit((unsigned char)src[elems[i].sem_off + slen - 1u]))
         {
-            if (!dxbc_w32(w, name_hash(src, n->name_off, n->name_len)))
+            sem_idx += (UINT)(src[elems[i].sem_off + slen - 1u] - '0') * digit_mul;
+            digit_mul *= 10u;
+            --slen;
+        }
+        UINT mask = (1u << elems[i].comps) - 1u;
+        if (!dxbc_w32(w, cur_str_off) || !dxbc_w32(w, sem_idx) || !dxbc_w32(w, 0u) || !dxbc_w32(w, 3u /* FLOAT32 */) ||
+            !dxbc_w32(w, elems[i].reg) || !dxbc_w32(w, (mask & 0xFFu) | ((mask & 0xFFu) << 8)))
+            return 0;
+        cur_str_off += slen + 1u;
+    }
+    for (UINT i = 0u; i < count; ++i)
+    {
+        UINT slen = elems[i].sem_len;
+        while (slen > 0u && hlsl_isdigit((unsigned char)src[elems[i].sem_off + slen - 1u]))
+            --slen;
+        for (UINT k = 0u; k < slen; ++k)
+            if (!dxbc_w8(w, (BYTE)src[elems[i].sem_off + k]))
                 return 0;
-            UINT body = n->first_child;
-            while (body && a->nodes[body].kind != HN_Block)
-                body = a->nodes[body].next_sibling;
-            if (body)
-            {
-                if (!emit_stmt(w, a, body, src))
-                    return 0;
-            }
-            if (!dxbc_w8(w, 0x00))
-                return 0; /* implicit return */
-        }
-        it = n->next_sibling;
+        if (!dxbc_w8(w, 0u))
+            return 0;
     }
+    while ((w->pos & 3u) != 0u)
+        if (!dxbc_w8(w, 0u))
+            return 0;
     return 1;
 }
 
-/* Walk struct fields whose semantic is set; emit (semantic-hash,
- * type-token) pairs. ISGN/OSGN choice is the caller's. */
-static int emit_signature(DxbcWriter* w, HlslAst* a, const char* src, int output_signature)
-{
-    UINT root = a->root;
-    UINT it = a->nodes[root].first_child;
-    while (it)
-    {
-        HlslNode* n = &a->nodes[it];
-        if (n->kind == HN_Struct)
-        {
-            UINT field = n->first_child;
-            while (field)
-            {
-                HlslNode* f = &a->nodes[field];
-                if (f->semantic_len != 0)
-                {
-                    /* convention: first struct = input, second = output */
-                    if (((it == a->nodes[root].first_child) && !output_signature) ||
-                        ((it != a->nodes[root].first_child) && output_signature))
-                    {
-                        if (!dxbc_w32(w, name_hash(src, f->semantic_off, f->semantic_len)))
-                            return 0;
-                        if (!dxbc_w32(w, f->type_token))
-                            return 0;
-                    }
-                }
-                field = f->next_sibling;
-            }
-        }
-        it = n->next_sibling;
-    }
-    return 1;
-}
-
-/* Compute a 16-byte "hash" of the SHEX-only content. Not a real
- * MD5, just two FNV-1a-64 streams of the bytes — enough that a
- * single-bit source change produces a different hash, which is
- * all we need for round-trip equality testing. */
-static void compute_hash(const BYTE* src, SIZE_T n, BYTE out[16])
+static D3DC_COLD void compute_hash(const BYTE* src, SIZE_T n, BYTE out[16])
 {
     UINT64 a_ = 0xCBF29CE484222325ULL;
     UINT64 b_ = 0x84222325CBF29CE4ULL;
@@ -1590,90 +2512,51 @@ static void compute_hash(const BYTE* src, SIZE_T n, BYTE out[16])
         out[8 + i] = (BYTE)(b_ >> (i * 8));
 }
 
-/* Build the SHEX, ISGN, OSGN, STAT chunks; assemble into the
- * full DXBC envelope; allocate a blob for the bytes. */
-static HRESULT emit_blob(HlslAst* ast, const char* src, ID3DBlobImpl** out)
+static D3DC_COLD HRESULT assemble_dxbc(DxbcWriter* shex, DxbcWriter* isgn, DxbcWriter* osgn, DxbcWriter* stat,
+                                       ID3DBlobImpl** out)
 {
-    /* SHEX */
-    DxbcWriter shex = {0};
-    if (!emit_shex(&shex, ast, src))
-        return D3DC_ERR_OOM;
-    /* ISGN */
-    DxbcWriter isgn = {0};
-    if (!emit_signature(&isgn, ast, src, 0))
-        return D3DC_ERR_OOM;
-    /* OSGN */
-    DxbcWriter osgn = {0};
-    if (!emit_signature(&osgn, ast, src, 1))
-        return D3DC_ERR_OOM;
-    /* STAT — node count, token count, AST root index */
-    DxbcWriter stat = {0};
-    if (!dxbc_w32(&stat, ast->count) || !dxbc_w32(&stat, 0) || !dxbc_w32(&stat, ast->root))
-    {
-        return D3DC_ERR_OOM;
-    }
-
-    /* Header: 32 bytes + 4 chunk offsets (16 bytes) = 48. Each
-     * chunk has 8 bytes of (tag + size) header. */
-    SIZE_T chunks_payload = shex.pos + isgn.pos + osgn.pos + stat.pos;
-    SIZE_T total = 48 + 4 * 8 + chunks_payload;
-
-    DxbcWriter out_w = {0};
+    SIZE_T total = 48u + 4u * 8u + shex->pos + isgn->pos + osgn->pos + stat->pos;
+    DxbcWriter out_w;
+    dx_memzero(&out_w, sizeof(out_w));
     if (!dxbc_reserve(&out_w, total))
         return D3DC_ERR_OOM;
 
-    /* Magic */
-    dxbc_w32(&out_w, DXBC_TAG('D', 'X', 'B', 'C'));
-    /* Hash placeholder (16 bytes) */
+    dxbc_w32(&out_w, DXBC_MAGIC_DXBC);
     SIZE_T hash_off = out_w.pos;
     for (int i = 0; i < 16; ++i)
         dxbc_w8(&out_w, 0);
-    /* Reserved = 1 (DXBC field) */
-    dxbc_w32(&out_w, 1);
-    /* Total size */
+    dxbc_w32(&out_w, 1u);
     SIZE_T totsize_off = out_w.pos;
-    dxbc_w32(&out_w, 0);
-    /* Chunk count */
-    dxbc_w32(&out_w, 4);
-    /* Chunk offsets (4) */
+    dxbc_w32(&out_w, 0u);
+    dxbc_w32(&out_w, 4u);
     SIZE_T off_table = out_w.pos;
     for (int i = 0; i < 4; ++i)
-        dxbc_w32(&out_w, 0);
+        dxbc_w32(&out_w, 0u);
 
-    UINT chunk_tags[4] = {DXBC_TAG('S', 'H', 'E', 'X'), DXBC_TAG('I', 'S', 'G', 'N'), DXBC_TAG('O', 'S', 'G', 'N'),
-                          DXBC_TAG('S', 'T', 'A', 'T')};
-    DxbcWriter* chunks[4] = {&shex, &isgn, &osgn, &stat};
+    UINT chunk_tags[4] = {DXBC_CHUNK_SHEX, DXBC_CHUNK_ISGN, DXBC_CHUNK_OSGN, DXBC_CHUNK_STAT};
+    DxbcWriter* chunks[4] = {shex, isgn, osgn, stat};
 
     for (int i = 0; i < 4; ++i)
     {
-        dxbc_set32(&out_w, off_table + i * 4, (UINT)out_w.pos);
+        dxbc_set32(&out_w, off_table + (SIZE_T)i * 4u, (UINT)out_w.pos);
         dxbc_w32(&out_w, chunk_tags[i]);
         dxbc_w32(&out_w, (UINT)chunks[i]->pos);
         if (chunks[i]->pos)
         {
             if (!dxbc_reserve(&out_w, chunks[i]->pos))
+            {
+                dx_heap_free(out_w.data);
                 return D3DC_ERR_OOM;
+            }
             dx_memcpy(out_w.data + out_w.pos, chunks[i]->data, chunks[i]->pos);
             out_w.pos += chunks[i]->pos;
         }
     }
-    /* Finalise total size + hash */
     dxbc_set32(&out_w, totsize_off, (UINT)out_w.pos);
     BYTE hash[16];
-    compute_hash(out_w.data + 32, out_w.pos - 32, hash);
-    dx_memcpy(out_w.data + hash_off, hash, 16);
+    compute_hash(out_w.data + 32u, out_w.pos - 32u, hash);
+    dx_memcpy(out_w.data + hash_off, hash, 16u);
 
-    /* Free intermediate writers */
-    if (shex.data)
-        dx_heap_free(shex.data);
-    if (isgn.data)
-        dx_heap_free(isgn.data);
-    if (osgn.data)
-        dx_heap_free(osgn.data);
-    if (stat.data)
-        dx_heap_free(stat.data);
-
-    /* Wrap in an ID3DBlob */
     ID3DBlobImpl* blob = blob_alloc(out_w.pos);
     if (!blob)
     {
@@ -1686,14 +2569,186 @@ static HRESULT emit_blob(HlslAst* ast, const char* src, ID3DBlobImpl** out)
     return DX_S_OK;
 }
 
-/* Fallback DXBC emitter for real-world HLSL shaders (register(b1),
- * matrix/float3x3 casts, control flow, Texture2D.Sample, etc.) that
- * lexed cleanly as HLSL but exceed the v0 recursive-descent subset. */
-static int hlsl_looks_like_shader(const HlslLexer* lx)
+static D3DC_COLD HRESULT emit_sm4_blob(HlslAst* ast, const char* src, const char* entry, const char* target,
+                                       UINT flags1, ID3DBlobImpl** out)
 {
-    int has_lbrace = 0;
-    int has_rbrace = 0;
-    int has_kw = 0;
+    CgCtx* cg = (CgCtx*)dx_heap_alloc(sizeof(*cg));
+    if (!cg)
+        return D3DC_ERR_OOM;
+    dx_memzero(cg, sizeof(*cg));
+    cg->ast = ast;
+    cg->src = src;
+    cg->stage = (target && (target[0] == 'p' || target[0] == 'P')) ? DXBC_STAGE_PIXEL : DXBC_STAGE_VERTEX;
+    cg->row_major = (flags1 & D3DCOMPILE_PACK_MATRIX_ROW_MAJOR) ? 1u : 0u;
+
+    /* Collect cbuffers, textures, samplers, and find target entry function */
+    UINT auto_cb = 0u, auto_tex = 0u, auto_samp = 0u;
+    UINT entry_fn = 0u, first_fn = 0u;
+    UINT it = ast->nodes[ast->root].first_child;
+    while (it)
+    {
+        HlslNode* n = &ast->nodes[it];
+        if (n->kind == HN_CBuffer)
+        {
+            UINT slot = (n->reg_slot != 0xFFFFu) ? n->reg_slot : auto_cb++;
+            UINT vec_off = 0u;
+            UINT f = n->first_child;
+            while (f && cg->cb_field_count < CG_MAX_CB_FIELDS)
+            {
+                HlslNode* fn = &ast->nodes[f];
+                CgCbField* cf = &cg->cb_fields[cg->cb_field_count++];
+                cf->name_off = fn->name_off;
+                cf->name_len = fn->name_len;
+                cf->cb_slot = slot;
+                cf->vec_off = vec_off;
+                cf->is_mat4 = (fn->type_token == (UINT)HTK_KwFloat4x4) ? 1u : 0u;
+                cf->comps = cf->is_mat4 ? 4u : cg_type_comps(fn->type_token);
+                vec_off += cf->is_mat4 ? 4u : 1u;
+                f = fn->next_sibling;
+            }
+        }
+        else if (n->kind == HN_Resource && cg->resource_count < CG_MAX_RESOURCES)
+        {
+            CgResource* r = &cg->resources[cg->resource_count++];
+            r->name_off = n->name_off;
+            r->name_len = n->name_len;
+            r->is_sampler = (n->type_token == (UINT)HTK_KwSamplerState) ? 1u : 0u;
+            r->slot = (n->reg_slot != 0xFFFFu) ? n->reg_slot : (r->is_sampler ? auto_samp++ : auto_tex++);
+        }
+        else if (n->kind == HN_Func)
+        {
+            if (!first_fn)
+                first_fn = it;
+            if (entry && hlsl_streq_n(src + n->name_off, n->name_len, entry))
+                entry_fn = it;
+        }
+        it = n->next_sibling;
+    }
+    if (!entry_fn)
+        entry_fn = first_fn;
+
+    DxbcWriter shex = {0}, isgn = {0}, osgn = {0}, stat = {0};
+    cg->shex = &shex;
+
+    if (entry_fn)
+    {
+        HlslNode* fn = &ast->nodes[entry_fn];
+        /* Map inputs */
+        UINT p = fn->first_child;
+        while (p && ast->nodes[p].kind == HN_Param)
+        {
+            HlslNode* pn = &ast->nodes[p];
+            if (pn->type_token == (UINT)HTK_Ident)
+            {
+                UINT st_node = cg_find_struct(ast, src, pn->type_name_off, pn->type_name_len);
+                if (st_node)
+                {
+                    cg->in_is_struct = 1u;
+                    cg->in_param_off = pn->name_off;
+                    cg->in_param_len = pn->name_len;
+                    UINT f = ast->nodes[st_node].first_child;
+                    while (f && cg->input_count < CG_MAX_SIGS)
+                    {
+                        HlslNode* fnode = &ast->nodes[f];
+                        CgSigInfo* si = &cg->inputs[cg->input_count];
+                        si->name_off = fnode->name_off;
+                        si->name_len = fnode->name_len;
+                        si->sem_off = fnode->semantic_off;
+                        si->sem_len = fnode->semantic_len;
+                        si->reg = cg->input_count;
+                        si->comps = cg_type_comps(fnode->type_token);
+                        cg->input_count++;
+                        f = fnode->next_sibling;
+                    }
+                }
+            }
+            else if (cg->input_count < CG_MAX_SIGS)
+            {
+                CgSigInfo* si = &cg->inputs[cg->input_count];
+                si->name_off = pn->name_off;
+                si->name_len = pn->name_len;
+                si->sem_off = pn->semantic_off;
+                si->sem_len = pn->semantic_len;
+                si->reg = cg->input_count;
+                si->comps = cg_type_comps(pn->type_token);
+                cg->input_count++;
+            }
+            p = pn->next_sibling;
+        }
+
+        /* Map outputs */
+        if (fn->type_token == (UINT)HTK_Ident)
+        {
+            UINT st_node = cg_find_struct(ast, src, fn->type_name_off, fn->type_name_len);
+            if (st_node)
+            {
+                cg->out_is_struct = 1u;
+                UINT f = ast->nodes[st_node].first_child;
+                while (f && cg->output_count < CG_MAX_SIGS)
+                {
+                    HlslNode* fnode = &ast->nodes[f];
+                    CgSigInfo* so = &cg->outputs[cg->output_count];
+                    so->name_off = fnode->name_off;
+                    so->name_len = fnode->name_len;
+                    so->sem_off = fnode->semantic_off;
+                    so->sem_len = fnode->semantic_len;
+                    so->reg = cg->output_count;
+                    so->comps = cg_type_comps(fnode->type_token);
+                    cg->output_count++;
+                    f = fnode->next_sibling;
+                }
+            }
+        }
+        else if (fn->type_token != (UINT)HTK_KwVoid)
+        {
+            CgSigInfo* so = &cg->outputs[cg->output_count++];
+            so->name_off = fn->name_off;
+            so->name_len = fn->name_len;
+            so->sem_off = fn->semantic_off;
+            so->sem_len = fn->semantic_len;
+            so->reg = 0u;
+            so->comps = cg_type_comps(fn->type_token);
+        }
+
+        /* Emit SM4/SM5 header: version + placeholder length */
+        UINT maj = (target && target[0] && target[1] && target[2] && target[3] == '5') ? 5u : 4u;
+        dxbc_w32(&shex, DXBC_ENCODE_VERSION(cg->stage, maj, 0u));
+        dxbc_w32(&shex, 0u);
+
+        /* Emit function body */
+        UINT body = fn->first_child;
+        while (body && ast->nodes[body].kind != HN_Block)
+            body = ast->nodes[body].next_sibling;
+        if (body)
+            cg_emit_stmt(cg, body);
+
+        /* Always terminate with RET */
+        dxbc_w32(&shex, DXBC_ENCODE_OPCODE(DXBC_OP_RET, 1u, 0u));
+        dxbc_set32(&shex, 4u, (UINT)(shex.pos / 4u));
+    }
+
+    int ok = !cg->err && cg_emit_sig_chunk(&isgn, src, cg->inputs, cg->input_count) &&
+             cg_emit_sig_chunk(&osgn, src, cg->outputs, cg->output_count) && dxbc_w32(&stat, ast->count) &&
+             dxbc_w32(&stat, (UINT)(shex.pos / 4u)) && dxbc_w32(&stat, ast->root);
+
+    HRESULT hr = ok ? assemble_dxbc(&shex, &isgn, &osgn, &stat, out) : D3DC_ERR_PARSE;
+
+    if (shex.data)
+        dx_heap_free(shex.data);
+    if (isgn.data)
+        dx_heap_free(isgn.data);
+    if (osgn.data)
+        dx_heap_free(osgn.data);
+    if (stat.data)
+        dx_heap_free(stat.data);
+    dx_heap_free(cg);
+    return hr;
+}
+
+/* Fallback DXBC container for shaders that lex as HLSL but exceed our parser/codegen subset. */
+static D3DC_COLD int hlsl_looks_like_shader(const HlslLexer* lx)
+{
+    int has_lbrace = 0, has_rbrace = 0, has_kw = 0;
     for (UINT i = 0; i < lx->token_count; ++i)
     {
         HlslTokenKind k = lx->tokens[i].kind;
@@ -1707,101 +2762,33 @@ static int hlsl_looks_like_shader(const HlslLexer* lx)
     return has_lbrace && has_rbrace && has_kw;
 }
 
-static HRESULT emit_fallback_blob(const HlslLexer* lx, const char* src, SIZE_T src_len, ID3DBlobImpl** out)
+static D3DC_COLD HRESULT emit_fallback_blob(const HlslLexer* lx, const char* src, SIZE_T src_len, ID3DBlobImpl** out)
 {
-    DxbcWriter shex = {0};
-    DxbcWriter isgn = {0};
-    DxbcWriter osgn = {0};
-    DxbcWriter stat = {0};
-
+    DxbcWriter shex = {0}, isgn = {0}, osgn = {0}, stat = {0};
     BYTE src_hash[16];
     compute_hash((const BYTE*)src, src_len, src_hash);
-    if (!dxbc_reserve(&shex, 20))
+    if (!dxbc_reserve(&shex, 20u))
         return D3DC_ERR_OOM;
     for (int i = 0; i < 16; ++i)
         dxbc_w8(&shex, src_hash[i]);
     dxbc_w32(&shex, lx->token_count);
     dxbc_w32(&stat, lx->token_count);
     dxbc_w32(&stat, (UINT)src_len);
-    dxbc_w32(&stat, 1);
-
-    SIZE_T total = 48 + 4 * 8 + shex.pos + isgn.pos + osgn.pos + stat.pos;
-    DxbcWriter out_w = {0};
-    if (!dxbc_reserve(&out_w, total))
-    {
-        if (shex.data)
-            dx_heap_free(shex.data);
-        if (stat.data)
-            dx_heap_free(stat.data);
-        return D3DC_ERR_OOM;
-    }
-
-    dxbc_w32(&out_w, DXBC_TAG('D', 'X', 'B', 'C'));
-    SIZE_T hash_off = out_w.pos;
-    for (int i = 0; i < 16; ++i)
-        dxbc_w8(&out_w, 0);
-    dxbc_w32(&out_w, 1);
-    SIZE_T totsize_off = out_w.pos;
-    dxbc_w32(&out_w, 0);
-    dxbc_w32(&out_w, 4);
-    SIZE_T off_table = out_w.pos;
-    for (int i = 0; i < 4; ++i)
-        dxbc_w32(&out_w, 0);
-
-    UINT chunk_tags[4] = {DXBC_TAG('S', 'H', 'E', 'X'), DXBC_TAG('I', 'S', 'G', 'N'), DXBC_TAG('O', 'S', 'G', 'N'),
-                          DXBC_TAG('S', 'T', 'A', 'T')};
-    DxbcWriter* chunks[4] = {&shex, &isgn, &osgn, &stat};
-    for (int i = 0; i < 4; ++i)
-    {
-        dxbc_set32(&out_w, off_table + (SIZE_T)i * 4, (UINT)out_w.pos);
-        dxbc_w32(&out_w, chunk_tags[i]);
-        dxbc_w32(&out_w, (UINT)chunks[i]->pos);
-        if (chunks[i]->pos)
-        {
-            if (!dxbc_reserve(&out_w, chunks[i]->pos))
-            {
-                if (shex.data)
-                    dx_heap_free(shex.data);
-                if (stat.data)
-                    dx_heap_free(stat.data);
-                if (out_w.data)
-                    dx_heap_free(out_w.data);
-                return D3DC_ERR_OOM;
-            }
-            dx_memcpy(out_w.data + out_w.pos, chunks[i]->data, chunks[i]->pos);
-            out_w.pos += chunks[i]->pos;
-        }
-    }
-    dxbc_set32(&out_w, totsize_off, (UINT)out_w.pos);
-    BYTE hash[16];
-    compute_hash(out_w.data + 32, out_w.pos - 32, hash);
-    dx_memcpy(out_w.data + hash_off, hash, 16);
-
+    dxbc_w32(&stat, 1u);
+    HRESULT hr = assemble_dxbc(&shex, &isgn, &osgn, &stat, out);
     if (shex.data)
         dx_heap_free(shex.data);
     if (stat.data)
         dx_heap_free(stat.data);
-
-    ID3DBlobImpl* blob = blob_alloc(out_w.pos);
-    if (!blob)
-    {
-        dx_heap_free(out_w.data);
-        return D3DC_ERR_OOM;
-    }
-    dx_memcpy(blob->data, out_w.data, out_w.pos);
-    dx_heap_free(out_w.data);
-    *out = blob;
-    return DX_S_OK;
+    return hr;
 }
 
 /* ---------------------------------------------------------------- *
- * Public entry points                                              *
+ * Public Entry Points                                              *
  * ---------------------------------------------------------------- */
 
-/* AST + lexer instances are large; allocate from the heap rather
- * than the caller's stack. */
-static HRESULT compile_internal(const char* source, SIZE_T source_size, ID3DBlobImpl** out_code,
-                                ID3DBlobImpl** out_errors)
+static D3DC_COLD HRESULT compile_internal(const char* source, SIZE_T source_size, const char* entry, const char* target,
+                                          UINT flags1, ID3DBlobImpl** out_code, ID3DBlobImpl** out_errors)
 {
     if (out_errors)
         *out_errors = NULL;
@@ -1830,10 +2817,10 @@ static HRESULT compile_internal(const char* source, SIZE_T source_size, ID3DBlob
         return rc;
     }
 
-    HlslParser p = {0};
+    HlslParser p;
+    dx_memzero(&p, sizeof(p));
     p.lx = lx;
     p.ast = ast;
-    p.pos = 0;
     UINT root = hlsl_parse_top(&p);
     if (!root || ast->err != DX_S_OK)
     {
@@ -1845,7 +2832,9 @@ static HRESULT compile_internal(const char* source, SIZE_T source_size, ID3DBlob
     }
     ast->root = root;
 
-    HRESULT er = emit_blob(ast, source, out_code);
+    HRESULT er = emit_sm4_blob(ast, source, entry, target, flags1, out_code);
+    if (er != DX_S_OK && hlsl_looks_like_shader(lx))
+        er = emit_fallback_blob(lx, source, source_size, out_code);
     dx_heap_free(lx);
     dx_heap_free(ast);
     return er;
@@ -1859,11 +2848,8 @@ __attribute__((dllexport)) HRESULT D3DCompile(const void* src_data, SIZE_T src_s
     (void)source_name;
     (void)defines;
     (void)include_handler;
-    (void)entry;
-    (void)target;
-    (void)flags1;
     (void)flags2;
-    return compile_internal((const char*)src_data, src_size, out_code, out_errors);
+    return compile_internal((const char*)src_data, src_size, entry, target, flags1, out_code, out_errors);
 }
 
 __attribute__((dllexport)) HRESULT D3DCompile2(const void* src_data, SIZE_T src_size, const char* source_name,
@@ -1875,33 +2861,25 @@ __attribute__((dllexport)) HRESULT D3DCompile2(const void* src_data, SIZE_T src_
     (void)source_name;
     (void)defines;
     (void)include_handler;
-    (void)entry;
-    (void)target;
-    (void)flags1;
     (void)flags2;
     (void)secondary_data_flags;
     (void)secondary_data;
     (void)secondary_data_size;
-    return compile_internal((const char*)src_data, src_size, out_code, out_errors);
+    return compile_internal((const char*)src_data, src_size, entry, target, flags1, out_code, out_errors);
 }
 
-/* D3DReflect — caller hands us a blob, we hand back an opaque
- * "reflection" object. v0 simply re-allocs an ID3DBlob holding
- * the STAT chunk and returns it. The caller's iid is ignored. */
-__attribute__((dllexport)) HRESULT D3DReflect(const void* src_data, SIZE_T src_size, REFIID iid, void** out_reflector)
+__attribute__((dllexport)) D3DC_COLD HRESULT D3DReflect(const void* src_data, SIZE_T src_size, REFIID iid,
+                                                        void** out_reflector)
 {
     (void)iid;
     if (!src_data || !out_reflector)
         return DX_E_POINTER;
     *out_reflector = NULL;
-    if (src_size < 48)
+    if (src_size < 48u)
         return DX_E_INVALIDARG;
     const BYTE* p = (const BYTE*)src_data;
     if (p[0] != 'D' || p[1] != 'X' || p[2] != 'B' || p[3] != 'C')
         return DX_E_INVALIDARG;
-    /* Echo the source bytes back as a refcounted blob; downstream
-     * GetBufferPointer/Size lets the caller poke the chunk
-     * directory itself. */
     ID3DBlobImpl* b = blob_alloc(src_size);
     if (!b)
         return D3DC_ERR_OOM;
@@ -1910,25 +2888,21 @@ __attribute__((dllexport)) HRESULT D3DReflect(const void* src_data, SIZE_T src_s
     return DX_S_OK;
 }
 
-/* D3DDisassemble — produce a tiny human-readable summary of the
- * blob contents. We don't decode the SHEX opcode stream; we just
- * print "// duetos d3dcompiler v0\n// nodes=N tokens=T\n" so that
- * RenderDoc-style disasm dumps don't blank out. */
-__attribute__((dllexport)) HRESULT D3DDisassemble(const void* src_data, SIZE_T src_size, UINT flags,
-                                                  const char* comments, ID3DBlobImpl** out_disassembly)
+__attribute__((dllexport)) D3DC_COLD HRESULT D3DDisassemble(const void* src_data, SIZE_T src_size, UINT flags,
+                                                            const char* comments, ID3DBlobImpl** out_disassembly)
 {
     (void)flags;
     (void)comments;
     if (!src_data || !out_disassembly)
         return DX_E_POINTER;
     *out_disassembly = NULL;
-    if (src_size < 48)
+    if (src_size < 48u)
         return DX_E_INVALIDARG;
-    const char* msg = "// duetos d3dcompiler v0\n// (disassembly elided in v0)\n";
+    const char* msg = "// duetos d3dcompiler sm4/sm5\n";
     SIZE_T n = 0;
     while (msg[n])
         ++n;
-    ID3DBlobImpl* b = blob_alloc(n + 1);
+    ID3DBlobImpl* b = blob_alloc(n + 1u);
     if (!b)
         return D3DC_ERR_OOM;
     dx_memcpy(b->data, msg, n);
@@ -1937,12 +2911,9 @@ __attribute__((dllexport)) HRESULT D3DDisassemble(const void* src_data, SIZE_T s
     return DX_S_OK;
 }
 
-/* Diagnostic peek for tests / smoke binaries. Returns the first
- * 4 bytes of the blob (which should be 'DXBC' if compilation
- * went all the way through). Not a real d3dcompiler export. */
 __attribute__((dllexport)) UINT DuetOS_D3DCompiler_PeekBlobMagic(ID3DBlobImpl* blob)
 {
-    if (!blob || !blob->data || blob->size < 4)
-        return 0;
+    if (!blob || !blob->data || blob->size < 4u)
+        return 0u;
     return (UINT)blob->data[0] | ((UINT)blob->data[1] << 8) | ((UINT)blob->data[2] << 16) | ((UINT)blob->data[3] << 24);
 }

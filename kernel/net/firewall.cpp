@@ -35,6 +35,11 @@ constinit u64 g_log_total = 0;
 // oldest `last_use_ticks`.
 constinit ConntrackEntry g_conntrack[kConntrackCap] = {};
 
+// Optional NAT hook (net/nat.cpp). Snapshotted under g_firewall_lock
+// and invoked strictly outside the lock so firewall and NAT locks
+// never nest.
+constinit FwNatHookFn g_nat_hook = nullptr;
+
 // How many active exceptions came from `fw-allow=` boot tokens.
 // Surfaced by `firewall status` so a pre-authorised boot is never
 // mistaken for a clean one.
@@ -620,6 +625,83 @@ void ConntrackReset()
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
     ConntrackResetLocked();
     sync::SpinLockRelease(g_firewall_lock, flags);
+}
+
+void FwRegisterNatHook(FwNatHookFn hook)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    g_nat_hook = hook;
+    sync::SpinLockRelease(g_firewall_lock, flags);
+}
+
+FwNatHookFn FwGetNatHook()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    const FwNatHookFn hook = g_nat_hook;
+    sync::SpinLockRelease(g_firewall_lock, flags);
+    return hook;
+}
+
+Action FwEvaluatePacket(Direction dir, u8* ip_pkt, u64 ip_len, u32* matched_index)
+{
+    if (ip_pkt == nullptr || ip_len < 20u)
+        return Action::Deny;
+    const u8 version = static_cast<u8>(ip_pkt[0] >> 4);
+    const u32 ihl = static_cast<u32>(ip_pkt[0] & 0x0Fu) * 4u;
+    if (version != 4u || ihl < 20u || static_cast<u64>(ihl) > ip_len)
+        return Action::Deny;
+
+    const FwNatHookFn hook = FwGetNatHook();
+    if (dir == Direction::Ingress && hook != nullptr)
+    {
+        if (!hook(Direction::Ingress, ip_pkt, ip_len))
+            return Action::Deny;
+    }
+
+    const u8 raw_proto = ip_pkt[9];
+    Proto proto = Proto::Any;
+    u16 src_port = 0;
+    u16 dst_port = 0;
+    u8 tcp_flags = 0;
+    const u64 l4_len = ip_len - static_cast<u64>(ihl);
+    const u8* l4 = ip_pkt + ihl;
+
+    if (raw_proto == kIpProtoTcp)
+    {
+        proto = Proto::Tcp;
+        if (l4_len >= 20u)
+        {
+            src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | l4[1]);
+            dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | l4[3]);
+            tcp_flags = l4[13];
+        }
+    }
+    else if (raw_proto == kIpProtoUdp)
+    {
+        proto = Proto::Udp;
+        if (l4_len >= 8u)
+        {
+            src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | l4[1]);
+            dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | l4[3]);
+        }
+    }
+    else if (raw_proto == kIpProtoIcmp)
+    {
+        proto = Proto::Icmp;
+    }
+
+    const Ipv4Address src_ip = {{ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]}};
+    const Ipv4Address dst_ip = {{ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]}};
+    const Action verdict = FwEvaluate(dir, proto, src_ip, dst_ip, src_port, dst_port, tcp_flags, matched_index);
+    if (verdict != Action::Allow)
+        return verdict;
+
+    if (dir == Direction::Egress && hook != nullptr)
+    {
+        if (!hook(Direction::Egress, ip_pkt, ip_len))
+            return Action::Deny;
+    }
+    return Action::Allow;
 }
 
 u32 ConntrackSnapshot(ConntrackEntry* out, u32 cap)

@@ -1418,6 +1418,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "advapi32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h")
     endif()
     add_custom_command(
         OUTPUT "${_hdr}"
@@ -1539,7 +1541,9 @@ duetos_embed_blob(generated_kernelbase_dll.h
 duetos_embed_blob(generated_advapi32_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-advapi32-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32.c"
-    COMMENT "Compiling + embedding advapi32.dll (Reg* / token / GetUserName / RtlGenRandom)")
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+    COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
 duetos_embed_blob(generated_ucrtbase_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-ucrtbase-dll.sh"
@@ -1575,12 +1579,18 @@ macro(duetos_stub_dll name base_va exports)
     elseif("${name}" STREQUAL "d3dcompiler_47")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/d3dcompiler/d3dcompiler.c"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(d3d9|d3d11|d3d12|d2d1)$")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h")
-    elseif("${name}" MATCHES "^(dxgi|d3dcompiler|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+    elseif("${name}" STREQUAL "d3dcompiler")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+    elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_stub_deps
@@ -1600,7 +1610,7 @@ endmacro()
 
 duetos_stub_dll(shlwapi 0x100B0000 "PathAddBackslashA,PathAddBackslashW,PathAppendW,PathCombineW,PathFileExistsA,PathFileExistsW,PathFindExtensionA,PathFindExtensionW,PathFindFileNameA,PathFindFileNameW,PathIsDirectoryW,PathRemoveFileSpecW,PathStripPathW,PathRemoveBackslashA,PathRemoveBackslashW,PathRemoveExtensionA,PathRemoveExtensionW,StrCmpA,StrCmpNA,StrCmpW,StrCmpNW,StrCmpIA,StrCmpIW,StrCmpNIA,StrCmpNIW,StrChrA,StrChrW,StrRChrA,StrRChrW,StrStrA,StrStrW,StrStrIA,StrStrIW,PathCanonicalizeW,PathRenameExtensionW,PathIsRelativeA,PathIsRelativeW,PathQuoteSpacesW,PathUnquoteSpacesW,PathMatchSpecW,SHDeleteKeyW,StrCmpLogicalW,AssocQueryStringW,SHAutoComplete")
 duetos_stub_dll(shell32 0x100C0000 "CommandLineToArgvW,ExtractIconW,ExtractIconExW,SHCreateDirectoryW,SHCreateDirectoryExW,SHFileOperationW,SHGetFolderPathA,SHGetFolderPathW,SHGetKnownFolderPath,SHGetPathFromIDListW,SHGetSpecialFolderPathW,SHBrowseForFolderW,ShellExecuteW,ShellExecuteExW,ShellAboutW,ShellAboutA,SHGetMalloc,SHGetSpecialFolderLocation,SHChangeNotify,DragAcceptFiles,DragFinish,DragQueryFileA,DragQueryFileW,DragQueryPoint,SetCurrentProcessExplicitAppUserModelID")
-duetos_stub_dll(ole32 0x100D0000 "CoInitialize,CoInitializeEx,CoUninitialize,CoInitializeSecurity,CoSetProxyBlanket,OleInitialize,OleUninitialize,CoCreateInstance,CoCreateInstanceEx,CoGetClassObject,CoGetMalloc,CLSIDFromString,CLSIDFromProgID,IIDFromString,StringFromCLSID,StringFromGUID2,CoTaskMemAlloc,CoTaskMemFree,CoTaskMemRealloc,CoRegisterClassObject,CoRevokeClassObject,CoResumeClassObjects,CoSuspendClassObjects,CoAddRefServerProcess,CoReleaseServerProcess,CreateStreamOnHGlobal,GetHGlobalFromStream,GetRunningObjectTable,RegisterDragDrop,RevokeDragDrop,ReleaseStgMedium,DoDragDrop,CoCreateGuid,CoCreateFreeThreadedMarshaler,PropVariantClear,PropVariantCopy,OleSetClipboard")
+duetos_stub_dll(ole32 0x100D0000 "CoInitialize,CoInitializeEx,CoUninitialize,CoInitializeSecurity,CoSetProxyBlanket,OleInitialize,OleUninitialize,CoCreateInstance,CoCreateInstanceEx,CoGetClassObject,CoGetMalloc,CLSIDFromString,CLSIDFromProgID,IIDFromString,StringFromCLSID,StringFromGUID2,CoTaskMemAlloc,CoTaskMemFree,CoTaskMemRealloc,CoRegisterClassObject,CoRevokeClassObject,CoResumeClassObjects,CoSuspendClassObjects,CoAddRefServerProcess,CoReleaseServerProcess,CreateStreamOnHGlobal,GetHGlobalFromStream,GetRunningObjectTable,RegisterDragDrop,RevokeDragDrop,ReleaseStgMedium,DoDragDrop,CoCreateGuid,CoCreateFreeThreadedMarshaler,PropVariantClear,PropVariantCopy,OleSetClipboard,CreateBindCtx,CreateFileMoniker,CreateGenericComposite,CreateILockBytesOnHGlobal,CreateItemMoniker,GetHGlobalFromILockBytes,StgCreateDocfile,StgCreateDocfileOnILockBytes,StgCreateStorageEx,StgIsStorageILockBytes,StgOpenStorage,StgOpenStorageOnILockBytes")
 duetos_stub_dll(oleaut32 0x100E0000 "SysAllocString@2,SysReAllocString@3,SysAllocStringLen@4,SysFreeString@6,SysStringLen@7,VariantInit@8,VariantClear@9,VariantCopy@10,VariantChangeType@12,SysStringByteLen@149,SysAllocStringByteLen@150")
 duetos_stub_dll(winmm 0x100F0000 "timeGetTime,timeBeginPeriod,timeEndPeriod,timeGetDevCaps,timeSetEvent,timeKillEvent,PlaySoundW,mciSendStringW,waveOutGetDevCapsA,waveOutGetDevCapsW,waveOutGetPosition,waveInGetNumDevs,waveInGetDevCapsA,waveInGetDevCapsW,waveInOpen,waveInClose,waveInPrepareHeader,waveInUnprepareHeader,waveInAddBuffer,waveInStart,waveInReset")
 duetos_stub_dll(bcrypt 0x10100000 "BCryptOpenAlgorithmProvider,BCryptCloseAlgorithmProvider,BCryptCreateHash,BCryptHashData,BCryptFinishHash,BCryptDestroyHash,BCryptGetProperty,BCryptSetProperty,BCryptGenRandom,BCryptGenerateSymmetricKey,BCryptDestroyKey,BCryptEncrypt,BCryptDecrypt")
@@ -1642,7 +1652,7 @@ duetos_stub_dll(version 0x101F0000 "GetFileVersionInfoSizeA,GetFileVersionInfoSi
 duetos_stub_dll(setupapi 0x10200000 "SetupDiGetClassDevsA,SetupDiGetClassDevsW,SetupDiDestroyDeviceInfoList,SetupDiEnumDeviceInfo,SetupOpenInfFileA,SetupOpenInfFileW,SetupCloseInfFile,SetupDiGetDeviceRegistryPropertyA,SetupDiGetDeviceRegistryPropertyW,SetupDiGetDeviceInterfaceDetailA,SetupDiGetDeviceInterfaceDetailW,SetupDiEnumDeviceInterfaces,SetupGetLineByIndexA,SetupFindFirstLineA,SetupFindNextLine,SetupDiCreateDeviceInfoList,SetupDiCreateDeviceInfoListExW,SetupDiOpenDeviceInfoA,SetupDiOpenDeviceInfoW,SetupDiBuildClassInfoList,SetupDiClassGuidsFromNameA,SetupDiClassGuidsFromNameW,SetupDiClassNameFromGuidA,SetupDiClassNameFromGuidW,SetupDiOpenDevRegKey,SetupDiOpenClassRegKey,SetupDiOpenClassRegKeyExA,SetupDiOpenClassRegKeyExW,SetupDiCreateDeviceInfoA,SetupDiCreateDeviceInfoW,SetupDiSetDeviceRegistryPropertyA,SetupDiSetDeviceRegistryPropertyW,SetupDiCallClassInstaller,SetupDiInstallDevice,SetupDiInstallClassA,SetupDiInstallClassW,SetupCopyOEMInfA,SetupCopyOEMInfW,SetupUninstallOEMInfA,SetupUninstallOEMInfW,CM_Get_Device_ID_Size,CM_Get_Device_IDA,CM_Get_Device_IDW,CM_Locate_DevNodeA,CM_Locate_DevNodeW")
 
 # Stage-2 slice 33 — six more support DLLs.
-duetos_stub_dll(iphlpapi 0x10210000 "GetAdaptersInfo,GetAdaptersAddresses,GetIfTable,GetNumberOfInterfaces,IcmpSendEcho,IcmpCreateFile,IcmpCloseHandle,GetIpForwardTable,GetIpAddrTable,GetTcpTable,GetUdpTable,GetExtendedTcpTable,GetExtendedUdpTable,GetNetworkParams,GetBestRoute,IcmpSendEcho2,Icmp6CreateFile,GetIfEntry,GetIfEntry2,GetIfTable2,GetIfStackTable,FreeMibTable,GetInterfaceInfo,GetBestInterface,GetBestInterfaceEx,NotifyAddrChange,NotifyRouteChange,CancelIPChangeNotify,GetUnicastIpAddressTable,GetUnicastIpAddressEntry,GetIpInterfaceTable,GetIpInterfaceEntry,SetIpInterfaceEntry,SetUnicastIpAddressEntry,CreateUnicastIpAddressEntry,DeleteUnicastIpAddressEntry,GetTcpTable2,GetTcp6Table,GetTcp6Table2,GetUdp6Table,SetTcpEntry,SetIpForwardEntry,CreateIpForwardEntry,DeleteIpForwardEntry,AddIPAddress,DeleteIPAddress,SendARP,GetIpStatistics,GetIpStatisticsEx,GetTcpStatistics,GetUdpStatistics,GetIcmpStatistics,ConvertInterfaceIndexToLuid,ConvertInterfaceLuidToIndex,ConvertInterfaceLuidToNameW,ConvertInterfaceNameToLuidW")
+duetos_stub_dll(iphlpapi 0x10210000 "GetAdaptersInfo,GetAdaptersAddresses,GetIfTable,GetNumberOfInterfaces,IcmpSendEcho,IcmpCreateFile,IcmpCloseHandle,GetIpForwardTable,GetIpForwardTable2,GetIpAddrTable,GetTcpTable,GetUdpTable,GetExtendedTcpTable,GetExtendedUdpTable,GetNetworkParams,GetBestRoute,IcmpSendEcho2,Icmp6CreateFile,GetIfEntry,GetIfEntry2,GetIfTable2,GetIfStackTable,FreeMibTable,GetInterfaceInfo,GetBestInterface,GetBestInterfaceEx,NotifyAddrChange,NotifyRouteChange,CancelIPChangeNotify,GetUnicastIpAddressTable,GetUnicastIpAddressEntry,GetIpInterfaceTable,GetIpInterfaceEntry,SetIpInterfaceEntry,SetUnicastIpAddressEntry,CreateUnicastIpAddressEntry,DeleteUnicastIpAddressEntry,GetTcpTable2,GetTcp6Table,GetTcp6Table2,GetUdp6Table,SetTcpEntry,SetIpForwardEntry,CreateIpForwardEntry,DeleteIpForwardEntry,AddIPAddress,DeleteIPAddress,SendARP,GetIpStatistics,GetIpStatisticsEx,GetTcpStatistics,GetUdpStatistics,GetIcmpStatistics,ConvertInterfaceIndexToLuid,ConvertInterfaceLuidToIndex,ConvertInterfaceLuidToNameW,ConvertInterfaceNameToLuidW")
 duetos_stub_dll(userenv 0x10220000 "GetUserProfileDirectoryA,GetUserProfileDirectoryW,GetAllUsersProfileDirectoryA,GetAllUsersProfileDirectoryW,GetDefaultUserProfileDirectoryW,GetDefaultUserProfileDirectoryA,GetProfilesDirectoryW,GetProfilesDirectoryA,CreateEnvironmentBlock,DestroyEnvironmentBlock,LoadUserProfileW,UnloadUserProfile,ExpandEnvironmentStringsForUserA,ExpandEnvironmentStringsForUserW,RefreshPolicy,RefreshPolicyEx,EnterCriticalPolicySection,LeaveCriticalPolicySection,GetGPOListW,FreeGPOListW,GetAppliedGPOListW,RegisterGPNotification,UnregisterGPNotification,CreateProfile,DeleteProfileW,GetProfileType")
 duetos_stub_dll(wtsapi32 0x10230000 "WTSQuerySessionInformationA,WTSQuerySessionInformationW,WTSFreeMemory,WTSEnumerateSessionsA,WTSEnumerateSessionsW,WTSRegisterSessionNotification,WTSUnRegisterSessionNotification,WTSGetActiveConsoleSessionId,WTSQueryUserToken,WTSEnumerateProcessesA,WTSEnumerateProcessesW,WTSWaitSystemEvent,WTSOpenServerA,WTSOpenServerW,WTSCloseServer,WTSDisconnectSession,WTSLogoffSession,WTSSendMessageA,WTSSendMessageW,ProcessIdToSessionId")
 duetos_stub_dll(dwmapi 0x10240000 "DwmIsCompositionEnabled,DwmEnableComposition,DwmExtendFrameIntoClientArea,DwmGetWindowAttribute,DwmSetWindowAttribute,DwmFlush,DwmGetColorizationColor,DwmEnableBlurBehindWindow,DwmRegisterThumbnail,DwmUnregisterThumbnail,DwmInvalidateIconicBitmaps,DwmSetIconicThumbnail,DwmSetIconicLivePreviewBitmap,DwmEnableMMCSS,DwmDefWindowProc,DwmGetTransportAttributes,DwmUpdateThumbnailProperties,DwmShowContact,DwmAttachMilContent,DwmDetachMilContent,DwmGetCompositionTimingInfo,DwmModifyPreviousFrame,DwmTransitionOwnedWindow,DwmGetUnmetTabRequirements,DwmpActivateLivePreview")
@@ -1663,7 +1673,7 @@ duetos_stub_dll(gdiplus 0x103B0000 "GdiplusStartup,GdiplusShutdown,GdipAlloc,Gdi
 duetos_stub_dll(wldap32 0x103C0000 "ldap_err2string@22,ldap_first_entry@26,ldap_next_entry@27,ldap_get_dn@30,ldap_first_attribute@32,ldap_next_attribute@33,ldap_get_values_len@35,ldap_msgfree@41,ldap_unbind_s@46,ldap_search_s@50,ldap_simple_bind_s@60,ldap_value_free_len@79,ldap_init@143,ldap_memfree@200,ldap_set_option@211,ber_free@301")
 duetos_stub_dll(faultrep 0x103D0000 "ReportFault,AddERExcludedApplicationA,AddERExcludedApplicationW")
 duetos_stub_dll(vcruntime140_1 0x104C0000 "__CxxFrameHandler4=vcruntime140.__CxxFrameHandler4,__NLG_Dispatch2,__NLG_Return2")
-duetos_stub_dll(rpcrt4 0x104D0000 "UuidCreate,UuidCreateSequential,UuidCreateNil,UuidToStringA,UuidToStringW,UuidFromStringA,UuidFromStringW,RpcStringFreeA,RpcStringFreeW,UuidIsNil,UuidEqual,UuidCompare,UuidHash,RpcRaiseException,RpcBindingFromStringBindingA,RpcBindingFromStringBindingW,RpcBindingFree,RpcStringBindingComposeA,RpcStringBindingComposeW,NdrClientCall2,NdrClientCall3,I_RpcExceptionFilter")
+duetos_stub_dll(rpcrt4 0x104D0000 "UuidCreate,UuidCreateSequential,UuidCreateNil,UuidToStringA,UuidToStringW,UuidFromStringA,UuidFromStringW,RpcStringFreeA,RpcStringFreeW,UuidIsNil,UuidEqual,UuidCompare,UuidHash,RpcRaiseException,RpcBindingFromStringBindingA,RpcBindingFromStringBindingW,RpcBindingFree,RpcStringBindingComposeA,RpcStringBindingComposeW,NdrClientCall2,NdrClientCall3,I_RpcExceptionFilter,MesBufferHandleReset,MesDecodeBufferHandleCreate,MesDecodeIncrementalHandleCreate,MesEncodeFixedBufferHandleCreate,MesEncodeIncrementalHandleCreate,MesHandleFree,NdrMesTypeAlignSize2,NdrMesTypeDecode2,NdrMesTypeEncode2,RpcBindingToStringBindingA,RpcBindingToStringBindingW,RpcStringBindingParseA,RpcStringBindingParseW")
 duetos_stub_dll(d3dcompiler_47 0x104E0000 "D3DCompile,D3DCompile2,D3DCompileFromFile,D3DCreateBlob,D3DReflect,D3DDisassemble,D3DPreprocess,D3DStripShader,D3DGetBlobPart,DuetOS_D3DCompiler_PeekBlobMagic")
 duetos_stub_dll(mmdevapi 0x104F0000 "DllGetClassObject,DllCanUnloadNow,ActivateAudioInterfaceAsync")
 duetos_stub_dll(dnsapi 0x10500000 "DnsQuery_A,DnsQuery_W,DnsQuery_UTF8,DnsRecordListFree,DnsFree,DnsQueryConfig,DnsQueryConfigAllocEx,DnsValidateName_A,DnsValidateName_W,DnsNameCompare_A,DnsNameCompare_W")

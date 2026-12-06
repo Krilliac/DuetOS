@@ -281,6 +281,12 @@ inline constexpr LockClass kLockClassFat32Mount = 0x15;
 /// `g_frame_lock`, NEVER held across `KernelTlbReclaimBarrier`, `KLOG_*`, or
 /// `MePspGuardIsForbiddenMmio`.
 inline constexpr LockClass kLockClassPaging = 0x16;
+/// Kernel io_uring pool spinlock (`fs/io_uring.cpp::g_io_uring_lock`).
+/// Leaf pool/metadata lock guarding ring slot refcounts, fixed buffer/file
+/// tables, shared-map tracking, and pending poll/timeout tables. Never held
+/// across VFS/Linux syscall execution, frame allocation/free, CopyFrom/ToUser,
+/// wait-queue blocks, or logging.
+inline constexpr LockClass kLockClassIoUring = 0x17;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
@@ -293,6 +299,8 @@ static_assert(kLockClassNetArp != kLockClassUnclassified);
 static_assert(kLockClassFat32Mount != kLockClassUnclassified);
 static_assert(kLockClassFat32Mount != kLockClassFat32);
 static_assert(kLockClassPaging != kLockClassUnclassified);
+static_assert(kLockClassIoUring != kLockClassUnclassified);
+static_assert(kLockClassIoUring != kLockClassPaging);
 static_assert(kLockClassNetSocket != kLockClassNetTcb);
 static_assert(kLockClassNetTcb != kLockClassNetInterface);
 static_assert(kLockClassNetInterface != kLockClassNetArp);
@@ -391,6 +399,21 @@ void LockdepBeforeRelease(LockClass id);
 /// the global held stack with `in[0..depth)`.
 u32 LockdepHeldSnapshot(LockClass* out, u32 cap);
 void LockdepHeldRestore(const LockClass* in, u32 depth);
+
+/// Clamp a raw CPU id into a valid per-CPU lockdep slot (`[0, max_cpus)`).
+/// Out-of-range IDs fail safe to slot 0 (BSP).
+inline constexpr u32 LockdepClampCpuSlot(u32 cpu_id, u32 max_cpus)
+{
+    return (max_cpus > 0 && cpu_id < max_cpus) ? cpu_id : 0u;
+}
+
+/// Diagnostic read of a specific CPU slot's current held-stack depth
+/// (clamped `< acpi::kMaxCpus`). Used by SMP verification and panic dumps.
+u32 LockdepHeldDepthForCpu(u32 cpu_id);
+
+/// Diagnostic snapshot of a specific CPU slot's held-class stack (clamped
+/// `< acpi::kMaxCpus`). Copies up to `cap` entries and returns count written.
+u32 LockdepHeldSnapshotForCpu(u32 cpu_id, LockClass* out, u32 cap);
 
 /// Total inversions detected since boot. Cheap to read (one u64
 /// load). The runtime checker / `inspect locks` (future) reports

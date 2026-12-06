@@ -16,6 +16,7 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "fs/file_route.h"
+#include "fs/io_uring.h"
 #include "fs/ramfs.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
@@ -2402,6 +2403,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // the 32-slot side-table does not exhaust across process lifetimes and
     // residual key material cannot outlive the owning process.
     ::duetos::subsystems::linux::internal::LinuxKeyringReleaseProcess(p->pid);
+
+    // Detach any io_uring instances and borrowed shared ring mmaps owned by
+    // this PID so backing frames reclaim cleanly once ops/mmaps drain.
+    ::duetos::fs::IoUringDetachProcess(p->pid);
 
     // Cancel and release any pending Win32 registry change-notification
     // watches owned by this PID so their KEvent refs do not leak.

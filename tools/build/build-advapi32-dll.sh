@@ -71,6 +71,39 @@ set +e
     /export:StartServiceW \
     /export:QueryServiceStatusEx \
     /export:ControlService \
+    /export:AccessCheck \
+    /export:AddAccessAllowedAce \
+    /export:AddAccessAllowedAceEx \
+    /export:AddAccessDeniedAce \
+    /export:AddAccessDeniedAceEx \
+    /export:CheckTokenMembership \
+    /export:ControlTraceW \
+    /export:ConvertSecurityDescriptorToStringSecurityDescriptorA \
+    /export:ConvertSecurityDescriptorToStringSecurityDescriptorW \
+    /export:ConvertStringSecurityDescriptorToSecurityDescriptorA \
+    /export:ConvertStringSecurityDescriptorToSecurityDescriptorW \
+    /export:EnableTraceEx2 \
+    /export:EventEnabled \
+    /export:EventRegister \
+    /export:EventUnregister \
+    /export:EventWrite \
+    /export:EventWriteTransfer \
+    /export:GetAce \
+    /export:GetSecurityDescriptorDacl \
+    /export:GetSecurityDescriptorGroup \
+    /export:GetSecurityDescriptorOwner \
+    /export:GetTokenInformation \
+    /export:InitializeSid \
+    /export:IsValidAcl \
+    /export:MakeSelfRelativeSD \
+    /export:MapGenericMask \
+    /export:SetEntriesInAclA \
+    /export:SetEntriesInAclW \
+    /export:SetSecurityDescriptorDacl \
+    /export:SetSecurityDescriptorGroup \
+    /export:SetSecurityDescriptorOwner \
+    /export:SetTokenInformation \
+    /export:StartTraceW \
     /out:"${DLL}" "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}
 set -e

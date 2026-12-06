@@ -298,6 +298,32 @@ u32 ConntrackSnapshot(ConntrackEntry* out, u32 cap);
 void ConntrackReset();
 
 // -------------------------------------------------------------
+// Stateful NAT hook integration (net/nat.{h,cpp}).
+//
+// Registered as a function pointer so firewall and NAT keep
+// independent IRQ-safe spinlocks with zero lock nesting:
+//   - Ingress: PREROUTING NAT hook runs before `FwEvaluate`.
+//   - Egress:  `FwEvaluate` runs first; POSTROUTING NAT hook runs
+//              only for allowed packets.
+// Hook returns false to request an explicit packet drop (e.g.,
+// loopback/non-routable guard or exhausted port pool), true on
+// Translated or Untranslated.
+// -------------------------------------------------------------
+
+using FwNatHookFn = bool (*)(Direction dir, u8* ip_pkt, u64 ip_len);
+
+/// Register (or clear with nullptr) the packet-path NAT hook.
+void FwRegisterNatHook(FwNatHookFn hook);
+
+/// Inspect the currently registered NAT hook (nullptr if none).
+FwNatHookFn FwGetNatHook();
+
+/// Evaluate one raw IPv4 packet with PREROUTING/POSTROUTING NAT hooks
+/// and firewall rule/conntrack filtering. Never holds `g_firewall_lock`
+/// across the NAT hook callback.
+Action FwEvaluatePacket(Direction dir, u8* ip_pkt, u64 ip_len, u32* matched_index = nullptr);
+
+// -------------------------------------------------------------
 // Operator exceptions.
 //
 // The image guard prompts synchronously because an image load can
