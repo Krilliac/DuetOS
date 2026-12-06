@@ -54,6 +54,7 @@
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
+#include "sched/sched_b2_policy.h"
 #include "sync/rcu.h"
 #include "time/cyclic.h"
 #include "log/klog.h"
@@ -976,6 +977,27 @@ inline sync::SpinLock& RunqLockFor(const cpu::PerCpu* p)
 {
     return g_runq_locks[p->cpu_id];
 }
+
+static_assert(b2::kLockClassSchedId == sync::kLockClassSched,
+              "sched_b2_policy kLockClassSchedId must match sync::kLockClassSched");
+static_assert(b2::kLockClassSchedRunqId == sync::kLockClassSchedRunq,
+              "sched_b2_policy kLockClassSchedRunqId must match sync::kLockClassSchedRunq");
+static_assert(b2::kCtxswMaxLocks == cpu::kCtxswLockStackMax,
+              "sched_b2_policy kCtxswMaxLocks must match cpu::kCtxswLockStackMax");
+
+// B2-followup Step 4 per-CPU fastpath gate and telemetry counters.
+// Updated lock-free via relaxed/acquire-release atomics on the scheduler hot
+// path and read by `SchedPercpuFastpathStats()`.
+constinit bool g_b2_percpu_fastpath_enabled = true;
+constinit u64 g_b2_fastpath_switches = 0;
+constinit u64 g_b2_global_handoff_switches = 0;
+constinit u64 g_b2_two_lock_handoffs = 0;
+constinit u64 g_b2_try_steal_attempts = 0;
+constinit u64 g_b2_try_steal_successes = 0;
+constinit u64 g_b2_try_steal_contended_skips = 0;
+constinit u64 g_b2_try_balance_attempts = 0;
+constinit u64 g_b2_try_balance_successes = 0;
+constinit u64 g_b2_try_balance_contended_skips = 0;
 
 // Current() and NeedResched() moved to cpu::PerCpu. Per-CPU accessors
 // keep call sites terse and read unambiguously: Current() is the
@@ -2275,9 +2297,17 @@ Task* StealNormalFromPeer()
     }
     const u32 self_id = self->cpu_id;
     const u16 self_cluster = self->cluster_id;
+    b2::PeerTryBudget budget = b2::MakePeerTryBudget(limit);
     // Pass 0: local / same-cluster peers (distance <= kTopologyLocalDistance).
+    // B2 Step 3b/4: acquire peer runqueue via non-blocking `SpinLockTryGuard`
+    // so a contended peer runqueue is skipped cleanly instead of spinning
+    // inside lock order.
     for (u32 step = 1; step < limit; ++step)
     {
+        if (!b2::PeerTryBudgetAllowsProbe(budget))
+        {
+            return nullptr;
+        }
         const u32 peer_id = (self_id + step) % limit;
         cpu::PerCpu* peer = arch::SmpGetPercpu(peer_id);
         if (peer == nullptr || !peer->online)
@@ -2288,11 +2318,26 @@ Task* StealNormalFromPeer()
         {
             continue;
         }
-        sync::SpinLockGuard rq(RunqLockFor(peer));
+        __atomic_add_fetch(&g_b2_try_steal_attempts, 1, __ATOMIC_RELAXED);
+        sync::SpinLockTryGuard rq(RunqLockFor(peer));
+        if (!rq.held())
+        {
+            __atomic_add_fetch(&g_b2_try_steal_contended_skips, 1, __ATOMIC_RELAXED);
+            const b2::PeerTryOutcome outcome = (rq.reason() == core::ErrorCode::Deadlock)
+                                                   ? b2::PeerTryOutcome::SelfDeadlock
+                                                   : b2::PeerTryOutcome::ContendedBusy;
+            b2::PeerTryBudgetRecord(budget, outcome);
+            if (b2::ShouldSkipPeerOnTryFailure(outcome))
+            {
+                continue;
+            }
+        }
+        b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::Acquired);
         constexpr u32 kStealScanCap = 32;
         Task* victim = LiftHighestBandTaskFrom(peer, self_id, kStealScanCap);
         if (victim != nullptr)
         {
+            __atomic_add_fetch(&g_b2_try_steal_successes, 1, __ATOMIC_RELAXED);
             return victim;
         }
     }
@@ -2302,6 +2347,10 @@ Task* StealNormalFromPeer()
     u32 visited_mask = 0;
     for (;;)
     {
+        if (!b2::PeerTryBudgetAllowsProbe(budget))
+        {
+            break;
+        }
         u32 best_peer_id = ~0u;
         u8 best_dist = 0xFFu;
         for (u32 step = 1; step < limit; ++step)
@@ -2336,11 +2385,26 @@ Task* StealNormalFromPeer()
         {
             continue;
         }
-        sync::SpinLockGuard rq(RunqLockFor(peer));
+        __atomic_add_fetch(&g_b2_try_steal_attempts, 1, __ATOMIC_RELAXED);
+        sync::SpinLockTryGuard rq(RunqLockFor(peer));
+        if (!rq.held())
+        {
+            __atomic_add_fetch(&g_b2_try_steal_contended_skips, 1, __ATOMIC_RELAXED);
+            const b2::PeerTryOutcome outcome = (rq.reason() == core::ErrorCode::Deadlock)
+                                                   ? b2::PeerTryOutcome::SelfDeadlock
+                                                   : b2::PeerTryOutcome::ContendedBusy;
+            b2::PeerTryBudgetRecord(budget, outcome);
+            if (b2::ShouldSkipPeerOnTryFailure(outcome))
+            {
+                continue;
+            }
+        }
+        b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::Acquired);
         constexpr u32 kStealScanCap = 32;
         Task* victim = LiftHighestBandTaskFrom(peer, self_id, kStealScanCap);
         if (victim != nullptr)
         {
+            __atomic_add_fetch(&g_b2_try_steal_successes, 1, __ATOMIC_RELAXED);
             return victim;
         }
     }
@@ -2524,12 +2588,18 @@ Task* BalancePullOnce(cpu::PerCpu* self)
     }
     Task* victim_task = nullptr;
     {
-        // Bridge-phase per-CPU lock: bracket the victim-queue
-        // inspection + unlink, and RELEASE before RunqueuePushOn
-        // takes the destination's lock below — sequential, never
-        // nested (rule 2 in the g_runq_locks comment; a nested
-        // same-class pair reads as a cycle to lockdep).
-        sync::SpinLockGuard rq(RunqLockFor(victim));
+        // B2 Step 3b/4 non-blocking peer runqueue lock: acquire the victim's
+        // queue via `SpinLockTryGuard` so a contended peer skips this tick
+        // cleanly instead of spinning inside lock order, and RELEASE before
+        // RunqueuePushOn takes the destination's lock below (sequential, never
+        // nested — rule 2 in the g_runq_locks comment).
+        __atomic_add_fetch(&g_b2_try_balance_attempts, 1, __ATOMIC_RELAXED);
+        sync::SpinLockTryGuard rq(RunqLockFor(victim));
+        if (!rq.held())
+        {
+            __atomic_add_fetch(&g_b2_try_balance_contended_skips, 1, __ATOMIC_RELAXED);
+            return nullptr;
+        }
         // Lift the highest-priority affinity-eligible task off the
         // heaviest peer (bands high→low). The heaviest peer's head may
         // be pinned away from us (NUMA-pinned worker, IRQ-affined task);
@@ -2559,6 +2629,7 @@ Task* BalancePullOnce(cpu::PerCpu* self)
             return nullptr;
         }
     }
+    __atomic_add_fetch(&g_b2_try_balance_successes, 1, __ATOMIC_RELAXED);
     RunqueuePushOn(self, victim_task, /*preserve_wait_age=*/true);
     return victim_task;
 }
@@ -2905,79 +2976,98 @@ extern "C" void SchedTaskTrampolineValidateEntry(void* entry)
 extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
 {
     cpu::PerCpu* pcpu = cpu::CurrentCpu();
-    void* lock_ptr = pcpu->ctxsw_lock_to_release;
-    if (lock_ptr == nullptr)
+    const u32 pending_depth = (pcpu != nullptr) ? pcpu->ctxsw_lock_depth : 0u;
+    void* legacy_lock_ptr = (pcpu != nullptr) ? pcpu->ctxsw_lock_to_release : nullptr;
+    if (pending_depth == 0u && legacy_lock_ptr == nullptr)
     {
         // Fresh AP joining the scheduler: per-CPU / current_task not
         // yet armed, nothing to release, no held set to restore.
         // Attempt 1 ran the lockdep restore ABOVE this guard and an
         // intermittent AP-bringup race faulted inside Current() on
         // the not-yet-established PerCpu (Roadmap: "Lockdep held-set
-        // must be per-task" attempt 1, reverted). Past this point
-        // pcpu is established (the existing release code below relies
-        // on exactly that) and lock_ptr == &g_sched_lock, i.e. a
-        // real task is resuming.
+        // must be per-task" attempt 1, reverted).
         //
         // BEFORE returning, mark current_task (if any) as past first-
-        // run. The trampoline-first-entry path on a fresh AP idle
-        // arrives here with no lock-pass slot and would otherwise
-        // leave first_run=true forever — the proactive rbx-slot
-        // validator would then false-fire on the idle task's SECOND
-        // switch-in (slot already consumed by the first run, content
-        // is general stack memory). Idempotent on resume (already
-        // false).
-        if (pcpu->current_task != nullptr)
+        // run so the proactive rbx-slot validator never false-fires on
+        // the idle task's second switch-in. Idempotent on resume.
+        if (pcpu != nullptr && pcpu->current_task != nullptr)
             pcpu->current_task->first_run = false;
         return;
     }
-    // Reinstate THIS task's lockdep held set BEFORE the
-    // SpinLockRelease below — it calls LockdepBeforeRelease and
-    // pops kLockClassSched, which must come off this task's set
-    // (fresh tasks are seeded with [kLockClassSched]; resumed
-    // tasks snapshotted it in Schedule()). Validate Running state:
-    // a non-NULL-but-non-Running current_task on a perturbed
-    // AP-bringup path must not touch the held stack (the attempt-1
-    // WaitQueueBlock-on-non-Running assert).
+
+    // Drain this CPU's 2-deep ctxsw lock-pass stack in strict LIFO order
+    // (B2-followup Step 3b/4) before touching lockdep or releasing any lock.
+    // Scrubbing the stack first guarantees stale lock pointers never survive
+    // across a switch.
+    sync::SpinLock* locks_lifo[cpu::kCtxswLockStackMax] = {};
+    u32 lock_count = 0u;
+    while (lock_count < cpu::kCtxswLockStackMax)
+    {
+        void* popped = nullptr;
+        u64 diag_flags = 0u;
+        if (!cpu::PerCpuPopCtxswLock(pcpu, &popped, &diag_flags))
+        {
+            break;
+        }
+        if (popped != nullptr)
+        {
+            locks_lifo[lock_count++] = static_cast<sync::SpinLock*>(popped);
+        }
+    }
+    if (lock_count == 0u && legacy_lock_ptr != nullptr)
+    {
+        locks_lifo[lock_count++] = static_cast<sync::SpinLock*>(legacy_lock_ptr);
+    }
+    pcpu->ctxsw_lock_to_release = nullptr;
+    pcpu->ctxsw_lock_flags = 0u;
+
+    // Reinstate THIS task's lockdep held set BEFORE the LIFO SpinLockRelease
+    // loop below. For a fresh task (`first_run == true`), dynamically seed the
+    // exact incoming ctxsw lock classes (1-deep `[kLockClassSched]` or 2-deep
+    // `[kLockClassSched, kLockClassSchedRunq]`) in push order so every popped
+    // release balances 1-to-1 with zero orphaned-release warnings or stale
+    // entries. For a resumed task, append the exact incoming ctxsw classes to
+    // its saved sleeping-mutex set so 1-deep <-> 2-deep transitions stay exact.
     {
         Task* self = pcpu->current_task;
         if (self != nullptr && self->state == TaskState::Running)
         {
-            ::duetos::sync::LockdepHeldRestore(self->lockdep_held, self->lockdep_held_depth);
+            sync::LockClass push_classes[cpu::kCtxswLockStackMax] = {};
+            for (u32 i = 0; i < lock_count; ++i)
+            {
+                push_classes[i] = locks_lifo[lock_count - 1u - i]->class_id;
+            }
+            sync::LockClass restored[sync::kLockdepHeldMax] = {};
+            u32 restored_depth = 0u;
+            if (self->first_run)
+            {
+                restored_depth =
+                    b2::BuildFreshTaskLockdepHeld(push_classes, lock_count, restored, sync::kLockdepHeldMax);
+            }
+            else
+            {
+                restored_depth =
+                    b2::BuildResumedTaskLockdepHeld(self->lockdep_held, self->lockdep_held_depth, push_classes,
+                                                    lock_count, restored, sync::kLockdepHeldMax);
+            }
+            ::duetos::sync::LockdepHeldRestore(restored, restored_depth);
             if (self->fpu_state != nullptr)
                 ::FpuRestoreXState(self->fpu_state, arch::FpuXFeatureMask());
         }
-        // Trampoline first-entry consumed the planted SchedCreate
-        // stack frame — past this point, slot_top-16 (rbx slot) and
-        // slot_top-24 (rbp slot) are general stack memory and the
-        // proactive validator in ScheduleLockedHandoff stops looking
-        // at them. Idempotent on resume (already false). Lives here
-        // and not later in the function so an early-return path
-        // before the SpinLockRelease can't leave it stuck-true; lives
-        // INSIDE the `current_task != nullptr` arm so the fresh-AP
-        // early-return path (no current_task) doesn't NPE.
         if (self != nullptr)
             self->first_run = false;
     }
-    // After ContextSwitch returns, `resumed_lock_rflags` comes from the
-    // ScheduleLockedHandoff frame on this resumed task's own stack. The
-    // per-CPU ctxsw_lock_flags slot is only a source-side diagnostic breadcrumb;
-    // using it here would import the switching task's IF state into this task.
-    sync::IrqFlags flags{.rflags = resumed_lock_rflags};
-    // When the target task is resuming inside an old hardware IRQ tail
-    // (hard_irq_depth > 0), restoring that task's saved IF=1 here enables timer IRQs
-    // before the target's outer iretq has unwound. That re-enters the timer at
-    // hard depth 2 and can livelock in the F-050 nested-preempt defer path.
-    // Keep interrupts masked for this one scheduler-lock release; the real
-    // interrupted RFLAGS will be restored at the architectural boundary by the
-    // pending iretq.
-    if (arch::HardIrqNestDepthRaw() != 0)
+
+    // Release all handed-off locks in strict LIFO order. Inner releases
+    // (`g_runq_locks[cpu]`) MUST keep IF masked while the outer `g_sched_lock`
+    // is still held; the outermost release restores `resumed_lock_rflags`
+    // unless `hard_irq_depth != 0` (preserving the F-050 nested-IRQ guard).
+    const u32 hard_irq_depth = arch::HardIrqNestDepthRaw();
+    for (u32 i = 0; i < lock_count; ++i)
     {
-        constexpr u64 kRflagsIf = 1ULL << 9;
-        flags.rflags &= ~kRflagsIf;
+        const u64 rel_rflags = b2::EffectiveReleaseRflags(resumed_lock_rflags, i, lock_count, hard_irq_depth);
+        sync::SpinLockRelease(*locks_lifo[i], sync::IrqFlags{.rflags = rel_rflags});
     }
-    pcpu->ctxsw_lock_to_release = nullptr;
-    pcpu->ctxsw_lock_flags = 0;
-    sync::SpinLockRelease(*static_cast<sync::SpinLock*>(lock_ptr), flags);
 
     // SMP-safe zombie handoff. If the task we just switched AWAY
     // from called `SchedExit`, it deferred its zombie-push to here
@@ -3478,16 +3568,12 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     // the Linux sched_setaffinity thunk narrow this later.
     t->affinity_mask = kAffinityAll;
 
-    // Seed the lockdep held set with the scheduler lock. This task
-    // will first run at SchedTaskTrampoline -> SchedFinishTaskSwitch,
-    // which releases the g_sched_lock the launching Schedule()
-    // acquired on its behalf (the lock-pass handshake). Modelling
-    // the fresh task as already "holding" kLockClassSched makes
-    // that first release balanced — without this the release would
-    // hit an empty held set and (harmlessly but noisily) WARN
-    // "release with no matching held entry" once per task spawn.
-    t->lockdep_held[0] = ::duetos::sync::kLockClassSched;
-    t->lockdep_held_depth = 1;
+    // Fresh tasks hold zero sleeping mutexes on creation. SchedFinishTaskSwitch
+    // dynamically seeds the exact incoming ctxsw lock-pass classes (1-deep
+    // [kLockClassSched] or 2-deep [kLockClassSched, kLockClassSchedRunq]) on
+    // `first_run == true` before releasing them in LIFO order.
+    t->lockdep_held_depth = b2::SeedFreshTaskLockdepHeld(t->lockdep_held, ::duetos::sync::kLockdepHeldMax,
+                                                         /*hold_global_sched=*/false, /*hold_local_runq=*/false);
 
     // Build the initial stack. ContextSwitch pops r15, r14, r13, r12,
     // rbp, rbx and then rets. So from bottom to top of the pre-planted
@@ -4207,7 +4293,9 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     // BSP (CPU 0) and force a switch to this AP's idle task so IdleMain enters
     // SmpApEnterS3ParkLoop (`cli; wbinvd; hlt`) with no live tasks stranded.
     cpu::PerCpu* park_self = cpu::CurrentCpu();
-    if (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3())
+    const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
+    const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
+    if (is_s3_ap_parking)
     {
         cpu::PerCpu* bsp = arch::SmpGetPercpu(0);
         if (bsp != nullptr)
@@ -4372,7 +4460,8 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     }
 
     prev = Current();
-    if (prev->state == TaskState::Running)
+    const bool prev_was_running = (prev->state == TaskState::Running);
+    if (prev_was_running)
     {
         // Cancellation intent never kills an arbitrary suspended kernel
         // frame here. A process-backed task is requeued and later exits only
@@ -4431,16 +4520,50 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     }
     __atomic_store_n(&next->on_cpu, 1u, __ATOMIC_RELEASE);
 
-    // Lock-passing handoff. The lock STAYS HELD across ContextSwitch;
-    // SchedFinishTaskSwitch (called below on the resumed task's stack,
-    // or from SchedTaskTrampoline on a fresh-task first-run) reads this
-    // CPU's slot and releases. Closes the SMP race where a peer CPU
-    // could wake `prev` between an early lock release and the actual
-    // stack swap, then dispatch prev while we're still on its stack.
+    // 2-deep context-switch lock-pass handoff (B2-followup Step 3b/4).
+    // Every switch holds `g_sched_lock` across ContextSwitch (preserving the
+    // SMP no-gap blocking invariant). When the per-CPU fastpath gate is enabled
+    // and this is a local Running preempt/yield switch with local Normal work
+    // (not blocking, not suspended, not S3 AP parking, not `no_requeue`), we
+    // also hold this CPU's `g_runq_locks[cpu]` across ContextSwitch in
+    // canonical `g_sched_lock -> g_runq_locks[cpu]` order and unwind both in
+    // strict LIFO order inside `SchedFinishTaskSwitch`.
+    bool hold_local_runq = false;
     {
         cpu::PerCpu* pcpu = cpu::CurrentCpu();
-        pcpu->ctxsw_lock_to_release = &g_sched_lock;
-        pcpu->ctxsw_lock_flags = lock_flags.rflags;
+        pcpu->ctxsw_lock_to_release = nullptr;
+        pcpu->ctxsw_lock_flags = 0u;
+        const bool pushed_sched = cpu::PerCpuPushCtxswLock(pcpu, &g_sched_lock, lock_flags.rflags);
+        KASSERT(pushed_sched, "sched", "ctxsw lock-pass stack push of g_sched_lock failed");
+
+        b2::LocalFastpathInput fp_in{};
+        fp_in.fastpath_enabled = __atomic_load_n(&g_b2_percpu_fastpath_enabled, __ATOMIC_ACQUIRE);
+        fp_in.caller_holds_global_sched = true;
+        fp_in.is_s3_ap_parking = is_s3_ap_parking;
+        fp_in.current_is_running = prev_was_running;
+        fp_in.current_no_requeue = prev->no_requeue;
+        fp_in.current_suspended = (prev->suspend_count != 0u);
+        fp_in.local_runq_normal_len = local_normal_before_pop;
+        fp_in.has_local_idle = (pcpu != nullptr && pcpu->idle_task != nullptr);
+
+        if (pcpu != nullptr && pcpu->cpu_id < acpi::kMaxCpus &&
+            b2::EvaluateLocalFastpath(fp_in) == b2::FastpathDecision::EligibleLocalFastpath)
+        {
+            sync::SpinLock& local_rq = RunqLockFor(pcpu);
+            core::Result<sync::IrqFlags> rq_res = sync::SpinLockTryAcquire(local_rq);
+            if (rq_res.has_value())
+            {
+                const bool pushed_rq = cpu::PerCpuPushCtxswLock(pcpu, &local_rq, rq_res.value().rflags);
+                KASSERT(pushed_rq, "sched", "ctxsw lock-pass stack push of local runq lock failed");
+                hold_local_runq = true;
+                __atomic_add_fetch(&g_b2_fastpath_switches, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_b2_two_lock_handoffs, 1, __ATOMIC_RELAXED);
+            }
+        }
+        if (!hold_local_runq)
+        {
+            __atomic_add_fetch(&g_b2_global_handoff_switches, 1, __ATOMIC_RELAXED);
+        }
     }
 
     // Publish `next`'s kernel-stack top to the BSP's TSS.RSP0 slot.
@@ -4541,11 +4664,22 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     ::duetos::diag::EventTrace(::duetos::diag::kEventSchedSwitch, prev->id, next->id);
     // Park the outgoing task's lockdep held set (sleeping mutexes
     // held across this switch) so it doesn't pollute the next
-    // task's view on the shared stack. Restored per-task in
-    // SchedFinishTaskSwitch. The trailing kLockClassSched entry
-    // (g_sched_lock, acquired by this Schedule()) rides along and
-    // is balanced by the release in SchedFinishTaskSwitch.
-    prev->lockdep_held_depth = ::duetos::sync::LockdepHeldSnapshot(prev->lockdep_held, ::duetos::sync::kLockdepHeldMax);
+    // task's view on the shared stack. Strip the outgoing CPU's handed-off
+    // ctxsw spinlock class(es) (`g_sched_lock` and optional local `runq_lock`)
+    // so `prev->lockdep_held` stores strictly `prev`'s sleeping mutexes and
+    // resumes cleanly under either 1-deep or 2-deep incoming handoffs.
+    {
+        const u32 snap_depth = ::duetos::sync::LockdepHeldSnapshot(prev->lockdep_held, ::duetos::sync::kLockdepHeldMax);
+        sync::LockClass pushed_classes[b2::kCtxswMaxLocks] = {};
+        u32 pushed_count = 0u;
+        pushed_classes[pushed_count++] = g_sched_lock.class_id;
+        if (hold_local_runq)
+        {
+            pushed_classes[pushed_count++] = RunqLockFor(cpu::CurrentCpu()).class_id;
+        }
+        prev->lockdep_held_depth =
+            b2::StripTrailingLockClasses(prev->lockdep_held, snap_depth, pushed_classes, pushed_count);
+    }
 
     // Trampoline-RA slot integrity check. SchedCreate plants
     // `&SchedTaskTrampoline` at the highest 8 bytes of every fresh
@@ -9903,8 +10037,8 @@ void ReprimeIdleTaskForS3Resume(cpu::PerCpu* pcpu)
     idle->rsp = reinterpret_cast<u64>(sp);
     idle->irq_depth = 0;
     idle->hard_irq_depth = 0;
-    idle->lockdep_held[0] = ::duetos::sync::kLockClassSched;
-    idle->lockdep_held_depth = 1;
+    idle->lockdep_held_depth = b2::SeedFreshTaskLockdepHeld(idle->lockdep_held, ::duetos::sync::kLockdepHeldMax,
+                                                            /*hold_global_sched=*/false, /*hold_local_runq=*/false);
     idle->first_run = true;
     idle->state = TaskState::Ready;
     idle->last_cpu = pcpu->cpu_id;
@@ -9937,6 +10071,14 @@ void ReprimeIdleTaskForS3Resume(cpu::PerCpu* pcpu)
         self->need_resched = false;
         self->critnest = 0;
         self->deferred_preempt = 0;
+        self->ctxsw_lock_to_release = nullptr;
+        self->ctxsw_lock_flags = 0u;
+        self->ctxsw_lock_depth = 0u;
+        for (u32 i = 0; i < cpu::kCtxswLockStackMax; ++i)
+        {
+            self->ctxsw_lock_stack[i] = nullptr;
+            self->ctxsw_lock_flags_stack[i] = 0u;
+        }
         arch::IrqNestDepthSet(0);
         arch::HardIrqNestDepthSet(0);
         ReprimeIdleTaskForS3Resume(self);
@@ -12001,6 +12143,216 @@ void SchedPiSelfTest()
                                (timeout_abandon_ok ? 0u : 0x10u) | (public_api_ok ? 0u : 0x20u) |
                                (clean_drain_ok ? 0u : 0x40u);
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_value);
+    }
+}
+
+void SchedSetPercpuFastpath(bool enabled)
+{
+    __atomic_store_n(&g_b2_percpu_fastpath_enabled, enabled, __ATOMIC_RELEASE);
+}
+
+PercpuFastpathStats SchedPercpuFastpathStats()
+{
+    PercpuFastpathStats s{};
+    s.enabled = __atomic_load_n(&g_b2_percpu_fastpath_enabled, __ATOMIC_ACQUIRE);
+    s.fastpath_switches = __atomic_load_n(&g_b2_fastpath_switches, __ATOMIC_RELAXED);
+    s.global_handoff_switches = __atomic_load_n(&g_b2_global_handoff_switches, __ATOMIC_RELAXED);
+    s.two_lock_handoffs = __atomic_load_n(&g_b2_two_lock_handoffs, __ATOMIC_RELAXED);
+    s.try_steal_attempts = __atomic_load_n(&g_b2_try_steal_attempts, __ATOMIC_RELAXED);
+    s.try_steal_successes = __atomic_load_n(&g_b2_try_steal_successes, __ATOMIC_RELAXED);
+    s.try_steal_contended_skips = __atomic_load_n(&g_b2_try_steal_contended_skips, __ATOMIC_RELAXED);
+    s.try_balance_attempts = __atomic_load_n(&g_b2_try_balance_attempts, __ATOMIC_RELAXED);
+    s.try_balance_successes = __atomic_load_n(&g_b2_try_balance_successes, __ATOMIC_RELAXED);
+    s.try_balance_contended_skips = __atomic_load_n(&g_b2_try_balance_contended_skips, __ATOMIC_RELAXED);
+    return s;
+}
+
+void SchedB2Steps3b4SelfTest()
+{
+    bool policy_ok = true;
+    bool ctxsw_stack_ok = true;
+    bool try_lock_ok = true;
+    bool fastpath_gate_ok = true;
+
+    // 1. Validate pure B2 policy invariants: 2-deep push/LIFO order, RFLAGS IF
+    //    masking on inner releases, dynamic lockdep seeding/stripping, and
+    //    local fastpath eligibility vs global blocking handoff.
+    {
+        const b2::CtxswHandoffPlan plan2 = b2::MakeCtxswHandoffPlan(true, true);
+        if (plan2.lock_count != 2u || !b2::ValidateCtxswPushSequence(plan2.push_order, 2u) ||
+            !b2::ValidateCtxswLifoPopSequence(plan2.push_order, plan2.pop_order, 2u))
+        {
+            policy_ok = false;
+        }
+        const b2::CtxswLockRole inverted[2] = {b2::CtxswLockRole::LocalRunq, b2::CtxswLockRole::GlobalSched};
+        if (b2::ValidateCtxswPushSequence(inverted, 2u))
+        {
+            policy_ok = false;
+        }
+        constexpr u64 kIfOn = 0x202ULL;
+        if ((b2::EffectiveReleaseRflags(kIfOn, 0u, 2u, 0u) & b2::kRflagsIfBit) != 0u ||
+            (b2::EffectiveReleaseRflags(kIfOn, 1u, 2u, 0u) & b2::kRflagsIfBit) == 0u ||
+            (b2::EffectiveReleaseRflags(kIfOn, 1u, 2u, 1u) & b2::kRflagsIfBit) != 0u)
+        {
+            policy_ok = false;
+        }
+        if (b2::B2FreshTaskLockdepSeedCount(true, true) != 2u || b2::B2FreshTaskLockdepSeedCount(true, false) != 1u)
+        {
+            policy_ok = false;
+        }
+        u16 held[4] = {sync::kLockClassFat32, sync::kLockClassSched, sync::kLockClassSchedRunq, 0u};
+        const u16 strip2[2] = {sync::kLockClassSched, sync::kLockClassSchedRunq};
+        const u32 rem = b2::StripTrailingLockClasses(held, 3u, strip2, 2u);
+        if (rem != 1u || held[0] != sync::kLockClassFat32)
+        {
+            policy_ok = false;
+        }
+        u16 rebuilt[4] = {};
+        const u32 rebuilt_len = b2::BuildResumedTaskLockdepHeld(held, rem, strip2, 2u, rebuilt, 4u);
+        if (rebuilt_len != 3u || rebuilt[0] != sync::kLockClassFat32 || rebuilt[1] != sync::kLockClassSched ||
+            rebuilt[2] != sync::kLockClassSchedRunq)
+        {
+            policy_ok = false;
+        }
+
+        b2::LocalFastpathInput fp{};
+        fp.fastpath_enabled = true;
+        fp.caller_holds_global_sched = true;
+        fp.is_s3_ap_parking = false;
+        fp.current_is_running = true;
+        fp.current_no_requeue = false;
+        fp.current_suspended = false;
+        fp.local_runq_normal_len = 1u;
+        fp.has_local_idle = true;
+        if (b2::EvaluateLocalFastpath(fp) != b2::FastpathDecision::EligibleLocalFastpath)
+        {
+            policy_ok = false;
+        }
+        fp.current_is_running = false; // blocking path MUST stay on global handoff
+        if (b2::EvaluateLocalFastpath(fp) != b2::FastpathDecision::UseGlobalHandoff)
+        {
+            policy_ok = false;
+        }
+    }
+
+    // 2. Verify all per-CPU runqueue locks are tagged kLockClassSchedRunq and
+    //    exercise 2-deep PerCpuPushCtxswLock / PerCpuPopCtxswLock LIFO on a
+    //    scratch PerCpu (zero mutation of live CurrentCpu()).
+    {
+        for (const auto& rql : g_runq_locks)
+        {
+            if (rql.class_id != sync::kLockClassSchedRunq)
+            {
+                ctxsw_stack_ok = false;
+                break;
+            }
+        }
+        auto* scratch = static_cast<cpu::PerCpu*>(mm::KMalloc(sizeof(cpu::PerCpu)));
+        if (scratch == nullptr)
+        {
+            ctxsw_stack_ok = false;
+        }
+        else
+        {
+            memset(scratch, 0, sizeof(cpu::PerCpu));
+            void* popped = nullptr;
+            u64 popped_flags = 0u;
+            if (!cpu::PerCpuPushCtxswLock(scratch, &g_sched_lock, 0x202ULL) ||
+                !cpu::PerCpuPushCtxswLock(scratch, &g_runq_locks[0], 0x002ULL) ||
+                cpu::PerCpuPushCtxswLock(scratch, &g_runq_locks[0], 0x002ULL) || scratch->ctxsw_lock_depth != 2u)
+            {
+                ctxsw_stack_ok = false;
+            }
+            if (!cpu::PerCpuPopCtxswLock(scratch, &popped, &popped_flags) || popped != &g_runq_locks[0] ||
+                popped_flags != 0x002ULL)
+            {
+                ctxsw_stack_ok = false;
+            }
+            if (!cpu::PerCpuPopCtxswLock(scratch, &popped, &popped_flags) || popped != &g_sched_lock ||
+                popped_flags != 0x202ULL || scratch->ctxsw_lock_depth != 0u)
+            {
+                ctxsw_stack_ok = false;
+            }
+            if (cpu::PerCpuPopCtxswLock(scratch, &popped, &popped_flags))
+            {
+                ctxsw_stack_ok = false;
+            }
+            mm::KFree(scratch);
+        }
+    }
+
+    // 3. Verify g_sched_lock -> g_runq_locks[self] SpinLockTryGuard acquisition
+    //    and non-blocking self-held decline (ErrorCode::Deadlock).
+    {
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        if (self == nullptr || self->cpu_id >= acpi::kMaxCpus)
+        {
+            try_lock_ok = false;
+        }
+        else
+        {
+            sync::SpinLockGuard sched_guard(g_sched_lock);
+            sync::SpinLockTryGuard outer_rq(RunqLockFor(self));
+            if (!outer_rq.held())
+            {
+                try_lock_ok = false;
+            }
+            else
+            {
+                sync::SpinLockTryGuard nested_rq(RunqLockFor(self));
+                if (nested_rq.held() || nested_rq.reason() != core::ErrorCode::Deadlock)
+                {
+                    try_lock_ok = false;
+                }
+            }
+        }
+    }
+
+    // 4. Verify SchedSetPercpuFastpath gate toggle, live SchedYield() with the
+    //    2-deep handoff wired, and clean ctxsw_lock_depth == 0 afterwards.
+    {
+        const PercpuFastpathStats before = SchedPercpuFastpathStats();
+        SchedSetPercpuFastpath(false);
+        if (SchedPercpuFastpathStats().enabled)
+        {
+            fastpath_gate_ok = false;
+        }
+        SchedYield();
+        SchedSetPercpuFastpath(true);
+        if (!SchedPercpuFastpathStats().enabled)
+        {
+            fastpath_gate_ok = false;
+        }
+        SchedYield();
+        SchedSetPercpuFastpath(before.enabled);
+
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        if (self == nullptr || self->ctxsw_lock_depth != 0u || self->ctxsw_lock_to_release != nullptr)
+        {
+            fastpath_gate_ok = false;
+        }
+    }
+
+    const bool all_ok = policy_ok && ctxsw_stack_ok && try_lock_ok && fastpath_gate_ok;
+    if (all_ok)
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[sched-b2-steps3b4-selftest] PASS (policy + 2deep-ctxsw + try-steal + fastpath)\n");
+    }
+    else
+    {
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[sched-b2-steps3b4-selftest] FAIL");
+            arch::SerialWrite(policy_ok ? "" : " [policy]");
+            arch::SerialWrite(ctxsw_stack_ok ? "" : " [ctxsw-stack]");
+            arch::SerialWrite(try_lock_ok ? "" : " [try-lock]");
+            arch::SerialWrite(fastpath_gate_ok ? "" : " [fastpath-gate]");
+            arch::SerialWrite("\n");
+        }
+        const u64 fail_mask = (policy_ok ? 0u : 0x1u) | (ctxsw_stack_ok ? 0u : 0x2u) | (try_lock_ok ? 0u : 0x4u) |
+                              (fastpath_gate_ok ? 0u : 0x8u);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_mask);
     }
 }
 

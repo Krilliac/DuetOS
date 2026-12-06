@@ -272,6 +272,7 @@
 #include "loader/firmware_package.h"
 #include "diag/heartbeat.h"
 #include "diag/selfthink.h"
+#include "diag/smp_sync_stress.h"
 #include "diag/stress_driver.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
@@ -791,6 +792,12 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // enough that a silent regression would mask real breakage in
     // future TLB-shootdown / runtime-checker callers.
     duetos::cpu::IpiCallSelfTest();
+
+    // SMP synchronization & IPC concurrency stress self-test (Wave 18,
+    // B2-followup Step 4). Runs after SchedStartReaper + SmpStartAps so
+    // workers exercise RwLock/SeqLock/SpinLockTryGuard/MessageRing across
+    // all online CPUs (and degrades cleanly on UP).
+    DUETOS_BOOT_SELFTEST(duetos::diag::SmpSyncStressSelfTest());
 
     // Runtime invariant checker baseline is owned by
     // `BootBringupKernelServices`: it runs `RuntimeCheckerTeardown`

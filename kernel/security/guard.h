@@ -1,5 +1,6 @@
 #pragma once
 
+#include "security/guard_mitigations.h"
 #include "util/types.h"
 
 /*
@@ -65,13 +66,14 @@ enum class Mode : u8
 enum FindingCode : u32
 {
     kFindingNone = 0,
-    kFindingHashDeny = 1,     // SHA-256 match against the deny list
-    kFindingNameDeny = 2,     // filename match against the deny list
-    kFindingPeInjection = 3,  // PE imports BOTH CreateRemoteThread + WriteProcessMemory
-    kFindingPeSuspicious = 4, // PE imports 2+ from the suspicious-API family
-    kFindingElfWx = 5,        // ELF has a PT_LOAD segment that is both W and X
-    kFindingHighEntropy = 6,  // image contains a region with Shannon entropy > 7.0
-    kFindingPeNoImports = 7,  // PE with zero import descriptors (classic packer signature)
+    kFindingHashDeny = 1,            // SHA-256 match against the deny list
+    kFindingNameDeny = 2,            // filename match against the deny list
+    kFindingPeInjection = 3,         // PE imports BOTH CreateRemoteThread + WriteProcessMemory
+    kFindingPeSuspicious = 4,        // PE imports 2+ from the suspicious-API family
+    kFindingElfWx = 5,               // ELF has a PT_LOAD segment that is both W and X
+    kFindingHighEntropy = 6,         // image contains a region with Shannon entropy > 7.0
+    kFindingPeNoImports = 7,         // PE with zero import descriptors (classic packer signature)
+    kFindingMitigationViolation = 8, // image violates its Per-Image Exploit Guard mitigation policy
 };
 
 inline constexpr u32 kMaxFindings = 8;
@@ -198,6 +200,34 @@ void GuardLoadDiskExceptions();
 /// seeds, drop into Advisory mode. Safe to call twice; second call
 /// is a no-op with a Warn log.
 void GuardInit();
+
+// -------------------------------------------------------------
+// Per-Image Exploit Guard Mitigation Matrix.
+// -------------------------------------------------------------
+
+/// Install or update an exploit mitigation policy rule for `image_name`
+/// (case-insensitive exact or basename match; `"*"` updates the default policy).
+bool GuardSetImageMitigationPolicy(const char* image_name, const ImageMitigationPolicy& policy);
+
+/// Remove an explicit per-image mitigation policy rule.
+bool GuardRemoveImageMitigationPolicy(const char* image_name);
+
+/// Resolve the effective mitigation policy for `image_name` (explicit rule or
+/// default policy).
+ImageMitigationPolicy GuardGetImageMitigationPolicy(const char* image_name);
+
+/// Get/set the fallback mitigation policy applied to images with no explicit rule.
+void GuardSetDefaultMitigationPolicy(const ImageMitigationPolicy& policy);
+ImageMitigationPolicy GuardGetDefaultMitigationPolicy();
+
+/// Number of explicit per-image mitigation rules currently installed.
+u32 GuardMitigationRuleCount();
+
+/// Evaluate `desc` against its resolved Per-Image Exploit Guard policy.
+/// Pure policy lookup + bounds-safe PE32/PE32+/ELF64 inspection; does not
+/// mutate global guard mode. If `report_out` is non-null and a violation
+/// occurs, appends `kFindingMitigationViolation` to `*report_out`.
+MitigationEvalResult GuardCheckImageMitigations(const ImageDescriptor& desc, Report* report_out = nullptr);
 
 /// Boot-time self-test: synthesise a few fake images (clean ELF,
 /// packed-PE-mimic, suspect-name) and verify the Inspect verdicts.

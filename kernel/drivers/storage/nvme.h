@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/storage/nvme_ns.h"
 #include "power/suspend.h"
 #include "util/types.h"
 
@@ -162,12 +163,26 @@ inline constexpr u64 kNvmeDumpReservedSectors = 8192; // 4 MiB at 512B sectors
 /// NvmePanicWriteDump.
 bool NvmeAvailable();
 
-/// Sector size of namespace 1 (512 or 4096 in v0). 0 if no
-/// namespace.
+/// Block-layer handle for the primary namespace (index 0 / nvme0n1).
+/// Returns kBlockHandleInvalid (0xFFFFFFFFu) when offline or no namespace.
+u32 NvmeBlockHandle();
+
+/// Sector size of namespace 0 (512..4096). 0 if no namespace.
 u32 NvmeNamespaceSectorSize();
 
-/// Sector count of namespace 1. 0 if no namespace.
+/// Sector count of namespace 0. 0 if no namespace.
 u64 NvmeNamespaceSectorCount();
+
+/// Number of active namespaces enumerated and registered (0..kNvmeMaxNamespaces).
+u32 NvmeNamespaceCount();
+
+/// Read-only descriptor for active namespace slot `idx` (0 .. NvmeNamespaceCount()-1).
+/// Returns nullptr when offline or `idx` is out of range.
+const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx);
+
+/// Block-layer handle for active namespace slot `idx` (0 .. NvmeNamespaceCount()-1).
+/// Returns kBlockHandleInvalid (0xFFFFFFFFu) when offline or `idx` is out of range.
+u32 NvmeBlockHandleAt(u32 idx);
 
 /// First LBA of the reserved crash-dump region — the start of the
 /// DuetOS-owned kDuetCrashDumpTypeGuid partition, bounds-checked sane.

@@ -3050,3 +3050,36 @@ target_compile_definitions(test_chrome_snap_bsp_wave17 PRIVATE DUETOS_HOST_TEST=
 add_host_test(taskbar_orb_topstrip_wave17)
 add_host_test(palette_cc_quake_ql_wave17)
 
+# Wave 18: B2-followup Steps 3b/4 SMP scheduler lock-splitting, per-CPU event_trace, & SMP sync stress.
+add_host_test(sched_b2_steps3b4_wave18)
+target_link_libraries(test_sched_b2_steps3b4_wave18 PRIVATE Threads::Threads)
+
+# Wave 18: Hardware Security Phase 2 (AMD-Vi IOMMU, Intel CET token priming/#CP, & Per-Image Exploit Guard Matrix).
+add_host_test(security_amdvi_cet_wave18)
+target_compile_definitions(test_security_amdvi_cet_wave18 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_security_amdvi_cet_wave18
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+)
+
+# Wave 18: Advanced Network Protocols Phase 2 (RFC 9000/9001/9114/9204 QUIC+HTTP/3, RFC 6762 mDNS, RFC 8484 DoH).
+add_host_test(net_quic_doh_mdns_wave18)
+target_compile_definitions(test_net_quic_doh_mdns_wave18 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_net_quic_doh_mdns_wave18
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/quic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/net_adv_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# Wave 18: Storage Phase 2 (NVMe Multi-Namespace CNS=0x02 & Software RAID-0/1/Linear).
+add_host_test(storage_nvme_raid_wave18)
+

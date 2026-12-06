@@ -30,6 +30,7 @@
 
 #include "arch/x86_64/traps.h"
 
+#include "arch/x86_64/cet.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fp_fault_decode.h"
 #include "arch/x86_64/hypervisor.h"
@@ -2255,6 +2256,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             ++g_fault_ud;
             SerialWrite("  reason : INVALID_OPCODE\n");
         }
+        else if (frame->vector == 21)
+        {
+            SerialWrite("  reason : CONTROL_PROTECTION (");
+            SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
+            SerialWrite(")\n");
+        }
         SerialWrite("  task : ");
         ::duetos::core::WriteCurrentTaskLabel();
         SerialWrite("\n  pid  : ");
@@ -2561,6 +2568,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     {
         ++g_fault_ud;
         SerialWrite("  reason    : INVALID_OPCODE\n");
+    }
+    else if (frame->vector == 21)
+    {
+        SerialWrite("  reason    : CONTROL_PROTECTION (");
+        SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
+        SerialWrite(")\n");
     }
 
     SerialWrite("  --\n");

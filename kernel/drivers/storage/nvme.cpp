@@ -195,6 +195,16 @@ struct Queue
     sched::Mutex lock;
 };
 
+struct NvmeNsCookie
+{
+    u32 slot_idx;
+    u32 nsid;
+};
+
+constexpr const char* kNvmeNsNames[kNvmeMaxNamespaces] = {
+    "nvme0n1", "nvme0n2", "nvme0n3", "nvme0n4", "nvme0n5", "nvme0n6", "nvme0n7", "nvme0n8",
+};
+
 struct Controller
 {
     volatile u8* mmio;
@@ -209,8 +219,16 @@ struct Controller
     u32 mdts_max_bytes;        // Identify Controller MDTS translated to bytes; 0 = unlimited
     Queue admin;
     Queue io;
+    // Primary namespace (slot 0) mirrors kept for backward-compatible
+    // panic-write / self-test accessors.
     u64 ns_sector_count;
     u32 ns_sector_size;
+    // Multi-namespace fixed-capacity tables (up to kNvmeMaxNamespaces).
+    // Statically owned inside g_ctrl — zero KMalloc on init or S3 resume.
+    NvmeNamespaceDesc namespaces[kNvmeMaxNamespaces];
+    NvmeNsCookie ns_cookies[kNvmeMaxNamespaces];
+    u32 ns_block_handles[kNvmeMaxNamespaces];
+    u32 ns_count;
     u32 next_cid;
     // Staging buffer + single-level PRP list. Allocated once at init.
     mm::PhysAddr io_buf_phys;
@@ -842,8 +860,34 @@ bool IdentifyController()
     return ok;
 }
 
-bool IdentifyNamespaceOne()
+u32 IdentifyActiveNamespaceList(u32* out_nsids, u32 cap)
 {
+    const mm::PhysAddr buf = AllocZeroedPage();
+    if (buf == 0)
+    {
+        return 0u;
+    }
+    SqEntry e{};
+    e.cdw0 = kAdminOpIdentify;
+    e.nsid = 0u;
+    e.prp1 = buf;
+    e.cdw10 = kNvmeCnsActiveNsList; // CNS = Active Namespace ID List (0x02)
+    u32 found = 0u;
+    if (SubmitAndWait(g_ctrl.admin, e))
+    {
+        const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
+        found = NvmeParseActiveNamespaceList(bytes, out_nsids, cap);
+    }
+    mm::FreeFrame(buf);
+    return found;
+}
+
+bool IdentifyNamespace(u32 nsid, NvmeNamespaceDesc* out)
+{
+    if (nsid == 0u || out == nullptr)
+    {
+        return false;
+    }
     const mm::PhysAddr buf = AllocZeroedPage();
     if (buf == 0)
     {
@@ -851,32 +895,87 @@ bool IdentifyNamespaceOne()
     }
     SqEntry e{};
     e.cdw0 = kAdminOpIdentify;
-    e.nsid = 1;
+    e.nsid = nsid;
     e.prp1 = buf;
-    e.cdw10 = 0x0; // CNS = Identify Namespace
-    const bool ok = SubmitAndWait(g_ctrl.admin, e);
-    if (ok)
+    e.cdw10 = kNvmeCnsIdentifyNs; // CNS = Identify Namespace (0x00)
+    const bool cmd_ok = SubmitAndWait(g_ctrl.admin, e);
+    bool parsed = false;
+    if (cmd_ok)
     {
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
-        // NSZE: 8 bytes at offset 0 — namespace size in LBAs.
-        u64 nsze = 0;
-        for (u32 i = 0; i < 8; ++i)
-            nsze |= static_cast<u64>(bytes[i]) << (8 * i);
-        // FLBAS (byte 26) bits 0..3 select LBAF index.
-        const u8 flbas = bytes[26];
-        const u32 lbaf_idx = flbas & 0xF;
-        // LBAF table starts at byte 128, each entry is 4 bytes.
-        const u32 lbaf_off = 128 + lbaf_idx * 4;
-        // LBADS (LBA Data Size exp) is byte lbaf_off + 2 (bits 16..23 of DW0).
-        const u8 lbads = bytes[lbaf_off + 2];
-        const u32 sector_size = (lbads >= 9 && lbads <= 12) ? (1U << lbads) : 512;
-        g_ctrl.ns_sector_count = nsze;
-        g_ctrl.ns_sector_size = sector_size;
-        core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "namespace 1 geometry", "sectors", nsze, "bytes/sec",
-                             sector_size);
+        parsed = NvmeParseIdentifyNamespace(nsid, bytes, out);
     }
     mm::FreeFrame(buf);
-    return ok;
+    return parsed;
+}
+
+bool EnumerateNamespaces()
+{
+    g_ctrl.ns_count = 0u;
+    g_ctrl.ns_sector_count = 0u;
+    g_ctrl.ns_sector_size = 0u;
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        g_ctrl.namespaces[i] = NvmeNamespaceDesc{};
+        g_ctrl.ns_cookies[i] = NvmeNsCookie{i, 0u};
+        g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+    }
+
+    u32 candidate_nsids[kNvmeMaxNamespaces] = {};
+    u32 candidate_count = IdentifyActiveNamespaceList(candidate_nsids, kNvmeMaxNamespaces);
+    bool used_fallback = false;
+    if (candidate_count == 0u)
+    {
+        // Older / minimal controllers (or NVMe 1.0 silicon) may reject CNS=0x02
+        // or return an empty list; fall back cleanly to namespace 1.
+        candidate_nsids[0] = 1u;
+        candidate_count = 1u;
+        used_fallback = true;
+    }
+
+    for (u32 i = 0u; i < candidate_count && g_ctrl.ns_count < kNvmeMaxNamespaces; ++i)
+    {
+        NvmeNamespaceDesc desc{};
+        if (!IdentifyNamespace(candidate_nsids[i], &desc))
+        {
+            continue;
+        }
+        const u32 slot = g_ctrl.ns_count;
+        g_ctrl.namespaces[slot] = desc;
+        g_ctrl.ns_cookies[slot] = NvmeNsCookie{slot, desc.nsid};
+        g_ctrl.ns_block_handles[slot] = kBlockHandleInvalid;
+        ++g_ctrl.ns_count;
+        core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "namespace geometry", "nsid", desc.nsid, "sectors",
+                             desc.sector_count);
+        core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "  format", "bytes/sec", desc.sector_size,
+                             "meta_bytes", desc.metadata_bytes);
+    }
+
+    // If CNS=0x02 returned NSIDs that all failed Identify, try NSID=1 once.
+    if (g_ctrl.ns_count == 0u && !used_fallback)
+    {
+        NvmeNamespaceDesc desc{};
+        if (IdentifyNamespace(1u, &desc))
+        {
+            g_ctrl.namespaces[0] = desc;
+            g_ctrl.ns_cookies[0] = NvmeNsCookie{0u, desc.nsid};
+            g_ctrl.ns_block_handles[0] = kBlockHandleInvalid;
+            g_ctrl.ns_count = 1u;
+            core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "fallback namespace 1 geometry", "sectors",
+                                 desc.sector_count, "bytes/sec", desc.sector_size);
+        }
+    }
+
+    if (g_ctrl.ns_count == 0u)
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "no active namespaces discovered");
+        return false;
+    }
+
+    g_ctrl.ns_sector_count = g_ctrl.namespaces[0].sector_count;
+    g_ctrl.ns_sector_size = g_ctrl.namespaces[0].sector_size;
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "active namespaces enumerated", g_ctrl.ns_count);
+    return true;
 }
 
 // MSI-X IRQ handler. Hardware asserts the vector whenever an
@@ -982,10 +1081,31 @@ void BuildPrp(u32 byte_count, u64* prp1_out, u64* prp2_out)
     }
 }
 
-i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
+bool ResolveNsCookie(void* cookie, NvmeNamespaceDesc* out_ns)
+{
+    if (cookie == nullptr || out_ns == nullptr)
+    {
+        return false;
+    }
+    const auto* ns_cookie = static_cast<const NvmeNsCookie*>(cookie);
+    const u32 slot = ns_cookie->slot_idx;
+    if (slot >= g_ctrl.ns_count || slot >= kNvmeMaxNamespaces)
+    {
+        return false;
+    }
+    const NvmeNamespaceDesc& ns = g_ctrl.namespaces[slot];
+    if (!ns.active || ns.nsid == 0u || ns.nsid != ns_cookie->nsid || ns.sector_size == 0u || ns.sector_count == 0u)
+    {
+        return false;
+    }
+    *out_ns = ns;
+    return true;
+}
+
+i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
 {
     NvmeIoFlightScope flight;
-    if (count == 0)
+    if (count == 0u)
     {
         return -1;
     }
@@ -999,11 +1119,11 @@ i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
     {
         return -1;
     }
-    const u32 ss = g_ctrl.ns_sector_size;
-    // ns_sector_size is set during NvmeInit's Identify Namespace and
-    // should never be zero on an `online` controller. Assert rather
+    const u32 ss = ns.sector_size;
+    // ns.sector_size is validated during EnumerateNamespaces and
+    // should never be zero on an `online` controller. Guard rather
     // than divide-by-zero.
-    if (ss == 0)
+    if (ss == 0u || ns.nsid == 0u)
     {
         return -1;
     }
@@ -1012,8 +1132,8 @@ i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
     // guard we'd happily issue an out-of-range NVMe Read/Write and
     // the controller would either reject (best case) or return
     // garbage from outside the namespace.
-    const u64 last_lba = lba + (count - 1);
-    if (last_lba < lba || last_lba >= g_ctrl.ns_sector_count)
+    const u64 last_lba = lba + (count - 1u);
+    if (last_lba < lba || last_lba >= ns.sector_count)
     {
         return -1;
     }
@@ -1055,14 +1175,14 @@ i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
 
     SqEntry e{};
     e.cdw0 = write ? kIoOpWrite : kIoOpRead;
-    e.nsid = 1;
+    e.nsid = ns.nsid;
     e.prp1 = prp1;
     e.prp2 = prp2;
     // DW10/11: SLBA low/high.
     e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
     e.cdw11 = static_cast<u32>((lba >> 32) & 0xFFFFFFFFu);
     // DW12: NLB (0-based) in bits 0..15. FUA/LR flags zero.
-    e.cdw12 = (count - 1) & 0xFFFF;
+    e.cdw12 = (count - 1u) & 0xFFFFu;
 
     if (!SubmitAndWait(g_ctrl.io, e))
     {
@@ -1077,16 +1197,26 @@ i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
     return 0;
 }
 
-i32 NvmeBlockRead(void* /*cookie*/, u64 lba, u32 count, void* buf)
+i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockRead", "lba", lba, "count", count);
-    return NvmeDoIo(/*write=*/false, lba, count, buf);
+    NvmeNamespaceDesc ns{};
+    if (!ResolveNsCookie(cookie, &ns))
+    {
+        return -1;
+    }
+    return NvmeDoIo(ns, /*write=*/false, lba, count, buf);
 }
 
-i32 NvmeBlockWrite(void* /*cookie*/, u64 lba, u32 count, const void* buf)
+i32 NvmeBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockWrite", "lba", lba, "count", count);
-    return NvmeDoIo(/*write=*/true, lba, count, const_cast<void*>(buf));
+    NvmeNamespaceDesc ns{};
+    if (!ResolveNsCookie(cookie, &ns))
+    {
+        return -1;
+    }
+    return NvmeDoIo(ns, /*write=*/true, lba, count, const_cast<void*>(buf));
 }
 
 // NVMe Flush — commits the controller's volatile write cache to
@@ -1097,16 +1227,19 @@ i32 NvmeBlockWrite(void* /*cookie*/, u64 lba, u32 count, const void* buf)
 // returns success without any data actually durable on the drive —
 // power-loss between an FS-level commit and the next dependent
 // write loses the commit (FAT32 dirent + cluster chain split, etc.).
-i32 NvmeBlockFlush(void* /*cookie*/)
+i32 NvmeBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/nvme", "NvmeBlockFlush");
     NvmeIoFlightScope flight;
     if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
         return -1;
+    NvmeNamespaceDesc ns{};
+    if (!ResolveNsCookie(cookie, &ns))
+        return -1;
 
     SqEntry e{};
     e.cdw0 = kIoOpFlush;
-    e.nsid = 1;
+    e.nsid = ns.nsid;
     // Flush takes no data transfer — PRP1/PRP2 unused. CDW10..15
     // ignored by Flush per §5.2.
     if (!SubmitAndWait(g_ctrl.io, e))
@@ -1124,18 +1257,21 @@ i32 NvmeBlockFlush(void* /*cookie*/)
 // FAT cluster allocator already frees small contiguous runs
 // and the per-command setup cost is dominated by the
 // SubmitAndWait round trip rather than the range count.
-i32 NvmeBlockDiscard(void* /*cookie*/, u64 lba, u32 count)
+i32 NvmeBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockDiscard", "lba", lba, "count", count);
     NvmeIoFlightScope flight;
     if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0)
+    if (count == 0u)
+        return -1;
+    NvmeNamespaceDesc ns{};
+    if (!ResolveNsCookie(cookie, &ns))
         return -1;
     // NVMe DSM length-in-LBs field is 32-bit; the block layer's
     // u32 count already fits. Guard u64 wrap for paranoia.
-    const u64 last = lba + (count - 1);
-    if (last < lba || last >= g_ctrl.ns_sector_count)
+    const u64 last = lba + (count - 1u);
+    if (last < lba || last >= ns.sector_count)
         return -1;
 
     // Borrow one frame from the page allocator for the range
@@ -1155,7 +1291,7 @@ i32 NvmeBlockDiscard(void* /*cookie*/, u64 lba, u32 count)
 
     SqEntry e{};
     e.cdw0 = kIoOpDatasetManagement;
-    e.nsid = 1;
+    e.nsid = ns.nsid;
     e.prp1 = range_phys;
     e.prp2 = 0;
     // CDW10: NR = Number of Ranges − 1.
@@ -1212,21 +1348,43 @@ bool RegisterAsBlockDevice()
     g_ctrl.prp_list_phys = list_phys;
     g_ctrl.prp_list_virt = static_cast<u64*>(mm::PhysToVirt(list_phys));
 
-    BlockDesc desc{};
-    desc.name = "nvme0n1";
-    desc.ops = &kNvmeBlockOps;
-    desc.cookie = &g_ctrl;
-    desc.sector_size = g_ctrl.ns_sector_size;
-    desc.sector_count = g_ctrl.ns_sector_count;
-    const u32 h = BlockDeviceRegister(desc);
-    if (h == kBlockHandleInvalid)
+    u32 registered = 0u;
+    for (u32 slot = 0u; slot < g_ctrl.ns_count && slot < kNvmeMaxNamespaces; ++slot)
     {
-        mm::FreeContiguousFrames(stage_phys, kIoBufPages);
-        mm::FreeFrame(list_phys);
-        return false;
+        BlockDesc desc{};
+        desc.name = kNvmeNsNames[slot];
+        desc.ops = &kNvmeBlockOps;
+        desc.cookie = &g_ctrl.ns_cookies[slot];
+        desc.sector_size = g_ctrl.namespaces[slot].sector_size;
+        desc.sector_count = g_ctrl.namespaces[slot].sector_count;
+        const u32 h = BlockDeviceRegister(desc);
+        if (h == kBlockHandleInvalid)
+        {
+            if (slot == 0u)
+            {
+                mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+                mm::FreeFrame(list_phys);
+                g_ctrl.io_buf_phys = 0;
+                g_ctrl.io_buf_virt = nullptr;
+                g_ctrl.prp_list_phys = 0;
+                g_ctrl.prp_list_virt = nullptr;
+                return false;
+            }
+            core::LogWithValue(core::LogLevel::Warn, "drivers/nvme",
+                               "block registry full; truncating additional NVMe namespaces at slot", slot);
+            for (u32 rem = slot; rem < kNvmeMaxNamespaces; ++rem)
+            {
+                g_ctrl.namespaces[rem].active = false;
+                g_ctrl.ns_block_handles[rem] = kBlockHandleInvalid;
+            }
+            break;
+        }
+        g_ctrl.ns_block_handles[slot] = h;
+        ++registered;
     }
-    g_ctrl.block_handle = h;
-    return true;
+    g_ctrl.ns_count = registered;
+    g_ctrl.block_handle = g_ctrl.ns_block_handles[0];
+    return registered > 0u;
 }
 
 // Walk a byte buffer through NvmeDoIo in per-command chunks
@@ -1244,7 +1402,7 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     PanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
-    if (!g_ctrl.online || bytes == nullptr || len == 0)
+    if (!g_ctrl.online || g_ctrl.ns_count == 0u || !g_ctrl.namespaces[0].active || bytes == nullptr || len == 0)
     {
         return 0;
     }
@@ -1318,7 +1476,8 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
         }
         // NvmeDoIo memcpys from the user buffer into the staging
         // buffer; pass it the source range we want.
-        const i32 rc = NvmeDoIo(/*write=*/true, cur_lba, sectors, const_cast<u8*>(bytes + written));
+        const i32 rc =
+            NvmeDoIo(g_ctrl.namespaces[0], /*write=*/true, cur_lba, sectors, const_cast<u8*>(bytes + written));
         if (rc != 0)
         {
             // Partial-write bookkeeping — record what landed,
@@ -1339,17 +1498,45 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
 
 bool NvmeAvailable()
 {
-    return g_ctrl.online && g_ctrl.ns_sector_size != 0 && g_ctrl.ns_sector_count != 0;
+    return g_ctrl.online && g_ctrl.ns_count > 0u && g_ctrl.ns_sector_size != 0u && g_ctrl.ns_sector_count != 0u;
+}
+
+u32 NvmeBlockHandle()
+{
+    return NvmeBlockHandleAt(0u);
 }
 
 u32 NvmeNamespaceSectorSize()
 {
-    return g_ctrl.online ? g_ctrl.ns_sector_size : 0;
+    return (g_ctrl.online && g_ctrl.ns_count > 0u) ? g_ctrl.namespaces[0].sector_size : 0u;
 }
 
 u64 NvmeNamespaceSectorCount()
 {
-    return g_ctrl.online ? g_ctrl.ns_sector_count : 0;
+    return (g_ctrl.online && g_ctrl.ns_count > 0u) ? g_ctrl.namespaces[0].sector_count : 0u;
+}
+
+u32 NvmeNamespaceCount()
+{
+    return g_ctrl.online ? g_ctrl.ns_count : 0u;
+}
+
+const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx)
+{
+    if (!g_ctrl.online || idx >= g_ctrl.ns_count || idx >= kNvmeMaxNamespaces)
+    {
+        return nullptr;
+    }
+    return &g_ctrl.namespaces[idx];
+}
+
+u32 NvmeBlockHandleAt(u32 idx)
+{
+    if (!g_ctrl.online || idx >= g_ctrl.ns_count || idx >= kNvmeMaxNamespaces)
+    {
+        return kBlockHandleInvalid;
+    }
+    return g_ctrl.ns_block_handles[idx];
 }
 
 u64 NvmeDumpReservedLba()
@@ -1569,7 +1756,7 @@ void NvmeInit()
     {
         return;
     }
-    if (!IdentifyNamespaceOne())
+    if (!EnumerateNamespaces())
     {
         return;
     }
@@ -1611,7 +1798,7 @@ void NvmeInit()
     }
 
     g_ctrl.online = true;
-    core::Log(core::LogLevel::Info, "drivers/nvme", "online as nvme0n1");
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "online; registered namespaces", g_ctrl.ns_count);
 }
 
 void NvmeTeardown()
@@ -1718,12 +1905,19 @@ void NvmeTeardown()
     g_ctrl.mdts_max_bytes = 0;
     g_ctrl.ns_sector_count = 0;
     g_ctrl.ns_sector_size = 0;
+    g_ctrl.ns_count = 0u;
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        g_ctrl.namespaces[i] = NvmeNamespaceDesc{};
+        g_ctrl.ns_cookies[i] = NvmeNsCookie{i, 0u};
+        g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+    }
     g_ctrl.next_cid = 0;
     g_ctrl.io_buf_phys = 0;
     g_ctrl.io_buf_virt = nullptr;
     g_ctrl.prp_list_phys = 0;
     g_ctrl.prp_list_virt = nullptr;
-    g_ctrl.block_handle = 0;
+    g_ctrl.block_handle = kBlockHandleInvalid;
     g_ctrl.online = false;
     g_ctrl.has_pci_addr = false;
     g_ctrl.pci_addr = {};

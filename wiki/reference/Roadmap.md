@@ -22,37 +22,11 @@ cleanup debt: move the residual up and delete the rest.
 
 ### B2-followup — split `g_sched_lock` per-CPU
 
-- **Bridge phase LANDED (2026-06-10, step 2 of 4).** The per-CPU
-  runqueue locks now exist — `g_runq_locks[acpi::kMaxCpus]`
-  (class `kLockClassSchedRunq`, kept OUTSIDE `cpu::PerCpu` to dodge
-  the syscall-stub layout static_asserts + false sharing on the
-  lock-free length/online fields). The four mutation funnels
-  (`RunqueuePushOn` / `RunqueuePop` / `StealNormalFromPeer` /
-  `BalancePullOnce`) take the owning CPU's lock for the duration of
-  the list+counter mutation **under the still-global lock**, so the
-  `g_sched_lock → runq` ordering and lockdep edge are validated on
-  every boot. Step 1 (close the unlocked-walker gap) also landed.
-- **Residual (steps 3-4 — the actual contention win):** (3) make
-  the context-switch lock-pass slot 2-deep + dynamically seed a
-  fresh task's lockdep held-set, then (4) drop `g_sched_lock` from
-  the pure-`Schedule()` path (local `runq_lock` only), keep
-  global+local on the blocking primitives (the no-gap double-run
-  invariant requires the lock the task marked itself Blocked under
-  to ride the switch), and convert steal/balance to `SpinLockTryGuard`.
-- **Blocks on:** a profile showing contention on `g_sched_lock`.
-  This is the deliberate stop: the bridge phase de-risked the split
-  (infrastructure + ordering proven), and steps 3-4 rewrite the
-  hard-won context-switch UAF-prevention handshake — not worth that
-  risk in the kernel's most dangerous code until a workload shows
-  the global lock actually hurts. The full step-3/4 design (31-site
-  lock inventory, 2-deep slot stack, try-lock steal) is captured in
-  the [[expansion-campaign-2026-06-10]] session scoping.
-- **Cascading items unlocked when steps 3-4 land:**
-  - Index the lockdep / event-trace / soft-lockup `g_per_cpu`
-    arrays by current-CPU ID (currently keyed on `g_per_cpu[0]`
-    aliases).
-  - SMP-stress versions of the RwLock + SeqLock + KMailbox
-    contention self-tests.
+- **Bridge + Steps 3–4 LANDED (2026-06-10 .. Wave 18):** Per-CPU runqueue locks (`g_runq_locks`), 2-deep LIFO context-switch lock handoff (`PerCpuPushCtxswLock`/`Pop`, `sched_b2_policy.h`) for eligible local preempt/yield switches (`[g_sched_lock, g_runq_locks[cpu]]`), dynamic fresh/resumed task lockdep held-set seeding/stripping (`StripTrailingLockClasses`, `BuildFreshTaskLockdepHeld`), `SpinLockTryGuard` + `PeerTryBudget` peer stealing/balancing, `SchedSetPercpuFastpath`/`SchedB2Steps3b4SelfTest`, `kEventMaxCpus` (`32`) per-CPU lockless `event_trace` rings with K-way tick-sorted merge, and `SmpSyncStressSelfTest` are live and verified across host ASan/UBSan/TSan and SMP QEMU boots.
+- **Scope complete for current SMP scale;** blocking primitives intentionally retain the 1-deep `g_sched_lock` handoff (`EvaluateLocalFastpath` excludes blocking/park/no-requeue transitions) to preserve the SMP no-gap wakeup/park invariant.
+- **Cascading items status (after Steps 3–4):**
+  - ~~Index lockdep / event-trace / soft-lockup per-CPU arrays by current-CPU ID~~ (**LANDED Waves 16–18:** per-CPU `SpinHeldStack`, `kEventMaxCpus` lockless event-trace rings, per-CPU soft-lockup state).
+  - ~~SMP-stress versions of RwLock + SeqLock + SpinLockTryGuard + IPC MessageRing self-tests~~ (**LANDED Wave 18:** `SmpSyncStressSelfTest`).
   - Buddy coalescing + per-CPU lock-free allocator fast paths
     (frame warm-pool / slab magazine) — correctness is already
     in place under one global allocator lock; this is the
@@ -319,14 +293,10 @@ landed.)
 
 ### Intel CET enable
 
-- **Scope:** write `IA32_S_CET` / `IA32_PL0_SSP`, allocate
-  shadow stacks, recompile with `-fcf-protection=branch`.
-- **Blocks on:** kernel-image rebuild flag wiring + per-task
-  shadow-stack allocator + per-IDT-vector ENDBR64 prologue.
-  Probe (`arch::CetGet`) is in place to gate the enable code.
-- **When to land:** when a test-fleet machine advertises
-  CET-SS / CET-IBT and a workload benefits from software-enforced
-  CFI on top of the silicon protection.
+- **Phase 1+2 groundwork LANDED (`cet.{h,cpp}`, `traps.cpp`, Wave 18):** `CetProbe` + `CetComputeEnablePlan` + `CetEnable` MSR helpers, supervisor shadow-stack token priming (`CetSeedSupervisorTokenStack`), vector 21 `#CP` mnemonic decoding (`CetDecodeControlProtectionFault`), and `CetSelfTest` are live.
+- **Remaining enablement:** allocate per-task shadow-stack pages,
+  re-compile kernel with `-fcf-protection=branch` + per-IDT-vector
+  `ENDBR64` prologues, and flip CR4.CET on verified hardware.
 
 ### KPTI enable (settled — DEFERRED)
 
@@ -575,16 +545,7 @@ and `kernel/drivers/npu/npu.cpp:50,66`).
   rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
   escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
   (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi** is parse-only (IVRS) — register decode /
-  paging / enable deferred until an AMD test machine exists. (2) **DMAR
-  fault reporting landed 2026-06-06** (`VtdDecodeFault` + `LogAndClearFaults`
-  read FSTS + the fault-record buffer after enable and log + clear any
-  pending DMA fault; `VtdFaultPoll()` is wired into the `kheartbeat` loop
-  (silent when clean — no per-beat spam — no-op when VT-d is off);
-  `[vtd] no DMA faults pending` verified). Residual: wire FECTL + a fault
-  MSI so faults raise an *interrupt* instead of a once-per-beat poll. (3) Interrupt remapping
-  (intremap) is decoded but not programmed. (4) Per-device domains (real
-  isolation vs the shared identity map) are a later slice.
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping (`intremap`) is decoded but not programmed. (4) Per-device domains (real isolation vs the shared identity map) are a later slice.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -1608,7 +1569,7 @@ done, it is merely written.
 37. ~~**Native journaling FS** with checksums; **COW snapshots**.~~ **LANDED (DuetFS Waves 3–14):** multi-block CRC table (128 MiB), journaled CoW writes, `DEXT` indirect extents, `DDIR` multi-block dirs, AES-XTS + Argon2id, LZ4, snapshots, and `root=duetfs` boot pivot.
 38. ~~**ext4 write**~~ **LANDED (Wave 10):** HTree (`DX_ROOT`/`dx_node`) lookup completion + VFS parity (`mount.cpp`) and ownership-gated scoped ext4 write (`Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`, `Ext4TruncateFile` in `ext4.{h,cpp}`, `ext4_rust/`) for DuetOS-owned journal-free volumes; foreign/journaled/64-bit ext4 partitions remain strictly read-only (`ErrorCode::PermissionDenied`), matching Wave 7's T7-04 NTFS policy.
 39. ~~**exFAT subdirectory recursion, Up-case Table & foreign RO mount**~~ **LANDED (Waves 8–11):** multi-cluster file & root-directory cluster-chain growth, multi-sector/cross-cluster dirent sets up to 255-char names, recursive nested subdirectories (`ExfatFindByPath`/`ExfatListDir`/`ExfatMkdir`/`Exfat{Create,Append,Truncate}AtPath`), multi-component VFS `ExfatLookup`, compressed on-disk Up-case Table (`0x82`) Unicode collation, and `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` (Wave 11).
-40. **TRIM/discard**, **NVMe namespace management**, **software RAID**.
+40. ~~**TRIM/discard**, **NVMe namespace management**, **software RAID**.~~ **LANDED (Waves 11–18):** AHCI/NVMe/BlockOps TRIM/discard (`BlkDiscard`, NVMe Dataset Management), active multi-namespace NVMe enumeration (`CNS=0x02`, `nvme0n1..n8`, `nvme_ns.h`), and software RAID-0/1/Linear (`md0..md3`, CRC32 `DuetRaidSuperblock`, failover & rebuild, `raid.{h,cpp}`, `test_storage_nvme_raid_wave18.cpp`) live.
 41. ~~**File-change notification** (`ReadDirectoryChangesW` / inotify).~~ **LANDED (Wave 3):** kernel-owned `kernel/fs/fs_watch.{h,cpp}` pub/sub bus wired to `file_route.cpp`, Linux `inotify`/`fanotify`, and Win32 `ReadDirectoryChangesW` (`test_fs_watch.cpp`).
 42. **Memory-mapped file completeness.**
 43. **SMB client** — the biggest single interop win on a home network.
@@ -1635,7 +1596,7 @@ done, it is merely written.
     (`secp521r1`) ECDSA-SHA512 (`tests/host/test_crypto_tls_wave12.cpp`).
 46. ~~**IPv6 dual-stack.**~~ **LANDED (Wave 10 — core sockets + extension headers):** Real `AF_INET6` sockets (Linux `10`, Win32 `23`, `sockaddr_in6`), `::1` loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` + `IPV6_V6ONLY`, wire IPv6 UDP TX/RX, and bounded RFC 8200 extension header parsing (`Ipv6ParseExtensionHeaders` with RH0/Segments-Left rejection and Fragment drop). Full ND/SLAAC/MLD/reassembly and wire IPv6 TCP demux remain deferred.
 47. **Firewall / packet filter**, **NAT + bridging**.
-48. **WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.
+48. ~~**WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.~~ **LANDED (Waves 16–18):** WireGuard (`Noise_IKpsk2`, ChaCha20-Poly1305/BLAKE2s/X25519, `wireguard.{h,cpp}`), QUIC v1 + HTTP/3 + QPACK static table (`quic.{h,cpp}`), mDNS `.local` responder + pointer-loop guard (`mdns.{h,cpp}`), and DoH RFC 8484 GET/POST (`doh.{h,cpp}`, `NetAdvSelfTest`, `test_net_quic_doh_mdns_wave18.cpp`) live.
 49. **Wi-Fi depth** — WPA3, roaming, iwlwifi.
 
 ### Tier 6 — kernel hardening and quality
@@ -1648,7 +1609,7 @@ done, it is merely written.
     `g_serial_in_progress_per_cpu` + `g_serial_lock` (`serial.cpp`), and
     Wave 14 serialized kernel page-table walks/allocs under `g_paging_lock`
     (`kLockClassPaging`, `paging.cpp`).
-52. **CET / shadow stacks**, **per-entry IBRS**, **KCFI**.
+52. **CET / shadow stacks** (Wave 18 supervisor token priming + `#CP` decoder + per-image Exploit Guard Matrix landed; CR4.CET enable awaits `-fcf-protection=branch`), **per-entry IBRS**, **KCFI**.
 53. **NUMA awareness** (SRAT frame allocator + Wave 15 ACPI `SLIT` distance
     matrix & distance-weighted scheduler load balancer landed; huge pages and
     memory compression remain).

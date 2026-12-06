@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/ivrs.h"
 #include "drivers/iommu/vtd.h"
@@ -26,10 +27,19 @@ void IommuInit()
         }
     }
 
-    // AMD side: IVRS parse. Register decode + page tables + enable
-    // are future slices (28b/c/d). Today the parser surfaces what
-    // was found and the enable path below logs Unsupported.
+    // AMD side: IVRS parse → AmdViInit (MMIO map + EFR decode) →
+    // AmdViPagingInit (shared Device Table + 4-level identity page tables).
+    // Each stage is a no-op when its predecessor produced no data.
     IvrsInit();
+    AmdViInit();
+    if (AmdViAvailable())
+    {
+        auto paging = AmdViPagingInit();
+        if (!paging.has_value())
+        {
+            arch::SerialWrite("[iommu] AmdViPagingInit failed — AMD-Vi enable path will be unavailable\n");
+        }
+    }
 }
 
 IommuVendor IommuDetectedVendor()
@@ -69,14 +79,17 @@ bool IommuRequireEffective()
     }
     if (v == IommuVendor::Amd)
     {
-        // AMD-Vi enable not yet implemented. Surface that fact
-        // without panic; IommuRequireEffective callers will catch
-        // the Unsupported and panic at the boot site.
-        arch::SerialWrite("[iommu] AMD-Vi enable not yet implemented — translation remains off\n");
-        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        return AmdViProgramAndEnable();
     }
-    // Intel or Both: enable Intel VT-d. The AMD half of `Both`
-    // would also enable here once 28d lands.
+    if (v == IommuVendor::Both)
+    {
+        auto intel_r = VtdProgramAndEnable();
+        auto amd_r = AmdViProgramAndEnable();
+        if (!intel_r.has_value())
+            return intel_r;
+        return amd_r;
+    }
+    // Intel only: VT-d path unchanged.
     return VtdProgramAndEnable();
 }
 

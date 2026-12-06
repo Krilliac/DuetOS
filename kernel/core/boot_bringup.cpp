@@ -93,6 +93,7 @@
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/iommu/ivrs.h"
@@ -119,6 +120,7 @@
 #include "net/drsh/drsh.h"
 #include "net/cookies.h"
 #include "net/http.h"
+#include "net/net_adv_selftest.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
 #include "net/wireless/beacon.h"
@@ -182,6 +184,7 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/storage/raid.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -712,6 +715,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     duetos::arch::CpuMinimumFeatureGate();
     duetos::arch::CpuMitigationsProbe();
     duetos::arch::CetProbe();
+    DUETOS_BOOT_SELFTEST(duetos::arch::CetSelfTest());
     duetos::arch::FpuInit();
     duetos::arch::AsmEntryAnchorReport();
 
@@ -1595,6 +1599,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // IOMMU register here either.
     duetos::drivers::iommu::IvrsInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::IvrsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::AmdViSelfTest());
 
     // TPM 2.0 over the FIFO/TIS window. Sits here because it needs
     // ACPI (to learn whether the platform is FIFO or CRB) and MMIO,
@@ -1960,6 +1965,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         // preservation, transitive lock-chain propagation (depth capped),
         // and idle decay suppression while holding a PI boost.
         duetos::sched::SchedPiSelfTest();
+        // B2-followup Steps 3b & 4 (Wave 18): 2-deep ctxsw lock handoff +
+        // LIFO unwind, lockdep held-set seeding/stripping, try-steal backoff
+        // budgets, and per-CPU lockless fastpath gate.
+        duetos::sched::SchedB2Steps3b4SelfTest();
     }
     // Idle task FIRST so the runqueue is never empty — even if the
     // reaper or any subsequent worker blocks before the boot task
@@ -2717,6 +2726,7 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Bringing up NVMe controller.\n");
     duetos::drivers::storage::NvmeInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::NvmeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::storage::RaidSelfTest());
 
     SerialWrite("[boot] Bringing up AHCI controller(s).\n");
     duetos::drivers::storage::AhciInit();
@@ -2847,6 +2857,7 @@ void BootBringupDevices(bool force_net_smoke)
     // and asserts Content-Length + chunked decode, redirect chains,
     // the Set-Cookie hook, and hostile-input rejection.
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
     // Cookie jar: Set-Cookie parse, domain/path/expiry/secure/host-only
     // matching, eviction, and same-name overwrite. In-memory only; disk
     // round-trip requires a live FAT32 volume (GAP'd from the self-test).

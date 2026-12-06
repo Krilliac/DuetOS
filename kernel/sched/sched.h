@@ -812,6 +812,37 @@ void MlfqAgingSelfTest();
 /// or `FAIL` (+ a `kBootSelftestFail` probe on failure).
 void SchedPiSelfTest();
 
+/// B2-followup Step 4 per-CPU fastpath and try-steal/balance telemetry.
+struct PercpuFastpathStats
+{
+    bool enabled;
+    u8 _pad[7];
+    u64 fastpath_switches;           // switches taking 2-deep [g_sched_lock, g_runq_locks[cpu]] handoff
+    u64 global_handoff_switches;     // switches taking 1-deep [g_sched_lock] handoff
+    u64 two_lock_handoffs;           // total 2-deep ctxsw lock-pass handoffs completed
+    u64 try_steal_attempts;          // cross-CPU StealNormalFromPeer try-lock attempts
+    u64 try_steal_successes;         // cross-CPU steals that lifted a victim task
+    u64 try_steal_contended_skips;   // cross-CPU steals skipped on contended/self-held peer lock
+    u64 try_balance_attempts;        // cross-CPU BalancePullOnce try-lock attempts
+    u64 try_balance_successes;       // cross-CPU balances that migrated a victim task
+    u64 try_balance_contended_skips; // cross-CPU balances skipped on contended/self-held peer lock
+};
+
+/// Enable or disable the B2 Step 4 per-CPU 2-deep local fastpath gate.
+/// Blocking WaitQueue/Sleep/Exit paths and S3 AP parking always retain the
+/// global `g_sched_lock` handoff regardless of this setting.
+void SchedSetPercpuFastpath(bool enabled);
+
+/// Read a lock-free snapshot of B2 Step 4 fastpath and try-steal/balance metrics.
+PercpuFastpathStats SchedPercpuFastpathStats();
+
+/// Boot self-test for B2-followup Steps 3b & 4 (SMP lock-splitting policy,
+/// 2-deep ctxsw lock-pass LIFO stack, dynamic fresh-task lockdep seeding,
+/// `SpinLockTryGuard` peer steal/balance discipline, and per-CPU fastpath gate).
+/// Non-panicking; emits `[sched-b2-steps3b4-selftest] PASS` or `FAIL`
+/// (+ a `kBootSelftestFail` probe on failure).
+void SchedB2Steps3b4SelfTest();
+
 /// Boot self-test for OnApTimerTick. Runs the per-CPU tick with
 /// interrupts off and asserts the per-CPU + global tick counters
 /// advanced by one and that a reschedule was requested. Non-panicking;
