@@ -49,6 +49,8 @@ using HostSmpParkedCountFn = u32 (*)();
 constinit HostSmpPrepareFn g_host_smp_prepare = nullptr;
 constinit HostSmpResumeFn g_host_smp_resume = nullptr;
 constinit HostSmpParkedCountFn g_host_smp_parked_count = nullptr;
+constinit bool g_host_fadt_present = false;
+constinit u32 g_host_fadt_flags = 0u;
 } // namespace
 #endif
 
@@ -328,16 +330,59 @@ bool PowerSuspendVeto(const char* name, const char* reason)
     return true;
 }
 
-SuspendOutcome PowerSuspendCheck()
+FadtS0ixCapabilities PowerProbeFadtS0ix()
 {
-    if (g_veto_count != 0)
+#if defined(DUETOS_HOST_TEST)
+    FadtS0ixCapabilities caps{};
+    if (!g_host_fadt_present)
+        return caps;
+    caps.valid = true;
+    caps.raw_flags = g_host_fadt_flags;
+    caps.hw_reduced_acpi = (g_host_fadt_flags & kFadtFlagHwReducedAcpi) != 0u;
+    caps.low_power_s0_idle_capable = (g_host_fadt_flags & kFadtFlagLowPowerS0IdleCapable) != 0u;
+    return caps;
+#else
+    u64 fadt_phys = 0ULL;
+    u32 fadt_len = 0u;
+    if (!acpi::AcpiFindTablePhys("FACP", &fadt_phys, &fadt_len) || fadt_phys == 0ULL || fadt_len < kFadtMinFlagsLength)
+    {
+        return FadtS0ixCapabilities{};
+    }
+    const auto* fadt_bytes = static_cast<const u8*>(acpi::AcpiMapTable(fadt_phys, kFadtMinFlagsLength));
+    return DecodeFadtS0ixCapabilities(fadt_bytes, kFadtMinFlagsLength);
+#endif
+}
+
+SuspendMode PowerSuspendModeProbe()
+{
+    u8 typa = 0;
+    u8 typb = 0;
+    const bool has_s3 = acpi::AcpiSleepTypeFor(3, &typa, &typb);
+    const bool has_facs = (acpi::FacsAddress() != 0ULL);
+    const FadtS0ixCapabilities s0ix = PowerProbeFadtS0ix();
+    return ClassifySuspendMode(has_s3, has_facs, s0ix.low_power_s0_idle_capable);
+}
+
+SuspendOutcome PowerSuspendCheck(SuspendMode* out_mode)
+{
+    if (g_veto_count != 0 && out_mode == nullptr)
         return SuspendOutcome::DeviceRefused;
 
     u8 typa = 0;
     u8 typb = 0;
-    if (!acpi::AcpiSleepTypeFor(3, &typa, &typb))
+    const bool has_s3 = acpi::AcpiSleepTypeFor(3, &typa, &typb);
+    const bool has_facs = (acpi::FacsAddress() != 0ULL);
+    if (out_mode != nullptr)
+    {
+        const FadtS0ixCapabilities s0ix = PowerProbeFadtS0ix();
+        *out_mode = ClassifySuspendMode(has_s3, has_facs, s0ix.low_power_s0_idle_capable);
+    }
+
+    if (g_veto_count != 0)
+        return SuspendOutcome::DeviceRefused;
+    if (!has_s3)
         return SuspendOutcome::NoAcpiSleepState;
-    if (acpi::FacsAddress() == 0)
+    if (!has_facs)
         return SuspendOutcome::NoWakingVector;
     return SuspendOutcome::Cycled;
 }
@@ -535,6 +580,22 @@ void PowerSuspendSelfTest(bool run_live_cycle)
     if (g_veto_count != 0 && PowerSuspendCheck() != SuspendOutcome::DeviceRefused)
         PanicWithValue("power/suspend", "pre-existing veto stopped binding", g_veto_count);
 
+    // Validate SuspendMode names and S0ix FADT bit-21 decoder alongside the
+    // outcome table.
+    const SuspendMode modes[] = {SuspendMode::Unsupported, SuspendMode::S3, SuspendMode::S0ixReady};
+    for (u32 i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
+    {
+        const char* m = SuspendModeName(modes[i]);
+        if (m == nullptr || m[0] == '\0')
+            PanicWithValue("power/suspend", "suspend mode name empty", i);
+    }
+    if (ClassifySuspendMode(false, false, true) != SuspendMode::S0ixReady ||
+        ClassifySuspendMode(true, true, true) != SuspendMode::S3 ||
+        ClassifySuspendMode(false, false, false) != SuspendMode::Unsupported)
+    {
+        PanicWithValue("power/suspend", "suspend mode classification wrong", 0);
+    }
+
     arch::SerialWrite("[suspend-selftest] PASS (outcome names distinct, veto binding)\n");
 
     if (!run_live_cycle)
@@ -564,6 +625,14 @@ void PowerSuspendResetForHostTest()
     g_host_smp_prepare = nullptr;
     g_host_smp_resume = nullptr;
     g_host_smp_parked_count = nullptr;
+    g_host_fadt_present = false;
+    g_host_fadt_flags = 0u;
+}
+
+void PowerSuspendSetFadtFlagsForHostTest(u32 flags, bool present)
+{
+    g_host_fadt_flags = flags;
+    g_host_fadt_present = present;
 }
 
 void PowerSuspendSetSmpHooksForHostTest(bool (*prepare)(), u32 (*resume)(), u32 (*parked_count)())

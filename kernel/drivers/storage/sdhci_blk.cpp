@@ -1,5 +1,7 @@
 #include "drivers/storage/sdhci_blk.h"
 
+#include "core/boot_safety_policy.h"
+
 namespace duetos::drivers::storage::sdhci
 {
 
@@ -120,6 +122,15 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
         }
         return SdhciBlkStatus::InvalidArg;
     }
+    // Fail closed immediately on any block-mutating path when boot safety
+    // policy enforces read-only storage (`no-disk-write` / `hw-safe=1`),
+    // before touching controller registers or issuing any SD write command.
+    if (is_write && duetos::core::BootNoDiskWrite())
+    {
+        ++dev->wp_refusal_count;
+        dev->last_blk_status = SdhciBlkStatus::WriteProtected;
+        return SdhciBlkStatus::WriteProtected;
+    }
     if (!dev->mounted || dev->detached || !dev->ctrl.probed || !dev->ctrl.online ||
         dev->ctrl.state != SdhciCardState::Ready || !ValidRegOps(dev->ctrl.ops))
     {
@@ -134,8 +145,8 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
         return presence;
     }
 
-    // Enforce both mounted read-only flag and live write-protect pin level.
-    if (is_write && dev->read_only)
+    // Enforce mounted read-only flag, boot no-disk-write policy, and live WP pin.
+    if (is_write && (dev->read_only || duetos::core::BootNoDiskWrite()))
     {
         ++dev->wp_refusal_count;
         dev->last_blk_status = SdhciBlkStatus::WriteProtected;
@@ -228,10 +239,19 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
             return SdhciBlkStatus::DmaError;
         }
 
-        const void* table_virt =
-            adma_is_64bit ? static_cast<const void*>(dev->adma64) : static_cast<const void*>(dev->adma32);
-        const u64 table_bytes =
-            static_cast<u64>(desc_count) * static_cast<u64>(adma_is_64bit ? sizeof(Adma2Desc64) : sizeof(Adma2Desc32));
+        const void* table_virt = static_cast<const void*>(dev->adma32);
+        usize desc_size = sizeof(Adma2Desc32);
+        if (dev->last_adma_mode == Adma2Mode::Bit64V4)
+        {
+            table_virt = static_cast<const void*>(dev->adma64);
+            desc_size = sizeof(Adma2Desc64);
+        }
+        else if (dev->last_adma_mode == Adma2Mode::Bit64V3)
+        {
+            table_virt = static_cast<const void*>(dev->adma64_v3);
+            desc_size = sizeof(Adma2Desc64V3);
+        }
+        const u64 table_bytes = static_cast<u64>(desc_count) * static_cast<u64>(desc_size);
         u64 table_phys = 0ULL;
         if (!TranslateVirt(dev->dma_ops, table_virt, table_bytes, &table_phys) || (table_phys & 3ULL) != 0ULL ||
             (!adma_is_64bit && table_phys > 0xFFFFFFFFULL))
@@ -346,6 +366,15 @@ i32 SdhciBlockReadCb(void* cookie, u64 lba, u32 count, void* buf)
 i32 SdhciBlockWriteCb(void* cookie, u64 lba, u32 count, const void* buf)
 {
     auto* dev = static_cast<SdhciBlockDevice*>(cookie);
+    if (duetos::core::BootNoDiskWrite())
+    {
+        if (dev != nullptr)
+        {
+            ++dev->wp_refusal_count;
+            dev->last_blk_status = SdhciBlkStatus::WriteProtected;
+        }
+        return -1;
+    }
     return (WriteSectors(dev, lba, count, buf) == SdhciBlkStatus::Ok) ? 0 : -1;
 }
 
@@ -719,8 +748,9 @@ bool SynthVirtToPhys(void* ctx, const void* virt, u64 bytes, u64* out_phys)
     }
 
     // Preserve low-bit alignment while mapping host 64-bit pointers into a
-    // deterministic physical window suited to v4 64-bit or v3 32-bit DMA.
-    const u64 base = c->v4_64bit ? 0x0000000100000000ULL : 0x00100000ULL;
+    // deterministic physical window suited to v4/v3 64-bit or v3 32-bit DMA.
+    const bool allow_64 = c->v4_64bit || ((c->cap0 & cap0::kSysBus64BitV3) != 0u);
+    const u64 base = allow_64 ? 0x0000000100000000ULL : 0x00100000ULL;
     *out_phys = base | (raw & 0x0FFFFFFFULL);
     return true;
 }
@@ -854,7 +884,8 @@ SdhciBlkStatus MountBlockDevice(SdhciBlockDevice* dev, const SdhciRegOps* reg_op
     dev->sector_size = kSdhciSectorSize;
     dev->sector_count = dev->ctrl.card.capacity_blocks_512;
     dev->media_present = true;
-    dev->read_only = force_read_only || ((pstate & present_state::kWriteProtectPin) == 0u);
+    dev->read_only =
+        force_read_only || duetos::core::BootNoDiskWrite() || ((pstate & present_state::kWriteProtectPin) == 0u);
     dev->mounted = (dev->sector_count > 0ULL);
     dev->detached = !dev->mounted;
     dev->last_blk_status = dev->mounted ? SdhciBlkStatus::Ok : SdhciBlkStatus::ControllerError;
@@ -877,15 +908,26 @@ SdhciStatus PrepareAdma2Transfer(SdhciBlockDevice* dev, u64 buf_phys, u64 total_
         return SdhciStatus::InvalidArg;
     }
 
-    const bool use_64bit = dev->ctrl.addr64_enabled || dev->ctrl.host_caps.supports_64bit_adma;
+    const bool use_v3_64bit =
+        !dev->ctrl.v4_enabled && !dev->ctrl.addr64_enabled && dev->ctrl.host_caps.supports_64bit_v3;
+    const bool use_v4_64bit = !use_v3_64bit && (dev->ctrl.addr64_enabled || dev->ctrl.host_caps.supports_64bit_adma);
+    const bool use_64bit = use_v3_64bit || use_v4_64bit;
     u32 count = 0u;
     SdhciStatus st = SdhciStatus::InvalidArg;
-    if (use_64bit)
+    Adma2Mode selected_mode = Adma2Mode::Bit32;
+    if (use_v4_64bit)
     {
+        selected_mode = Adma2Mode::Bit64V4;
         st = BuildAdma2Table64(buf_phys, total_bytes, dev->adma64, kSdhciMaxAdma2Descs, &count, true);
+    }
+    else if (use_v3_64bit)
+    {
+        selected_mode = Adma2Mode::Bit64V3;
+        st = BuildAdma2Table64V3(buf_phys, total_bytes, dev->adma64_v3, kSdhciMaxAdma2Descs, &count, true);
     }
     else
     {
+        selected_mode = Adma2Mode::Bit32;
         st = BuildAdma2Table32(buf_phys, total_bytes, dev->adma32, kSdhciMaxAdma2Descs, &count, true);
     }
 
@@ -893,11 +935,13 @@ SdhciStatus PrepareAdma2Transfer(SdhciBlockDevice* dev, u64 buf_phys, u64 total_
     if (st != SdhciStatus::Ok)
     {
         dev->last_adma_desc_count = 0u;
+        dev->last_adma_mode = Adma2Mode::None;
         return st;
     }
 
     dev->last_adma_desc_count = count;
     dev->last_adma_used_64bit = use_64bit;
+    dev->last_adma_mode = selected_mode;
     *out_desc_count = count;
     if (out_use_64bit != nullptr)
     {
@@ -944,7 +988,8 @@ SdhciBlkStatus PollMediaPresence(SdhciBlockDevice* dev)
     }
 
     dev->media_present = true;
-    dev->read_only = dev->force_read_only || ((pstate & present_state::kWriteProtectPin) == 0u);
+    dev->read_only =
+        dev->force_read_only || duetos::core::BootNoDiskWrite() || ((pstate & present_state::kWriteProtectPin) == 0u);
 
     if (!dev->mounted || dev->detached || dev->ctrl.state != SdhciCardState::Ready)
     {
@@ -1016,7 +1061,8 @@ SdhciBlkStatus HotReattach(SdhciBlockDevice* dev, const char* name)
     dev->sector_size = kSdhciSectorSize;
     dev->sector_count = dev->ctrl.card.capacity_blocks_512;
     dev->media_present = true;
-    dev->read_only = dev->force_read_only || ((pstate & present_state::kWriteProtectPin) == 0u);
+    dev->read_only =
+        dev->force_read_only || duetos::core::BootNoDiskWrite() || ((pstate & present_state::kWriteProtectPin) == 0u);
     dev->mounted = (dev->sector_count > 0ULL);
     dev->detached = !dev->mounted;
     if (!dev->mounted)

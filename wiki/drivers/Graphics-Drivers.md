@@ -769,6 +769,11 @@ recompose. Four themes ship:
   small rects instead of one near-fullscreen rect. The "D1 flicker"
   was the prior collapse this path fixes.
 
+## Wave 23 GPU Safety Gate, IP Discovery, & Intel Gen9–Xe2 Depth
+
+- **AMD `amd::Bringup` P0 Safety Gate (`amd_gpu.{h,cpp}`, `amd_ip_discovery.h`):** Permits `mmCP_RB0_*` ring programming ONLY on verified `Gfx9`, `Gfx10`, and `Gfx10_3` when not in `SafeMode`. `Gfx11` (RDNA 3), `Gfx12` (RDNA 4 incl. RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `hw-safe=1`/`nomodeset` fail closed immediately (`ErrorCode::Unsupported`, zero `mmCP_RB0_*` writes, zero DMA allocations), keeping the UEFI GOP framebuffer usable. `ProbeIpDiscovery` maps only a temporary 4 KiB window at VRAM top (`BAR0 + BAR0_size - 64 KiB`) so >4 GiB BARs never exhaust the MMIO arena.
+- **Intel iGPU (`intel_display`, `intel_forcewake`, `intel_ggtt`, `intel_gpu*`) & NVIDIA (`nvidia_gpu`, `nvidia_gsp_fw`):** Extended Gen9–Xe2 / Meteor/Arrow/Lunar Lake forcewake/GGTT/display/power coverage and bounded NVIDIA MMIO/GSP staging + read-only `gpu_telemetry.{h,cpp}` contracts (`test_gpu_safety_wave23`, `test_gpu_fw_telemetry_wave23`, `test_intel_igpu_power_wave23`; unproven on physical GPU silicon).
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

@@ -3,7 +3,14 @@
 
 #include "core/boot_cmdline.h"
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 5030) // multiboot2.h uses [[gnu::packed]]
+#endif
 #include "mm/multiboot2.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include "util/types.h"
 
 namespace duetos::core
@@ -54,11 +61,21 @@ const char* FindBootCmdline(duetos::uptr info_phys)
         return nullptr;
     }
     const auto* info = reinterpret_cast<const duetos::mm::MultibootInfoHeader*>(info_phys);
+    if (info->total_size < sizeof(duetos::mm::MultibootInfoHeader))
+    {
+        g_boot_cmdline_cache[0] = '\0';
+        g_boot_cmdline_cached = true;
+        return nullptr;
+    }
     duetos::uptr cursor = info_phys + sizeof(duetos::mm::MultibootInfoHeader);
     const duetos::uptr end = info_phys + info->total_size;
-    while (cursor < end)
+    while (cursor + sizeof(duetos::mm::MultibootTagHeader) <= end)
     {
         const auto* tag = reinterpret_cast<const duetos::mm::MultibootTagHeader*>(cursor);
+        if (tag->size < sizeof(duetos::mm::MultibootTagHeader) || tag->size > end - cursor)
+        {
+            break;
+        }
         if (tag->type == duetos::mm::kMultibootTagEnd)
         {
             break;
@@ -67,11 +84,13 @@ const char* FindBootCmdline(duetos::uptr info_phys)
         {
             // String starts right after the 8-byte {type, size} header.
             const char* src = reinterpret_cast<const char*>(cursor + sizeof(duetos::mm::MultibootTagHeader));
+            const duetos::usize max_tag_chars =
+                static_cast<duetos::usize>(tag->size - sizeof(duetos::mm::MultibootTagHeader));
             // Copy into the cache so callers after MmFinalizePaging
             // still have a valid pointer. Truncate at the buffer
             // size minus 1 to keep the trailing NUL.
             duetos::usize i = 0;
-            while (i + 1 < sizeof(g_boot_cmdline_cache) && src[i] != '\0')
+            while (i + 1 < sizeof(g_boot_cmdline_cache) && i < max_tag_chars && src[i] != '\0')
             {
                 g_boot_cmdline_cache[i] = src[i];
                 ++i;
@@ -80,7 +99,12 @@ const char* FindBootCmdline(duetos::uptr info_phys)
             g_boot_cmdline_cached = true;
             return g_boot_cmdline_cache;
         }
-        cursor += (tag->size + 7u) & ~duetos::uptr{7};
+        const duetos::uptr adv = (static_cast<duetos::uptr>(tag->size) + 7u) & ~duetos::uptr{7};
+        if (adv == 0u || adv > end - cursor)
+        {
+            break;
+        }
+        cursor += adv;
     }
     // No cmdline tag — record the absence so a re-call short-
     // circuits without re-walking the (potentially-unmapped) info.
@@ -89,23 +113,31 @@ const char* FindBootCmdline(duetos::uptr info_phys)
     return nullptr;
 }
 
+namespace
+{
+
+constexpr bool IsCmdlineSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+} // namespace
+
 // Return true iff `cmdline` contains the whitespace-delimited
 // token "key=value" where `value` matches `want`. Case-sensitive.
-// A nullptr cmdline returns false. This is the smallest thing
-// that'll work for "boot=tty" / "boot=desktop"; a full parser
-// lands with the first cmdline-heavy consumer.
+// A nullptr cmdline returns false.
 bool CmdlineMatches(const char* cmdline, const char* key, const char* want)
 {
-    if (cmdline == nullptr)
+    if (cmdline == nullptr || key == nullptr || want == nullptr || key[0] == '\0')
     {
         return false;
     }
     // Walk tokens. A token is a run of non-whitespace, separated
-    // by spaces. Compare key prefix + '=' then the value tail.
+    // by ASCII whitespace. Compare key prefix + '=' then the value tail.
     const char* p = cmdline;
     while (*p != '\0')
     {
-        while (*p == ' ' || *p == '\t')
+        while (IsCmdlineSpace(*p))
         {
             ++p;
         }
@@ -114,7 +146,7 @@ bool CmdlineMatches(const char* cmdline, const char* key, const char* want)
             break;
         }
         const char* token = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t')
+        while (*p != '\0' && !IsCmdlineSpace(*p))
         {
             ++p;
         }
@@ -144,6 +176,102 @@ bool CmdlineMatches(const char* cmdline, const char* key, const char* want)
         }
     }
     return false;
+}
+
+bool CmdlineContains(const char* cmdline, const char* token)
+{
+    if (cmdline == nullptr || token == nullptr || token[0] == '\0')
+    {
+        return false;
+    }
+    const char* p = cmdline;
+    while (*p != '\0')
+    {
+        while (IsCmdlineSpace(*p))
+        {
+            ++p;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        const char* start = p;
+        while (*p != '\0' && !IsCmdlineSpace(*p))
+        {
+            ++p;
+        }
+        const char* a = start;
+        const char* b = token;
+        while (a < p && *b != '\0' && *a == *b)
+        {
+            ++a;
+            ++b;
+        }
+        if (a == p && *b == '\0')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CmdlineValue(const char* cmdline, const char* key, char* out, duetos::usize cap)
+{
+    if (out != nullptr && cap > 0u)
+    {
+        out[0] = '\0';
+    }
+    if (cmdline == nullptr || key == nullptr || key[0] == '\0' || out == nullptr || cap == 0u)
+    {
+        return false;
+    }
+
+    const char* matched_val = nullptr;
+    duetos::usize matched_len = 0u;
+    bool found = false;
+
+    const char* p = cmdline;
+    while (*p != '\0')
+    {
+        while (IsCmdlineSpace(*p))
+        {
+            ++p;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        const char* start = p;
+        while (*p != '\0' && !IsCmdlineSpace(*p))
+        {
+            ++p;
+        }
+        const char* k = key;
+        const char* t = start;
+        while (*k != '\0' && t < p && *t == *k)
+        {
+            ++k;
+            ++t;
+        }
+        if (*k == '\0' && t < p && *t == '=')
+        {
+            ++t;
+            matched_val = t;
+            matched_len = static_cast<duetos::usize>(p - t);
+            found = true;
+        }
+    }
+
+    if (!found || matched_len >= cap)
+    {
+        return false;
+    }
+    for (duetos::usize i = 0u; i < matched_len; ++i)
+    {
+        out[i] = matched_val[i];
+    }
+    out[matched_len] = '\0';
+    return true;
 }
 
 namespace

@@ -6,8 +6,6 @@
 #include <intrin.h>
 #endif
 #elif defined(DUETOS_HOST_TEST)
-#include "arch/x86_64/serial.h"
-#include "log/klog.h"
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
@@ -121,11 +119,31 @@ i16 ApplyAudioGain(i16 sample, u8 volume_pct, bool muted)
     return static_cast<i16>(scaled);
 }
 
-bool SupportedPcmShape(u8 channels, u8 bit_res)
+bool SupportedPcmShape(u8 channels, u8 bit_res, u8 subslot_bytes)
 {
     const bool ch_ok = (channels == 1u || channels == 2u);
-    const bool bits_ok = (bit_res == 16u || bit_res == 24u);
-    return ch_ok && bits_ok;
+    const bool bits_ok = (bit_res == 16u || bit_res == 24u || bit_res == 32u);
+    const bool slot_ok = (subslot_bytes >= 1u && subslot_bytes <= 4u &&
+                          static_cast<u32>(bit_res) <= static_cast<u32>(subslot_bytes) * 8u);
+    return ch_ok && bits_ok && slot_ok;
+}
+
+u32 FormatPreferenceScore(const UsbAudioFormatDesc& fmt)
+{
+    u32 score = 0u;
+    if (fmt.channels == 2u)
+        score += 100u;
+    else if (fmt.channels == 1u)
+        score += 50u;
+    if (fmt.bit_resolution == 16u)
+        score += 30u;
+    else if (fmt.bit_resolution == 24u)
+        score += 20u;
+    else if (fmt.bit_resolution == 32u)
+        score += 10u;
+    if (UsbAudioFormatSupportsRate(fmt, 48000u))
+        score += 5u;
+    return score;
 }
 
 // Track pending Audio Streaming state while scanning one alternate setting.
@@ -139,6 +157,9 @@ struct PendingAsState
     bool pcm_format_ok;
     u8 terminal_link;
     u8 general_channels;
+    u8 format_type;
+    u32 bm_formats;
+    u32 channel_config;
     bool has_format_type;
     UsbAudioFormatDesc fmt;
 };
@@ -152,6 +173,9 @@ void CommitPendingStream(UsbAudioDescriptorInfo* out, const PendingAsState& st, 
     cand.iface_num = st.iface_num;
     cand.alt_setting = st.alt_setting;
     cand.terminal_link = st.terminal_link;
+    cand.format_type = st.format_type;
+    cand.bm_formats = st.bm_formats;
+    cand.channel_config = st.channel_config;
     cand.is_capture = (ep_addr & kEpDirInMask) != 0u;
     cand.ep_addr = ep_addr;
     cand.ep_max_packet = static_cast<u16>(ep_mps & 0x07FFu);
@@ -160,17 +184,16 @@ void CommitPendingStream(UsbAudioDescriptorInfo* out, const PendingAsState& st, 
     // UAC2 carries bNrChannels on AS_GENERAL rather than FORMAT_TYPE.
     if (cand.channels == 0u && st.general_channels != 0u)
         cand.channels = st.general_channels;
-    if (cand.channels == 0u)
+    const UsbAudioTerminal* linked_term = UsbAudioFindTerminal(*out, cand.terminal_link);
+    if (cand.channels == 0u && linked_term != nullptr && linked_term->channels != 0u)
+        cand.channels = linked_term->channels;
+
+    if (out->version == UsbAudioVersion::Uac2)
     {
-        // Fall back to the linked terminal's channel count if advertised.
-        for (u8 i = 0u; i < out->terminal_count; ++i)
-        {
-            if (out->terminals[i].id == cand.terminal_link && out->terminals[i].channels != 0u)
-            {
-                cand.channels = out->terminals[i].channels;
-                break;
-            }
-        }
+        if (linked_term != nullptr && linked_term->clock_source_id != 0u)
+            cand.clock_source_id = UsbAudioResolveClockSourceId(*out, linked_term->clock_source_id);
+        if (cand.clock_source_id == 0u)
+            cand.clock_source_id = out->clock_source_id;
     }
 
     // UAC2 clock-driven devices discover sample rates over the Clock Source
@@ -183,24 +206,20 @@ void CommitPendingStream(UsbAudioDescriptorInfo* out, const PendingAsState& st, 
         cand.discrete_rates_hz[1] = 48000u;
     }
 
-    if (!SupportedPcmShape(cand.channels, cand.bit_resolution))
+    if (!SupportedPcmShape(cand.channels, cand.bit_resolution, cand.subslot_bytes))
         return;
     if (!cand.continuous_rates && cand.discrete_rate_count == 0u)
         return;
     cand.valid = true;
 
     UsbAudioFormatDesc* dst = cand.is_capture ? &out->capture : &out->playback;
-    // Prefer stereo 16-bit 48 kHz over mono/24-bit if multiple alt settings exist.
+    // Prefer stereo 16-bit 48 kHz over 24/32-bit or mono if multiple alt settings exist.
     if (!dst->valid)
     {
         *dst = cand;
         return;
     }
-    const bool dst_ideal =
-        (dst->channels == 2u && dst->bit_resolution == 16u && UsbAudioFormatSupportsRate(*dst, 48000u));
-    const bool cand_ideal =
-        (cand.channels == 2u && cand.bit_resolution == 16u && UsbAudioFormatSupportsRate(cand, 48000u));
-    if (!dst_ideal && cand_ideal)
+    if (FormatPreferenceScore(cand) > FormatPreferenceScore(*dst))
         *dst = cand;
 }
 
@@ -240,7 +259,15 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
             return false;
 
         const u8* d = buf + off;
-        if (b_type == kUsbDescTypeInterface)
+        if (b_type == kUsbDescTypeIad)
+        {
+            if (b_len >= 8u && d[4] == kUsbAudioClass && d[6] == kUsbAudioProtocolUac2 &&
+                out->version == UsbAudioVersion::Unknown)
+            {
+                out->version = UsbAudioVersion::Uac2;
+            }
+        }
+        else if (b_type == kUsbDescTypeInterface)
         {
             if (b_len < 9u)
                 return false;
@@ -284,9 +311,15 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                     out->bcd_adc = bcd;
                     seen_ac_header = true;
                     if (bcd >= 0x0200u || ac_protocol == kUsbAudioProtocolUac2)
+                    {
                         out->version = UsbAudioVersion::Uac2;
+                        if (b_len >= 9u)
+                            out->ac_category = d[5];
+                    }
                     else
+                    {
                         out->version = UsbAudioVersion::Uac1;
+                    }
                 }
                 else if (subtype == kUacAcInputTerminal)
                 {
@@ -298,7 +331,21 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                         UsbAudioTerminal& t = out->terminals[out->terminal_count++];
                         t.id = d[3];
                         t.type = ReadLe16(d + 4u);
-                        t.channels = is_uac2 ? d[8] : d[7];
+                        t.assoc_terminal = d[6];
+                        if (is_uac2)
+                        {
+                            t.clock_source_id = d[7];
+                            t.channels = d[8];
+                            t.channel_config = ReadLe32(d + 9u);
+                            t.controls = ReadLe16(d + 14u);
+                        }
+                        else
+                        {
+                            t.clock_source_id = 0u;
+                            t.channels = d[7];
+                            t.channel_config = ReadLe16(d + 8u);
+                            t.controls = 0u;
+                        }
                         t.source_id = 0u;
                         t.is_output = false;
                     }
@@ -313,8 +360,12 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                         UsbAudioTerminal& t = out->terminals[out->terminal_count++];
                         t.id = d[3];
                         t.type = ReadLe16(d + 4u);
+                        t.assoc_terminal = d[6];
                         t.channels = 0u;
                         t.source_id = d[7];
+                        t.clock_source_id = is_uac2 ? d[8] : 0u;
+                        t.channel_config = 0u;
+                        t.controls = is_uac2 ? ReadLe16(d + 9u) : 0u;
                         t.is_output = true;
                     }
                 }
@@ -363,10 +414,50 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                         }
                     }
                 }
-                else if (subtype == kUacAcClockSource && b_len >= 8u)
+                else if (subtype == kUacAcClockSource)
                 {
-                    if (out->clock_source_id == 0u)
-                        out->clock_source_id = d[3];
+                    if (b_len < 8u)
+                        return false;
+                    const u8 clk_id = d[3];
+                    if (clk_id != 0u)
+                    {
+                        if (out->clock_source_id == 0u)
+                            out->clock_source_id = clk_id;
+                        if (out->clock_source_count < kUsbAudioMaxClockSources)
+                        {
+                            UsbAudioClockSource& cs = out->clock_sources[out->clock_source_count++];
+                            cs.id = clk_id;
+                            cs.attributes = d[4];
+                            cs.controls = d[5];
+                            cs.assoc_terminal = d[6];
+                            cs.freq_readable = ((cs.controls & 0x03u) != 0u);
+                            cs.freq_writable = ((cs.controls & 0x03u) == 0x03u);
+                            cs.validity_readable = (((cs.controls >> 2u) & 0x03u) != 0u);
+                        }
+                    }
+                }
+                else if (subtype == kUacAcClockSelector)
+                {
+                    // UAC 2.0 §4.7.2.2: bLength = 7 + bNrInPins.
+                    if (b_len < 7u)
+                        return false;
+                    const u8 sel_id = d[3];
+                    const u8 nr_pins = d[4];
+                    if (nr_pins == 0u || static_cast<u32>(7u + nr_pins) > static_cast<u32>(b_len))
+                        return false;
+                    if (sel_id != 0u && out->clock_selector_count < kUsbAudioMaxClockSelectors)
+                    {
+                        UsbAudioClockSelector& sel = out->clock_selectors[out->clock_selector_count++];
+                        sel.id = sel_id;
+                        const u8 keep = (nr_pins > kUsbAudioMaxClockSelectorPins)
+                                            ? static_cast<u8>(kUsbAudioMaxClockSelectorPins)
+                                            : nr_pins;
+                        sel.pin_count = keep;
+                        for (u8 p = 0u; p < keep; ++p)
+                            sel.source_ids[p] = d[5u + p];
+                        sel.controls = d[5u + nr_pins];
+                        sel.selector_writable = ((sel.controls & 0x03u) == 0x03u);
+                    }
                 }
             }
             else if (as_state.active)
@@ -383,8 +474,12 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                             as_state.terminal_link = d[3];
                             const u8 fmt_type = d[5];
                             const u32 bm_formats = ReadLe32(d + 6u);
+                            as_state.format_type = fmt_type;
+                            as_state.bm_formats = bm_formats;
                             as_state.general_channels = d[10];
-                            as_state.pcm_format_ok = (fmt_type == kUacFormatTypeI) && ((bm_formats & 0x01u) != 0u);
+                            as_state.channel_config = ReadLe32(d + 11u);
+                            as_state.pcm_format_ok =
+                                (fmt_type == kUacFormatTypeI) && ((bm_formats & kUac2FormatPcmBit) != 0u);
                         }
                     }
                     else
@@ -393,7 +488,9 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                         {
                             as_state.has_general = true;
                             as_state.terminal_link = d[3];
+                            as_state.format_type = kUacFormatTypeI;
                             const u16 fmt_tag = ReadLe16(d + 5u);
+                            as_state.bm_formats = fmt_tag;
                             as_state.pcm_format_ok = (fmt_tag == kUacFormatTagPcm);
                         }
                     }
@@ -405,14 +502,23 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
                     {
                         if (is_uac2)
                         {
+                            const u8 subslot = d[4];
+                            const u8 bit_res = d[5];
+                            if (subslot == 0u || subslot > 4u || bit_res == 0u ||
+                                static_cast<u32>(bit_res) > static_cast<u32>(subslot) * 8u)
+                            {
+                                return false;
+                            }
                             as_state.has_format_type = true;
-                            as_state.fmt.subslot_bytes = d[4];
-                            as_state.fmt.bit_resolution = d[5];
+                            as_state.format_type = fmt_type;
+                            as_state.fmt.subslot_bytes = subslot;
+                            as_state.fmt.bit_resolution = bit_res;
                             as_state.fmt.channels = as_state.general_channels;
                         }
                         else if (b_len >= 11u)
                         {
                             as_state.has_format_type = true;
+                            as_state.format_type = fmt_type;
                             as_state.fmt.channels = d[4];
                             as_state.fmt.subslot_bytes = d[5];
                             as_state.fmt.bit_resolution = d[6];
@@ -465,8 +571,124 @@ bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInf
         off += static_cast<u32>(b_len);
     }
 
+    if (out->version == UsbAudioVersion::Uac2 && out->clock_source_id == 0u)
+    {
+        if (out->playback.valid && out->playback.clock_source_id != 0u)
+            out->clock_source_id = out->playback.clock_source_id;
+        else if (out->capture.valid && out->capture.clock_source_id != 0u)
+            out->clock_source_id = out->capture.clock_source_id;
+        else if (out->clock_selector_count > 0u)
+            out->clock_source_id = UsbAudioResolveClockSourceId(*out, out->clock_selectors[0].id);
+    }
+
     out->valid = seen_ac_header && (out->playback.valid || out->capture.valid);
     return out->valid;
+}
+
+bool UsbAudioIsKnownAlc4080Device(u16 vendor_id, u16 product_id)
+{
+    struct Alc4080Id
+    {
+        u16 vid;
+        u16 pid;
+    };
+    static constexpr Alc4080Id kKnownAlc4080[] = {
+        // Realtek reference ALC4080 / ALC4082
+        {kUsbVidRealtek, 0x4014u},
+        {kUsbVidRealtek, 0x402Eu},
+        {kUsbVidRealtek, 0x4990u},
+        {kUsbVidRealtek, 0x4B80u},
+        {kUsbVidRealtek, 0x4C54u},
+        {kUsbVidRealtek, 0x4E80u},
+        // ASUS ROG / ProArt / TUF AM5 & Intel 600-800 series ALC4080
+        {kUsbVidAsus, 0x1996u},
+        {kUsbVidAsus, 0x19ACu},
+        {kUsbVidAsus, 0x1A16u},
+        {kUsbVidAsus, 0x1A52u},
+        {kUsbVidAsus, 0x1A53u},
+        {kUsbVidAsus, 0x1B0Au},
+        {kUsbVidAsus, 0x1B0Bu},
+        {kUsbVidAsus, 0x1B2Cu},
+        // MSI MAG / MPG / MEG AM5 & Intel 600-800 series ALC4080
+        {kUsbVidMsi, 0x005Au},
+        {kUsbVidMsi, 0x0D64u},
+        {kUsbVidMsi, 0x151Fu},
+        {kUsbVidMsi, 0x1FEBu},
+        {kUsbVidMsi, 0x36E7u},
+        {kUsbVidMsi, 0x419Cu},
+        {kUsbVidMsi, 0x6C09u},
+        {kUsbVidMsi, 0x7696u},
+        {kUsbVidMsi, 0xA073u},
+        {kUsbVidMsi, 0xB202u},
+        {kUsbVidMsi, 0xD6E7u},
+        {kUsbVidMsiAlt, 0x7D25u},
+        {kUsbVidMsiAlt, 0x7D31u},
+        {kUsbVidMsiAlt, 0x7E06u},
+        // Gigabyte AORUS / Aero AM5 & Intel 600-800 series ALC4080/4082
+        {kUsbVidGigabyte, 0xA00Eu},
+        {kUsbVidGigabyte, 0xA010u},
+        {kUsbVidGigabyte, 0xA011u},
+        {kUsbVidGigabyte, 0xA012u},
+        {kUsbVidGigabyte, 0xA014u},
+    };
+
+    for (u32 i = 0u; i < sizeof(kKnownAlc4080) / sizeof(kKnownAlc4080[0]); ++i)
+    {
+        if (kKnownAlc4080[i].vid == vendor_id && kKnownAlc4080[i].pid == product_id)
+            return true;
+    }
+    return false;
+}
+
+const UsbAudioTerminal* UsbAudioFindTerminal(const UsbAudioDescriptorInfo& info, u8 terminal_id)
+{
+    if (terminal_id == 0u)
+        return nullptr;
+    for (u8 i = 0u; i < info.terminal_count && i < kUsbAudioMaxTerminals; ++i)
+    {
+        if (info.terminals[i].id == terminal_id)
+            return &info.terminals[i];
+    }
+    return nullptr;
+}
+
+const UsbAudioClockSource* UsbAudioFindClockSource(const UsbAudioDescriptorInfo& info, u8 clock_id)
+{
+    if (clock_id == 0u)
+        return nullptr;
+    for (u8 i = 0u; i < info.clock_source_count && i < kUsbAudioMaxClockSources; ++i)
+    {
+        if (info.clock_sources[i].id == clock_id)
+            return &info.clock_sources[i];
+    }
+    return nullptr;
+}
+
+const UsbAudioClockSelector* UsbAudioFindClockSelector(const UsbAudioDescriptorInfo& info, u8 selector_id)
+{
+    if (selector_id == 0u)
+        return nullptr;
+    for (u8 i = 0u; i < info.clock_selector_count && i < kUsbAudioMaxClockSelectors; ++i)
+    {
+        if (info.clock_selectors[i].id == selector_id)
+            return &info.clock_selectors[i];
+    }
+    return nullptr;
+}
+
+u8 UsbAudioResolveClockSourceId(const UsbAudioDescriptorInfo& info, u8 clock_entity_id)
+{
+    u8 cur = clock_entity_id;
+    for (u32 hop = 0u; hop < 4u && cur != 0u; ++hop)
+    {
+        if (UsbAudioFindClockSource(info, cur) != nullptr)
+            return cur;
+        const UsbAudioClockSelector* sel = UsbAudioFindClockSelector(info, cur);
+        if (sel == nullptr || sel->pin_count == 0u)
+            return 0u;
+        cur = sel->source_ids[0];
+    }
+    return 0u;
 }
 
 bool UsbAudioFormatSupportsRate(const UsbAudioFormatDesc& fmt, u32 rate_hz)

@@ -26,11 +26,91 @@
  * stdio lands when a second native binary needs it.
  */
 
+#ifndef DUET_SHELL_HOST_TEST
 #include "duet/syscall.h"
 #include "string.h"
 #include "unistd.h"
+#endif
 
 #define DUET_SHELL_MAX_STAGES 8
+#define DUET_SHELL_ERR_AGAIN (-11L)
+
+typedef enum duet_shell_attach_kind
+{
+    DUET_SHELL_ATTACH_NONE = 0,
+    DUET_SHELL_ATTACH_PTS_INDEX = 1,
+    DUET_SHELL_ATTACH_PTY_FD = 2
+} duet_shell_attach_kind_t;
+
+typedef struct duet_shell_pty_config
+{
+    duet_shell_attach_kind_t kind;
+    unsigned int pts_index;
+    long pty_fd;
+    int local_echo;
+    int explicit_echo_set;
+} duet_shell_pty_config_t;
+
+typedef struct duet_shell_winsize
+{
+    unsigned short rows;
+    unsigned short cols;
+    unsigned short xpixel;
+    unsigned short ypixel;
+} duet_shell_winsize_t;
+
+typedef struct duet_shell_io_ops
+{
+    void* ctx;
+    long (*open_pts)(void* ctx, unsigned int pts_index, int* out_pty_echo_enabled);
+    int (*configure_pty)(void* ctx, long handle, int want_raw_no_echo, int* out_pty_echo_enabled);
+    int (*get_winsize)(void* ctx, long handle, duet_shell_winsize_t* out_ws);
+    long (*read_fn)(void* ctx, long handle, void* buf, size_t len);
+    long (*write_fn)(void* ctx, long handle, const void* buf, size_t len);
+    int (*close_fn)(void* ctx, long handle);
+    int (*getpid_fn)(void* ctx);
+    void (*sleep_ms_fn)(void* ctx, unsigned long ms);
+} duet_shell_io_ops_t;
+
+typedef struct duet_shell_session
+{
+    int attached;
+    int detached;
+    int owns_handle;
+    int has_pts_index;
+    unsigned int pts_index;
+    long pty_handle;
+    int local_echo;
+    int pty_echo_enabled;
+    duet_shell_winsize_t winsize;
+    char line[256];
+    size_t pos;
+    int prev_cr;
+    int esc_state;
+    int exited;
+    int eof_seen;
+    int exit_code;
+    duet_shell_io_ops_t ops;
+} duet_shell_session_t;
+
+static size_t uint_to_dec(unsigned int v, char* buf)
+{
+    if (v == 0u)
+    {
+        buf[0] = '0';
+        return 1u;
+    }
+    char tmp[12];
+    size_t n = 0u;
+    while (v > 0u && n < sizeof(tmp))
+    {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    for (size_t i = 0u; i < n; ++i)
+        buf[i] = tmp[n - 1u - i];
+    return n;
+}
 
 /* Convert signed int to decimal ASCII. Returns the number of
  * bytes written into `buf`; buf must have at least 12 bytes. */
@@ -57,12 +137,24 @@ static size_t int_to_dec(int v, char* buf)
     return out;
 }
 
-static void write_sink(unsigned long out_handle, const char* buf, size_t len)
+static void write_sink(const duet_shell_session_t* session, unsigned long out_handle, const char* buf, size_t len)
 {
     if (len == 0)
         return;
     if (out_handle == 0)
     {
+        if (session != NULL && session->ops.write_fn != NULL)
+        {
+            size_t written = 0u;
+            while (written < len)
+            {
+                long n = session->ops.write_fn(session->ops.ctx, session->pty_handle, buf + written, len - written);
+                if (n <= 0)
+                    break;
+                written += (size_t)n;
+            }
+            return;
+        }
         (void)write(STDOUT_FILENO, buf, len);
         return;
     }
@@ -76,26 +168,33 @@ static void write_sink(unsigned long out_handle, const char* buf, size_t len)
     }
 }
 
-static void put_str_to(unsigned long out_handle, const char* s)
+static int current_shell_pid(const duet_shell_session_t* session)
 {
-    write_sink(out_handle, s, strlen(s));
+    if (session != NULL && session->ops.getpid_fn != NULL)
+        return session->ops.getpid_fn(session->ops.ctx);
+    return getpid();
 }
 
-static void put_int_to(unsigned long out_handle, int v)
+static void put_str_to(const duet_shell_session_t* session, unsigned long out_handle, const char* s)
+{
+    write_sink(session, out_handle, s, strlen(s));
+}
+
+static void put_int_to(const duet_shell_session_t* session, unsigned long out_handle, int v)
 {
     char buf[12];
     size_t n = int_to_dec(v, buf);
-    write_sink(out_handle, buf, n);
+    write_sink(session, out_handle, buf, n);
 }
 
-static void put_str(const char* s)
+static void put_str(const duet_shell_session_t* session, const char* s)
 {
-    put_str_to(0, s);
+    put_str_to(session, 0, s);
 }
 
-static void put_int(int v)
+static void put_int(const duet_shell_session_t* session, int v)
 {
-    put_int_to(0, v);
+    put_int_to(session, 0, v);
 }
 
 static char* trim_ws(char* s)
@@ -178,27 +277,44 @@ static int is_builtin_stage(const char* stage)
     return 0;
 }
 
-static int run_builtin_stage(const char* stage, unsigned long out_handle, int in_pipeline)
+static int run_builtin_stage(const duet_shell_session_t* session, const char* stage, unsigned long out_handle,
+                             int in_pipeline)
 {
     if (strcmp(stage, "help") == 0)
     {
-        put_str_to(out_handle,
+        put_str_to(session, out_handle,
                    "commands: help, pid, echo <args>, exit, tty, pwd, whoami, uname [-a|-s|-r|-m|-n], clear, "
                    "<path> [args...] [| <cmd> ...]\n");
         return 0;
     }
     if (strcmp(stage, "pid") == 0)
     {
-        put_int_to(out_handle, getpid());
-        put_str_to(out_handle, "\n");
+        put_int_to(session, out_handle, current_shell_pid(session));
+        put_str_to(session, out_handle, "\n");
         return 0;
     }
     if (strcmp(stage, "tty") == 0)
     {
+        if (session != NULL && session->attached)
+        {
+            if (session->has_pts_index)
+            {
+                char num_buf[12];
+                size_t num_len = uint_to_dec(session->pts_index, num_buf);
+                put_str_to(session, out_handle, "/dev/pts/");
+                write_sink(session, out_handle, num_buf, num_len);
+                put_str_to(session, out_handle, "\n");
+            }
+            else
+            {
+                put_str_to(session, out_handle, "/dev/pts/0\n");
+            }
+            return 0;
+        }
         unsigned long stdin_h = duet_get_inherited_std(STDIN_FILENO);
         if (stdin_h == 0)
         {
-            put_str_to(out_handle, "/dev/tty\n");
+            put_str_to(session, out_handle, "/dev/tty\n");
         }
         else
         {
@@ -208,25 +324,25 @@ static int run_builtin_stage(const char* stage, unsigned long out_handle, int in
             unsigned long stdout_h = duet_get_inherited_std(STDOUT_FILENO);
             unsigned long stderr_h = duet_get_inherited_std(STDERR_FILENO);
             if (stdin_h == stdout_h || (stdout_h != 0 && stderr_h != 0))
-                put_str_to(out_handle, "/dev/pts/0\n");
+                put_str_to(session, out_handle, "/dev/pts/0\n");
             else
-                put_str_to(out_handle, "not a tty\n");
+                put_str_to(session, out_handle, "not a tty\n");
         }
         return 0;
     }
     if (strcmp(stage, "pwd") == 0)
     {
-        put_str_to(out_handle, "/\n");
+        put_str_to(session, out_handle, "/\n");
         return 0;
     }
     if (strcmp(stage, "whoami") == 0)
     {
-        put_str_to(out_handle, "root\n");
+        put_str_to(session, out_handle, "root\n");
         return 0;
     }
     if (strcmp(stage, "clear") == 0)
     {
-        put_str_to(out_handle, "\x1b[2J\x1b[H");
+        put_str_to(session, out_handle, "\x1b[2J\x1b[H");
         return 0;
     }
     if (stage[0] == 'u' && stage[1] == 'n' && stage[2] == 'a' && stage[3] == 'm' && stage[4] == 'e' &&
@@ -236,17 +352,17 @@ static int run_builtin_stage(const char* stage, unsigned long out_handle, int in
         while (*opt == ' ' || *opt == '\t')
             ++opt;
         if (*opt == '\0' || strcmp(opt, "-s") == 0)
-            put_str_to(out_handle, "DuetOS\n");
+            put_str_to(session, out_handle, "DuetOS\n");
         else if (strcmp(opt, "-n") == 0)
-            put_str_to(out_handle, "duetos\n");
+            put_str_to(session, out_handle, "duetos\n");
         else if (strcmp(opt, "-r") == 0)
-            put_str_to(out_handle, "0.1.0\n");
+            put_str_to(session, out_handle, "0.1.0\n");
         else if (strcmp(opt, "-m") == 0)
-            put_str_to(out_handle, "x86_64\n");
+            put_str_to(session, out_handle, "x86_64\n");
         else if (strcmp(opt, "-a") == 0)
-            put_str_to(out_handle, "DuetOS duetos 0.1.0 x86_64\n");
+            put_str_to(session, out_handle, "DuetOS duetos 0.1.0 x86_64\n");
         else
-            put_str_to(out_handle, "usage: uname [-a|-s|-r|-m|-n]\n");
+            put_str_to(session, out_handle, "usage: uname [-a|-s|-r|-m|-n]\n");
         return 0;
     }
     if (stage[0] == 'e' && stage[1] == 'c' && stage[2] == 'h' && stage[3] == 'o' &&
@@ -255,8 +371,8 @@ static int run_builtin_stage(const char* stage, unsigned long out_handle, int in
         const char* rest = &stage[4];
         if (*rest == ' ' || *rest == '\t')
             ++rest;
-        put_str_to(out_handle, rest);
-        put_str_to(out_handle, "\n");
+        put_str_to(session, out_handle, rest);
+        put_str_to(session, out_handle, "\n");
         return 0;
     }
     if (strcmp(stage, "exit") == 0)
@@ -467,7 +583,7 @@ static void reap_and_close_children(unsigned long* proc_handles, int proc_count)
 }
 
 /* Built-in + multi-stage multi-ABI pipeline command dispatcher. */
-static int dispatch(const char* raw_line)
+static int dispatch(const duet_shell_session_t* session, const char* raw_line)
 {
     if (raw_line[0] == '\0')
         return 0;
@@ -484,7 +600,7 @@ static int dispatch(const char* raw_line)
     int stage_count = split_pipeline_stages(work, stages, DUET_SHELL_MAX_STAGES, &has_pipe);
     if (stage_count < 0)
     {
-        put_str("syntax error: invalid pipeline\n");
+        put_str(session, "syntax error: invalid pipeline\n");
         return 0;
     }
     if (stage_count == 1 && stages[0][0] == '\0')
@@ -492,7 +608,7 @@ static int dispatch(const char* raw_line)
 
     /* Fast path for single-stage builtins (preserves exact v0 behavior). */
     if (!has_pipe && stage_count == 1 && is_builtin_stage(stages[0]))
-        return run_builtin_stage(stages[0], 0, 0);
+        return run_builtin_stage(session, stages[0], 0, 0);
 
     unsigned long proc_handles[DUET_SHELL_MAX_STAGES];
     int proc_count = 0;
@@ -509,7 +625,7 @@ static int dispatch(const char* raw_line)
                 if (prev_read != 0)
                     (void)duet_handle_close(prev_read);
                 reap_and_close_children(proc_handles, proc_count);
-                put_str("pipeline error: pipe allocation failed\n");
+                put_str(session, "pipeline error: pipe allocation failed\n");
                 return 0;
             }
         }
@@ -521,7 +637,7 @@ static int dispatch(const char* raw_line)
                 (void)duet_handle_close(prev_read);
                 prev_read = 0;
             }
-            (void)run_builtin_stage(stages[i], next_write, 1);
+            (void)run_builtin_stage(session, stages[i], next_write, 1);
             if (next_write != 0)
             {
                 (void)duet_handle_close(next_write);
@@ -561,15 +677,15 @@ static int dispatch(const char* raw_line)
             reap_and_close_children(proc_handles, proc_count);
             if (!has_pipe && stage_count == 1)
             {
-                put_str("unknown command: ");
-                put_str(raw_line);
-                put_str("\n");
+                put_str(session, "unknown command: ");
+                put_str(session, raw_line);
+                put_str(session, "\n");
             }
             else
             {
-                put_str("pipeline error: spawn failed: ");
-                put_str(failed_tok[0] != '\0' ? failed_tok : stages[i]);
-                put_str("\n");
+                put_str(session, "pipeline error: spawn failed: ");
+                put_str(session, failed_tok[0] != '\0' ? failed_tok : stages[i]);
+                put_str(session, "\n");
             }
             return 0;
         }
@@ -592,184 +708,570 @@ static int is_valid_utf8_byte(unsigned char uc)
     return (uc >= 0x80u && uc <= 0xBFu) || (uc >= 0xC2u && uc <= 0xF4u);
 }
 
-int main(void)
+static int str_starts_with(const char* s, const char* prefix)
 {
-    put_str("DuetOS userland shell v0\n");
-    put_str("pid=");
-    put_int(getpid());
-    put_str("\n");
-    put_str("type 'help' for commands.\n");
-
-    /* Line-buffered REPL. `read()` returns up to N bytes from
-     * the kernel's per-process stdin ring; we accumulate into
-     * `line` until we see an Enter ('\n'), then dispatch the
-     * complete line. Backspace ('\x7F' from the kbd-reader)
-     * rubs out the last char in the buffer with a CR-erase-CR
-     * echo so the prompt redraw is visible to the user. */
-    char line[256];
-    size_t pos = 0;
-    int prev_cr = 0;
-    /* ANSI escape state: 0=ground, 1=saw ESC, 2=inside CSI (`ESC [`), 3=inside SS3 (`ESC O`). */
-    int esc_state = 0;
-    put_str("duet$ ");
-    for (;;)
+    if (s == NULL || prefix == NULL)
+        return 0;
+    size_t i = 0u;
+    while (prefix[i] != '\0')
     {
-        char chunk[64];
-        ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
-        if (n <= 0)
+        if (s[i] != prefix[i])
+            return 0;
+        ++i;
+    }
+    return 1;
+}
+
+/* Strict unsigned decimal parser matching DevPtsParsePath rules:
+ * rejects empty strings, signs, leading zeros on multi-digit numbers,
+ * non-digits, and u32 overflow. */
+static int parse_u32_strict(const char* s, unsigned int* out_val)
+{
+    if (s == NULL || s[0] == '\0' || out_val == NULL)
+        return 0;
+    if (s[0] == '0' && s[1] != '\0')
+        return 0;
+    unsigned long long acc = 0ULL;
+    for (size_t i = 0u; s[i] != '\0'; ++i)
+    {
+        const char ch = s[i];
+        if (ch < '0' || ch > '9')
+            return 0;
+        const unsigned long long digit = (unsigned long long)(unsigned char)(ch - '0');
+        acc = (acc * 10ULL) + digit;
+        if (acc > 0xFFFFFFFFULL)
+            return 0;
+    }
+    *out_val = (unsigned int)acc;
+    return 1;
+}
+
+/* Accept either "<N>" or "/dev/pts/<N>" (strict decimal <N>). */
+static int parse_pts_spec(const char* spec, unsigned int* out_pts_index)
+{
+    if (spec == NULL || spec[0] == '\0' || out_pts_index == NULL)
+        return 0;
+    if (str_starts_with(spec, "/dev/pts/"))
+        return parse_u32_strict(spec + 9u, out_pts_index);
+    return parse_u32_strict(spec, out_pts_index);
+}
+
+static int duet_shell_format_pts_path(unsigned int pts_index, char* dst, size_t cap)
+{
+    if (dst == NULL || cap < 12u)
+        return 0;
+    char num_buf[12];
+    size_t num_len = uint_to_dec(pts_index, num_buf);
+    const char prefix[] = "/dev/pts/";
+    const size_t prefix_len = 9u;
+    if (prefix_len + num_len + 1u > cap)
+        return 0;
+    memcpy(dst, prefix, prefix_len);
+    memcpy(dst + prefix_len, num_buf, num_len);
+    dst[prefix_len + num_len] = '\0';
+    return 1;
+}
+
+static int duet_shell_parse_pty_args(int argc, const char* const* argv, const char* duet_pts_env,
+                                     duet_shell_pty_config_t* out_cfg)
+{
+    if (out_cfg == NULL)
+        return -1;
+    out_cfg->kind = DUET_SHELL_ATTACH_NONE;
+    out_cfg->pts_index = 0u;
+    out_cfg->pty_fd = -1L;
+    out_cfg->local_echo = 1;
+    out_cfg->explicit_echo_set = 0;
+
+    int saw_pts = 0;
+    int saw_pty_fd = 0;
+
+    if (argc > 1 && argv != NULL)
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            const char* arg = argv[i];
+            if (arg == NULL)
+                return -1;
+            if (strcmp(arg, "--pts") == 0)
+            {
+                if (i + 1 >= argc || argv[i + 1] == NULL)
+                    return -1;
+                unsigned int idx = 0u;
+                if (!parse_pts_spec(argv[++i], &idx))
+                    return -1;
+                saw_pts = 1;
+                out_cfg->kind = DUET_SHELL_ATTACH_PTS_INDEX;
+                out_cfg->pts_index = idx;
+            }
+            else if (str_starts_with(arg, "--pts="))
+            {
+                unsigned int idx = 0u;
+                if (!parse_pts_spec(arg + 6u, &idx))
+                    return -1;
+                saw_pts = 1;
+                out_cfg->kind = DUET_SHELL_ATTACH_PTS_INDEX;
+                out_cfg->pts_index = idx;
+            }
+            else if (strcmp(arg, "--pty-fd") == 0)
+            {
+                if (i + 1 >= argc || argv[i + 1] == NULL)
+                    return -1;
+                unsigned int fd_val = 0u;
+                if (!parse_u32_strict(argv[++i], &fd_val) || fd_val > 0x7FFFFFFFu)
+                    return -1;
+                saw_pty_fd = 1;
+                out_cfg->kind = DUET_SHELL_ATTACH_PTY_FD;
+                out_cfg->pty_fd = (long)fd_val;
+            }
+            else if (str_starts_with(arg, "--pty-fd="))
+            {
+                unsigned int fd_val = 0u;
+                if (!parse_u32_strict(arg + 9u, &fd_val) || fd_val > 0x7FFFFFFFu)
+                    return -1;
+                saw_pty_fd = 1;
+                out_cfg->kind = DUET_SHELL_ATTACH_PTY_FD;
+                out_cfg->pty_fd = (long)fd_val;
+            }
+            else if (strcmp(arg, "--no-echo") == 0 || strcmp(arg, "--pty-echo") == 0)
+            {
+                out_cfg->local_echo = 0;
+                out_cfg->explicit_echo_set = 1;
+            }
+            else if (strcmp(arg, "--local-echo") == 0)
+            {
+                out_cfg->local_echo = 1;
+                out_cfg->explicit_echo_set = 1;
+            }
+            else
+            {
+                return -1;
+            }
+        }
+    }
+
+    if (saw_pts && saw_pty_fd)
+        return -1;
+
+    if (!saw_pts && !saw_pty_fd && duet_pts_env != NULL && duet_pts_env[0] != '\0')
+    {
+        unsigned int env_idx = 0u;
+        if (!parse_pts_spec(duet_pts_env, &env_idx))
+            return -1;
+        out_cfg->kind = DUET_SHELL_ATTACH_PTS_INDEX;
+        out_cfg->pts_index = env_idx;
+    }
+
+    return 0;
+}
+
+static int duet_shell_session_refresh_winsize(duet_shell_session_t* s)
+{
+    if (s == NULL || !s->attached || s->ops.get_winsize == NULL)
+        return -1;
+    duet_shell_winsize_t ws;
+    ws.rows = 0u;
+    ws.cols = 0u;
+    ws.xpixel = 0u;
+    ws.ypixel = 0u;
+    if (s->ops.get_winsize(s->ops.ctx, s->pty_handle, &ws) != 0)
+        return -1;
+    if (ws.rows == 0u || ws.cols == 0u)
+        return -1;
+    const int changed = (ws.rows != s->winsize.rows || ws.cols != s->winsize.cols || ws.xpixel != s->winsize.xpixel ||
+                         ws.ypixel != s->winsize.ypixel)
+                            ? 1
+                            : 0;
+    s->winsize = ws;
+    return changed;
+}
+
+static void duet_shell_session_detach(duet_shell_session_t* s)
+{
+    if (s == NULL)
+        return;
+    if (s->attached)
+    {
+        if (s->owns_handle && s->pty_handle >= 0L && s->ops.close_fn != NULL)
+            (void)s->ops.close_fn(s->ops.ctx, s->pty_handle);
+        s->attached = 0;
+        s->owns_handle = 0;
+        s->pty_handle = -1L;
+        s->detached = 1;
+    }
+}
+
+static int duet_shell_session_attach(duet_shell_session_t* s, const duet_shell_pty_config_t* cfg,
+                                     const duet_shell_io_ops_t* ops)
+{
+    if (s == NULL || cfg == NULL || ops == NULL)
+        return -1;
+
+    memset(s, 0, sizeof(*s));
+    s->pty_handle = 0L;
+    s->local_echo = 1;
+    s->pty_echo_enabled = 0;
+    s->winsize.rows = 24u;
+    s->winsize.cols = 80u;
+    s->ops = *ops;
+
+    if (cfg->kind == DUET_SHELL_ATTACH_PTS_INDEX)
+    {
+        if (ops->open_pts == NULL)
+            return -1;
+        int pty_echo = 0;
+        long h = ops->open_pts(ops->ctx, cfg->pts_index, &pty_echo);
+        if (h < 0L)
+            return -1;
+        s->attached = 1;
+        s->owns_handle = 1;
+        s->has_pts_index = 1;
+        s->pts_index = cfg->pts_index;
+        s->pty_handle = h;
+        s->pty_echo_enabled = pty_echo ? 1 : 0;
+    }
+    else if (cfg->kind == DUET_SHELL_ATTACH_PTY_FD)
+    {
+        if (cfg->pty_fd < 0L)
+            return -1;
+        s->attached = 1;
+        s->owns_handle = 0;
+        s->has_pts_index = 0;
+        s->pts_index = 0u;
+        s->pty_handle = cfg->pty_fd;
+        s->pty_echo_enabled = 0;
+    }
+
+    if (s->attached)
+    {
+        /* Coordinate raw/echo termios so Terminal master + usershell slave
+         * NEVER double-echo: local_echo and pty_echo_enabled are mutually
+         * exclusive. */
+        const int want_raw_no_echo = (cfg->explicit_echo_set && !cfg->local_echo) ? 0 : 1;
+        if (ops->configure_pty != NULL)
+        {
+            int pty_echo_now = s->pty_echo_enabled;
+            if (ops->configure_pty(ops->ctx, s->pty_handle, want_raw_no_echo, &pty_echo_now) == 0)
+                s->pty_echo_enabled = pty_echo_now ? 1 : 0;
+        }
+        else if (cfg->explicit_echo_set)
+        {
+            s->pty_echo_enabled = cfg->local_echo ? 0 : 1;
+        }
+        s->local_echo = s->pty_echo_enabled ? 0 : 1;
+        (void)duet_shell_session_refresh_winsize(s);
+    }
+    else
+    {
+        s->local_echo = 1;
+        s->pty_echo_enabled = 0;
+    }
+
+    put_str(s, "DuetOS userland shell v0\n");
+    put_str(s, "pid=");
+    put_int(s, current_shell_pid(s));
+    put_str(s, "\n");
+    put_str(s, "type 'help' for commands.\n");
+    put_str(s, "duet$ ");
+    return 0;
+}
+
+/* Process one read chunk for `s`. Returns:
+ *   0  -> EAGAIN (no bytes ready yet; caller may pump/yield and retry)
+ *   1  -> bytes processed, session still running
+ *   2  -> clean exit via `exit` command or Ctrl-D
+ *  -1  -> EOF or read error (session marked exited + eof_seen) */
+static int duet_shell_session_poll_once(duet_shell_session_t* s)
+{
+    if (s == NULL || s->exited)
+        return -1;
+
+    char chunk[64];
+    long n = -1L;
+    if (s->ops.read_fn != NULL)
+        n = s->ops.read_fn(s->ops.ctx, s->pty_handle, chunk, sizeof(chunk));
+    else
+        n = (long)read(STDIN_FILENO, chunk, sizeof(chunk));
+
+    if (n == DUET_SHELL_ERR_AGAIN)
+        return 0;
+
+    if (n <= 0L)
+    {
+        s->eof_seen = 1;
+        s->exited = 1;
+        s->exit_code = current_shell_pid(s);
+        if (!s->attached)
         {
             /* Read failed (e.g. stdin closed) — exit cleanly so
              * the reaper logs a clean round-trip rather than
              * leaving the task in a busy spin. */
-            put_str("\n[shell] stdin closed — exiting\n");
-            break;
+            put_str(s, "\n[shell] stdin closed — exiting\n");
         }
-        for (ssize_t i = 0; i < n; ++i)
+        return -1;
+    }
+
+    if (n > (long)sizeof(chunk))
+        n = (long)sizeof(chunk);
+
+    for (long i = 0L; i < n; ++i)
+    {
+        const char c = chunk[(size_t)i];
+        const unsigned char uc = (unsigned char)c;
+
+        if (s->esc_state != 0 && c != '\x03')
         {
-            const char c = chunk[i];
-            const unsigned char uc = (unsigned char)c;
-
-            if (esc_state != 0 && c != '\x03')
+            s->prev_cr = 0;
+            if (s->esc_state == 1)
             {
-                prev_cr = 0;
-                if (esc_state == 1)
-                {
-                    if (c == '[')
-                        esc_state = 2;
-                    else if (c == 'O')
-                        esc_state = 3;
-                    else
-                        esc_state = 0;
-                }
-                else if (esc_state == 2)
-                {
-                    if (uc >= 0x40u && uc <= 0x7Eu)
-                        esc_state = 0;
-                    else if (uc == 0x1Bu)
-                        esc_state = 1;
-                    else if (!(uc >= 0x20u && uc <= 0x3Fu))
-                        esc_state = 0;
-                }
+                if (c == '[')
+                    s->esc_state = 2;
+                else if (c == 'O')
+                    s->esc_state = 3;
                 else
-                {
-                    esc_state = 0;
-                }
-                continue;
+                    s->esc_state = 0;
             }
-            if (uc == 0x1Bu)
+            else if (s->esc_state == 2)
             {
-                prev_cr = 0;
-                esc_state = 1;
-                continue;
-            }
-            if (c == '\x03')
-                esc_state = 0;
-
-            if (c == '\n' && prev_cr)
-            {
-                /* Absorb LF immediately following CR from CRLF PTY/serial input. */
-                prev_cr = 0;
-                continue;
-            }
-            if (c == '\n' || c == '\r')
-            {
-                prev_cr = (c == '\r') ? 1 : 0;
-                /* Echo the newline so the next prompt starts
-                 * on a fresh line, then dispatch + reprompt. */
-                put_str("\n");
-                line[pos] = '\0';
-                int rc = dispatch(line);
-                pos = 0;
-                if (rc != 0)
-                    return getpid();
-                put_str("duet$ ");
-            }
-            else if (c == '\x7F' || c == '\b')
-            {
-                prev_cr = 0;
-                if (pos > 0)
-                {
-                    /* Pop full UTF-8 codepoint (continuation bytes 0x80..0xBF + lead byte). */
-                    while (pos > 1 && (((unsigned char)line[pos - 1]) & 0xC0u) == 0x80u)
-                        --pos;
-                    --pos;
-                    /* Visual erase: backspace, space, backspace. */
-                    put_str("\b \b");
-                }
-            }
-            else if (c == '\x15')
-            {
-                /* Ctrl-U (VKILL): erase entire current input line. */
-                prev_cr = 0;
-                while (pos > 0)
-                {
-                    --pos;
-                    put_str("\b \b");
-                }
-            }
-            else if (c == '\x17')
-            {
-                /* Ctrl-W (VWERASE): erase trailing whitespace then previous word. */
-                prev_cr = 0;
-                while (pos > 0 && (line[pos - 1] == ' ' || line[pos - 1] == '\t'))
-                {
-                    --pos;
-                    put_str("\b \b");
-                }
-                while (pos > 0 && line[pos - 1] != ' ' && line[pos - 1] != '\t')
-                {
-                    --pos;
-                    put_str("\b \b");
-                }
-            }
-            else if (c == '\x03')
-            {
-                /* Ctrl-C (VINTR): cancel current line and show a fresh prompt. */
-                prev_cr = 0;
-                pos = 0;
-                put_str("^C\n");
-                put_str("duet$ ");
-            }
-            else if (c == '\x04')
-            {
-                /* Ctrl-D (VEOF): exit cleanly when pressed on an empty line. */
-                prev_cr = 0;
-                if (pos == 0)
-                {
-                    put_str("\n");
-                    return getpid();
-                }
-            }
-            else if (c == '\x0C')
-            {
-                /* Ctrl-L: clear screen and redraw prompt + current line buffer. */
-                prev_cr = 0;
-                put_str("\x1b[2J\x1b[H");
-                put_str("duet$ ");
-                if (pos > 0)
-                    write_sink(0, line, pos);
-            }
-            else if ((uc >= 0x20u && uc < 0x7Fu) || c == '\t' || is_valid_utf8_byte(uc))
-            {
-                prev_cr = 0;
-                if (pos + 1 < sizeof(line))
-                {
-                    line[pos++] = c;
-                    /* Echo the character locally — the kbd-reader's
-                     * COM1 mirror happens kernel-side before SYS_
-                     * STDIN_READ delivers, but the userland-visible
-                     * stdout still needs the echo. */
-                    write_sink(0, &c, 1);
-                }
+                if (uc >= 0x40u && uc <= 0x7Eu)
+                    s->esc_state = 0;
+                else if (uc == 0x1Bu)
+                    s->esc_state = 1;
+                else if (!(uc >= 0x20u && uc <= 0x3Fu))
+                    s->esc_state = 0;
             }
             else
             {
-                /* Ignore stray non-printable control bytes. */
-                prev_cr = 0;
+                s->esc_state = 0;
             }
-            /* Buffer full — drop the byte silently. A real shell
-             * would beep; we don't have an audible alert tier. */
+            continue;
         }
+        if (uc == 0x1Bu)
+        {
+            s->prev_cr = 0;
+            s->esc_state = 1;
+            continue;
+        }
+        if (c == '\x03')
+            s->esc_state = 0;
+
+        if (c == '\n' && s->prev_cr)
+        {
+            /* Absorb LF immediately following CR from CRLF PTY/serial input. */
+            s->prev_cr = 0;
+            continue;
+        }
+        if (c == '\n' || c == '\r')
+        {
+            s->prev_cr = (c == '\r') ? 1 : 0;
+            /* Echo the newline only when the shell owns local echo (no
+             * double-echo when the PTY line discipline already echoed it). */
+            if (s->local_echo)
+                put_str(s, "\n");
+            s->line[s->pos] = '\0';
+            int rc = dispatch(s, s->line);
+            s->pos = 0u;
+            if (rc != 0)
+            {
+                s->exited = 1;
+                s->exit_code = current_shell_pid(s);
+                return 2;
+            }
+            put_str(s, "duet$ ");
+        }
+        else if (c == '\x7F' || c == '\b')
+        {
+            s->prev_cr = 0;
+            if (s->pos > 0u)
+            {
+                /* Pop full UTF-8 codepoint (continuation bytes 0x80..0xBF + lead byte). */
+                while (s->pos > 1u && (((unsigned char)s->line[s->pos - 1u]) & 0xC0u) == 0x80u)
+                    --s->pos;
+                --s->pos;
+                /* Visual erase: backspace, space, backspace. */
+                if (s->local_echo)
+                    put_str(s, "\b \b");
+            }
+        }
+        else if (c == '\x15')
+        {
+            /* Ctrl-U (VKILL): erase entire current input line. */
+            s->prev_cr = 0;
+            while (s->pos > 0u)
+            {
+                --s->pos;
+                if (s->local_echo)
+                    put_str(s, "\b \b");
+            }
+        }
+        else if (c == '\x17')
+        {
+            /* Ctrl-W (VWERASE): erase trailing whitespace then previous word. */
+            s->prev_cr = 0;
+            while (s->pos > 0u && (s->line[s->pos - 1u] == ' ' || s->line[s->pos - 1u] == '\t'))
+            {
+                --s->pos;
+                if (s->local_echo)
+                    put_str(s, "\b \b");
+            }
+            while (s->pos > 0u && s->line[s->pos - 1u] != ' ' && s->line[s->pos - 1u] != '\t')
+            {
+                --s->pos;
+                if (s->local_echo)
+                    put_str(s, "\b \b");
+            }
+        }
+        else if (c == '\x03')
+        {
+            /* Ctrl-C (VINTR): cancel current line and show a fresh prompt. */
+            s->prev_cr = 0;
+            s->pos = 0u;
+            if (s->local_echo)
+                put_str(s, "^C\n");
+            put_str(s, "duet$ ");
+        }
+        else if (c == '\x04')
+        {
+            /* Ctrl-D (VEOF): exit cleanly when pressed on an empty line. */
+            s->prev_cr = 0;
+            if (s->pos == 0u)
+            {
+                if (s->local_echo)
+                    put_str(s, "\n");
+                s->exited = 1;
+                s->exit_code = current_shell_pid(s);
+                return 2;
+            }
+        }
+        else if (c == '\x0C')
+        {
+            /* Ctrl-L: clear screen and redraw prompt + current line buffer. */
+            s->prev_cr = 0;
+            put_str(s, "\x1b[2J\x1b[H");
+            put_str(s, "duet$ ");
+            if (s->pos > 0u)
+                write_sink(s, 0, s->line, s->pos);
+        }
+        else if ((uc >= 0x20u && uc < 0x7Fu) || c == '\t' || is_valid_utf8_byte(uc))
+        {
+            s->prev_cr = 0;
+            if (s->pos + 1u < sizeof(s->line))
+            {
+                s->line[s->pos++] = c;
+                /* Echo locally only when shell owns echo (never double-echo
+                 * over a PTY whose line discipline already has ECHO active). */
+                if (s->local_echo)
+                    write_sink(s, 0, &c, 1u);
+            }
+        }
+        else
+        {
+            /* Ignore stray non-printable control bytes. */
+            s->prev_cr = 0;
+        }
+        /* Buffer full — drop the byte silently. A real shell
+         * would beep; we don't have an audible alert tier. */
     }
+    return 1;
+}
+
+static int duet_shell_run_with_args(int argc, const char* const* argv, const char* duet_pts_env,
+                                    const duet_shell_io_ops_t* ops)
+{
+    duet_shell_pty_config_t cfg;
+    if (duet_shell_parse_pty_args(argc, argv, duet_pts_env, &cfg) != 0)
+        return -1;
+
+    duet_shell_session_t session;
+    if (duet_shell_session_attach(&session, &cfg, ops) != 0)
+        return -1;
+
+    for (;;)
+    {
+        int step = duet_shell_session_poll_once(&session);
+        if (step == 0)
+        {
+            if (session.ops.sleep_ms_fn != NULL)
+                session.ops.sleep_ms_fn(session.ops.ctx, 1UL);
+            continue;
+        }
+        if (step != 1)
+            break;
+    }
+
+    int code = session.exit_code;
+    duet_shell_session_detach(&session);
+    return code;
+}
+
+#ifndef DUET_SHELL_HOST_TEST
+static long native_open_pts(void* ctx, unsigned int pts_index, int* out_pty_echo_enabled)
+{
+    (void)ctx;
+    char path[32];
+    if (!duet_shell_format_pts_path(pts_index, path, sizeof(path)))
+        return -1L;
+    if (out_pty_echo_enabled != NULL)
+        *out_pty_echo_enabled = 0;
+    size_t len = strlen(path);
+    long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_OPEN), "D"(path), "S"((long)len)
+                     : "memory", "rcx", "r11");
+    if (rv <= 0L)
+        return -1L;
+    return rv;
+}
+
+static long native_read_fn(void* ctx, long handle, void* buf, size_t len)
+{
+    (void)ctx;
+    if (handle > 0L)
+        return duet_handle_read((unsigned long)handle, buf, len);
+    return (long)read(STDIN_FILENO, buf, len);
+}
+
+static long native_write_fn(void* ctx, long handle, const void* buf, size_t len)
+{
+    (void)ctx;
+    if (handle > 0L)
+        return duet_handle_write((unsigned long)handle, buf, len);
+    return (long)write(STDOUT_FILENO, buf, len);
+}
+
+static int native_close_fn(void* ctx, long handle)
+{
+    (void)ctx;
+    if (handle > 0L)
+        return duet_handle_close((unsigned long)handle);
+    return 0;
+}
+
+static int native_getpid_fn(void* ctx)
+{
+    (void)ctx;
     return getpid();
 }
+
+static void native_sleep_ms_fn(void* ctx, unsigned long ms)
+{
+    (void)ctx;
+    duet_sleep_ms(ms);
+}
+
+int main(void)
+{
+    duet_shell_io_ops_t ops;
+    ops.ctx = NULL;
+    ops.open_pts = native_open_pts;
+    ops.configure_pty = NULL;
+    ops.get_winsize = NULL;
+    ops.read_fn = native_read_fn;
+    ops.write_fn = native_write_fn;
+    ops.close_fn = native_close_fn;
+    ops.getpid_fn = native_getpid_fn;
+    ops.sleep_ms_fn = native_sleep_ms_fn;
+    return duet_shell_run_with_args(0, NULL, NULL, &ops);
+}
+#endif

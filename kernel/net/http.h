@@ -124,6 +124,7 @@ struct HttpRequestSpec
     const char* accept = "*/*";
     bool keep_alive = false;             // Connection: keep-alive vs close
     const char* cookie_header = nullptr; // caller-supplied Cookie: value
+    const char* if_none_match = nullptr; // optional If-None-Match: ETag value
 
     // POST body (ignored for GET).
     const char* content_type = nullptr;
@@ -170,8 +171,10 @@ struct HttpResult
     HttpTrailer trailers[kMaxTrailers] = {};
     u32 trailer_count = 0;
 
-    u32 body_len = 0;            // bytes buffered into body_buf
-    bool body_truncated = false; // body exceeded cap and went to sink
+    u32 body_len = 0;                     // bytes buffered into body_buf
+    bool body_truncated = false;          // body exceeded cap and went to sink
+    bool body_framing_complete = false;   // explicit CL/chunked/bodyless boundary cleanly reached
+    bool stale_eof_before_status = false; // write fail or 0-byte EOF before status line (pooled retry cue)
 
     u32 redirect_count = 0;          // hops followed
     char final_url[kMaxUrlLen] = {}; // URL of the response actually returned

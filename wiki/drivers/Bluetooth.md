@@ -235,7 +235,11 @@ choice is tracked in
   modelled — a production keyboard bonds first; the HID path
   decodes the post-connection report stream and trusts the link.
 - **Vendor-specific opcodes** (Broadcom, Intel) deferred — the codec
-  doesn't pretend to know vendor-specific TLVs.
+  doesn't pretend to know vendor-specific TLVs; however, **HCI UART H4 /
+  Three-Wire H5 framing & vendor baud-negotiation contracts** landed in
+  [`btuart.h`](../../kernel/net/bluetooth/btuart.h) /
+  [`.cpp`](../../kernel/net/bluetooth/btuart.cpp) (`BtUartSelfTest`,
+  unproven on physical UART Bluetooth controllers).
 - **LE Extended Advertising** (5.x): plan-of-record, but the v0 codec
   decodes only the legacy advertising report.
 

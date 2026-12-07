@@ -19,21 +19,17 @@ namespace
 {
 using namespace rtl8125::contract;
 
-constexpr u32 kRegMac = 0x00;
-constexpr u32 kRegTxDescLow = 0x20;
-constexpr u32 kRegTxDescHigh = 0x24;
-constexpr u32 kRegRxConfig = 0x44;
-constexpr u32 kRegChipCmd = 0x37;
-constexpr u32 kRegTxPoll = 0x90;
-constexpr u32 kRegRxDescLow = 0xE4;
-constexpr u32 kRegRxDescHigh = 0xE8;
-constexpr u32 kRegRxMax = 0xDA;
 constexpr u8 kCmdReset = 0x10;
 constexpr u8 kCmdRxEnable = 0x08;
 constexpr u8 kCmdTxEnable = 0x04;
 constexpr u32 kRxAcceptBroadcast = 1u << 3;
 constexpr u32 kRxAcceptMulticast = 1u << 2;
 constexpr u32 kRxAcceptPhysical = 1u << 1;
+
+bool SameAddress(const pci::DeviceAddress& left, const pci::DeviceAddress& right)
+{
+    return left.bus == right.bus && left.device == right.device && left.function == right.function;
+}
 
 struct Descriptor
 {
@@ -65,6 +61,22 @@ struct Context
     u32 tx_cursor = 0;
     u32 tx_clean = 0;
     u32 tx_in_flight = 0;
+    u16 device_id = 0;
+    u16 xid = 0;
+    u8 mmio_bar = kInvalidBar;
+    u8 legacy_irq_line = 0xFF;
+    u8 legacy_irq_pin = 0;
+    ChipRevision chip_rev = ChipRevision::Unknown;
+    InterruptMode irq_mode = InterruptMode::PollFallback;
+    LinkState link_state{};
+    // Cached MSI-X allocation survives NetShutdown/NetInit restart so monotonic
+    // kernel IRQ vectors and MSI-X table MMIO mappings are reused rather than leaked.
+    bool msix_cached = false;
+    pci::DeviceAddress msix_address{};
+    u8 msix_vector = 0;
+    pci::MsixRoute msix_route{};
+    u64 irq_count = 0;
+    bool irq_gone_seen = false;
     bool bound = false;
     bool dma_armed = false;
     bool pci_command_saved = false;
@@ -80,6 +92,10 @@ Context g_context{};
 u8 Read8(const Context& c, u32 offset)
 {
     return *reinterpret_cast<volatile u8*>(c.mmio + offset);
+}
+u16 Read16(const Context& c, u32 offset)
+{
+    return *reinterpret_cast<volatile u16*>(c.mmio + offset);
 }
 u32 Read32(const Context& c, u32 offset)
 {
@@ -103,10 +119,8 @@ bool LiveIdentityMatches(const pci::DeviceAddress& address, const NicInfo& nic)
     const u32 id = pci::PciConfigRead32(address, 0x00);
     const u32 class_revision = pci::PciConfigRead32(address, 0x08);
     const u32 subsystem = pci::PciConfigRead32(address, 0x2C);
-    return static_cast<u16>(id) == rtl8125::contract::kVendorRealtek &&
-           static_cast<u16>(id >> 16) == rtl8125::contract::kDevice &&
-           static_cast<u8>(class_revision) == nic.revision_id && static_cast<u16>(subsystem) == kSubsystemVendor &&
-           static_cast<u16>(subsystem >> 16) == kSubsystemDevice;
+    return LiveIdentityMatchesProbed(id, class_revision, subsystem, nic.vendor_id, nic.device_id, nic.revision_id,
+                                     nic.subsystem_vendor_id, nic.subsystem_device_id, nic.subsystem_known);
 }
 
 void FreeDma(Context& c)
@@ -138,6 +152,15 @@ void FreeDma(Context& c)
     c.tx_cursor = 0;
     c.tx_clean = 0;
     c.tx_in_flight = 0;
+    c.device_id = 0;
+    c.xid = 0;
+    c.mmio_bar = kInvalidBar;
+    c.legacy_irq_line = 0xFF;
+    c.legacy_irq_pin = 0;
+    c.chip_rev = ChipRevision::Unknown;
+    c.irq_mode = InterruptMode::PollFallback;
+    c.link_state = {};
+    __atomic_store_n(&c.irq_gone_seen, false, __ATOMIC_RELEASE);
     c.quarantined = false;
     __atomic_store_n(&c.gone, false, __ATOMIC_RELEASE);
 }
@@ -145,6 +168,73 @@ void FreeDma(Context& c)
 bool Rtl8125IsGone(const Context& c)
 {
     return __atomic_load_n(&c.gone, __ATOMIC_ACQUIRE);
+}
+
+// Hard-IRQ handler for MSI-X vector 0. Lock-free and log-free: W1C-acks
+// ISR0_8125 and defers surprise-removal reporting to task context.
+void Rtl8125IrqHandler()
+{
+    if (g_context.mmio == nullptr || !g_context.mmio_access_ready ||
+        !__atomic_load_n(&g_context.online, __ATOMIC_ACQUIRE) || Rtl8125IsGone(g_context))
+        return;
+    const u32 isr = Read32(g_context, kRegIsr0_8125);
+    if (MmioWordGone(isr))
+    {
+        __atomic_store_n(&g_context.irq_gone_seen, true, __ATOMIC_RELEASE);
+        return;
+    }
+    if (isr != 0)
+    {
+        Write32(g_context, kRegIsr0_8125, isr);
+        __atomic_fetch_add(&g_context.irq_count, u64{1}, __ATOMIC_RELAXED);
+    }
+}
+
+void DisableInterruptsLockedOrIdle(Context& c)
+{
+    if (c.mmio != nullptr && c.mmio_access_ready && !Rtl8125IsGone(c))
+    {
+        Write32(c, kRegImr0_8125, 0u);
+        Write32(c, kRegIsr0_8125, 0xFFFFFFFFu);
+    }
+    if (c.irq_mode == InterruptMode::Msix && c.msix_cached && c.msix_route.table_base != nullptr)
+    {
+        pci::PciMsixMaskEntry(c.msix_route.table_base, c.msix_route.table_size, c.msix_route.entry_index);
+        pci::PciMsixFunctionMask(c.address);
+    }
+}
+
+void ConfigureInterrupts(Context& c)
+{
+    Write32(c, kRegImr0_8125, 0u);
+    Write32(c, kRegIsr0_8125, 0xFFFFFFFFu);
+
+    if (c.msix_cached && SameAddress(c.msix_address, c.address) && c.msix_route.table_base != nullptr)
+    {
+        pci::PciMsixUnmaskEntry(c.msix_route.table_base, c.msix_route.table_size, c.msix_route.entry_index);
+        pci::PciMsixFunctionUnmask(c.address);
+        pci::PciMsixEnable(c.address);
+        c.irq_mode = InterruptMode::Msix;
+        return;
+    }
+
+    pci::MsixRoute route{};
+    auto bind_result = pci::PciMsixBindSimple(c.address, 0, Rtl8125IrqHandler, &route);
+    if (bind_result)
+    {
+        c.msix_cached = true;
+        c.msix_address = c.address;
+        c.msix_vector = bind_result.value();
+        c.msix_route = route;
+        c.irq_mode = InterruptMode::Msix;
+        return;
+    }
+
+    // Record PCI legacy INTx metadata for diagnostics while keeping IMR0_8125
+    // masked in poll fallback mode so unrouted INTx lines never storm.
+    c.legacy_irq_line = pci::PciConfigRead8(c.address, 0x3C);
+    c.legacy_irq_pin = pci::PciConfigRead8(c.address, 0x3D);
+    c.irq_mode = InterruptMode::PollFallback;
 }
 
 void Rtl8125MarkGone(Context& c, u32 reg_word, const char* where)
@@ -228,7 +318,7 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
                 mm::DmaSyncForDevice(c->tx_ring_dma, desc_offset, sizeof(d.options1));
                 c->tx_cursor = (slot + 1) % kRingSlots;
                 ++c->tx_in_flight;
-                Write8(*c, kRegTxPoll, 0x40);
+                Write8(*c, kRegTxPoll8125, 0x40);
                 sent = true;
             }
         }
@@ -247,6 +337,11 @@ void Poll(void* opaque)
         return;
     while (DriverWorkerLeaseShouldRun(&c->worker, generation))
     {
+        if (__atomic_load_n(&c->irq_gone_seen, __ATOMIC_ACQUIRE))
+        {
+            Rtl8125MarkGone(*c, kMmioGone, "irq");
+            break;
+        }
         if (Rtl8125IsGone(*c))
             break;
         if (DriverOperationGateTryAcquire(&c->operations))
@@ -296,9 +391,9 @@ void Poll(void* opaque)
 
 bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
 {
-    if (!rtl8125::contract::IsExactHardware(nic.vendor_id, nic.device_id, nic.subsystem_vendor_id,
-                                            nic.subsystem_device_id, nic.revision_id) ||
-        nic.mmio_virt == nullptr || nic.mmio_size < 0x1A00)
+    if (!rtl8125::contract::IsSupportedHardware(nic.vendor_id, nic.device_id, nic.subsystem_vendor_id,
+                                                nic.subsystem_device_id, nic.revision_id) ||
+        nic.mmio_virt == nullptr || nic.mmio_size < kMinimumMmioBytes)
         return false;
     if (g_context.online || g_context.quarantined || g_context.pci_command_saved || g_context.mmio_access_ready ||
         g_context.mmio != nullptr)
@@ -331,6 +426,8 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
 
     g_context.address = candidate;
     g_context.iface = iface_index;
+    g_context.device_id = nic.device_id;
+    g_context.mmio_bar = nic.mmio_bar;
     g_context.mmio = static_cast<volatile u8*>(nic.mmio_virt);
     g_context.mmio_access_ready = true;
     g_context.pci_command_original = original_command;
@@ -372,7 +469,7 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     for (u32 i = 0; i < kRingSlots; ++i)
     {
         g_context.rx_ring[i].address = g_context.rx_buf_dma.phys + u64(i) * kBufferStrideBytes;
-        g_context.rx_ring[i].options2 = 0;
+        g_context.rx_ring[i].options2 = 0; // Checksum offload & VLAN tagging disabled.
         if (!DescriptorAddressValid(g_context.rx_ring[i].address, kBufferBytes))
         {
             (void)AbortPreactivation(g_context);
@@ -383,6 +480,11 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     }
     mm::DmaSyncForDevice(g_context.rx_ring_dma, 0, g_context.rx_ring_dma.bytes);
     mm::DmaSyncForDevice(g_context.tx_ring_dma, 0, g_context.tx_ring_dma.bytes);
+
+    // Mask IMR0_8125 and clear stale ISR0_8125 before chip reset.
+    Write32(g_context, kRegImr0_8125, 0u);
+    Write32(g_context, kRegIsr0_8125, 0xFFFFFFFFu);
+
     // The reset is the only chip-wide control write. No PHY, OCP, or firmware
     // writes are attempted; RTL8125 firmware upload remains a documented gap.
     Write8(g_context, kRegChipCmd, kCmdReset);
@@ -397,24 +499,43 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         (void)AbortPreactivation(g_context);
         return false;
     }
-    const u32 mac0 = Read32(g_context, kRegMac);
-    const u32 mac4 = *reinterpret_cast<volatile u16*>(g_context.mmio + 4);
+
+    const u32 tx_config = Read32(g_context, kRegTxConfig);
+    if (MmioWordGone(tx_config))
+    {
+        (void)AbortPreactivation(g_context);
+        return false;
+    }
+    g_context.xid = ExtractTxConfigXid(tx_config);
+    g_context.chip_rev = DecodeChipRevisionFromTxConfig(tx_config);
+    nic.chip_id = tx_config;
+
+    const u32 mac0 = Read32(g_context, kRegMac0);
+    const u16 mac4 = Read16(g_context, kRegMac4);
     for (u32 i = 0; i < 4; ++i)
         nic.mac[i] = static_cast<u8>(mac0 >> (8 * i));
-    nic.mac[4] = static_cast<u8>(mac4);
-    nic.mac[5] = static_cast<u8>(mac4 >> 8);
+    nic.mac[4] = static_cast<u8>(mac4 & 0xFFu);
+    nic.mac[5] = static_cast<u8>((mac4 >> 8) & 0xFFu);
     nic.mac_valid = rtl8125::contract::MacIsUsable(nic.mac);
     if (!nic.mac_valid)
     {
         (void)AbortPreactivation(g_context);
         return false;
     }
+
+    // Explicitly disable hardware RX checksum offload and VLAN detagging in C+ Command.
+    const u16 cp_cmd = Read16(g_context, kRegCpCmd);
+    Write16(g_context, kRegCpCmd, CpCmdChecksumOffloadDisabled(cp_cmd));
+
     Write32(g_context, kRegTxDescLow, static_cast<u32>(g_context.tx_ring_dma.phys));
     Write32(g_context, kRegTxDescHigh, static_cast<u32>(g_context.tx_ring_dma.phys >> 32));
     Write32(g_context, kRegRxDescLow, static_cast<u32>(g_context.rx_ring_dma.phys));
     Write32(g_context, kRegRxDescHigh, static_cast<u32>(g_context.rx_ring_dma.phys >> 32));
-    Write16(g_context, kRegRxMax, static_cast<u16>(kBufferBytes));
+    Write16(g_context, kRegRxMaxSize, static_cast<u16>(kBufferBytes));
     Write32(g_context, kRegRxConfig, kRxAcceptBroadcast | kRxAcceptMulticast | kRxAcceptPhysical);
+
+    ConfigureInterrupts(g_context);
+
     const u64 generation = DriverWorkerLeasePrepare(&g_context.worker);
     ::duetos::net::MacAddress mac{};
     for (u32 i = 0; i < 6; ++i)
@@ -423,6 +544,7 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         !::duetos::net::NetStackBindInterfaceOwned(iface_index, mac, ::duetos::net::Ipv4Address{{0, 0, 0, 0}}, StackTx,
                                                    &g_context, &g_context.binding))
     {
+        DisableInterruptsLockedOrIdle(g_context);
         if (generation != 0)
             (void)DriverWorkerLeaseRelease(&g_context.worker, generation);
         (void)AbortPreactivation(g_context);
@@ -455,12 +577,18 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     }
     Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
     __atomic_store_n(&g_context.online, true, __ATOMIC_RELEASE);
+    if (g_context.irq_mode == InterruptMode::Msix)
+        Write32(g_context, kRegImr0_8125, kIntrMaskDefault);
     nic.driver_online = true;
-    // Linux r8169 identifies PHYstatus (0x6c), bit 1 as LinkStatus. Do not
-    // claim carrier or start DHCP when the status read does not report it
-    // (including 0xFF surprise-removal reads).
-    nic.link_up = PhyStatusLinkUp(Read8(g_context, 0x6C));
+    // Decode 16-bit PHYstatus (0x6C): LinkStatus + FullDup + 10/100/1000/2500/5000M.
+    g_context.link_state = DecodePhyStatus(Read16(g_context, kRegPhyStatus));
+    nic.link_up = g_context.link_state.link_up;
     nic.wireless_fw_state = NicInfo::WirelessFwState::NotApplicable;
+    KLOG_INFO_S("drivers/net/rtl8125", "controller online", "chip", ChipRevisionName(g_context.chip_rev));
+    KLOG_INFO_2V("drivers/net/rtl8125", "hardware identity and link", "xid", g_context.xid, "speed_mbps",
+                 g_context.link_state.speed_mbps);
+    KLOG_INFO_2V("drivers/net/rtl8125", "aperture and interrupt mode", "bar", g_context.mmio_bar, "msix",
+                 g_context.irq_mode == InterruptMode::Msix ? 1u : 0u);
     if (nic.link_up)
         ::duetos::net::DhcpStart(iface_index);
     return true;
@@ -523,6 +651,7 @@ bool Rtl8125QuiesceAll()
     bool stopped = !g_context.mmio_access_ready;
     if (g_context.mmio_access_ready && !Rtl8125IsGone(g_context))
     {
+        DisableInterruptsLockedOrIdle(g_context);
         Write8(g_context, kRegChipCmd, 0);
         for (u32 waited = 0; waited < 1000; ++waited)
         {
@@ -543,6 +672,10 @@ bool Rtl8125QuiesceAll()
             g_context.quarantined = true;
             return false;
         }
+    }
+    else
+    {
+        DisableInterruptsLockedOrIdle(g_context);
     }
     bool bus_master_off = true;
     if (g_context.pci_command_saved && !RestorePciCommandSafe(g_context.address, g_context.pci_command_original))
@@ -572,17 +705,52 @@ bool Rtl8125QuiesceAll()
 
 void Rtl8125HealthPoll()
 {
+    if (__atomic_load_n(&g_context.irq_gone_seen, __ATOMIC_ACQUIRE))
+    {
+        Rtl8125MarkGone(g_context, kMmioGone, "irq-poll");
+        return;
+    }
     if (Rtl8125IsGone(g_context) || !DriverOperationGateTryAcquire(&g_context.operations))
         return;
     if (__atomic_load_n(&g_context.online, __ATOMIC_ACQUIRE) && g_context.mmio_access_ready)
     {
         const u32 rx_cfg = Read32(g_context, kRegRxConfig);
         if (MmioWordGone(rx_cfg))
+        {
             Rtl8125MarkGone(g_context, rx_cfg, "poll");
+        }
         else
-            NetRegistrySetLinkState(g_context.iface, PhyStatusLinkUp(Read8(g_context, 0x6C)));
+        {
+            const u16 phy = Read16(g_context, kRegPhyStatus);
+            if (PhyStatus16Gone(phy))
+            {
+                Rtl8125MarkGone(g_context, kMmioGone, "phy-poll");
+            }
+            else
+            {
+                g_context.link_state = DecodePhyStatus(phy);
+                NetRegistrySetLinkState(g_context.iface, g_context.link_state.link_up);
+            }
+        }
     }
     (void)DriverOperationGateRelease(&g_context.operations);
+}
+
+bool Rtl8125StatusSnapshot(Rtl8125Status* out)
+{
+    if (out == nullptr || !__atomic_load_n(&g_context.online, __ATOMIC_ACQUIRE))
+        return false;
+    out->online = true;
+    out->link_up = g_context.link_state.link_up;
+    out->full_duplex = g_context.link_state.full_duplex;
+    out->mmio_bar = g_context.mmio_bar;
+    out->device_id = g_context.device_id;
+    out->xid = g_context.xid;
+    out->speed_mbps = g_context.link_state.speed_mbps;
+    out->irq_count = __atomic_load_n(&g_context.irq_count, __ATOMIC_RELAXED);
+    out->chip_revision = g_context.chip_rev;
+    out->irq_mode = g_context.irq_mode;
+    return true;
 }
 
 } // namespace duetos::drivers::net

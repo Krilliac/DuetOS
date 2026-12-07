@@ -9,6 +9,7 @@
 #include "drivers/gpu/intel_gpu.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_cmdline.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_display.h"
 #include "drivers/gpu/intel_forcewake.h"
@@ -174,13 +175,45 @@ u64 MapBltSurface(const BltSurfaceDescriptor& surface)
     return first_va;
 }
 
+bool CmdlineHasBareToken(const char* cmdline, const char* token)
+{
+    if (cmdline == nullptr || token == nullptr || token[0] == '\0')
+        return false;
+    u64 tok_len = 0;
+    while (token[tok_len] != '\0')
+        ++tok_len;
+    const char* p = cmdline;
+    while (*p != '\0')
+    {
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '\0')
+            break;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            ++p;
+        const u64 span = static_cast<u64>(p - start);
+        if (span == tok_len)
+        {
+            bool eq = true;
+            for (u64 i = 0; i < tok_len; ++i)
+            {
+                if (start[i] != token[i])
+                {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq)
+                return true;
+        }
+    }
+    return false;
+}
+
 bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width,
                    u32 height, u32 argb, u32* new_tail_out)
 {
-    constexpr u32 kBltDwords = 7;
-    constexpr u32 kFlushDwords = 3;
-    constexpr u32 kSubmitDwords = kBltDwords + kFlushDwords;
-
     if (new_tail_out == nullptr)
         return false;
 
@@ -189,23 +222,46 @@ bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& sur
     if (cur_head != cur_tail || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
         return false;
 
-    const ColorBltPacket blt = EncodeColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb);
+    const IntelBltKind blt_kind = IntelSelectBltKind(g.device_id);
+    const bool use_fast_blt = (blt_kind == IntelBltKind::FastColorBlt);
+    // Legacy XY_COLOR_BLT: 7 + 3 (MI_FLUSH_DW) = 10 dwords (qword-even).
+    // Gen12+ XY_FAST_COLOR_BLT: 16 + 3 (MI_FLUSH_DW) + 1 (MI_NOOP) = 20 dwords (qword-even).
+    const u32 submit_dwords = use_fast_blt ? (kXyFastColorBltDwords + 4u) : (7u + 3u);
+
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / sizeof(u32);
     u64 ofs = cur_tail / sizeof(u32);
-    if (ofs + kSubmitDwords > ring_dwords)
+    if (ofs + submit_dwords > ring_dwords)
     {
         while (ofs < ring_dwords)
             ring[ofs++] = kIntelMiNoop;
         ofs = 0;
     }
-    for (u32 i = 0; i < kBltDwords; ++i)
-        ring[ofs + i] = blt.dw[i];
-    ring[ofs + kBltDwords] = kMiFlushDw;
-    ring[ofs + kBltDwords + 1u] = 0;
-    ring[ofs + kBltDwords + 2u] = 0;
 
-    const u32 new_tail = static_cast<u32>(((ofs + kSubmitDwords) * sizeof(u32)) % kIntelRingBytes);
+    if (use_fast_blt)
+    {
+        const bool target_sysmem = IntelForcewakeProfile(g.device_id).is_discrete;
+        const FastColorBltPacket fblt =
+            EncodeFastColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb, target_sysmem);
+        for (u32 i = 0; i < kXyFastColorBltDwords; ++i)
+            ring[ofs + i] = fblt.dw[i];
+        ring[ofs + kXyFastColorBltDwords] = kMiFlushDw;
+        ring[ofs + kXyFastColorBltDwords + 1u] = 0;
+        ring[ofs + kXyFastColorBltDwords + 2u] = 0;
+        ring[ofs + kXyFastColorBltDwords + 3u] = kIntelMiNoop;
+    }
+    else
+    {
+        const ColorBltPacket blt =
+            EncodeColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb);
+        for (u32 i = 0; i < 7u; ++i)
+            ring[ofs + i] = blt.dw[i];
+        ring[ofs + 7u] = kMiFlushDw;
+        ring[ofs + 8u] = 0;
+        ring[ofs + 9u] = 0;
+    }
+
+    const u32 new_tail = static_cast<u32>(((ofs + submit_dwords) * sizeof(u32)) % kIntelRingBytes);
     mm::DmaSyncForDevice(g_rcs_ring, 0, kIntelRingBytes);
     Mmio32Write(g, kIntelRcsTail, new_tail);
     *new_tail_out = new_tail;
@@ -234,6 +290,16 @@ bool PollColorBlt(const GpuInfo& g, u32 new_tail)
 }
 
 } // namespace
+
+bool IntelSafeModeEnabled()
+{
+    const char* cmdline = ::duetos::core::FindBootCmdline(0);
+    if (cmdline == nullptr)
+        return false;
+    return ::duetos::core::CmdlineMatches(cmdline, "intel_safe", "1") || CmdlineHasBareToken(cmdline, "intel_safe") ||
+           ::duetos::core::CmdlineMatches(cmdline, "hw-safe", "1") || CmdlineHasBareToken(cmdline, "nomodeset") ||
+           ::duetos::core::CmdlineMatches(cmdline, "nomodeset", "1");
+}
 
 void Probe(GpuInfo& g)
 {
@@ -316,10 +382,12 @@ void Probe(GpuInfo& g)
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "guc.bin");
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "huc.bin");
 
-    // Slice 5: detect connected panels by reading their EDID over GMBUS.
-    // Real-HW only — QEMU has no Intel device, so this is never reached
-    // there (Probe runs only for vendor=Intel 0x8086).
-    IntelDisplayProbe(g);
+    // Slice 5: detect connected panels by reading their EDID over GMBUS + DP-AUX.
+    // Real-HW only — gated on !intel_safe and verified Intel generation.
+    if (!IntelSafeModeEnabled() && IntelForcewakeProfile(g.device_id).verified_gen)
+    {
+        IntelDisplayProbe(g);
+    }
 }
 
 ::duetos::core::Result<void> Bringup(GpuInfo& g)
@@ -327,8 +395,19 @@ void Probe(GpuInfo& g)
     KLOG_TRACE_SCOPE("drivers/gpu/intel", "Bringup");
     if (g_brought_up)
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
-    if (g.mmio_virt == nullptr || !g.mmio_live)
+    if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    if (IntelSafeModeEnabled())
+    {
+        arch::SerialWrite("[gpu/intel] intel_safe mode active — ring bring-up skipped\n");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+    const ForcewakeProfile fw_prof = IntelForcewakeProfile(g.device_id);
+    if (!fw_prof.verified_gen)
+    {
+        arch::SerialWrite("[gpu/intel] unverified Intel device_id — ring bring-up skipped\n");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
 
     // Allocate the RCS ring backing. Zone::Dma32 so the engine sees
     // the address inside the 32-bit aperture without GTT
@@ -682,25 +761,42 @@ u32 IntelBltColorFillProbe(u32 argb)
         px[i] = 0xDEADBEEFu;
     mm::DmaSyncForDevice(surf, 0, 0x1000u);
 
-    // Fill an 8x1 rect at (0,0) of a one-page (4096-byte-pitch) surface.
-    const ColorBltPacket blt = EncodeColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb);
+    // Fill an 8x1 rect at (0,0) of a one-page (4096-byte-pitch) surface,
+    // selecting XY_FAST_COLOR_BLT on Gen12+/Xe/Arc/Xe2 or legacy XY_COLOR_BLT
+    // on Gen9–Gen11.
+    const bool use_fast_blt = (IntelSelectBltKind(g.device_id) == IntelBltKind::FastColorBlt);
+    const u64 need = use_fast_blt ? (kXyFastColorBltDwords + 4u) : (7u + 3u);
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / 4u;
     const u32 cur_tail = Mmio32(g, kIntelRcsTail);
     u64 ofs = (cur_tail / 4u) % ring_dwords;
-    constexpr u64 kNeed = 7u + 3u; // 7-dword BLT + 3-dword MI_FLUSH_DW (even)
-    if (ofs + kNeed > ring_dwords)
+    if (ofs + need > ring_dwords)
     {
         while (ofs < ring_dwords)
             ring[ofs++] = kIntelMiNoop;
         ofs = 0;
     }
-    for (u32 i = 0; i < 7; ++i)
-        ring[ofs + i] = blt.dw[i];
-    ring[ofs + 7] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
-    ring[ofs + 8] = 0;          // post-sync address = none
-    ring[ofs + 9] = 0;          // post-sync data = none
-    const u32 new_tail = static_cast<u32>(((ofs + kNeed) * 4u) % kIntelRingBytes);
+    if (use_fast_blt)
+    {
+        const bool target_sysmem = IntelForcewakeProfile(g.device_id).is_discrete;
+        const FastColorBltPacket fblt = EncodeFastColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb, target_sysmem);
+        for (u32 i = 0; i < kXyFastColorBltDwords; ++i)
+            ring[ofs + i] = fblt.dw[i];
+        ring[ofs + kXyFastColorBltDwords] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
+        ring[ofs + kXyFastColorBltDwords + 1u] = 0;     // post-sync address = none
+        ring[ofs + kXyFastColorBltDwords + 2u] = 0;     // post-sync data = none
+        ring[ofs + kXyFastColorBltDwords + 3u] = kIntelMiNoop;
+    }
+    else
+    {
+        const ColorBltPacket blt = EncodeColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb);
+        for (u32 i = 0; i < 7u; ++i)
+            ring[ofs + i] = blt.dw[i];
+        ring[ofs + 7u] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
+        ring[ofs + 8u] = 0;          // post-sync address = none
+        ring[ofs + 9u] = 0;          // post-sync data = none
+    }
+    const u32 new_tail = static_cast<u32>(((ofs + need) * 4u) % kIntelRingBytes);
     mm::DmaSyncForDevice(g_rcs_ring, 0, kIntelRingBytes);
     Mmio32Write(g, kIntelRcsTail, new_tail);
 

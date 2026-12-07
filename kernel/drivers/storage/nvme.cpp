@@ -1,32 +1,37 @@
 /*
  * DuetOS — NVMe storage driver: implementation.
  *
- * Companion to nvme.h — see there for the device-record shape,
- * block-layer integration, and v0 polling-IO contract.
+ * Companion to nvme.h / nvme_ns.h / nvme_quirks.h.
  *
  * WHAT
- *   Drives NVMe-over-PCIe controllers: discovers the doorbell
- *   stride, posts the admin SQ/CQ, identifies the controller
- *   and namespace 1, then stands up an I/O SQ/CQ for read/write.
- *   Hooks the block layer so /dev/nvme0n1 appears with a working
- *   ReadBlock / WriteBlock path.
+ *   Drives up to `kMaxNvmeControllers` (4) NVMe-over-PCIe controllers:
+ *   decodes 64-bit BAR0, CAP, CMB (CMBLOC/CMBSZ), HMB (HMPRE/HMMIN),
+ *   applies the real-hardware quirk table (Samsung 970/980/990, WD
+ *   SN770/SN850X, Crucial, SK hynix P41, Phison E18/E26, Intel 670p),
+ *   disables APST safely, issues Admin Set Features (Number of Queues
+ *   FID 0x07), reads read-only SMART/Health Log (LID 0x02), enumerates
+ *   active namespaces (CNS 0x02 + CNS 0x00), stands up I/O SQ/CQ with
+ *   optional MSI-X completion, and registers `nvme<c>n<k>` block devices.
  *
- * HOW
- *   Polling at v0 — no MSI-X, no interrupt thread. Each
- *   submission rings the doorbell; the caller spins on the CQ
- *   head. Acceptable because v0 has only one outstanding I/O
- *   at a time. MSI-X lands when the block layer grows
- *   queue-depth > 1.
- *
- *   Self-test (`NvmeMarkerSelfTest`) writes + reads a sentinel
- *   block at boot; failure quarantines the device instead of
- *   letting later writes corrupt user data.
+ * FL-04 FIX
+ *   Eliminates false `completion timed out (ms) 8000` under heavy QEMU
+ *   TCG load via:
+ *     - Explicit `__atomic_thread_fence(__ATOMIC_SEQ_CST)` barriers before
+ *       SQ tail doorbell writes and before every CQ phase read.
+ *     - One final lock-safe post-deadline CQ slot phase recheck via
+ *       `NvmeCompletionCheckAfterDeadline` before declaring timeout.
+ *     - Emulator-aware timeout scaling via `NvmeEvaluateTimeoutBudget`
+ *       (bare metal honors `CAP.TO * 500 + 500 ms`; emulator raises floor
+ *       to 15000 ms).
+ *     - `cq_irq_lock` + `cq_irq_seq` + `WaitQueueWakeAll` ordering so no
+ *       MSI-X completion wakeup is lost across SMP or TCG preemption.
  */
 
 #include "drivers/storage/nvme.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
@@ -43,6 +48,7 @@
 #include "mm/paging.h"
 #include "sched/sched.h"
 #include "security/driver_domain.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::storage
 {
@@ -52,13 +58,15 @@ namespace
 
 // --- NVMe controller register offsets (NVMe base spec 1.4, §3.1) -------------
 
-constexpr u64 kRegCap = 0x00;  // Capabilities (u64)
-constexpr u64 kRegVs = 0x08;   // Version (u32)
-constexpr u64 kRegCc = 0x14;   // Controller Configuration (u32)
-constexpr u64 kRegCsts = 0x1C; // Controller Status (u32)
-constexpr u64 kRegAqa = 0x24;  // Admin Queue Attributes (u32)
-constexpr u64 kRegAsq = 0x28;  // Admin SQ Base Address (u64)
-constexpr u64 kRegAcq = 0x30;  // Admin CQ Base Address (u64)
+constexpr u64 kRegCap = 0x00;    // Capabilities (u64)
+constexpr u64 kRegVs = 0x08;     // Version (u32)
+constexpr u64 kRegCc = 0x14;     // Controller Configuration (u32)
+constexpr u64 kRegCsts = 0x1C;   // Controller Status (u32)
+constexpr u64 kRegAqa = 0x24;    // Admin Queue Attributes (u32)
+constexpr u64 kRegAsq = 0x28;    // Admin SQ Base Address (u64)
+constexpr u64 kRegAcq = 0x30;    // Admin CQ Base Address (u64)
+constexpr u64 kRegCmbloc = 0x38; // Controller Memory Buffer Location (u32, NVMe 1.2+)
+constexpr u64 kRegCmbsz = 0x3C;  // Controller Memory Buffer Size (u32, NVMe 1.2+)
 constexpr u64 kDoorbellBase = 0x1000;
 
 // CC bits.
@@ -80,23 +88,20 @@ constexpr u8 kPciProgIfNvme = 0x02;
 constexpr u16 kPciCmdMmio = 1U << 1;
 constexpr u16 kPciCmdBusMaster = 1U << 2;
 
-// Admin command opcodes. Delete SQ/CQ (0x00/0x04) will land with
-// teardown; v0 bring-up only creates.
+// Admin command opcodes.
 constexpr u8 kAdminOpCreateSq = 0x01;
+constexpr u8 kAdminOpGetLogPage = 0x02;
 constexpr u8 kAdminOpCreateCq = 0x05;
 constexpr u8 kAdminOpIdentify = 0x06;
+constexpr u8 kAdminOpSetFeatures = 0x09;
 
 // NVM I/O opcodes.
-constexpr u8 kIoOpFlush = 0x00; // NVM Flush — commits the volatile write cache.
+constexpr u8 kIoOpFlush = 0x00;
 constexpr u8 kIoOpWrite = 0x01;
 constexpr u8 kIoOpRead = 0x02;
-constexpr u8 kIoOpDatasetManagement = 0x09; // DSM — used with AD=1 for Deallocate (TRIM).
+constexpr u8 kIoOpDatasetManagement = 0x09;
 
-// DSM range descriptor: 16 bytes per range, little-endian. NVMe
-// Base Spec §5.5.1. Up to 256 ranges per command (full 4 KiB
-// payload). v0 issues one range per BlockDeviceDiscard — coalescing
-// is a roadmap item but uncommon for a v0 workload anyway because
-// the FAT cluster allocator frees in small clumps.
+// DSM range descriptor: 16 bytes per range, little-endian. NVMe Base Spec §5.5.1.
 struct DsmRange
 {
     u32 context_attrs; // Access freq / latency hints — leave 0.
@@ -105,25 +110,17 @@ struct DsmRange
 };
 static_assert(sizeof(DsmRange) == 16, "NVMe DSM range descriptor must be 16 bytes");
 
-// DSM Attribute bits in CDW11. AD = Attribute - Deallocate (the TRIM hint).
+// DSM Attribute bits in CDW11. AD = Attribute - Deallocate (TRIM hint).
 constexpr u32 kDsmAttrDeallocate = 1U << 2;
 
-// Queue sizing. One 4 KiB page per SQ (64-byte entries -> 64 entries
-// fit) and one page per CQ (16-byte entries -> 256 entries fit). Cap
-// both at 64 so the SQ is the binding constraint and the CQ has
-// headroom that outpaces the SQ's in-flight limit. Controllers that
-// report CAP.MQES below these caps have their reported max used
-// instead.
+// Queue sizing caps. One 4 KiB page per SQ (64 x 64 B) and CQ (256 x 16 B).
 constexpr u32 kAdminQueueEntriesCap = 8;
 constexpr u32 kIoQueueEntriesCap = 64;
 
 constexpr u32 kSqEntryBytes = 64;
 constexpr u32 kCqEntryBytes = 16;
 
-// I/O staging buffer geometry. 16 pages = 64 KiB is a sweet spot:
-// big enough that a FAT cluster (4/8/16 KiB) or a GPT entry array
-// (16 KiB) lands in one command, small enough that a contiguous
-// frame-allocator run is practically always available.
+// I/O staging buffer geometry: 16 pages = 64 KiB contiguous DMA buffer.
 constexpr u32 kIoBufPages = 16;
 constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
 
@@ -131,9 +128,7 @@ constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
 constexpr u32 kPrpListEntryCount = mm::kPageSize / sizeof(u64);
 static_assert(kIoBufPages <= kPrpListEntryCount + 1, "staging buffer exceeds single-level PRP list reach");
 
-// Absolute fallback budget — even respecting CAP.TO we won't poll
-// forever if firmware is wedged. Roughly 10 seconds at a modern
-// CPU's pause cost; re-used only if HPET isn't available.
+// Fallback pause budget when HPET is unavailable.
 constexpr u64 kFallbackPauseBudget = 500ULL * 1000ULL * 1000ULL;
 
 struct alignas(64) SqEntry
@@ -168,67 +163,58 @@ struct Queue
     volatile CqEntry* cq;
     mm::PhysAddr sq_phys;
     mm::PhysAddr cq_phys;
-    u32 entries; // identical for sq + cq in this driver
+    u32 entries;
     u32 sq_tail;
     u32 cq_head;
     u32 expected_phase; // 1 on first pass; flips on wrap
     u32 id;             // queue id (0 = admin, >=1 = I/O)
-
-    // Serialises one submitter at a time over this queue pair.
-    //
-    // SubmitAndWait claims an SQ slot, writes 12 fields into it, bumps
-    // sq_tail, rings the doorbell, then polls/advances cq_head. NONE of
-    // that was synchronised, on a kernel where the block layer is
-    // reachable from any CPU. Two concurrent submitters therefore:
-    //   * read the same `sq_tail` and write the SAME slot, so one
-    //     command is silently overwritten before the device fetches it;
-    //   * both advance cq_head, so a completion is consumed by the
-    //     wrong waiter and the other spins until its deadline;
-    //   * share `g_ctrl.next_cid++`, a non-atomic RMW, so two in-flight
-    //     commands can carry the SAME command ID -- which is precisely
-    //     the field used to tell their completions apart.
-    // The 64 KiB DMA staging buffer is shared the same way, so the data
-    // itself interleaves even when the queue survives.
-    //
-    // A SLEEPING mutex, not a spinlock: SubmitAndWait blocks on
-    // `cq_wait` for the MSI-X completion.
     sched::Mutex lock;
 };
 
 struct NvmeNsCookie
 {
+    u32 ctrl_idx;
     u32 slot_idx;
     u32 nsid;
 };
 
-constexpr const char* kNvmeNsNames[kNvmeMaxNamespaces] = {
-    "nvme0n1", "nvme0n2", "nvme0n3", "nvme0n4", "nvme0n5", "nvme0n6", "nvme0n7", "nvme0n8",
+constexpr const char* kNvmeNsNames[kMaxNvmeControllers][kNvmeMaxNamespaces] = {
+    {"nvme0n1", "nvme0n2", "nvme0n3", "nvme0n4", "nvme0n5", "nvme0n6", "nvme0n7", "nvme0n8"},
+    {"nvme1n1", "nvme1n2", "nvme1n3", "nvme1n4", "nvme1n5", "nvme1n6", "nvme1n7", "nvme1n8"},
+    {"nvme2n1", "nvme2n2", "nvme2n3", "nvme2n4", "nvme2n5", "nvme2n6", "nvme2n7", "nvme2n8"},
+    {"nvme3n1", "nvme3n2", "nvme3n3", "nvme3n4", "nvme3n5", "nvme3n6", "nvme3n7", "nvme3n8"},
 };
 
 struct Controller
 {
+    u32 index;
     volatile u8* mmio;
     u64 cap;
+    u32 version;
     u32 doorbell_stride_bytes; // 4 << CAP.DSTRD
     u32 max_queue_entries;     // CAP.MQES + 1
     u64 cap_to_ms;             // CAP.TO * 500
-    u32 admin_queue_entries;   // min(kAdminQueueEntriesCap, max_queue_entries)
-    u32 io_queue_entries;      // min(kIoQueueEntriesCap, max_queue_entries)
-    u32 mps_min;               // CAP.MPSMIN (2^(12+MPSMIN) bytes)
-    u32 mps_max;               // CAP.MPSMAX
-    u32 mdts_max_bytes;        // Identify Controller MDTS translated to bytes; 0 = unlimited
+    u32 admin_queue_entries;
+    u32 io_queue_entries;
+    u32 mps_min;
+    u32 mps_max;
+    u32 mdts_max_bytes; // 0 = unlimited
     Queue admin;
     Queue io;
-    // Primary namespace (slot 0) mirrors kept for backward-compatible
-    // panic-write / self-test accessors.
+    // Primary namespace (slot 0) mirrors for panic-write / self-test shortcuts.
     u64 ns_sector_count;
     u32 ns_sector_size;
     // Multi-namespace fixed-capacity tables (up to kNvmeMaxNamespaces).
-    // Statically owned inside g_ctrl — zero KMalloc on init or S3 resume.
     NvmeNamespaceDesc namespaces[kNvmeMaxNamespaces];
     NvmeNsCookie ns_cookies[kNvmeMaxNamespaces];
-    u32 ns_block_handles[kNvmeMaxNamespaces];
-    u32 prev_ns_block_handles[kNvmeMaxNamespaces];
+    u32 ns_block_handles[kNvmeMaxNamespaces] = {
+        kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid,
+        kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid,
+    };
+    u32 prev_ns_block_handles[kNvmeMaxNamespaces] = {
+        kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid,
+        kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid, kBlockHandleInvalid,
+    };
     u32 ns_count;
     u32 next_cid;
     // Staging buffer + single-level PRP list. Allocated once at init.
@@ -236,31 +222,49 @@ struct Controller
     u8* io_buf_virt;
     mm::PhysAddr prp_list_phys;
     u64* prp_list_virt;
-    u32 block_handle;
+    u32 block_handle = kBlockHandleInvalid;
     bool online;
     bool has_pci_addr;
     pci::DeviceAddress pci_addr;
-    // Serialises lifecycle transitions (NvmeHandleDetach, NvmeReattach,
-    // NvmeTeardown) strictly outside staging_lock -> io.lock -> admin.lock.
+    u16 pci_vendor_id;
+    u16 pci_device_id;
+    bool bar0_is_64bit;
+    // Lock order when nested: lifecycle_lock -> staging_lock -> io.lock -> admin.lock.
+    // cq_irq_lock is a leaf spinlock (never held across blocking or KLOG calls).
     sched::Mutex lifecycle_lock;
-    // Serialises callers over the shared 64 KiB DMA staging buffer + PRP list
-    // outside SubmitAndWait's internal queue lock. Lock order when held:
-    // lifecycle_lock -> staging_lock -> io.lock -> admin.lock.
     sched::Mutex staging_lock;
-    // MSI-X state. `irq_vector` is non-zero when
-    // `PciMsixBindSimple` succeeded; in that case the I/O CQ is
-    // created with IEN=1 and SubmitAndWait blocks on `cq_wait`
-    // between polls instead of burning CPU. Polling-only fallback
-    // preserved for controllers that don't expose MSI-X.
+    sync::SpinLock cq_irq_lock;
+    u64 cq_irq_seq;
+    bool io_cq_ready_hint;
     u8 irq_vector;
     pci::MsixRoute msix_route;
     duetos::sched::WaitQueue cq_wait;
     bool suspended;
+    bool suspended_online;
     bool detached;
     bool pending_detach;
+    // Wave 23 capabilities, quirks, CMB, and SMART telemetry snapshot.
+    NvmeControllerCaps id_caps;
+    NvmeCmbInfo cmb;
+    NvmeQuirkMatch quirks;
+    NvmeSmartLog last_smart;
+    bool id_caps_valid;
 };
 
-constinit Controller g_ctrl = {};
+struct CachedNvmeCtrl
+{
+    pci::DeviceAddress pci_addr;
+    u64 bar0_phys;
+    u64 bar0_size;
+    bool bar0_is_64bit;
+    volatile u8* mmio;
+};
+
+constinit Controller g_ctrls[kMaxNvmeControllers] = {};
+constinit CachedNvmeCtrl g_cached_ctrls[kMaxNvmeControllers] = {};
+constinit u32 g_ctrl_count = 0;
+constinit bool g_nvme_init_done = false;
+constinit bool g_nvme_no_disk_write = false;
 constinit u32 g_nvme_in_flight = 0;
 constinit u32 g_nvme_lifecycle_busy = 0;
 
@@ -279,32 +283,27 @@ struct NvmeIoFlightScope
     NvmeIoFlightScope(const NvmeIoFlightScope&) = delete;
     NvmeIoFlightScope& operator=(const NvmeIoFlightScope&) = delete;
 };
-constinit pci::DeviceAddress g_cached_pci_addr = {};
-constinit u64 g_cached_bar0_phys = 0;
-constinit u64 g_cached_bar0_size = 0;
-constinit volatile u8* g_cached_mmio = nullptr;
 
-// Compute doorbell virtual address for a queue.
-volatile u32* SqTailDoorbell(u32 qid)
+volatile u32* SqTailDoorbell(Controller& ctrl, u32 qid)
 {
-    const u64 off = kDoorbellBase + (2 * qid) * g_ctrl.doorbell_stride_bytes;
-    return reinterpret_cast<volatile u32*>(g_ctrl.mmio + off);
+    const u64 off = kDoorbellBase + static_cast<u64>(2u * qid) * ctrl.doorbell_stride_bytes;
+    return reinterpret_cast<volatile u32*>(ctrl.mmio + off);
 }
 
-volatile u32* CqHeadDoorbell(u32 qid)
+volatile u32* CqHeadDoorbell(Controller& ctrl, u32 qid)
 {
-    const u64 off = kDoorbellBase + (2 * qid + 1) * g_ctrl.doorbell_stride_bytes;
-    return reinterpret_cast<volatile u32*>(g_ctrl.mmio + off);
+    const u64 off = kDoorbellBase + static_cast<u64>(2u * qid + 1u) * ctrl.doorbell_stride_bytes;
+    return reinterpret_cast<volatile u32*>(ctrl.mmio + off);
 }
 
-inline volatile u32& Reg32(u64 offset)
+inline volatile u32& Reg32(Controller& ctrl, u64 offset)
 {
-    return *reinterpret_cast<volatile u32*>(g_ctrl.mmio + offset);
+    return *reinterpret_cast<volatile u32*>(ctrl.mmio + offset);
 }
 
-inline volatile u64& Reg64(u64 offset)
+inline volatile u64& Reg64(Controller& ctrl, u64 offset)
 {
-    return *reinterpret_cast<volatile u64*>(g_ctrl.mmio + offset);
+    return *reinterpret_cast<volatile u64*>(ctrl.mmio + offset);
 }
 
 void CpuPause()
@@ -312,123 +311,92 @@ void CpuPause()
     asm volatile("pause" ::: "memory");
 }
 
-// All-ones is what a PCIe root complex synthesises for a read to a
-// device whose BAR decode is gone — the canonical "the controller
-// isn't there any more" signal. CSTS never legitimately reads all-ones
-// on a live controller (its upper bits are reserved-zero), so combined
-// with CFS (Controller Fatal Status) this is an unambiguous
-// surprise-removal / dead-controller sentinel.
 constexpr u32 kMmioGone = 0xFFFFFFFFu;
 
-// True when `csts` (a freshly-read CSTS word) says the controller is
-// gone or wedged: all-ones MMIO decode, or the latched fatal-status
-// bit. Unlike AHCI the NVMe completion slot lives in host RAM — a
-// removed device simply never writes the phase bit — so CSTS (which IS
-// MMIO) is the only reliable in-band "device vanished" signal.
 bool NvmeCstsGone(u32 csts)
 {
     return csts == kMmioGone || (csts & kCstsCfs) != 0;
 }
 
-// Latch the controller offline so every subsequent I/O fails fast (the
-// `!g_ctrl.online` guard at the top of each op) instead of re-burning
-// the full CAP.TO+500 ms completion budget against absent hardware.
-// Idempotent: only the first transition logs / fires, so a poll that
-// keeps observing the dead controller stays quiet after the first beat.
-// Leaves a WARN sentinel + an ArmedLog probe + a StorageError ereport
-// (so the FMA diagnosis engine correlates the loss) behind it.
-void NvmeMarkGone(u32 csts)
+void NvmeMarkGone(Controller& ctrl, u32 csts)
 {
-    if (!__atomic_exchange_n(&g_ctrl.online, false, __ATOMIC_SEQ_CST))
+    if (!__atomic_exchange_n(&ctrl.online, false, __ATOMIC_SEQ_CST))
+    {
         return;
-    // Defer full queue quiesce + block-handle unregister to NvmeHotplugPoll /
-    // NvmeHealthPoll so SubmitAndWait never inverts staging_lock -> io.lock.
-    __atomic_store_n(&g_ctrl.pending_detach, true, __ATOMIC_RELEASE);
-    KLOG_WARN_V("drivers/nvme", "controller vanished — marking offline (surprise-removal / fatal status)", csts);
+    }
+    __atomic_store_n(&ctrl.pending_detach, true, __ATOMIC_RELEASE);
+    KLOG_WARN_2V("drivers/nvme", "controller vanished — marking offline (surprise-removal / fatal status)", "ctrl",
+                 ctrl.index, "csts", csts);
     KBP_PROBE_V(::duetos::debug::ProbeId::kStorageDeviceGone, csts);
     ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::StorageError,
-                                     ::duetos::diag::fma::EreportSeverity::Critical, /*target_id=*/0, csts, 0,
-                                     "drv.nvme");
+                                     ::duetos::diag::fma::EreportSeverity::Critical, ctrl.index, csts, 0, "drv.nvme");
 }
 
-// True if HPET is online and ready to tell time. HpetReadCounter
-// returns 0 when HpetInit didn't land; we treat that as "no
-// wall-clock available" and fall back to a pause-count budget.
 bool HpetOnline()
 {
     return arch::HpetPeriodFemtoseconds() != 0;
 }
 
-// Compute an HPET counter deadline `ms` milliseconds in the future.
-// Only meaningful when HpetOnline() — caller must check.
 u64 HpetDeadlineMs(u64 ms)
 {
-    // ticks = ms * 1e12 / period_fs. Keep the divide last so the
-    // intermediate multiply doesn't lose precision.
     const u64 period_fs = arch::HpetPeriodFemtoseconds();
     const u64 ticks = (ms * 1'000'000'000'000ULL) / period_fs;
     return arch::HpetReadCounter() + ticks;
 }
 
-// Test whether `deadline` (as returned by HpetDeadlineMs) has passed.
-// Uses signed modular difference so HPET counter wraparound never stalls.
 bool HpetDeadlinePassed(u64 deadline)
 {
     return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
 }
 
-// Wait for CSTS.RDY to reach `expected` (0 or 1). Returns false on
-// timeout or controller fatal status; caller should bail out of
-// bring-up. Uses CAP.TO * 500 ms as the upper bound when HPET is
-// available; otherwise falls back to a fixed pause-count budget.
-bool WaitReady(u32 expected)
+bool WaitReady(Controller& ctrl, u32 expected)
 {
     const bool have_hpet = HpetOnline();
-    // CAP.TO is the worst-case wall-clock the controller is allowed
-    // to miss the transition by. Add a 500 ms cushion so we don't
-    // race the controller's own tick boundary.
-    const u64 budget_ms = g_ctrl.cap_to_ms + 500;
+    const u64 budget_ms = NvmeEvaluateTimeoutBudget(ctrl.cap_to_ms, arch::IsEmulator());
     const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0;
     u64 pause_iters = 0;
     for (;;)
     {
-        const u32 csts = Reg32(kRegCsts);
-        if (csts & kCstsCfs)
+        const u32 csts = Reg32(ctrl, kRegCsts);
+        if (csts == kMmioGone)
         {
-            // CSTS bit decode (NVMe Base Spec §3.1.6): RDY=0, CFS=1,
-            // SHST=3:2, NSSRO=4, PP=5. Surface them as a flag list
-            // alongside the raw hex so the operator sees "CFS|...".
+            core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "MMIO vanished during CSTS.RDY wait; ctrl",
+                               ctrl.index);
+            return false;
+        }
+        if ((csts & kCstsCfs) != 0u)
+        {
             core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "CSTS.CFS set during wait", csts);
             arch::SerialWrite("[E] drivers/nvme : CSTS bits [");
             bool first = true;
-            if (csts & 0x01)
+            if ((csts & 0x01u) != 0u)
             {
                 arch::SerialWrite("RDY");
                 first = false;
             }
-            if (csts & 0x02)
+            if ((csts & 0x02u) != 0u)
             {
                 if (!first)
                     arch::SerialWrite("|");
                 arch::SerialWrite("CFS");
                 first = false;
             }
-            const u32 shst = (csts >> 2) & 0x3;
-            if (shst != 0)
+            const u32 shst = (csts >> 2u) & 0x3u;
+            if (shst != 0u)
             {
                 if (!first)
                     arch::SerialWrite("|");
-                arch::SerialWrite(shst == 1 ? "SHST=processing" : (shst == 2 ? "SHST=complete" : "SHST=rsvd"));
+                arch::SerialWrite(shst == 1u ? "SHST=processing" : (shst == 2u ? "SHST=complete" : "SHST=rsvd"));
                 first = false;
             }
-            if (csts & 0x10)
+            if ((csts & 0x10u) != 0u)
             {
                 if (!first)
                     arch::SerialWrite("|");
                 arch::SerialWrite("NSSRO");
                 first = false;
             }
-            if (csts & 0x20)
+            if ((csts & 0x20u) != 0u)
             {
                 if (!first)
                     arch::SerialWrite("|");
@@ -445,6 +413,11 @@ bool WaitReady(u32 expected)
         {
             if (HpetDeadlinePassed(deadline))
             {
+                // Final CSTS recheck after deadline for host-scheduling jitter.
+                if ((Reg32(ctrl, kRegCsts) & kCstsReady) == expected)
+                {
+                    return true;
+                }
                 core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "CSTS.RDY wait timed out", "expected",
                                      expected, "budget_ms", budget_ms);
                 return false;
@@ -452,6 +425,10 @@ bool WaitReady(u32 expected)
         }
         else if (++pause_iters >= kFallbackPauseBudget)
         {
+            if ((Reg32(ctrl, kRegCsts) & kCstsReady) == expected)
+            {
+                return true;
+            }
             core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "CSTS.RDY wait timed out (no HPET); expected",
                                expected);
             return false;
@@ -460,7 +437,6 @@ bool WaitReady(u32 expected)
     }
 }
 
-// Zero a page via its direct-map alias.
 void ZeroFrame(mm::PhysAddr phys)
 {
     auto* bytes = static_cast<u8*>(mm::PhysToVirt(phys));
@@ -468,7 +444,6 @@ void ZeroFrame(mm::PhysAddr phys)
         bytes[i] = 0;
 }
 
-// Allocate + zero one DMA-safe page. Returns 0 on OOM.
 mm::PhysAddr AllocZeroedPage()
 {
     auto p_r = mm::AllocateFrame();
@@ -481,7 +456,6 @@ mm::PhysAddr AllocZeroedPage()
     return p;
 }
 
-// Stand up a Queue with one page each for SQ + CQ. Caller fills `id`.
 bool QueueInit(Queue& q, u32 entries, u32 id)
 {
     if (entries * kSqEntryBytes > mm::kPageSize || entries * kCqEntryBytes > mm::kPageSize)
@@ -492,10 +466,6 @@ bool QueueInit(Queue& q, u32 entries, u32 id)
     const mm::PhysAddr sq_phys = AllocZeroedPage();
     if (sq_phys == 0)
     {
-        // OOM during NVMe queue creation — admin or I/O queue can't
-        // come online without backing pages. Existing `core::Log`
-        // call above for the entries-exceed-page case set the
-        // pattern; route this OOM path through it too.
         KLOG_ERROR("drivers/nvme", "submission queue page allocation failed");
         return false;
     }
@@ -518,15 +488,6 @@ bool QueueInit(Queue& q, u32 entries, u32 id)
     return true;
 }
 
-// Set for the entire duration of any panic-time write (the single
-// chokepoint PanicWriteChunked, which both NvmePanicWriteDump and
-// NvmePanicWriteFixJournal funnel through). SubmitAndWait consults
-// this to force the CQ busy-wait path instead of WaitQueueBlock:
-// in panic/trap context the scheduler is not running and the
-// MSI-X completion ISR cannot make forward progress, so blocking
-// on the wait queue would wedge the box inside the panic handler
-// and silently lose the crash dump. Honoured even when MSI-X is
-// bound — matching the contract documented in the header.
 constinit bool g_panic_write_active = false;
 
 struct PanicWriteScope
@@ -535,22 +496,6 @@ struct PanicWriteScope
     ~PanicWriteScope() { g_panic_write_active = false; }
 };
 
-// Submit one command into `q` and poll its completion. `entry.cdw0`
-// must carry opcode; this helper fills in CID and returns true iff
-// the completion status field is zero. On failure the split SC/SCT
-// fields are logged so a real-disk error is triageable from the
-// boot log alone. Poll deadline is driven by CAP.TO (via HPET) with
-// a pause-count fallback for hosts that missed HPET init.
-// Holds `q.lock` for the submit->complete window, EXCEPT in panic
-// context.
-//
-// Skipping it there is deliberate and necessary, not a shortcut:
-// PanicBroadcastNmi has already halted every peer CPU, so there is no
-// concurrency left to guard against; the scheduler is not running, so a
-// sleeping mutex could never be acquired; and if some task happened to
-// hold this lock when the box panicked, waiting for it would wedge the
-// handler and silently lose the crash dump — the exact failure
-// g_panic_write_active exists to prevent on the completion path.
 struct QueueSubmitScope
 {
     sched::Mutex* m;
@@ -570,27 +515,55 @@ struct QueueSubmitScope
     QueueSubmitScope& operator=(const QueueSubmitScope&) = delete;
 };
 
-bool SubmitAndWait(Queue& q, SqEntry entry)
+bool CompleteCqSlot(Controller& ctrl, Queue& q, u32 head, u32 dw3, const SqEntry& entry, u32* out_cmd_specific)
 {
-    // Covers slot claim, the 12 field stores, the doorbell, and the
-    // completion poll — the whole sequence must be atomic with respect
-    // to another submitter or the queue state desynchronises.
+    const u32 cmd_specific = q.cq[head].cmd_specific;
+    if (out_cmd_specific != nullptr)
+    {
+        *out_cmd_specific = cmd_specific;
+    }
+    const u32 status_full = (dw3 >> 17u) & 0x7FFFu;
+    const u32 sc = status_full & 0xFFu;
+    const u32 sct = (status_full >> 8u) & 0x7u;
+    const u32 new_head = (head + 1u) % q.entries;
+    __atomic_store_n(&q.cq_head, new_head, __ATOMIC_RELEASE);
+    if (new_head == 0u)
+    {
+        __atomic_store_n(&q.expected_phase, q.expected_phase ^ 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&ctrl.io_cq_ready_hint, false, __ATOMIC_RELEASE);
+    // Ensure CQE fields are fully read before returning the slot to the controller.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *CqHeadDoorbell(ctrl, q.id) = new_head;
+    if (status_full != 0u)
+    {
+        const u8 op = static_cast<u8>(entry.cdw0 & 0xFFu);
+        const bool is_admin = (q.id == 0u);
+        core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "command failed", "sct", static_cast<u64>(sct),
+                             "sc", static_cast<u64>(sc));
+        core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  status", "name",
+                            NvmeStatusName(static_cast<u8>(sct), static_cast<u8>(sc)));
+        core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  opcode", "name",
+                            NvmeOpcodeName(is_admin ? 0 : 1, op));
+        return false;
+    }
+    return true;
+}
+
+bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_specific = nullptr)
+{
     QueueSubmitScope guard(q.lock);
 
-    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0 || g_ctrl.mmio == nullptr ||
-        (q.id != 0 && !__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE)))
+    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0u || ctrl.mmio == nullptr ||
+        (q.id != 0u && !__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE)))
     {
         return false;
     }
 
-    const u16 cid = static_cast<u16>(__atomic_fetch_add(&g_ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
-    // Preserve caller-supplied opcode; fuse = 0; CID in upper 16.
-    entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16);
+    const u16 cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+    entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16u);
 
     const u32 tail = q.sq_tail;
-    // Field-by-field to satisfy volatile — no implicit volatile
-    // assignment operator. Each write is a single 32/64-bit MMIO
-    // store, which is what the device expects anyway.
     volatile SqEntry& sq_slot = q.sq[tail];
     sq_slot.cdw0 = entry.cdw0;
     sq_slot.nsid = entry.nsid;
@@ -604,136 +577,106 @@ bool SubmitAndWait(Queue& q, SqEntry entry)
     sq_slot.cdw13 = entry.cdw13;
     sq_slot.cdw14 = entry.cdw14;
     sq_slot.cdw15 = entry.cdw15;
-    const u32 new_tail = (tail + 1) % q.entries;
+    const u32 new_tail = (tail + 1u) % q.entries;
     q.sq_tail = new_tail;
-    // Ensure every SQ-entry store above is globally visible BEFORE
-    // the doorbell write below. Without this fence, real-hardware
-    // NVMe controllers (Samsung, WD/SanDisk) routinely fetch a
-    // half-written SQ entry and either error out or DMA garbage —
-    // QEMU TCG silently allows the out-of-order behaviour, which is
-    // why the missing barrier didn't show up earlier.
-    asm volatile("sfence" ::: "memory");
-    *SqTailDoorbell(q.id) = new_tail;
 
-    // Poll the CQ slot at cq_head until its phase flips. CAP.TO is
-    // the spec-defined worst-case command completion time; add a
-    // 500 ms cushion the same way WaitReady does.
+    // FL-04(a): full memory barrier + store fence BEFORE ringing SQ tail doorbell
+    // so every SQE dword is globally visible to both real PCIe silicon and TCG.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    asm volatile("sfence" ::: "memory");
+    *SqTailDoorbell(ctrl, q.id) = new_tail;
+
     const bool have_hpet = HpetOnline();
-    const u64 budget_ms = g_ctrl.cap_to_ms + 500;
-    const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0;
+    // FL-04(c): honor silicon CAP.TO on bare metal; scale safely under TCG.
+    const u64 budget_ms = NvmeEvaluateTimeoutBudget(ctrl.cap_to_ms, arch::IsEmulator());
+    const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0u;
     const u32 head = q.cq_head;
     volatile CqEntry& cq_slot = q.cq[head];
-    u64 pause_iters = 0;
+    u64 pause_iters = 0u;
+
     for (;;)
     {
+        // FL-04(a): full memory barrier BEFORE reading CQ phase dword.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const u32 dw3 = cq_slot.cid_phase_status;
-        const u32 phase = (dw3 >> 16) & 0x1;
+        const u32 phase = (dw3 >> 16u) & 0x1u;
         if (phase == q.expected_phase)
         {
-            const u32 status_full = (dw3 >> 17) & 0x7FFF;
-            // Decode per NVMe spec §4.6.1:
-            //   SC  = bits 0..7  (status code)
-            //   SCT = bits 8..10 (status code type)
-            //   M   = bit 13     (more)
-            //   DNR = bit 14     (do not retry)
-            const u32 sc = status_full & 0xFF;
-            const u32 sct = (status_full >> 8) & 0x7;
-            const u32 new_head = (head + 1) % q.entries;
-            q.cq_head = new_head;
-            if (new_head == 0)
-            {
-                q.expected_phase ^= 1;
-            }
-            *CqHeadDoorbell(q.id) = new_head;
-            if (status_full != 0)
-            {
-                // Surface both the (sct, sc) pair AND the human-readable
-                // status name + the opcode name. A reader who's never
-                // memorised the NVMe spec figures sees "Internal Error"
-                // / "LBA Out of Range" / "Invalid Opcode" instead of
-                // chasing down `sct=0 sc=6` in a PDF.
-                const u8 op = static_cast<u8>(entry.cdw0 & 0xFFu);
-                const bool is_admin = (q.id == 0);
-                core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "command failed", "sct",
-                                     static_cast<u64>(sct), "sc", static_cast<u64>(sc));
-                core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  status", "name",
-                                    NvmeStatusName(static_cast<u8>(sct), static_cast<u8>(sc)));
-                core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  opcode", "name",
-                                    NvmeOpcodeName(is_admin ? 0 : 1, op));
-                return false;
-            }
-            return true;
+            return CompleteCqSlot(ctrl, q, head, dw3, entry, out_cmd_specific);
         }
-        // Still pending. Before paying the deadline check, ask whether
-        // the controller is even still there. A surprise-removed NVMe
-        // device never writes the CQ phase bit (the CQ lives in host
-        // RAM the absent device can't reach), so without this the loop
-        // would burn the full CAP.TO+500 ms budget on EVERY I/O to a
-        // yanked drive, and the controller would stay marked online.
-        // CSTS is MMIO: it reads all-ones once the BAR decode is gone
-        // and latches CFS on a fatal internal error — either means
-        // "stop polling, fail fast forever". The normal fast-completion
-        // path above returns before reaching this read, so a healthy
-        // controller never pays for it.
-        const u32 csts = Reg32(kRegCsts);
+
+        const u32 csts = Reg32(ctrl, kRegCsts);
         if (NvmeCstsGone(csts))
         {
-            NvmeMarkGone(csts);
+            NvmeMarkGone(ctrl, csts);
             return false;
         }
+
+        bool budget_expired = false;
         if (have_hpet)
         {
-            if (HpetDeadlinePassed(deadline))
-            {
-                core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "completion timed out (ms)", budget_ms);
-                return false;
-            }
+            budget_expired = HpetDeadlinePassed(deadline);
         }
         else if (++pause_iters >= kFallbackPauseBudget)
         {
-            core::Log(core::LogLevel::Error, "drivers/nvme", "completion timed out (no HPET)");
+            budget_expired = true;
+        }
+
+        if (budget_expired)
+        {
+            // FL-04(b): perform ONE final lock-safe CQ slot phase recheck after
+            // deadline expiry before logging timeout and failing. Prevents false
+            // timeouts when host OS scheduling stalls the guest right after DMA
+            // completion lands in RAM.
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const u32 final_dw3 = cq_slot.cid_phase_status;
+            if (NvmeCompletionCheckAfterDeadline(/*deadline_passed=*/true, final_dw3, q.expected_phase) ==
+                NvmeDeadlineOutcome::CompletedOnRecheck)
+            {
+                return CompleteCqSlot(ctrl, q, head, final_dw3, entry, out_cmd_specific);
+            }
+            if (have_hpet)
+            {
+                core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "completion timed out (ms)", budget_ms);
+            }
+            else
+            {
+                core::Log(core::LogLevel::Error, "drivers/nvme", "completion timed out (no HPET)");
+            }
             return false;
         }
 
-        // When MSI-X is bound AND we're on the I/O queue, block on
-        // the IRQ-signalled wait queue instead of burning CPU. The
-        // admin queue stays strictly polled — it's only used for
-        // bring-up, and blocking on a wait queue before the task
-        // scheduler is fully running would deadlock. The phase
-        // re-check under Cli is a fast path only: it skips the
-        // deschedule when the completion landed while we were
-        // deciding. It is NOT a lost-wakeup guard — the completion
-        // ISR runs on whichever CPU the MSI-X vector is routed to,
-        // so Cli on this CPU excludes nothing on SMP, and a wake
-        // landing between the re-check and the enqueue inside the
-        // block would find an empty queue. Hence the wait is TIMED:
-        // an untimed block would sleep forever on a live controller,
-        // and because it never returns, the CSTS surprise-removal
-        // escape and the CAP.TO+500 ms deadline above would never
-        // get to run again either. A timeout wake costs one tick and
-        // is a free retry — this loop re-reads the phase bit, CSTS
-        // and the deadline on every iteration — so the return value
-        // carries nothing we don't re-derive.
-        // Panic-time writes must NEVER block here: the scheduler is
-        // not running and the completion ISR cannot wake us, so we
-        // fall through to the CpuPause() busy-wait path instead.
-        if (g_ctrl.irq_vector != 0 && q.id != 0 && !g_panic_write_active)
+        // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
+        // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
+        // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
+        if (ctrl.irq_vector != 0u && q.id != 0u && !g_panic_write_active)
         {
+            u64 observed_seq = 0u;
+            bool ready_now = false;
+            {
+                sync::SpinLockGuard irq_guard(ctrl.cq_irq_lock);
+                observed_seq = __atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                const u32 dw3_locked = cq_slot.cid_phase_status;
+                if (((dw3_locked >> 16u) & 0x1u) == q.expected_phase)
+                {
+                    ready_now = true;
+                }
+            }
+            if (ready_now)
+            {
+                continue;
+            }
             duetos::arch::Cli();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             const u32 dw3_recheck = cq_slot.cid_phase_status;
-            const u32 phase_recheck = (dw3_recheck >> 16) & 0x1;
-            if (phase_recheck == q.expected_phase)
+            const bool seq_changed = (__atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
+            if (((dw3_recheck >> 16u) & 0x1u) == q.expected_phase || seq_changed)
             {
                 duetos::arch::Sti();
                 continue;
             }
-            // TIMED, not untimed: an ISR-woken wait that misses its wake
-            // (lost MSI-X completion) would otherwise block forever and
-            // defeat this function's own deadline loop.
-            duetos::sched::WaitQueueBlockTimeout(&g_ctrl.cq_wait, /*ticks=*/1);
-            // Resume IF state is the switching-out peer's, not ours — see the
-            // note in virtio_blk.cpp:320-323. Without this, SubmitAndWait
-            // returns IRQs-off to the block and VFS layers above it.
+            duetos::sched::WaitQueueBlockTimeout(&ctrl.cq_wait, /*ticks=*/1);
             duetos::arch::Sti();
         }
         else
@@ -745,139 +688,239 @@ bool SubmitAndWait(Queue& q, SqEntry entry)
 
 // --- PCI discovery + controller enable --------------------------------------
 
-const pci::Device* FindNvme()
-{
-    for (u64 i = 0; i < pci::PciDeviceCount(); ++i)
-    {
-        const pci::Device& d = pci::PciDevice(i);
-        if (d.class_code == kPciClassMassStorage && d.subclass == kPciSubclassNvm && d.prog_if == kPciProgIfNvme)
-        {
-            return &d;
-        }
-    }
-    return nullptr;
-}
-
 void EnablePciBusMaster(pci::DeviceAddress addr)
 {
-    // Command register is 16 bits at offset 0x04; Status is 16 bits at 0x06.
-    // Read both via PciConfigRead32 so we can write them back together.
     const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
-    const u16 status = static_cast<u16>(cmd_status >> 16);
-    u16 cmd = static_cast<u16>(cmd_status & 0xFFFF);
-    cmd |= (kPciCmdMmio | kPciCmdBusMaster);
-    const u32 updated = static_cast<u32>(cmd) | (static_cast<u32>(status) << 16);
+    const u16 status = static_cast<u16>(cmd_status >> 16u);
+    u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+    cmd = static_cast<u16>(cmd | kPciCmdMmio | kPciCmdBusMaster);
+    const u32 updated = static_cast<u32>(cmd) | (static_cast<u32>(status) << 16u);
     pci::PciConfigWrite32(addr, 0x04, updated);
 }
 
-bool ResetAndEnable(const pci::Device* dev)
+void RestoreCachedBar0(Controller& ctrl, const CachedNvmeCtrl& cached)
 {
-    // Clear CC.EN, wait for CSTS.RDY = 0.
-    const u32 cc_pre = Reg32(kRegCc);
-    Reg32(kRegCc) = cc_pre & ~kCcEnable;
-    if (!WaitReady(0))
+    if (cached.bar0_phys == 0u)
+    {
+        return;
+    }
+    const u32 cur_lo = pci::PciConfigRead32(ctrl.pci_addr, 0x10);
+    if (cur_lo == 0xFFFFFFFFu)
+    {
+        return;
+    }
+    const bool is_64 = cached.bar0_is_64bit || ((cur_lo & 0x6u) == 0x4u);
+    const u32 cur_hi = is_64 ? pci::PciConfigRead32(ctrl.pci_addr, 0x14) : 0u;
+    const u64 cur_addr = is_64 ? ((static_cast<u64>(cur_hi) << 32u) | static_cast<u64>(cur_lo & 0xFFFFFFF0u))
+                               : static_cast<u64>(cur_lo & 0xFFFFFFF0u);
+    if (cur_addr == 0u)
+    {
+        const u32 lo = static_cast<u32>(cached.bar0_phys & 0xFFFFFFF0ULL) | (cur_lo & 0xFu);
+        pci::PciConfigWrite32(ctrl.pci_addr, 0x10, lo);
+        if (is_64)
+        {
+            pci::PciConfigWrite32(ctrl.pci_addr, 0x14, static_cast<u32>(cached.bar0_phys >> 32u));
+        }
+    }
+}
+
+bool ResetAndEnable(Controller& ctrl)
+{
+    const u32 cc_pre = Reg32(ctrl, kRegCc);
+    Reg32(ctrl, kRegCc) = cc_pre & ~kCcEnable;
+    if (!WaitReady(ctrl, 0u))
     {
         return false;
     }
 
-    // Allocate admin queues using the per-controller cap derived
-    // from CAP.MQES. Fitness self-check first — if the controller
-    // reports MQES below our smallest admin queue, we can't bring
-    // it up.
-    if (g_ctrl.admin_queue_entries < 2)
+    if (ctrl.admin_queue_entries < 2u)
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "admin queue floor (2 entries) exceeds CAP.MQES+1",
-                           g_ctrl.admin_queue_entries);
+                           ctrl.admin_queue_entries);
         return false;
     }
-    if (!QueueInit(g_ctrl.admin, g_ctrl.admin_queue_entries, 0))
+    if (!QueueInit(ctrl.admin, ctrl.admin_queue_entries, 0u))
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "admin queue allocation failed");
         return false;
     }
 
-    // AQA: Admin SQ size in bits 0..11, CQ size in bits 16..27, both 0-based.
-    const u32 aqs0 = (g_ctrl.admin_queue_entries - 1) & 0xFFF;
-    const u32 aqa = aqs0 | (aqs0 << 16);
-    Reg32(kRegAqa) = aqa;
-    Reg64(kRegAsq) = g_ctrl.admin.sq_phys;
-    Reg64(kRegAcq) = g_ctrl.admin.cq_phys;
+    const u32 aqs0 = (ctrl.admin_queue_entries - 1u) & 0xFFFu;
+    const u32 aqa = aqs0 | (aqs0 << 16u);
+    Reg32(ctrl, kRegAqa) = aqa;
+    Reg64(ctrl, kRegAsq) = ctrl.admin.sq_phys;
+    Reg64(ctrl, kRegAcq) = ctrl.admin.cq_phys;
 
-    // CC: MPS = host page size encoding (0 for 4 KiB), CSS = 000
-    // (NVM command set), AMS = 000 (round robin), IOSQES = 6
-    // (64 bytes, log2), IOCQES = 4 (16 bytes, log2), EN = 1.
-    u32 cc = 0;
-    cc |= (kHostMpsEncoding & 0xF) << 7;
-    cc |= (6U << 16); // IOSQES
-    cc |= (4U << 20); // IOCQES
+    u32 cc = 0u;
+    cc |= (kHostMpsEncoding & 0xFu) << 7u;
+    cc |= (6U << 16u); // IOSQES = 64 B
+    cc |= (4U << 20u); // IOCQES = 16 B
     cc |= kCcEnable;
-    Reg32(kRegCc) = cc;
+    Reg32(ctrl, kRegCc) = cc;
 
-    if (!WaitReady(kCstsReady))
+    if (!WaitReady(ctrl, kCstsReady))
     {
         return false;
     }
 
-    core::Log(core::LogLevel::Info, "drivers/nvme", "controller enabled");
-    (void)dev;
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "controller enabled; ctrl", ctrl.index);
     return true;
 }
 
-// --- Identify + I/O queue creation ------------------------------------------
+// --- Identify, Quirks, APST, Set Features (FID 0x07), SMART Log --------------
 
-bool IdentifyController()
+bool IdentifyController(Controller& ctrl)
 {
     const mm::PhysAddr buf = AllocZeroedPage();
     if (buf == 0)
     {
-        // No backing page for the IDENTIFY data buffer — driver
-        // can't continue without controller metadata (LBA size,
-        // namespace count, vendor capabilities). Surface via klog
-        // so a panic-time replay carries the OOM cause.
         KLOG_ERROR("drivers/nvme", "IDENTIFY buffer page allocation failed");
         return false;
     }
     SqEntry e{};
     e.cdw0 = kAdminOpIdentify;
-    e.nsid = 0;
+    e.nsid = 0u;
     e.prp1 = buf;
-    e.cdw10 = 0x1; // CNS = Identify Controller
-    const bool ok = SubmitAndWait(g_ctrl.admin, e);
+    e.cdw10 = kNvmeCnsIdentifyCtrl; // CNS = Identify Controller
+    const bool ok = SubmitAndWait(ctrl, ctrl.admin, e);
     if (ok)
     {
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
-
-        // Model number is at byte offset 24, 40 bytes, space-padded
-        // ASCII. Copy the first 20 printable chars into a local
-        // NUL-terminated buffer and ship it through LogWithString
-        // — fixed-width padding stays, non-printables become '.'
-        // for safety.
-        static char model[21];
-        for (u32 i = 0; i < 20; ++i)
+        NvmeControllerCaps parsed{};
+        if (NvmeParseIdentifyControllerCaps(bytes, &parsed, static_cast<u32>(mm::kPageSize)))
         {
-            const char c = static_cast<char>(bytes[24 + i]);
-            model[i] = (c >= 0x20 && c < 0x7F) ? c : '.';
-        }
-        model[20] = 0;
-        core::LogWithString(core::LogLevel::Info, "drivers/nvme", "identify controller", "model", model);
+            ctrl.id_caps = parsed;
+            ctrl.id_caps_valid = true;
+            ctrl.mdts_max_bytes = parsed.mdts_max_bytes;
 
-        // MDTS (byte 77): Maximum Data Transfer Size in units of
-        // CAP.MPSMIN pages. 0 == unlimited. We translate to bytes
-        // against the HOST page size since that's the unit every
-        // I/O caller will care about; MPSMIN and our host page are
-        // both 4 KiB when validation passed, so the translation is
-        // a pass-through. A controller with MPSMIN > 0 that still
-        // accepted enable is a contradiction, so we'd refuse it
-        // further down the init path.
-        const u8 mdts = bytes[77];
-        g_ctrl.mdts_max_bytes = (mdts == 0) ? 0 : (mm::kPageSize << mdts);
-        core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "MDTS max bytes (0=unlimited)", g_ctrl.mdts_max_bytes);
+            core::LogWithString(core::LogLevel::Info, "drivers/nvme", "identify controller", "model",
+                                ctrl.id_caps.model);
+            core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "MDTS max bytes (0=unlimited)",
+                               ctrl.mdts_max_bytes);
+            if (ctrl.id_caps.hmb_supported)
+            {
+                core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "HMB capability", "hmpre_pages",
+                                     ctrl.id_caps.hmb_preferred_pages, "hmmin_pages", ctrl.id_caps.hmb_min_pages);
+            }
+            if (ctrl.id_caps.apst_supported)
+            {
+                core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "APST supported; power states",
+                                   static_cast<u64>(ctrl.id_caps.npss) + 1u);
+            }
+
+            // Look up real-hardware NVMe quirks by PCI VID/DID + model string.
+            ctrl.quirks = NvmeLookupQuirks(ctrl.pci_vendor_id, ctrl.pci_device_id, ctrl.id_caps.model);
+            if (ctrl.quirks.matched)
+            {
+                core::LogWithString(core::LogLevel::Info, "drivers/nvme", "quirk profile matched", "drive",
+                                    ctrl.quirks.name);
+                core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "  quirk flags", "flags", ctrl.quirks.flags,
+                                     "max_qd", ctrl.quirks.max_queue_depth);
+                ctrl.io_queue_entries =
+                    NvmeApplyQueueDepthQuirk(kIoQueueEntriesCap, ctrl.max_queue_entries, ctrl.quirks);
+            }
+        }
     }
     mm::FreeFrame(buf);
     return ok;
 }
 
-u32 IdentifyActiveNamespaceList(u32* out_nsids, u32 cap)
+void ConfigurePowerAndQueues(Controller& ctrl)
+{
+    // Safe APST disable (FID 0x0C, APSTE=0): prevents consumer M.2 SSDs from
+    // entering non-operational deep sleep states (PS3/PS4) and dropping off
+    // PCIe under idle polling. Non-fatal if controller declines.
+    const bool want_disable_apst =
+        (ctrl.id_caps_valid && ctrl.id_caps.apst_supported) || ((ctrl.quirks.flags & kNvmeQuirkDisableApst) != 0u);
+    if (want_disable_apst)
+    {
+        SqEntry apst{};
+        apst.cdw0 = kAdminOpSetFeatures;
+        apst.cdw10 = kNvmeFeatApst; // FID = 0x0C, SV = 0
+        apst.cdw11 = 0u;            // APSTE = 0 (disable autonomous transitions)
+        if (SubmitAndWait(ctrl, ctrl.admin, apst))
+        {
+            core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "APST disabled safely; ctrl", ctrl.index);
+        }
+        else
+        {
+            core::LogWithValue(core::LogLevel::Warn, "drivers/nvme", "APST disable Set Features rejected; ctrl",
+                               ctrl.index);
+        }
+    }
+
+    // Power Management active state (FID 0x02, PS=0) for latency-sensitive quirks.
+    if ((ctrl.quirks.flags & kNvmeQuirkForcePmActive) != 0u)
+    {
+        SqEntry pm{};
+        pm.cdw0 = kAdminOpSetFeatures;
+        pm.cdw10 = kNvmeFeatPowerMgmt; // FID = 0x02
+        pm.cdw11 = 0u;                 // PS = 0 (full operational power state)
+        (void)SubmitAndWait(ctrl, ctrl.admin, pm);
+    }
+
+    // Admin Set Features: Number of Queues (FID 0x07). Real silicon requires
+    // requesting I/O SQ/CQ allocation before Create I/O CQ/SQ (NSQR=0, NCQR=0
+    // requests 1 I/O SQ and 1 I/O CQ, 0-based).
+    SqEntry numq{};
+    numq.cdw0 = kAdminOpSetFeatures;
+    numq.cdw10 = kNvmeFeatNumberOfQueues; // FID = 0x07
+    numq.cdw11 = 0u;                      // NCQR=0 (1 CQ), NSQR=0 (1 SQ)
+    u32 alloc_dw0 = 0u;
+    if (SubmitAndWait(ctrl, ctrl.admin, numq, &alloc_dw0))
+    {
+        const u32 nsqa = (alloc_dw0 & 0xFFFFu) + 1u;
+        const u32 ncqa = ((alloc_dw0 >> 16u) & 0xFFFFu) + 1u;
+        core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "Set Features Number of Queues", "sq_alloc", nsqa,
+                             "cq_alloc", ncqa);
+    }
+    else
+    {
+        core::LogWithValue(core::LogLevel::Warn, "drivers/nvme",
+                           "Set Features (Number of Queues) rejected — continuing; ctrl", ctrl.index);
+    }
+}
+
+bool ReadSmartLogInternal(Controller& ctrl, NvmeSmartLog* out)
+{
+    if (out != nullptr)
+    {
+        *out = NvmeSmartLog{};
+    }
+    if (out == nullptr || ctrl.mmio == nullptr || ctrl.admin.sq == nullptr)
+    {
+        return false;
+    }
+
+    const mm::PhysAddr buf = AllocZeroedPage();
+    if (buf == 0)
+    {
+        return false;
+    }
+
+    // NVMe Base Spec §5.14.1.2: LID=0x02, NSID=0xFFFFFFFF, 512 bytes = 128 dwords
+    // (NUMD = 127, 0-based; fits in both NVMe 1.0 12-bit and 1.2+ 16-bit NUMDL).
+    SqEntry e{};
+    e.cdw0 = kAdminOpGetLogPage;
+    e.nsid = kNvmeBroadcastNsid;
+    e.prp1 = buf;
+    e.cdw10 = static_cast<u32>(kNvmeLogIdSmartHealth) | (127u << 16u);
+    const bool cmd_ok = SubmitAndWait(ctrl, ctrl.admin, e);
+    bool parsed = false;
+    if (cmd_ok)
+    {
+        const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
+        parsed = NvmeParseSmartHealthLog(bytes, out);
+        if (parsed)
+        {
+            ctrl.last_smart = *out;
+        }
+    }
+    mm::FreeFrame(buf);
+    return parsed;
+}
+
+u32 IdentifyActiveNamespaceList(Controller& ctrl, u32* out_nsids, u32 cap)
 {
     const mm::PhysAddr buf = AllocZeroedPage();
     if (buf == 0)
@@ -888,9 +931,9 @@ u32 IdentifyActiveNamespaceList(u32* out_nsids, u32 cap)
     e.cdw0 = kAdminOpIdentify;
     e.nsid = 0u;
     e.prp1 = buf;
-    e.cdw10 = kNvmeCnsActiveNsList; // CNS = Active Namespace ID List (0x02)
+    e.cdw10 = kNvmeCnsActiveNsList;
     u32 found = 0u;
-    if (SubmitAndWait(g_ctrl.admin, e))
+    if (SubmitAndWait(ctrl, ctrl.admin, e))
     {
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
         found = NvmeParseActiveNamespaceList(bytes, out_nsids, cap);
@@ -899,7 +942,7 @@ u32 IdentifyActiveNamespaceList(u32* out_nsids, u32 cap)
     return found;
 }
 
-bool IdentifyNamespace(u32 nsid, NvmeNamespaceDesc* out)
+bool IdentifyNamespace(Controller& ctrl, u32 nsid, NvmeNamespaceDesc* out)
 {
     if (nsid == 0u || out == nullptr)
     {
@@ -914,8 +957,8 @@ bool IdentifyNamespace(u32 nsid, NvmeNamespaceDesc* out)
     e.cdw0 = kAdminOpIdentify;
     e.nsid = nsid;
     e.prp1 = buf;
-    e.cdw10 = kNvmeCnsIdentifyNs; // CNS = Identify Namespace (0x00)
-    const bool cmd_ok = SubmitAndWait(g_ctrl.admin, e);
+    e.cdw10 = kNvmeCnsIdentifyNs;
+    const bool cmd_ok = SubmitAndWait(ctrl, ctrl.admin, e);
     bool parsed = false;
     if (cmd_ok)
     {
@@ -926,244 +969,264 @@ bool IdentifyNamespace(u32 nsid, NvmeNamespaceDesc* out)
     return parsed;
 }
 
-bool EnumerateNamespaces()
+bool EnumerateNamespaces(Controller& ctrl)
 {
-    g_ctrl.ns_count = 0u;
-    g_ctrl.ns_sector_count = 0u;
-    g_ctrl.ns_sector_size = 0u;
+    ctrl.ns_count = 0u;
+    ctrl.ns_sector_count = 0u;
+    ctrl.ns_sector_size = 0u;
     for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
     {
-        g_ctrl.namespaces[i] = NvmeNamespaceDesc{};
-        g_ctrl.ns_cookies[i] = NvmeNsCookie{i, 0u};
-        g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        ctrl.namespaces[i] = NvmeNamespaceDesc{};
+        ctrl.ns_cookies[i] = NvmeNsCookie{ctrl.index, i, 0u};
+        ctrl.ns_block_handles[i] = kBlockHandleInvalid;
     }
 
     u32 candidate_nsids[kNvmeMaxNamespaces] = {};
-    u32 candidate_count = IdentifyActiveNamespaceList(candidate_nsids, kNvmeMaxNamespaces);
+    u32 candidate_count = IdentifyActiveNamespaceList(ctrl, candidate_nsids, kNvmeMaxNamespaces);
     bool used_fallback = false;
     if (candidate_count == 0u)
     {
-        // Older / minimal controllers (or NVMe 1.0 silicon) may reject CNS=0x02
-        // or return an empty list; fall back cleanly to namespace 1.
         candidate_nsids[0] = 1u;
         candidate_count = 1u;
         used_fallback = true;
     }
 
-    for (u32 i = 0u; i < candidate_count && g_ctrl.ns_count < kNvmeMaxNamespaces; ++i)
+    for (u32 i = 0u; i < candidate_count && ctrl.ns_count < kNvmeMaxNamespaces; ++i)
     {
         NvmeNamespaceDesc desc{};
-        if (!IdentifyNamespace(candidate_nsids[i], &desc))
+        if (!IdentifyNamespace(ctrl, candidate_nsids[i], &desc))
         {
             continue;
         }
-        const u32 slot = g_ctrl.ns_count;
-        g_ctrl.namespaces[slot] = desc;
-        g_ctrl.ns_cookies[slot] = NvmeNsCookie{slot, desc.nsid};
-        g_ctrl.ns_block_handles[slot] = kBlockHandleInvalid;
-        ++g_ctrl.ns_count;
+        const u32 slot = ctrl.ns_count;
+        ctrl.namespaces[slot] = desc;
+        ctrl.ns_cookies[slot] = NvmeNsCookie{ctrl.index, slot, desc.nsid};
+        ctrl.ns_block_handles[slot] = kBlockHandleInvalid;
+        ++ctrl.ns_count;
         core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "namespace geometry", "nsid", desc.nsid, "sectors",
                              desc.sector_count);
         core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "  format", "bytes/sec", desc.sector_size,
                              "meta_bytes", desc.metadata_bytes);
     }
 
-    // If CNS=0x02 returned NSIDs that all failed Identify, try NSID=1 once.
-    if (g_ctrl.ns_count == 0u && !used_fallback)
+    if (ctrl.ns_count == 0u && !used_fallback)
     {
         NvmeNamespaceDesc desc{};
-        if (IdentifyNamespace(1u, &desc))
+        if (IdentifyNamespace(ctrl, 1u, &desc))
         {
-            g_ctrl.namespaces[0] = desc;
-            g_ctrl.ns_cookies[0] = NvmeNsCookie{0u, desc.nsid};
-            g_ctrl.ns_block_handles[0] = kBlockHandleInvalid;
-            g_ctrl.ns_count = 1u;
+            ctrl.namespaces[0] = desc;
+            ctrl.ns_cookies[0] = NvmeNsCookie{ctrl.index, 0u, desc.nsid};
+            ctrl.ns_block_handles[0] = kBlockHandleInvalid;
+            ctrl.ns_count = 1u;
             core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "fallback namespace 1 geometry", "sectors",
                                  desc.sector_count, "bytes/sec", desc.sector_size);
         }
     }
 
-    if (g_ctrl.ns_count == 0u)
+    if (ctrl.ns_count == 0u)
     {
         core::Log(core::LogLevel::Error, "drivers/nvme", "no active namespaces discovered");
         return false;
     }
 
-    g_ctrl.ns_sector_count = g_ctrl.namespaces[0].sector_count;
-    g_ctrl.ns_sector_size = g_ctrl.namespaces[0].sector_size;
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "active namespaces enumerated", g_ctrl.ns_count);
+    ctrl.ns_sector_count = ctrl.namespaces[0].sector_count;
+    ctrl.ns_sector_size = ctrl.namespaces[0].sector_size;
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "active namespaces enumerated", ctrl.ns_count);
     return true;
 }
 
-// MSI-X IRQ handler. Hardware asserts the vector whenever an
-// entry lands on the I/O CQ with its phase bit flipped; the
-// handler's only job is to wake any task blocked in
-// SubmitAndWait. Acknowledgement happens on the CQ side via the
-// head-doorbell write the completion-processing path already
-// does. NVMe has no device-level "IRQ pending" register to clear
-// (unlike xHCI's IMAN.IP); the head-doorbell + CQ phase bits are
-// the only state.
-void NvmeIrqHandler()
+// Per-controller MSI-X IRQ handler. Acquires leaf `cq_irq_lock` (interrupts
+// disabled) to fence + inspect CQ phase and bump `cq_irq_seq`, releases
+// `cq_irq_lock`, then calls `WaitQueueWakeAll(&ctrl.cq_wait)` so no wake is
+// lost and no lock-order inversion or KLOG-under-spinlock can occur.
+void NvmeIrqHandlerFor(u32 ctrl_idx)
 {
-    duetos::sched::WaitQueueWakeOne(&g_ctrl.cq_wait);
+    if (ctrl_idx >= kMaxNvmeControllers)
+    {
+        return;
+    }
+    Controller& ctrl = g_ctrls[ctrl_idx];
+    {
+        sync::SpinLockGuard irq_guard(ctrl.cq_irq_lock);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (ctrl.io.cq != nullptr && ctrl.io.entries != 0u)
+        {
+            const u32 head = __atomic_load_n(&ctrl.io.cq_head, __ATOMIC_ACQUIRE);
+            const u32 exp_phase = __atomic_load_n(&ctrl.io.expected_phase, __ATOMIC_ACQUIRE);
+            if (head < ctrl.io.entries)
+            {
+                const u32 dw3 = ctrl.io.cq[head].cid_phase_status;
+                if (((dw3 >> 16u) & 0x1u) == exp_phase)
+                {
+                    __atomic_store_n(&ctrl.io_cq_ready_hint, true, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        __atomic_fetch_add(&ctrl.cq_irq_seq, 1u, __ATOMIC_SEQ_CST);
+    }
+    duetos::sched::WaitQueueWakeAll(&ctrl.cq_wait);
 }
 
-bool CreateIoQueues()
+void NvmeIrqHandler0()
 {
-    if (g_ctrl.io_queue_entries < 2)
+    NvmeIrqHandlerFor(0u);
+}
+
+void NvmeIrqHandler1()
+{
+    NvmeIrqHandlerFor(1u);
+}
+
+void NvmeIrqHandler2()
+{
+    NvmeIrqHandlerFor(2u);
+}
+
+void NvmeIrqHandler3()
+{
+    NvmeIrqHandlerFor(3u);
+}
+
+constexpr arch::IrqHandler kNvmeIrqHandlers[kMaxNvmeControllers] = {
+    &NvmeIrqHandler0,
+    &NvmeIrqHandler1,
+    &NvmeIrqHandler2,
+    &NvmeIrqHandler3,
+};
+
+bool CreateIoQueues(Controller& ctrl)
+{
+    if (ctrl.io_queue_entries < 2u)
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "I/O queue floor (2 entries) exceeds CAP.MQES+1",
-                           g_ctrl.io_queue_entries);
+                           ctrl.io_queue_entries);
         return false;
     }
-    if (!QueueInit(g_ctrl.io, g_ctrl.io_queue_entries, 1))
+    if (!QueueInit(ctrl.io, ctrl.io_queue_entries, 1u))
     {
         return false;
     }
 
-    const u32 qs0 = (g_ctrl.io_queue_entries - 1) & 0xFFFF;
+    const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
 
-    // Create I/O CQ first — the SQ references it.
     SqEntry cq_cmd{};
     cq_cmd.cdw0 = kAdminOpCreateCq;
-    cq_cmd.prp1 = g_ctrl.io.cq_phys;
-    // DW10: bits 0..15 = QID, bits 16..31 = Queue Size (0-based).
-    cq_cmd.cdw10 = (1 & 0xFFFF) | (qs0 << 16);
-    // DW11: bit 0 = PC (physically contiguous); bit 1 = IEN
-    // (Interrupt Enable); bits 16..31 = IV (Interrupt Vector,
-    // index into the MSI-X table we programmed). Arm IEN + IV=0
-    // only when we successfully bound a vector; otherwise leave
-    // IEN clear so the controller never generates MSIs we can't
-    // receive.
-    cq_cmd.cdw11 = 0x1;
-    if (g_ctrl.irq_vector != 0)
+    cq_cmd.prp1 = ctrl.io.cq_phys;
+    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    cq_cmd.cdw11 = 0x1u;
+    if (ctrl.irq_vector != 0u)
     {
-        cq_cmd.cdw11 |= (1u << 1); // IEN
-        // IV already 0 (we use MSI-X table entry 0).
+        cq_cmd.cdw11 |= (1u << 1u); // IEN
     }
-    if (!SubmitAndWait(g_ctrl.admin, cq_cmd))
+    if (!SubmitAndWait(ctrl, ctrl.admin, cq_cmd))
     {
         return false;
     }
 
     SqEntry sq_cmd{};
     sq_cmd.cdw0 = kAdminOpCreateSq;
-    sq_cmd.prp1 = g_ctrl.io.sq_phys;
-    sq_cmd.cdw10 = (1 & 0xFFFF) | (qs0 << 16);
-    // DW11: bit 0 = PC, bits 16..31 = CQID = 1.
-    sq_cmd.cdw11 = 0x1 | (1U << 16);
-    if (!SubmitAndWait(g_ctrl.admin, sq_cmd))
+    sq_cmd.prp1 = ctrl.io.sq_phys;
+    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    sq_cmd.cdw11 = 0x1u | (1U << 16u); // PC=1, CQID=1
+    if (!SubmitAndWait(ctrl, ctrl.admin, sq_cmd))
     {
         return false;
     }
 
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "I/O queue pair online (qid=1), entries",
-                       g_ctrl.io_queue_entries);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "I/O queue pair online (qid=1)", "ctrl", ctrl.index,
+                         "entries", ctrl.io_queue_entries);
     return true;
 }
 
 // --- BlockDevice vtable -----------------------------------------------------
 
-// Build PRP1 / PRP2 for a staging-buffer-backed transfer of
-// `byte_count` bytes. The staging buffer is always page-aligned, so
-// PRP1 is the staging base and PRP2 either references a second page
-// directly (two-page transfers) or a PRP list page populated with
-// each remaining page's physical address. The PRP list is single-
-// level — one 4 KiB page holds 512 entries, reaching 2 MiB of
-// payload past PRP1, well above our 16-page (64 KiB) staging cap.
-void BuildPrp(u32 byte_count, u64* prp1_out, u64* prp2_out)
+void BuildPrp(Controller& ctrl, u32 byte_count, u64* prp1_out, u64* prp2_out)
 {
-    const u64 base = g_ctrl.io_buf_phys;
+    const u64 base = ctrl.io_buf_phys;
     if (byte_count <= mm::kPageSize)
     {
         *prp1_out = base;
         *prp2_out = 0;
         return;
     }
-    if (byte_count <= 2 * mm::kPageSize)
+    if (byte_count <= 2u * mm::kPageSize)
     {
         *prp1_out = base;
         *prp2_out = base + mm::kPageSize;
         return;
     }
-    // 3+ pages — use the PRP list. List entries cover pages 2..N-1
-    // (0-indexed). Page 0 goes in PRP1; each subsequent page's
-    // physical address lands in prp_list[i-1].
-    const u32 page_count = (byte_count + mm::kPageSize - 1) / mm::kPageSize;
+    const u32 page_count = (byte_count + static_cast<u32>(mm::kPageSize) - 1u) / static_cast<u32>(mm::kPageSize);
     *prp1_out = base;
-    *prp2_out = g_ctrl.prp_list_phys;
-    for (u32 i = 1; i < page_count; ++i)
+    *prp2_out = ctrl.prp_list_phys;
+    for (u32 i = 1u; i < page_count; ++i)
     {
-        g_ctrl.prp_list_virt[i - 1] = base + static_cast<u64>(i) * mm::kPageSize;
+        ctrl.prp_list_virt[i - 1u] = base + static_cast<u64>(i) * mm::kPageSize;
     }
 }
 
-bool ResolveNsCookie(void* cookie, NvmeNamespaceDesc* out_ns)
+bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out_ns)
 {
-    if (cookie == nullptr || out_ns == nullptr)
+    if (cookie == nullptr || out_ctrl == nullptr || out_ns == nullptr)
     {
         return false;
     }
     const auto* ns_cookie = static_cast<const NvmeNsCookie*>(cookie);
-    const u32 slot = ns_cookie->slot_idx;
-    if (slot >= g_ctrl.ns_count || slot >= kNvmeMaxNamespaces)
+    if (ns_cookie->ctrl_idx >= kMaxNvmeControllers)
     {
         return false;
     }
-    const NvmeNamespaceDesc& ns = g_ctrl.namespaces[slot];
+    Controller& ctrl = g_ctrls[ns_cookie->ctrl_idx];
+    const u32 slot = ns_cookie->slot_idx;
+    if (slot >= ctrl.ns_count || slot >= kNvmeMaxNamespaces)
+    {
+        return false;
+    }
+    const NvmeNamespaceDesc& ns = ctrl.namespaces[slot];
     if (!ns.active || ns.nsid == 0u || ns.nsid != ns_cookie->nsid || ns.sector_size == 0u || ns.sector_count == 0u)
     {
         return false;
     }
+    *out_ctrl = &ctrl;
     *out_ns = ns;
     return true;
 }
 
-i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
+i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
 {
+    if (write && !NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return -1;
+    }
     NvmeIoFlightScope flight;
     if (count == 0u)
     {
         return -1;
     }
-    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
+    if (!__atomic_load_n(&ctrl.online, __ATOMIC_SEQ_CST))
     {
         return -1;
     }
-    // Caller-supplied buffer is required for non-zero counts. A null
-    // here would silently dereference inside the copy loops below.
     if (user_buf == nullptr)
     {
         return -1;
     }
     const u32 ss = ns.sector_size;
-    // ns.sector_size is validated during EnumerateNamespaces and
-    // should never be zero on an `online` controller. Guard rather
-    // than divide-by-zero.
     if (ss == 0u || ns.nsid == 0u)
     {
         return -1;
     }
-    // LBA range check: the namespace exposes a finite set of LBAs;
-    // a request that runs off the end is a caller bug. Without this
-    // guard we'd happily issue an out-of-range NVMe Read/Write and
-    // the controller would either reject (best case) or return
-    // garbage from outside the namespace.
     const u64 last_lba = lba + (count - 1u);
     if (last_lba < lba || last_lba >= ns.sector_count)
     {
         return -1;
     }
-    // Per-command cap is the lesser of our staging-buffer size and
-    // the controller's MDTS (when set). Callers doing larger I/O
-    // must loop over this limit — the block layer already does.
     u32 per_cmd_bytes = kIoBufBytes;
-    if (g_ctrl.mdts_max_bytes != 0 && g_ctrl.mdts_max_bytes < per_cmd_bytes)
+    if (ctrl.mdts_max_bytes != 0u && ctrl.mdts_max_bytes < per_cmd_bytes)
     {
-        per_cmd_bytes = g_ctrl.mdts_max_bytes;
+        per_cmd_bytes = ctrl.mdts_max_bytes;
     }
     const u32 per_cmd_max_sectors = per_cmd_bytes / ss;
-    if (per_cmd_max_sectors == 0 || count > per_cmd_max_sectors)
+    if (per_cmd_max_sectors == 0u || count > per_cmd_max_sectors)
     {
         return -1;
     }
@@ -1171,11 +1234,9 @@ i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* 
     auto* bytes = static_cast<u8*>(user_buf);
     const u64 total_bytes = static_cast<u64>(count) * ss;
 
-    // Serialise access to the controller's shared staging buffer + PRP list
-    // across SMP callers so concurrent Read/Write requests cannot overwrite
-    // each other's DMA payload or PRP entries.
-    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
-    if (!g_ctrl.online || g_ctrl.io_buf_virt == nullptr || g_ctrl.prp_list_virt == nullptr)
+    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.io_buf_virt == nullptr ||
+        ctrl.prp_list_virt == nullptr)
     {
         return -1;
     }
@@ -1183,25 +1244,23 @@ i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* 
     if (write)
     {
         for (u64 i = 0; i < total_bytes; ++i)
-            g_ctrl.io_buf_virt[i] = bytes[i];
+            ctrl.io_buf_virt[i] = bytes[i];
     }
 
     u64 prp1 = 0;
     u64 prp2 = 0;
-    BuildPrp(static_cast<u32>(total_bytes), &prp1, &prp2);
+    BuildPrp(ctrl, static_cast<u32>(total_bytes), &prp1, &prp2);
 
     SqEntry e{};
     e.cdw0 = write ? kIoOpWrite : kIoOpRead;
     e.nsid = ns.nsid;
     e.prp1 = prp1;
     e.prp2 = prp2;
-    // DW10/11: SLBA low/high.
     e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
-    e.cdw11 = static_cast<u32>((lba >> 32) & 0xFFFFFFFFu);
-    // DW12: NLB (0-based) in bits 0..15. FUA/LR flags zero.
+    e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
     e.cdw12 = (count - 1u) & 0xFFFFu;
 
-    if (!SubmitAndWait(g_ctrl.io, e))
+    if (!SubmitAndWait(ctrl, ctrl.io, e))
     {
         return -1;
     }
@@ -1209,7 +1268,7 @@ i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* 
     if (!write)
     {
         for (u64 i = 0; i < total_bytes; ++i)
-            bytes[i] = g_ctrl.io_buf_virt[i];
+            bytes[i] = ctrl.io_buf_virt[i];
     }
     return 0;
 }
@@ -1217,84 +1276,88 @@ i32 NvmeDoIo(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* 
 i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockRead", "lba", lba, "count", count);
+    Controller* ctrl = nullptr;
     NvmeNamespaceDesc ns{};
-    if (!ResolveNsCookie(cookie, &ns))
+    if (!ResolveNsCookie(cookie, &ctrl, &ns))
     {
         return -1;
     }
-    return NvmeDoIo(ns, /*write=*/false, lba, count, buf);
+    return NvmeDoIo(*ctrl, ns, /*write=*/false, lba, count, buf);
 }
 
 i32 NvmeBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockWrite", "lba", lba, "count", count);
-    NvmeNamespaceDesc ns{};
-    if (!ResolveNsCookie(cookie, &ns))
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
     {
         return -1;
     }
-    return NvmeDoIo(ns, /*write=*/true, lba, count, const_cast<void*>(buf));
+    Controller* ctrl = nullptr;
+    NvmeNamespaceDesc ns{};
+    if (!ResolveNsCookie(cookie, &ctrl, &ns))
+    {
+        return -1;
+    }
+    return NvmeDoIo(*ctrl, ns, /*write=*/true, lba, count, const_cast<void*>(buf));
 }
 
-// NVMe Flush — commits the controller's volatile write cache to
-// non-volatile media for the given namespace. NVMe Base Spec §5.2.
-// VWC=0 controllers are required to complete this successfully as
-// a no-op, so the host is always free to issue it unconditionally.
-// Without this, every BlockDeviceFlush() the FS layer issues
-// returns success without any data actually durable on the drive —
-// power-loss between an FS-level commit and the next dependent
-// write loses the commit (FAT32 dirent + cluster chain split, etc.).
 i32 NvmeBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/nvme", "NvmeBlockFlush");
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return 0;
+    }
     NvmeIoFlightScope flight;
-    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
-        return -1;
+    Controller* ctrl = nullptr;
     NvmeNamespaceDesc ns{};
-    if (!ResolveNsCookie(cookie, &ns))
+    if (!ResolveNsCookie(cookie, &ctrl, &ns))
+    {
         return -1;
+    }
+    if (!__atomic_load_n(&ctrl->online, __ATOMIC_SEQ_CST))
+    {
+        return -1;
+    }
 
     SqEntry e{};
     e.cdw0 = kIoOpFlush;
     e.nsid = ns.nsid;
-    // Flush takes no data transfer — PRP1/PRP2 unused. CDW10..15
-    // ignored by Flush per §5.2.
-    if (!SubmitAndWait(g_ctrl.io, e))
+    if (!SubmitAndWait(*ctrl, ctrl->io, e))
     {
         return -1;
     }
     return 0;
 }
 
-// NVMe Dataset Management Deallocate (TRIM). Submits one DSM
-// command (opcode 0x09) with the AD bit set and a single
-// 16-byte range descriptor describing [lba, lba+count). NVMe
-// Base Spec §5.5. The range list lives in a DMA-coherent page;
-// v0 issues one range per call (no coalescing) because the
-// FAT cluster allocator already frees small contiguous runs
-// and the per-command setup cost is dominated by the
-// SubmitAndWait round trip rather than the range count.
 i32 NvmeBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockDiscard", "lba", lba, "count", count);
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return -1;
+    }
     NvmeIoFlightScope flight;
-    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_SEQ_CST))
-        return -1;
     if (count == 0u)
+    {
         return -1;
+    }
+    Controller* ctrl = nullptr;
     NvmeNamespaceDesc ns{};
-    if (!ResolveNsCookie(cookie, &ns))
+    if (!ResolveNsCookie(cookie, &ctrl, &ns))
+    {
         return -1;
-    // NVMe DSM length-in-LBs field is 32-bit; the block layer's
-    // u32 count already fits. Guard u64 wrap for paranoia.
+    }
+    if (!__atomic_load_n(&ctrl->online, __ATOMIC_SEQ_CST))
+    {
+        return -1;
+    }
     const u64 last = lba + (count - 1u);
     if (last < lba || last >= ns.sector_count)
+    {
         return -1;
+    }
 
-    // Borrow one frame from the page allocator for the range
-    // descriptor list. v0 issues one descriptor; the rest of the
-    // page stays zero (which the spec allows — only NR+1
-    // descriptors are consulted).
     const mm::PhysAddr range_phys = AllocZeroedPage();
     if (range_phys == 0)
     {
@@ -1311,35 +1374,26 @@ i32 NvmeBlockDiscard(void* cookie, u64 lba, u32 count)
     e.nsid = ns.nsid;
     e.prp1 = range_phys;
     e.prp2 = 0;
-    // CDW10: NR = Number of Ranges − 1.
-    e.cdw10 = 0; // one range
-    // CDW11: AD bit set = Deallocate hint.
+    e.cdw10 = 0;
     e.cdw11 = kDsmAttrDeallocate;
 
-    const bool ok = SubmitAndWait(g_ctrl.io, e);
+    const bool ok = SubmitAndWait(*ctrl, ctrl->io, e);
     mm::FreeFrame(range_phys);
     return ok ? 0 : -1;
 }
 
-// Panic-time write surface — see header for the full rationale.
-// All state lives in `g_ctrl` (already-allocated DMA queues +
-// staging buffer); no allocations along the way; busy-waits on
-// the CQ phase tag inside SubmitAndWait. Callable from panic /
-// trap context.
 constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
 
 constinit const BlockOps kNvmeBlockOps = {
-    /*.read = */ &NvmeBlockRead,
-    /*.write = */ &NvmeBlockWrite,
-    /*.flush = */ &NvmeBlockFlush,
-    /*.discard = */ &NvmeBlockDiscard,
+    &NvmeBlockRead,
+    &NvmeBlockWrite,
+    &NvmeBlockFlush,
+    &NvmeBlockDiscard,
 };
 
-bool RegisterAsBlockDevice()
+bool RegisterAsBlockDevice(Controller& ctrl)
 {
-    // Contiguous 16-page staging buffer so PRP list entries point
-    // at consecutive physical pages without per-page allocation.
     auto stage_phys_r = mm::AllocateContiguousFrames(kIoBufPages);
     if (!stage_phys_r)
     {
@@ -1347,33 +1401,32 @@ bool RegisterAsBlockDevice()
         return false;
     }
     const mm::PhysAddr stage_phys = stage_phys_r.value();
-    g_ctrl.io_buf_phys = stage_phys;
-    g_ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(stage_phys));
+    ctrl.io_buf_phys = stage_phys;
+    ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(stage_phys));
     for (u64 i = 0; i < kIoBufBytes; ++i)
-        g_ctrl.io_buf_virt[i] = 0;
+        ctrl.io_buf_virt[i] = 0;
 
-    // One PRP list page. Entries are written on demand by BuildPrp,
-    // but the backing page has to exist up-front because its
-    // physical address is what we hand the controller.
     const mm::PhysAddr list_phys = AllocZeroedPage();
     if (list_phys == 0)
     {
         mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+        ctrl.io_buf_phys = 0;
+        ctrl.io_buf_virt = nullptr;
         core::Log(core::LogLevel::Error, "drivers/nvme", "PRP list page allocation failed");
         return false;
     }
-    g_ctrl.prp_list_phys = list_phys;
-    g_ctrl.prp_list_virt = static_cast<u64*>(mm::PhysToVirt(list_phys));
+    ctrl.prp_list_phys = list_phys;
+    ctrl.prp_list_virt = static_cast<u64*>(mm::PhysToVirt(list_phys));
 
     u32 registered = 0u;
-    for (u32 slot = 0u; slot < g_ctrl.ns_count && slot < kNvmeMaxNamespaces; ++slot)
+    for (u32 slot = 0u; slot < ctrl.ns_count && slot < kNvmeMaxNamespaces; ++slot)
     {
         BlockDesc desc{};
-        desc.name = kNvmeNsNames[slot];
+        desc.name = kNvmeNsNames[ctrl.index][slot];
         desc.ops = &kNvmeBlockOps;
-        desc.cookie = &g_ctrl.ns_cookies[slot];
-        desc.sector_size = g_ctrl.namespaces[slot].sector_size;
-        desc.sector_count = g_ctrl.namespaces[slot].sector_count;
+        desc.cookie = &ctrl.ns_cookies[slot];
+        desc.sector_size = ctrl.namespaces[slot].sector_size;
+        desc.sector_count = ctrl.namespaces[slot].sector_count;
         const u32 h = BlockDeviceRegister(desc);
         if (h == kBlockHandleInvalid)
         {
@@ -1381,70 +1434,328 @@ bool RegisterAsBlockDevice()
             {
                 mm::FreeContiguousFrames(stage_phys, kIoBufPages);
                 mm::FreeFrame(list_phys);
-                g_ctrl.io_buf_phys = 0;
-                g_ctrl.io_buf_virt = nullptr;
-                g_ctrl.prp_list_phys = 0;
-                g_ctrl.prp_list_virt = nullptr;
+                ctrl.io_buf_phys = 0;
+                ctrl.io_buf_virt = nullptr;
+                ctrl.prp_list_phys = 0;
+                ctrl.prp_list_virt = nullptr;
                 return false;
             }
             core::LogWithValue(core::LogLevel::Warn, "drivers/nvme",
                                "block registry full; truncating additional NVMe namespaces at slot", slot);
             for (u32 rem = slot; rem < kNvmeMaxNamespaces; ++rem)
             {
-                g_ctrl.namespaces[rem].active = false;
-                g_ctrl.ns_block_handles[rem] = kBlockHandleInvalid;
+                ctrl.namespaces[rem].active = false;
+                ctrl.ns_block_handles[rem] = kBlockHandleInvalid;
             }
             break;
         }
-        g_ctrl.ns_block_handles[slot] = h;
+        ctrl.ns_block_handles[slot] = h;
         ++registered;
     }
-    g_ctrl.ns_count = registered;
-    g_ctrl.block_handle = g_ctrl.ns_block_handles[0];
+    ctrl.ns_count = registered;
+    ctrl.block_handle = ctrl.ns_block_handles[0];
     return registered > 0u;
 }
 
-// Walk a byte buffer through NvmeDoIo in per-command chunks
-// bounded by the staging buffer + MDTS. Each chunk goes through
-// the same polled completion path the regular block-layer write
-// uses, with no logging on the hot path so a panic-time caller
-// doesn't pay for klog re-entry. Returns the number of bytes
-// successfully landed; sets the global ok flag.
+void FreeControllerDmaResources(Controller& ctrl)
+{
+    if (ctrl.admin.sq_phys != 0)
+    {
+        mm::FreeFrame(ctrl.admin.sq_phys);
+    }
+    if (ctrl.admin.cq_phys != 0)
+    {
+        mm::FreeFrame(ctrl.admin.cq_phys);
+    }
+    if (ctrl.io.sq_phys != 0)
+    {
+        mm::FreeFrame(ctrl.io.sq_phys);
+    }
+    if (ctrl.io.cq_phys != 0)
+    {
+        mm::FreeFrame(ctrl.io.cq_phys);
+    }
+    if (ctrl.io_buf_virt != nullptr)
+    {
+        const mm::PhysAddr stage_phys = mm::VirtToPhys(ctrl.io_buf_virt);
+        if (stage_phys != 0)
+        {
+            mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+        }
+    }
+    if (ctrl.prp_list_phys != 0)
+    {
+        mm::FreeFrame(ctrl.prp_list_phys);
+    }
+
+    auto reset_queue_fields = [](Queue& q)
+    {
+        q.sq = nullptr;
+        q.cq = nullptr;
+        q.sq_phys = 0;
+        q.cq_phys = 0;
+        q.entries = 0;
+        q.sq_tail = 0;
+        q.cq_head = 0;
+        q.expected_phase = 0;
+        q.id = 0;
+    };
+    reset_queue_fields(ctrl.admin);
+    reset_queue_fields(ctrl.io);
+    ctrl.io_buf_phys = 0;
+    ctrl.io_buf_virt = nullptr;
+    ctrl.prp_list_phys = 0;
+    ctrl.prp_list_virt = nullptr;
+}
+
+bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
+{
+    if (ctrl_idx >= kMaxNvmeControllers)
+    {
+        return false;
+    }
+    Controller& ctrl = g_ctrls[ctrl_idx];
+    CachedNvmeCtrl& cached = g_cached_ctrls[ctrl_idx];
+    // Reset non-lock fields so a prior failed probe on this slot leaves no stale state.
+    ctrl.index = ctrl_idx;
+    ctrl.mmio = nullptr;
+    ctrl.cap = 0;
+    ctrl.version = 0;
+    ctrl.doorbell_stride_bytes = 0;
+    ctrl.max_queue_entries = 0;
+    ctrl.cap_to_ms = 0;
+    ctrl.admin_queue_entries = 0;
+    ctrl.io_queue_entries = 0;
+    ctrl.mps_min = 0;
+    ctrl.mps_max = 0;
+    ctrl.mdts_max_bytes = 0;
+    ctrl.ns_sector_count = 0;
+    ctrl.ns_sector_size = 0;
+    ctrl.ns_count = 0u;
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        ctrl.namespaces[i] = NvmeNamespaceDesc{};
+        ctrl.ns_cookies[i] = NvmeNsCookie{ctrl_idx, i, 0u};
+        ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        ctrl.prev_ns_block_handles[i] = kBlockHandleInvalid;
+    }
+    ctrl.block_handle = kBlockHandleInvalid;
+    ctrl.online = false;
+    ctrl.has_pci_addr = false;
+    ctrl.irq_vector = 0u;
+    ctrl.msix_route = {};
+    ctrl.cq_irq_seq = 0u;
+    ctrl.io_cq_ready_hint = false;
+    ctrl.suspended = false;
+    ctrl.suspended_online = false;
+    ctrl.detached = false;
+    ctrl.pending_detach = false;
+    ctrl.id_caps = NvmeControllerCaps{};
+    ctrl.cmb = NvmeCmbInfo{};
+    ctrl.quirks = NvmeQuirkMatch{};
+    ctrl.last_smart = NvmeSmartLog{};
+    ctrl.id_caps_valid = false;
+
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "controller found", "ctrl", ctrl_idx, "pci_bus",
+                         dev.addr.bus);
+
+    EnablePciBusMaster(dev.addr);
+    ctrl.pci_addr = dev.addr;
+    ctrl.has_pci_addr = true;
+    ctrl.pci_vendor_id = dev.vendor_id;
+    ctrl.pci_device_id = dev.device_id;
+
+    const pci::Bar bar0 = pci::PciReadBar(dev.addr, 0);
+    if (bar0.size == 0 || bar0.is_io)
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 missing or I/O — not a valid NVMe controller");
+        return false;
+    }
+    ctrl.bar0_is_64bit = bar0.is_64bit;
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "BAR0 decoded", "phys", bar0.address, "is_64bit",
+                         bar0.is_64bit ? 1u : 0u);
+
+    volatile u8* mmio = nullptr;
+    if (cached.mmio != nullptr && cached.pci_addr.bus == dev.addr.bus && cached.pci_addr.device == dev.addr.device &&
+        cached.pci_addr.function == dev.addr.function && cached.bar0_phys == bar0.address &&
+        cached.bar0_size == bar0.size)
+    {
+        mmio = cached.mmio;
+    }
+    else
+    {
+        void* mapped = mm::MapMmio(bar0.address, bar0.size);
+        if (mapped == nullptr)
+        {
+            core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
+            return false;
+        }
+        mmio = static_cast<volatile u8*>(mapped);
+        cached.pci_addr = dev.addr;
+        cached.bar0_phys = bar0.address;
+        cached.bar0_size = bar0.size;
+        cached.bar0_is_64bit = bar0.is_64bit;
+        cached.mmio = mmio;
+    }
+    ctrl.mmio = mmio;
+
+    ctrl.cap = Reg64(ctrl, kRegCap);
+    ctrl.version = Reg32(ctrl, kRegVs);
+    ctrl.max_queue_entries = static_cast<u32>((ctrl.cap & 0xFFFFu) + 1u);
+    const u32 dstrd = static_cast<u32>((ctrl.cap >> 32u) & 0xFu);
+    ctrl.doorbell_stride_bytes = 4U << dstrd;
+    ctrl.cap_to_ms = ((ctrl.cap >> 24u) & 0xFFu) * 500u;
+    ctrl.mps_min = static_cast<u32>((ctrl.cap >> 48u) & 0xFu);
+    ctrl.mps_max = static_cast<u32>((ctrl.cap >> 52u) & 0xFu);
+    ctrl.next_cid = 1u;
+
+    // Decode CMB (Controller Memory Buffer) on NVMe 1.2+ controllers when BAR0 covers 0x38..0x3F.
+    ctrl.cmb = NvmeCmbInfo{};
+    if (ctrl.version >= 0x00010200u && bar0.size >= 0x40u)
+    {
+        const u32 cmbloc = Reg32(ctrl, kRegCmbloc);
+        const u32 cmbsz = Reg32(ctrl, kRegCmbsz);
+        if (NvmeDecodeCmb(cmbloc, cmbsz, &ctrl.cmb))
+        {
+            core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "CMB detected", "bar", ctrl.cmb.bar_index,
+                                 "size_bytes", ctrl.cmb.size_bytes);
+        }
+    }
+
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "version", ctrl.version);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "capabilities", "max_queue_entries",
+                         ctrl.max_queue_entries, "doorbell_stride", ctrl.doorbell_stride_bytes);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "page-size support", "mps_min", ctrl.mps_min, "mps_max",
+                         ctrl.mps_max);
+    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "timeout (ms)", ctrl.cap_to_ms);
+
+    if (ctrl.mps_min > kHostMpsEncoding || ctrl.mps_max < kHostMpsEncoding)
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "controller cannot operate at 4 KiB host page size");
+        return false;
+    }
+
+    ctrl.admin_queue_entries = kAdminQueueEntriesCap;
+    if (ctrl.admin_queue_entries > ctrl.max_queue_entries)
+    {
+        ctrl.admin_queue_entries = ctrl.max_queue_entries;
+    }
+    ctrl.io_queue_entries = kIoQueueEntriesCap;
+    if (ctrl.io_queue_entries > ctrl.max_queue_entries)
+    {
+        ctrl.io_queue_entries = ctrl.max_queue_entries;
+    }
+
+    if (!ResetAndEnable(ctrl))
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "reset / enable sequence failed");
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+
+    if (!IdentifyController(ctrl))
+    {
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+
+    // Apply APST disable / power-management latency tolerance + Number of Queues (FID 0x07).
+    ConfigurePowerAndQueues(ctrl);
+
+    // Best-effort read-only SMART / Health Information Log snapshot (LID 0x02).
+    NvmeSmartLog smart{};
+    if (ReadSmartLogInternal(ctrl, &smart))
+    {
+        core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "SMART health", "temp_k", smart.temperature_kelvin,
+                             "avail_spare_pct", smart.available_spare);
+        if (NvmeSmartIsCritical(smart))
+        {
+            core::LogWith2Values(core::LogLevel::Warn, "drivers/nvme", "SMART critical warning", "crit_warn",
+                                 smart.critical_warning, "media_errors", smart.media_errors_lo);
+        }
+    }
+
+    if (!EnumerateNamespaces(ctrl))
+    {
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+    if (ctrl.ns_sector_count == 0u || ctrl.ns_sector_size == 0u)
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "namespace reports zero geometry");
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+
+    // MSI-X bind BEFORE CreateIoQueues so IEN=1 is armed from the outset.
+    {
+        auto r = pci::PciMsixBindSimple(dev.addr, /*entry_index=*/0, kNvmeIrqHandlers[ctrl_idx], &ctrl.msix_route);
+        if (r.has_value())
+        {
+            ctrl.irq_vector = r.value();
+            core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "MSI-X bound vector", ctrl.irq_vector);
+        }
+        else
+        {
+            ctrl.irq_vector = 0u;
+            core::Log(core::LogLevel::Info, "drivers/nvme", "MSI-X unavailable — polling I/O completion");
+        }
+    }
+
+    if (!CreateIoQueues(ctrl))
+    {
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+
+    if (!RegisterAsBlockDevice(ctrl))
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "block-layer registration failed");
+        FreeControllerDmaResources(ctrl);
+        return false;
+    }
+
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+        ctrl.prev_ns_block_handles[i] = ctrl.ns_block_handles[i];
+    ctrl.detached = false;
+    __atomic_store_n(&ctrl.pending_detach, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "online", "ctrl", ctrl_idx, "namespaces", ctrl.ns_count);
+    return true;
+}
+
 u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
 {
-    // Force SubmitAndWait onto the busy-wait completion path for
-    // every command issued under this call, regardless of return
-    // point (RAII so the early-return ladder below can't leak the
-    // flag set).
     PanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
-    if (!g_ctrl.online || g_ctrl.ns_count == 0u || !g_ctrl.namespaces[0].active || bytes == nullptr || len == 0)
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
     {
         return 0;
     }
-    const u32 ss = g_ctrl.ns_sector_size;
-    if (ss == 0)
+    Controller& ctrl = g_ctrls[0];
+    if (!ctrl.online || ctrl.ns_count == 0u || !ctrl.namespaces[0].active || bytes == nullptr || len == 0)
+    {
+        return 0;
+    }
+    const u32 ss = ctrl.ns_sector_size;
+    if (ss == 0u)
     {
         return 0;
     }
     u32 per_cmd_bytes = kIoBufBytes;
-    if (g_ctrl.mdts_max_bytes != 0 && g_ctrl.mdts_max_bytes < per_cmd_bytes)
+    if (ctrl.mdts_max_bytes != 0u && ctrl.mdts_max_bytes < per_cmd_bytes)
     {
-        per_cmd_bytes = g_ctrl.mdts_max_bytes;
+        per_cmd_bytes = ctrl.mdts_max_bytes;
     }
     const u32 per_cmd_max_sectors = per_cmd_bytes / ss;
-    if (per_cmd_max_sectors == 0)
+    if (per_cmd_max_sectors == 0u)
     {
         return 0;
     }
 
     u64 written = 0;
     u64 cur_lba = base_lba;
-    // The reserved region's bounds, beyond which a write would
-    // wrap into a different namespace area. NvmeDumpReservedLba
-    // consults GPT for a recorded reservation; sector_count comes
-    // from that same owned GPT entry. There is no namespace-tail fallback.
     const u64 reserved_first = NvmeDumpReservedLba();
     if (reserved_first == 0)
     {
@@ -1454,7 +1765,7 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     {
         u64 gpt_first = 0;
         u64 gpt_count = 0;
-        if (fs::gpt::GptFindCrashDumpRegion(g_ctrl.block_handle, &gpt_first, &gpt_count) && gpt_first == reserved_first)
+        if (fs::gpt::GptFindCrashDumpRegion(ctrl.block_handle, &gpt_first, &gpt_count) && gpt_first == reserved_first)
         {
             reserved_count = gpt_count;
         }
@@ -1469,13 +1780,8 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     {
         const u64 chunk_bytes_raw = len - written;
         const u32 chunk_bytes = chunk_bytes_raw > per_cmd_bytes ? per_cmd_bytes : static_cast<u32>(chunk_bytes_raw);
-        // Round the chunk up to a sector boundary so the controller
-        // accepts the count. The trailing bytes of the staging
-        // buffer past the real payload stay zero (the static buffer
-        // is BSS-initialised) — fine for a crash dump tail since
-        // the file's stream directory bounds the meaningful range.
-        const u32 sectors = (chunk_bytes + ss - 1) / ss;
-        if (sectors == 0)
+        const u32 sectors = (chunk_bytes + ss - 1u) / ss;
+        if (sectors == 0u)
         {
             break;
         }
@@ -1484,21 +1790,14 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
         {
             break;
         }
-        // Zero the staging buffer so any padding past the real
-        // payload doesn't leak whatever the previous chunk left
-        // behind.
-        for (u32 i = 0; i < padded_bytes; ++i)
+        for (u32 i = 0u; i < padded_bytes; ++i)
         {
-            g_ctrl.io_buf_virt[i] = 0;
+            ctrl.io_buf_virt[i] = 0;
         }
-        // NvmeDoIo memcpys from the user buffer into the staging
-        // buffer; pass it the source range we want.
         const i32 rc =
-            NvmeDoIo(g_ctrl.namespaces[0], /*write=*/true, cur_lba, sectors, const_cast<u8*>(bytes + written));
+            NvmeDoIo(ctrl, ctrl.namespaces[0], /*write=*/true, cur_lba, sectors, const_cast<u8*>(bytes + written));
         if (rc != 0)
         {
-            // Partial-write bookkeeping — record what landed,
-            // even if the caller treats it as failure overall.
             g_panic_last_bytes = written;
             return written;
         }
@@ -1511,11 +1810,501 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     return written;
 }
 
+bool HandleDetachController(Controller& ctrl)
+{
+    QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
+    NvmeLifecycleBusyScope busy_scope;
+
+    const bool was_online = __atomic_exchange_n(&ctrl.online, false, __ATOMIC_SEQ_CST);
+    const bool was_pending = __atomic_exchange_n(&ctrl.pending_detach, false, __ATOMIC_SEQ_CST);
+
+    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    QueueSubmitScope io_guard(ctrl.io.lock);
+    QueueSubmitScope admin_guard(ctrl.admin.lock);
+
+    bool any_handle = false;
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        if (ctrl.ns_block_handles[i] != kBlockHandleInvalid)
+        {
+            any_handle = true;
+            break;
+        }
+    }
+    if (!was_online && !was_pending && !any_handle && ctrl.detached)
+    {
+        return false;
+    }
+
+    if (ctrl.mmio != nullptr && Reg32(ctrl, kRegCsts) != kMmioGone)
+    {
+        const u32 cc = Reg32(ctrl, kRegCc);
+        if ((cc & kCcEnable) != 0u)
+        {
+            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
+            (void)WaitReady(ctrl, 0u);
+        }
+    }
+    if (ctrl.has_pci_addr && ctrl.irq_vector != 0u)
+    {
+        pci::PciMsixFunctionMask(ctrl.pci_addr);
+    }
+
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        if (ctrl.ns_block_handles[i] != kBlockHandleInvalid)
+        {
+            ctrl.prev_ns_block_handles[i] = ctrl.ns_block_handles[i];
+            (void)BlockDeviceUnregister(ctrl.ns_block_handles[i]);
+            ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        }
+        ctrl.namespaces[i].active = false;
+    }
+    ctrl.ns_count = 0u;
+    ctrl.ns_sector_count = 0u;
+    ctrl.ns_sector_size = 0u;
+    ctrl.block_handle = kBlockHandleInvalid;
+    ctrl.detached = true;
+
+    KLOG_WARN_V("drivers/nvme", "controller detached — queues quiesced and namespace handles unregistered", ctrl.index);
+    return true;
+}
+
+bool ReattachController(Controller& ctrl)
+{
+    QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
+    NvmeLifecycleBusyScope busy_scope;
+    if (__atomic_load_n(&ctrl.suspended, __ATOMIC_SEQ_CST))
+    {
+        return false;
+    }
+    if (__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE))
+    {
+        return true;
+    }
+
+    const CachedNvmeCtrl& cached = g_cached_ctrls[ctrl.index];
+    if (ctrl.mmio == nullptr && cached.mmio != nullptr)
+    {
+        ctrl.mmio = cached.mmio;
+    }
+    if (!ctrl.has_pci_addr || ctrl.mmio == nullptr)
+    {
+        return false;
+    }
+
+    {
+        QueueSubmitScope staging_guard(ctrl.staging_lock);
+        QueueSubmitScope io_guard(ctrl.io.lock);
+        QueueSubmitScope admin_guard(ctrl.admin.lock);
+
+        RestoreCachedBar0(ctrl, cached);
+        EnablePciBusMaster(ctrl.pci_addr);
+
+        const u32 csts_pre = Reg32(ctrl, kRegCsts);
+        if (csts_pre == kMmioGone)
+        {
+            return false;
+        }
+
+        ctrl.cap = Reg64(ctrl, kRegCap);
+        ctrl.max_queue_entries = static_cast<u32>((ctrl.cap & 0xFFFFu) + 1u);
+        const u32 dstrd = static_cast<u32>((ctrl.cap >> 32u) & 0xFu);
+        ctrl.doorbell_stride_bytes = 4u << dstrd;
+        ctrl.cap_to_ms = ((ctrl.cap >> 24u) & 0xFFu) * 500u;
+        ctrl.mps_min = static_cast<u32>((ctrl.cap >> 48u) & 0xFu);
+        ctrl.mps_max = static_cast<u32>((ctrl.cap >> 52u) & 0xFu);
+        if (ctrl.mps_min > kHostMpsEncoding || ctrl.mps_max < kHostMpsEncoding)
+        {
+            return false;
+        }
+
+        ctrl.admin_queue_entries =
+            (kAdminQueueEntriesCap < ctrl.max_queue_entries) ? kAdminQueueEntriesCap : ctrl.max_queue_entries;
+        ctrl.io_queue_entries =
+            (kIoQueueEntriesCap < ctrl.max_queue_entries) ? kIoQueueEntriesCap : ctrl.max_queue_entries;
+        if (ctrl.admin_queue_entries < 2u || ctrl.io_queue_entries < 2u)
+        {
+            return false;
+        }
+
+        const u32 cc_pre = Reg32(ctrl, kRegCc);
+        if ((cc_pre & kCcEnable) != 0u)
+        {
+            Reg32(ctrl, kRegCc) = cc_pre & ~kCcEnable;
+            if (!WaitReady(ctrl, 0u))
+            {
+                return false;
+            }
+        }
+
+        if (ctrl.admin.sq_phys == 0 || ctrl.admin.cq_phys == 0)
+        {
+            if (!QueueInit(ctrl.admin, ctrl.admin_queue_entries, 0u))
+                return false;
+        }
+        else
+        {
+            ZeroFrame(ctrl.admin.sq_phys);
+            ZeroFrame(ctrl.admin.cq_phys);
+            ctrl.admin.entries = ctrl.admin_queue_entries;
+            ctrl.admin.sq_tail = 0u;
+            ctrl.admin.cq_head = 0u;
+            ctrl.admin.expected_phase = 1u;
+            ctrl.admin.id = 0u;
+        }
+
+        if (ctrl.io.sq_phys == 0 || ctrl.io.cq_phys == 0)
+        {
+            if (!QueueInit(ctrl.io, ctrl.io_queue_entries, 1u))
+                return false;
+        }
+        else
+        {
+            ZeroFrame(ctrl.io.sq_phys);
+            ZeroFrame(ctrl.io.cq_phys);
+            ctrl.io.entries = ctrl.io_queue_entries;
+            ctrl.io.sq_tail = 0u;
+            ctrl.io.cq_head = 0u;
+            ctrl.io.expected_phase = 1u;
+            ctrl.io.id = 1u;
+        }
+
+        const u32 aqs0 = (ctrl.admin_queue_entries - 1u) & 0xFFFu;
+        Reg32(ctrl, kRegAqa) = aqs0 | (aqs0 << 16u);
+        Reg64(ctrl, kRegAsq) = ctrl.admin.sq_phys;
+        Reg64(ctrl, kRegAcq) = ctrl.admin.cq_phys;
+
+        u32 cc = 0u;
+        cc |= (kHostMpsEncoding & 0xFu) << 7u;
+        cc |= (6u << 16u);
+        cc |= (4u << 20u);
+        cc |= kCcEnable;
+        Reg32(ctrl, kRegCc) = cc;
+        if (!WaitReady(ctrl, kCstsReady))
+        {
+            return false;
+        }
+
+        if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
+        {
+            const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
+            pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index,
+                                 bsp_id, ctrl.irq_vector);
+            pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size,
+                                    ctrl.msix_route.entry_index);
+            pci::PciMsixEnable(ctrl.pci_addr);
+            pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+        }
+    }
+
+    if (!IdentifyController(ctrl))
+    {
+        return false;
+    }
+    // Sync I/O queue entry count in case IdentifyController matched a quirk cap.
+    ctrl.io.entries = ctrl.io_queue_entries;
+    ConfigurePowerAndQueues(ctrl);
+    if (!EnumerateNamespaces(ctrl))
+    {
+        return false;
+    }
+
+    const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
+    SqEntry cq_cmd{};
+    cq_cmd.cdw0 = kAdminOpCreateCq;
+    cq_cmd.prp1 = ctrl.io.cq_phys;
+    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
+    if (!SubmitAndWait(ctrl, ctrl.admin, cq_cmd))
+    {
+        return false;
+    }
+
+    SqEntry sq_cmd{};
+    sq_cmd.cdw0 = kAdminOpCreateSq;
+    sq_cmd.prp1 = ctrl.io.sq_phys;
+    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    sq_cmd.cdw11 = 0x1u | (1u << 16u);
+    if (!SubmitAndWait(ctrl, ctrl.admin, sq_cmd))
+    {
+        return false;
+    }
+
+    if (ctrl.io_buf_virt == nullptr || ctrl.io_buf_phys == 0)
+    {
+        auto stage_phys_r = mm::AllocateContiguousFrames(kIoBufPages);
+        if (!stage_phys_r)
+            return false;
+        ctrl.io_buf_phys = stage_phys_r.value();
+        ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(ctrl.io_buf_phys));
+        for (u64 i = 0; i < kIoBufBytes; ++i)
+            ctrl.io_buf_virt[i] = 0;
+    }
+    if (ctrl.prp_list_virt == nullptr || ctrl.prp_list_phys == 0)
+    {
+        const mm::PhysAddr list_phys = AllocZeroedPage();
+        if (list_phys == 0)
+            return false;
+        ctrl.prp_list_phys = list_phys;
+        ctrl.prp_list_virt = static_cast<u64*>(mm::PhysToVirt(list_phys));
+    }
+
+    u32 registered = 0u;
+    for (u32 slot = 0u; slot < ctrl.ns_count && slot < kNvmeMaxNamespaces; ++slot)
+    {
+        BlockDesc desc{};
+        desc.name = kNvmeNsNames[ctrl.index][slot];
+        desc.ops = &kNvmeBlockOps;
+        desc.cookie = &ctrl.ns_cookies[slot];
+        desc.sector_size = ctrl.namespaces[slot].sector_size;
+        desc.sector_count = ctrl.namespaces[slot].sector_count;
+        const u32 h = BlockDeviceReattach(ctrl.prev_ns_block_handles[slot], desc);
+        if (h == kBlockHandleInvalid)
+        {
+            if (slot == 0u)
+                return false;
+            for (u32 rem = slot; rem < kNvmeMaxNamespaces; ++rem)
+            {
+                ctrl.namespaces[rem].active = false;
+                ctrl.ns_block_handles[rem] = kBlockHandleInvalid;
+            }
+            break;
+        }
+        ctrl.ns_block_handles[slot] = h;
+        ctrl.prev_ns_block_handles[slot] = h;
+        ++registered;
+    }
+    if (registered == 0u)
+    {
+        return false;
+    }
+
+    ctrl.ns_count = registered;
+    ctrl.block_handle = ctrl.ns_block_handles[0];
+    ctrl.detached = false;
+    __atomic_store_n(&ctrl.pending_detach, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "re-attached online", "ctrl", ctrl.index, "namespaces",
+                         ctrl.ns_count);
+    return true;
+}
+
+void TeardownController(Controller& ctrl)
+{
+    QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
+    NvmeLifecycleBusyScope busy_scope;
+
+    __atomic_store_n(&ctrl.online, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl.pending_detach, false, __ATOMIC_RELEASE);
+
+    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    QueueSubmitScope io_guard(ctrl.io.lock);
+    QueueSubmitScope admin_guard(ctrl.admin.lock);
+
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        if (ctrl.ns_block_handles[i] != kBlockHandleInvalid)
+        {
+            (void)BlockDeviceUnregister(ctrl.ns_block_handles[i]);
+            ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+        }
+        ctrl.prev_ns_block_handles[i] = kBlockHandleInvalid;
+    }
+
+    if (ctrl.mmio != nullptr && Reg32(ctrl, kRegCsts) != kMmioGone)
+    {
+        const u32 cc = Reg32(ctrl, kRegCc);
+        if ((cc & kCcEnable) != 0u)
+        {
+            Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
+            (void)WaitReady(ctrl, 0u);
+        }
+    }
+    if (ctrl.has_pci_addr)
+    {
+        if (ctrl.irq_vector != 0u)
+        {
+            pci::PciMsixFunctionMask(ctrl.pci_addr);
+        }
+        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & kPciCmdBusMaster) != 0u)
+            {
+                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
+                pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
+            }
+        }
+    }
+
+    FreeControllerDmaResources(ctrl);
+
+    ctrl.mmio = nullptr;
+    ctrl.cap = 0;
+    ctrl.version = 0;
+    ctrl.doorbell_stride_bytes = 0;
+    ctrl.max_queue_entries = 0;
+    ctrl.cap_to_ms = 0;
+    ctrl.admin_queue_entries = 0;
+    ctrl.io_queue_entries = 0;
+    ctrl.mps_min = 0;
+    ctrl.mps_max = 0;
+    ctrl.mdts_max_bytes = 0;
+    ctrl.ns_sector_count = 0;
+    ctrl.ns_sector_size = 0;
+    ctrl.ns_count = 0u;
+    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    {
+        ctrl.namespaces[i] = NvmeNamespaceDesc{};
+        ctrl.ns_cookies[i] = NvmeNsCookie{ctrl.index, i, 0u};
+        ctrl.ns_block_handles[i] = kBlockHandleInvalid;
+    }
+    ctrl.next_cid = 0;
+    ctrl.block_handle = kBlockHandleInvalid;
+    ctrl.online = false;
+    ctrl.has_pci_addr = false;
+    ctrl.pci_addr = {};
+    ctrl.pci_vendor_id = 0;
+    ctrl.pci_device_id = 0;
+    ctrl.bar0_is_64bit = false;
+    ctrl.irq_vector = 0;
+    ctrl.msix_route = {};
+    ctrl.cq_wait = {};
+    ctrl.cq_irq_seq = 0;
+    ctrl.io_cq_ready_hint = false;
+    __atomic_store_n(&ctrl.suspended, false, __ATOMIC_RELEASE);
+    ctrl.suspended_online = false;
+    ctrl.detached = false;
+    __atomic_store_n(&ctrl.pending_detach, false, __ATOMIC_RELEASE);
+    ctrl.id_caps = NvmeControllerCaps{};
+    ctrl.cmb = NvmeCmbInfo{};
+    ctrl.quirks = NvmeQuirkMatch{};
+    ctrl.last_smart = NvmeSmartLog{};
+    ctrl.id_caps_valid = false;
+}
+
+void ResumeController(Controller& ctrl)
+{
+    if (!__atomic_exchange_n(&ctrl.suspended, false, __ATOMIC_ACQ_REL))
+    {
+        return;
+    }
+    if (!ctrl.suspended_online)
+    {
+        return;
+    }
+    ctrl.suspended_online = false;
+
+    if (!ctrl.has_pci_addr || ctrl.mmio == nullptr || ctrl.admin.sq_phys == 0 || ctrl.admin.cq_phys == 0 ||
+        ctrl.io.sq_phys == 0 || ctrl.io.cq_phys == 0)
+    {
+        return;
+    }
+
+    RestoreCachedBar0(ctrl, g_cached_ctrls[ctrl.index]);
+    EnablePciBusMaster(ctrl.pci_addr);
+    if (Reg32(ctrl, kRegCsts) == kMmioGone)
+    {
+        return;
+    }
+
+    ZeroFrame(ctrl.admin.sq_phys);
+    ZeroFrame(ctrl.admin.cq_phys);
+    ZeroFrame(ctrl.io.sq_phys);
+    ZeroFrame(ctrl.io.cq_phys);
+    ctrl.admin.sq_tail = 0;
+    ctrl.admin.cq_head = 0;
+    ctrl.admin.expected_phase = 1;
+    ctrl.io.sq_tail = 0;
+    ctrl.io.cq_head = 0;
+    ctrl.io.expected_phase = 1;
+
+    const u32 cc_pre = Reg32(ctrl, kRegCc);
+    if ((cc_pre & kCcEnable) != 0u)
+    {
+        Reg32(ctrl, kRegCc) = cc_pre & ~kCcEnable;
+        if (!WaitReady(ctrl, 0u))
+            return;
+    }
+
+    const u32 aqs0 = (ctrl.admin_queue_entries - 1u) & 0xFFFu;
+    Reg32(ctrl, kRegAqa) = aqs0 | (aqs0 << 16u);
+    Reg64(ctrl, kRegAsq) = ctrl.admin.sq_phys;
+    Reg64(ctrl, kRegAcq) = ctrl.admin.cq_phys;
+
+    u32 cc = 0u;
+    cc |= (kHostMpsEncoding & 0xFu) << 7u;
+    cc |= (6u << 16u);
+    cc |= (4u << 20u);
+    cc |= kCcEnable;
+    Reg32(ctrl, kRegCc) = cc;
+    if (!WaitReady(ctrl, kCstsReady))
+    {
+        return;
+    }
+
+    if (ctrl.irq_vector != 0u && ctrl.msix_route.table_base != nullptr)
+    {
+        const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
+        pci::PciMsixSetEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index,
+                             bsp_id, ctrl.irq_vector);
+        pci::PciMsixUnmaskEntry(ctrl.msix_route.table_base, ctrl.msix_route.table_size, ctrl.msix_route.entry_index);
+        pci::PciMsixEnable(ctrl.pci_addr);
+        pci::PciMsixFunctionUnmask(ctrl.pci_addr);
+    }
+
+    // S3 resume runs with interrupts disabled: use PanicWriteScope so Admin
+    // commands stay strictly polled without taking sleeping mutexes.
+    PanicWriteScope polled_scope;
+    ConfigurePowerAndQueues(ctrl);
+
+    const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
+
+    SqEntry cq_cmd{};
+    cq_cmd.cdw0 = kAdminOpCreateCq;
+    cq_cmd.prp1 = ctrl.io.cq_phys;
+    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
+    if (!SubmitAndWait(ctrl, ctrl.admin, cq_cmd))
+    {
+        return;
+    }
+
+    SqEntry sq_cmd{};
+    sq_cmd.cdw0 = kAdminOpCreateSq;
+    sq_cmd.prp1 = ctrl.io.sq_phys;
+    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+    sq_cmd.cdw11 = 0x1u | (1u << 16u);
+    if (!SubmitAndWait(ctrl, ctrl.admin, sq_cmd))
+    {
+        return;
+    }
+
+    __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
+}
+
 } // namespace
+
+void NvmeSetNoDiskWrite(bool enable)
+{
+    __atomic_store_n(&g_nvme_no_disk_write, enable, __ATOMIC_SEQ_CST);
+    if (enable)
+    {
+        KLOG_WARN("drivers/nvme", "no-disk-write=1 active — all NVMe writes/discards/panic-dumps refused fail-closed");
+    }
+}
+
+bool NvmeNoDiskWriteEnabled()
+{
+    return __atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE);
+}
 
 bool NvmeAvailable()
 {
-    return g_ctrl.online && g_ctrl.ns_count > 0u && g_ctrl.ns_sector_size != 0u && g_ctrl.ns_sector_count != 0u;
+    const Controller& ctrl = g_ctrls[0];
+    return ctrl.online && ctrl.ns_count > 0u && ctrl.ns_sector_size != 0u && ctrl.ns_sector_count != 0u;
 }
 
 u32 NvmeBlockHandle()
@@ -1525,35 +2314,102 @@ u32 NvmeBlockHandle()
 
 u32 NvmeNamespaceSectorSize()
 {
-    return (g_ctrl.online && g_ctrl.ns_count > 0u) ? g_ctrl.namespaces[0].sector_size : 0u;
+    const Controller& ctrl = g_ctrls[0];
+    return (ctrl.online && ctrl.ns_count > 0u) ? ctrl.namespaces[0].sector_size : 0u;
 }
 
 u64 NvmeNamespaceSectorCount()
 {
-    return (g_ctrl.online && g_ctrl.ns_count > 0u) ? g_ctrl.namespaces[0].sector_count : 0u;
+    const Controller& ctrl = g_ctrls[0];
+    return (ctrl.online && ctrl.ns_count > 0u) ? ctrl.namespaces[0].sector_count : 0u;
 }
 
 u32 NvmeNamespaceCount()
 {
-    return g_ctrl.online ? g_ctrl.ns_count : 0u;
+    return g_ctrls[0].online ? g_ctrls[0].ns_count : 0u;
 }
 
 const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx)
 {
-    if (!g_ctrl.online || idx >= g_ctrl.ns_count || idx >= kNvmeMaxNamespaces)
-    {
-        return nullptr;
-    }
-    return &g_ctrl.namespaces[idx];
+    return NvmeControllerNamespaceInfo(0u, idx);
 }
 
 u32 NvmeBlockHandleAt(u32 idx)
 {
-    if (!g_ctrl.online || idx >= g_ctrl.ns_count || idx >= kNvmeMaxNamespaces)
+    return NvmeControllerBlockHandleAt(0u, idx);
+}
+
+u32 NvmeControllerCount()
+{
+    return g_ctrl_count;
+}
+
+bool NvmeControllerOnline(u32 ctrl_idx)
+{
+    if (ctrl_idx >= g_ctrl_count || ctrl_idx >= kMaxNvmeControllers)
+    {
+        return false;
+    }
+    return __atomic_load_n(&g_ctrls[ctrl_idx].online, __ATOMIC_ACQUIRE);
+}
+
+u32 NvmeControllerNamespaceCount(u32 ctrl_idx)
+{
+    if (!NvmeControllerOnline(ctrl_idx))
+    {
+        return 0u;
+    }
+    return g_ctrls[ctrl_idx].ns_count;
+}
+
+const NvmeNamespaceDesc* NvmeControllerNamespaceInfo(u32 ctrl_idx, u32 ns_idx)
+{
+    if (!NvmeControllerOnline(ctrl_idx) || ns_idx >= g_ctrls[ctrl_idx].ns_count || ns_idx >= kNvmeMaxNamespaces)
+    {
+        return nullptr;
+    }
+    return &g_ctrls[ctrl_idx].namespaces[ns_idx];
+}
+
+u32 NvmeControllerBlockHandleAt(u32 ctrl_idx, u32 ns_idx)
+{
+    if (!NvmeControllerOnline(ctrl_idx) || ns_idx >= g_ctrls[ctrl_idx].ns_count || ns_idx >= kNvmeMaxNamespaces)
     {
         return kBlockHandleInvalid;
     }
-    return g_ctrl.ns_block_handles[idx];
+    return g_ctrls[ctrl_idx].ns_block_handles[ns_idx];
+}
+
+const NvmeControllerCaps* NvmeControllerCapsInfo(u32 ctrl_idx)
+{
+    if (ctrl_idx >= g_ctrl_count || ctrl_idx >= kMaxNvmeControllers || !g_ctrls[ctrl_idx].id_caps_valid)
+    {
+        return nullptr;
+    }
+    return &g_ctrls[ctrl_idx].id_caps;
+}
+
+const NvmeCmbInfo* NvmeControllerCmbInfo(u32 ctrl_idx)
+{
+    if (ctrl_idx >= g_ctrl_count || ctrl_idx >= kMaxNvmeControllers || !g_ctrls[ctrl_idx].id_caps_valid)
+    {
+        return nullptr;
+    }
+    return &g_ctrls[ctrl_idx].cmb;
+}
+
+bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out)
+{
+    if (out != nullptr)
+    {
+        *out = NvmeSmartLog{};
+    }
+    if (!NvmeControllerOnline(ctrl_idx) || out == nullptr)
+    {
+        return false;
+    }
+    NvmeIoFlightScope flight;
+    return ReadSmartLogInternal(g_ctrls[ctrl_idx], out);
 }
 
 u64 NvmeDumpReservedLba()
@@ -1562,22 +2418,14 @@ u64 NvmeDumpReservedLba()
     {
         return 0;
     }
-    // Crash-dump persistence writes ONLY into a GPT region DuetOS
-    // positively owns — a partition the installer laid with
-    // kDuetCrashDumpTypeGuid. There is deliberately NO "last N sectors
-    // of the namespace" fallback: on a disk DuetOS didn't partition
-    // (e.g. a laptop's internal SSD with Windows installed) the
-    // namespace tail holds the user's data and the backup GPT, and a
-    // crash dump written there corrupts the partition table. No owned,
-    // sane region → 0 → the panic path skips the disk write entirely
-    // (the serial/debugcon copy of the dump still emits).
+    const Controller& ctrl = g_ctrls[0];
     u64 gpt_first = 0;
     u64 gpt_count = 0;
-    if (!fs::gpt::GptFindCrashDumpRegion(g_ctrl.block_handle, &gpt_first, &gpt_count))
+    if (!fs::gpt::GptFindCrashDumpRegion(ctrl.block_handle, &gpt_first, &gpt_count))
     {
         return 0;
     }
-    if (!fs::gpt::GptCrashDumpRegionSane(gpt_first, gpt_count, g_ctrl.ns_sector_count, kNvmeDumpReservedSectors))
+    if (!fs::gpt::GptCrashDumpRegionSane(gpt_first, gpt_count, ctrl.ns_sector_count, kNvmeDumpReservedSectors))
     {
         return 0;
     }
@@ -1586,6 +2434,12 @@ u64 NvmeDumpReservedLba()
 
 bool NvmePanicWriteDump(const u8* bytes, u64 len)
 {
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        g_panic_last_ok = false;
+        g_panic_last_bytes = 0;
+        return false;
+    }
     if (!NvmeAvailable())
     {
         g_panic_last_ok = false;
@@ -1599,19 +2453,9 @@ bool NvmePanicWriteDump(const u8* bytes, u64 len)
         g_panic_last_bytes = 0;
         return false;
     }
-    // Cap the write at HALF the reserved region size — the fix
-    // journal owns the back half. Splitting at half lets both
-    // panic writers coexist without a new reservation entry in
-    // the partition table; minidump payloads at v0 are well
-    // under 2 MiB.
-    const u64 reserved_bytes = u64(kNvmeDumpReservedSectors / 2) * g_ctrl.ns_sector_size;
+    const u64 reserved_bytes = u64(kNvmeDumpReservedSectors / 2u) * g_ctrls[0].ns_sector_size;
     const u64 capped_len = (len > reserved_bytes) ? reserved_bytes : len;
     const u64 written = PanicWriteChunked(lba, bytes, capped_len);
-    // Compare against what was actually attempted (capped_len), not
-    // the uncapped len: an oversize-but-fully-persisted dump (len >
-    // reserved_bytes) writes capped_len bytes successfully and must
-    // report success, or the crash-dump caller falls back as if the
-    // persist failed.
     return written == capped_len;
 }
 
@@ -1619,20 +2463,20 @@ u64 NvmeFixJournalReservedLba()
 {
     const u64 base = NvmeDumpReservedLba();
     if (base == 0)
+    {
         return 0;
-    // Second half of the reserved region. 8192 sectors total →
-    // 4096 sectors offset = 2 MiB into the reservation.
-    return base + (kNvmeDumpReservedSectors / 2);
+    }
+    return base + (kNvmeDumpReservedSectors / 2u);
 }
 
 bool NvmePanicWriteFixJournal(const u8* bytes, u64 len)
 {
+    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return false;
+    }
     if (!NvmeAvailable())
     {
-        // Don't clobber the minidump's last_ok / last_bytes
-        // bookkeeping — those reflect the minidump path. The
-        // fix-journal write either lands or doesn't; the
-        // caller's bookkeeping is separate (FixJournalGetStats).
         return false;
     }
     const u64 lba = NvmeFixJournalReservedLba();
@@ -1640,17 +2484,13 @@ bool NvmePanicWriteFixJournal(const u8* bytes, u64 len)
     {
         return false;
     }
-    const u64 reserved_bytes = u64(kNvmeDumpReservedSectors / 2) * g_ctrl.ns_sector_size;
+    const u64 reserved_bytes = u64(kNvmeDumpReservedSectors / 2u) * g_ctrls[0].ns_sector_size;
     const u64 capped_len = (len > reserved_bytes) ? reserved_bytes : len;
-    // PanicWriteChunked sets g_panic_last_*; we restore them so
-    // the minidump caller's view of NvmePanicWriteSucceededLast
-    // isn't disturbed by our piggyback write.
     const bool prev_ok = g_panic_last_ok;
     const u64 prev_bytes = g_panic_last_bytes;
     const u64 written = PanicWriteChunked(lba, bytes, capped_len);
     g_panic_last_ok = prev_ok;
     g_panic_last_bytes = prev_bytes;
-    // See NvmePanicWriteDump: success is measured against capped_len.
     return written == capped_len;
 }
 
@@ -1667,456 +2507,154 @@ u64 NvmePanicLastWriteBytes()
 void NvmeInit()
 {
     KLOG_TRACE_SCOPE("drivers/nvme", "NvmeInit");
-    if (g_ctrl.online)
+    if (g_nvme_init_done)
     {
-        // Idempotent: a re-init without an intervening
-        // NvmeTeardown reuses the existing controller state.
-        // The fault-domain restart path runs Teardown first, which
-        // clears g_ctrl.online so the next call here actually
-        // re-discovers the device.
         return;
     }
-    const pci::Device* dev = FindNvme();
-    if (dev == nullptr)
+    g_nvme_init_done = true;
+    g_ctrl_count = 0u;
+
+    u32 discovered = 0u;
+    for (u64 i = 0; i < pci::PciDeviceCount() && g_ctrl_count < kMaxNvmeControllers; ++i)
+    {
+        const pci::Device& d = pci::PciDevice(i);
+        if (d.class_code != kPciClassMassStorage || d.subclass != kPciSubclassNvm || d.prog_if != kPciProgIfNvme)
+        {
+            continue;
+        }
+        ++discovered;
+        if (BringUpController(d, g_ctrl_count))
+        {
+            ++g_ctrl_count;
+        }
+    }
+
+    if (discovered == 0u)
     {
         core::Log(core::LogLevel::Info, "drivers/nvme", "no NVMe controller on PCI bus");
         return;
     }
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "controller found; pci bus", dev->addr.bus);
-
-    EnablePciBusMaster(dev->addr);
-    g_ctrl.pci_addr = dev->addr;
-    g_ctrl.has_pci_addr = true;
-
-    const pci::Bar bar0 = pci::PciReadBar(dev->addr, 0);
-    if (bar0.size == 0 || bar0.is_io)
-    {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 missing or I/O — not a valid NVMe controller");
-        return;
-    }
-
-    volatile u8* mmio = nullptr;
-    if (g_cached_mmio != nullptr && g_cached_pci_addr.bus == dev->addr.bus &&
-        g_cached_pci_addr.device == dev->addr.device && g_cached_pci_addr.function == dev->addr.function &&
-        g_cached_bar0_phys == bar0.address && g_cached_bar0_size == bar0.size)
-    {
-        mmio = g_cached_mmio;
-    }
-    else
-    {
-        void* mapped = mm::MapMmio(bar0.address, bar0.size);
-        if (mapped == nullptr)
-        {
-            // Debug: panic. Release: log and skip this controller —
-            // the NVMe device just won't be available; storage on
-            // other buses (AHCI, USB MSC) keeps working.
-            core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
-            return;
-        }
-        mmio = static_cast<volatile u8*>(mapped);
-        g_cached_pci_addr = dev->addr;
-        g_cached_bar0_phys = bar0.address;
-        g_cached_bar0_size = bar0.size;
-        g_cached_mmio = mmio;
-    }
-    g_ctrl.mmio = mmio;
-
-    g_ctrl.cap = Reg64(kRegCap);
-    const u32 vs = Reg32(kRegVs);
-    g_ctrl.max_queue_entries = static_cast<u32>((g_ctrl.cap & 0xFFFF) + 1);
-    const u32 dstrd = static_cast<u32>((g_ctrl.cap >> 32) & 0xF);
-    g_ctrl.doorbell_stride_bytes = 4U << dstrd;
-    g_ctrl.cap_to_ms = ((g_ctrl.cap >> 24) & 0xFF) * 500;
-    g_ctrl.mps_min = static_cast<u32>((g_ctrl.cap >> 48) & 0xF);
-    g_ctrl.mps_max = static_cast<u32>((g_ctrl.cap >> 52) & 0xF);
-    g_ctrl.next_cid = 1;
-
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "version", vs);
-    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "capabilities", "max_queue_entries",
-                         g_ctrl.max_queue_entries, "doorbell_stride", g_ctrl.doorbell_stride_bytes);
-    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "page-size support", "mps_min", g_ctrl.mps_min,
-                         "mps_max", g_ctrl.mps_max);
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "timeout (ms)", g_ctrl.cap_to_ms);
-
-    // We run a 4 KiB host page size (MPS encoding 0). The controller
-    // must accept that value: MPSMIN <= 0 <= MPSMAX. Any silicon
-    // that needs a bigger host page is rejected cleanly rather
-    // than producing mysterious CSTS.CFS a few commands later.
-    if (g_ctrl.mps_min > kHostMpsEncoding || g_ctrl.mps_max < kHostMpsEncoding)
-    {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "controller cannot operate at 4 KiB host page size");
-        return;
-    }
-
-    // Derive per-controller queue depths. Cap at our compile-time
-    // ceilings; clip at MQES when the controller reports a smaller
-    // ceiling. The admin queue only services bring-up + occasional
-    // namespace/queue commands, so its floor is tiny.
-    g_ctrl.admin_queue_entries = kAdminQueueEntriesCap;
-    if (g_ctrl.admin_queue_entries > g_ctrl.max_queue_entries)
-    {
-        g_ctrl.admin_queue_entries = g_ctrl.max_queue_entries;
-    }
-    g_ctrl.io_queue_entries = kIoQueueEntriesCap;
-    if (g_ctrl.io_queue_entries > g_ctrl.max_queue_entries)
-    {
-        g_ctrl.io_queue_entries = g_ctrl.max_queue_entries;
-    }
-
-    if (!ResetAndEnable(dev))
-    {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "reset / enable sequence failed");
-        return;
-    }
-
-    if (!IdentifyController())
-    {
-        return;
-    }
-    if (!EnumerateNamespaces())
-    {
-        return;
-    }
-    if (g_ctrl.ns_sector_count == 0 || g_ctrl.ns_sector_size == 0)
-    {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "namespace reports zero geometry");
-        return;
-    }
-
-    // MSI-X for the I/O CQ — bind BEFORE CreateIoQueues so the
-    // Create I/O CQ command can flip IEN=1 with IV=0 from the
-    // outset. Failure falls back to polling.
-    {
-        pci::DeviceAddress pci_addr{};
-        pci_addr.bus = dev->addr.bus;
-        pci_addr.device = dev->addr.device;
-        pci_addr.function = dev->addr.function;
-        auto r = pci::PciMsixBindSimple(pci_addr, /*entry_index=*/0, NvmeIrqHandler, &g_ctrl.msix_route);
-        if (r.has_value())
-        {
-            g_ctrl.irq_vector = r.value();
-            core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "MSI-X bound vector", g_ctrl.irq_vector);
-        }
-        else
-        {
-            core::Log(core::LogLevel::Info, "drivers/nvme", "MSI-X unavailable — polling I/O completion");
-        }
-    }
-
-    if (!CreateIoQueues())
-    {
-        return;
-    }
-
-    if (!RegisterAsBlockDevice())
-    {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "block-layer registration failed");
-        return;
-    }
-
-    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
-        g_ctrl.prev_ns_block_handles[i] = g_ctrl.ns_block_handles[i];
-    g_ctrl.detached = false;
-    __atomic_store_n(&g_ctrl.pending_detach, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "online; registered namespaces", g_ctrl.ns_count);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/nvme", "init summary", "discovered", discovered, "online",
+                         g_ctrl_count);
 }
 
 void NvmeTeardown()
 {
     KLOG_TRACE_SCOPE("drivers/nvme", "NvmeTeardown");
-    QueueSubmitScope lifecycle_guard(g_ctrl.lifecycle_lock);
-    NvmeLifecycleBusyScope busy_scope;
-    // Mark offline first so any concurrent SubmitAndWait /
-    // BlockDeviceRead path bails at the !online guard before
-    // we yank the queues.
-    __atomic_store_n(&g_ctrl.online, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ctrl.pending_detach, false, __ATOMIC_RELEASE);
-
-    // Drain any in-flight I/O or admin callers in canonical lock order
-    // (staging_lock -> io.lock -> admin.lock) before quiescing HW and
-    // freeing DMA frames; keep the mutex structs intact on teardown.
-    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
-    QueueSubmitScope io_guard(g_ctrl.io.lock);
-    QueueSubmitScope admin_guard(g_ctrl.admin.lock);
-
-    // Unregister all active namespace block handles so the block layer
-    // immediately fails any stale handle references and reclaims slots.
-    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    const u32 count = (g_ctrl_count <= kMaxNvmeControllers) ? g_ctrl_count : kMaxNvmeControllers;
+    for (u32 c = 0u; c < count; ++c)
     {
-        if (g_ctrl.ns_block_handles[i] != kBlockHandleInvalid)
-        {
-            (void)BlockDeviceUnregister(g_ctrl.ns_block_handles[i]);
-            g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
-        }
-        g_ctrl.prev_ns_block_handles[i] = kBlockHandleInvalid;
+        TeardownController(g_ctrls[c]);
     }
-
-    // Quiesce controller DMA and interrupts BEFORE freeing queue / PRP /
-    // staging frames so the hardware cannot DMA into recycled physical memory.
-    if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
-    {
-        const u32 cc = Reg32(kRegCc);
-        if ((cc & kCcEnable) != 0)
-        {
-            Reg32(kRegCc) = cc & ~kCcEnable;
-            WaitReady(0);
-        }
-    }
-    if (g_ctrl.has_pci_addr)
-    {
-        if (g_ctrl.irq_vector != 0)
-        {
-            pci::PciMsixFunctionMask(g_ctrl.pci_addr);
-        }
-        const u32 cmd_status = pci::PciConfigRead32(g_ctrl.pci_addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
-        {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & kPciCmdBusMaster) != 0)
-            {
-                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
-                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
-            }
-        }
-    }
-
-    // Free the DMA-page-backed queues + staging + PRP list.
-    // Each came from mm::AllocateContiguousFrames or
-    // AllocZeroedPage (one frame). FreeFrame / FreeContiguousFrames
-    // are no-ops on a 0 phys, so the early-exit init paths that
-    // never allocated anything are still safe through here.
-    if (g_ctrl.admin.sq_phys != 0)
-    {
-        mm::FreeFrame(g_ctrl.admin.sq_phys);
-    }
-    if (g_ctrl.admin.cq_phys != 0)
-    {
-        mm::FreeFrame(g_ctrl.admin.cq_phys);
-    }
-    if (g_ctrl.io.sq_phys != 0)
-    {
-        mm::FreeFrame(g_ctrl.io.sq_phys);
-    }
-    if (g_ctrl.io.cq_phys != 0)
-    {
-        mm::FreeFrame(g_ctrl.io.cq_phys);
-    }
-    if (g_ctrl.io_buf_virt != nullptr)
-    {
-        const mm::PhysAddr stage_phys = mm::VirtToPhys(g_ctrl.io_buf_virt);
-        if (stage_phys != 0)
-        {
-            mm::FreeContiguousFrames(stage_phys, kIoBufPages);
-        }
-    }
-    if (g_ctrl.prp_list_phys != 0)
-    {
-        mm::FreeFrame(g_ctrl.prp_list_phys);
-    }
-
-    auto reset_queue_fields = [](Queue& q)
-    {
-        q.sq = nullptr;
-        q.cq = nullptr;
-        q.sq_phys = 0;
-        q.cq_phys = 0;
-        q.entries = 0;
-        q.sq_tail = 0;
-        q.cq_head = 0;
-        q.expected_phase = 0;
-        q.id = 0;
-    };
-    reset_queue_fields(g_ctrl.admin);
-    reset_queue_fields(g_ctrl.io);
-    g_ctrl.mmio = nullptr;
-    g_ctrl.cap = 0;
-    g_ctrl.doorbell_stride_bytes = 0;
-    g_ctrl.max_queue_entries = 0;
-    g_ctrl.cap_to_ms = 0;
-    g_ctrl.admin_queue_entries = 0;
-    g_ctrl.io_queue_entries = 0;
-    g_ctrl.mps_min = 0;
-    g_ctrl.mps_max = 0;
-    g_ctrl.mdts_max_bytes = 0;
-    g_ctrl.ns_sector_count = 0;
-    g_ctrl.ns_sector_size = 0;
-    g_ctrl.ns_count = 0u;
-    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
-    {
-        g_ctrl.namespaces[i] = NvmeNamespaceDesc{};
-        g_ctrl.ns_cookies[i] = NvmeNsCookie{i, 0u};
-        g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
-    }
-    g_ctrl.next_cid = 0;
-    g_ctrl.io_buf_phys = 0;
-    g_ctrl.io_buf_virt = nullptr;
-    g_ctrl.prp_list_phys = 0;
-    g_ctrl.prp_list_virt = nullptr;
-    g_ctrl.block_handle = kBlockHandleInvalid;
-    g_ctrl.online = false;
-    g_ctrl.has_pci_addr = false;
-    g_ctrl.pci_addr = {};
-    g_ctrl.irq_vector = 0;
-    g_ctrl.msix_route = {};
-    g_ctrl.cq_wait = {};
-    __atomic_store_n(&g_ctrl.suspended, false, __ATOMIC_RELEASE);
-    g_ctrl.detached = false;
-    __atomic_store_n(&g_ctrl.pending_detach, false, __ATOMIC_RELEASE);
+    g_ctrl_count = 0u;
+    g_nvme_init_done = false;
 }
 
 ::duetos::power::SuspendVerdict NvmeSuspendPrepare()
 {
     if (__atomic_load_n(&g_nvme_lifecycle_busy, __ATOMIC_ACQUIRE) != 0u)
+    {
         return ::duetos::power::SuspendVerdict::Refuse;
-    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE))
+    }
+    if (g_ctrl_count == 0u)
+    {
         return ::duetos::power::SuspendVerdict::Ready;
+    }
     if (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_ACQUIRE) != 0u || g_panic_write_active)
+    {
         return ::duetos::power::SuspendVerdict::Refuse;
+    }
 
-    // Close admission and publish suspended flag, then re-verify zero
-    // in-flight I/O and zero lifecycle transitions with SEQ_CST Dekker
-    // ordering so neither an I/O caller nor NvmeReattach can race S3.
-    __atomic_store_n(&g_ctrl.suspended, true, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_ctrl.online, false, __ATOMIC_SEQ_CST);
+    bool any_online = false;
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+    {
+        Controller& ctrl = g_ctrls[c];
+        ctrl.suspended_online = __atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE);
+        if (ctrl.suspended_online)
+        {
+            any_online = true;
+        }
+        __atomic_store_n(&ctrl.suspended, true, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ctrl.online, false, __ATOMIC_SEQ_CST);
+    }
+    if (!any_online)
+    {
+        for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+        {
+            __atomic_store_n(&g_ctrls[c].suspended, false, __ATOMIC_RELEASE);
+        }
+        return ::duetos::power::SuspendVerdict::Ready;
+    }
+
     if (__atomic_load_n(&g_nvme_in_flight, __ATOMIC_SEQ_CST) != 0u ||
         __atomic_load_n(&g_nvme_lifecycle_busy, __ATOMIC_SEQ_CST) != 0u)
     {
-        __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_ctrl.suspended, false, __ATOMIC_RELEASE);
+        for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
+        {
+            Controller& ctrl = g_ctrls[c];
+            if (ctrl.suspended_online)
+            {
+                __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
+            }
+            ctrl.suspended_online = false;
+            __atomic_store_n(&ctrl.suspended, false, __ATOMIC_RELEASE);
+        }
         return ::duetos::power::SuspendVerdict::Refuse;
     }
 
-    // Quiesce controller DMA and interrupts while retaining MMIO + DMA pages.
-    if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
     {
-        const u32 cc = Reg32(kRegCc);
-        if ((cc & kCcEnable) != 0u)
+        Controller& ctrl = g_ctrls[c];
+        if (!ctrl.suspended_online)
         {
-            Reg32(kRegCc) = cc & ~kCcEnable;
-            (void)WaitReady(0);
+            continue;
         }
-    }
-    if (g_ctrl.has_pci_addr)
-    {
-        if (g_ctrl.irq_vector != 0u)
-            pci::PciMsixFunctionMask(g_ctrl.pci_addr);
-        const u32 cmd_status = pci::PciConfigRead32(g_ctrl.pci_addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
+        if (ctrl.mmio != nullptr && Reg32(ctrl, kRegCsts) != kMmioGone)
         {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & kPciCmdBusMaster) != 0u)
+            const u32 cc = Reg32(ctrl, kRegCc);
+            if ((cc & kCcEnable) != 0u)
             {
-                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
-                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
+                Reg32(ctrl, kRegCc) = cc & ~kCcEnable;
+                (void)WaitReady(ctrl, 0u);
+            }
+        }
+        if (ctrl.has_pci_addr)
+        {
+            if (ctrl.irq_vector != 0u)
+            {
+                pci::PciMsixFunctionMask(ctrl.pci_addr);
+            }
+            const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+            if (cmd_status != 0xFFFFFFFFu)
+            {
+                const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+                if ((cmd & kPciCmdBusMaster) != 0u)
+                {
+                    const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
+                    pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
+                }
             }
         }
     }
-    __atomic_store_n(&g_ctrl.suspended, true, __ATOMIC_RELEASE);
     return ::duetos::power::SuspendVerdict::Ready;
 }
 
 void NvmeSuspendResume()
 {
-    if (!__atomic_exchange_n(&g_ctrl.suspended, false, __ATOMIC_ACQ_REL))
-        return;
-
-    if (!g_ctrl.has_pci_addr || g_ctrl.mmio == nullptr || g_ctrl.admin.sq_phys == 0 || g_ctrl.admin.cq_phys == 0 ||
-        g_ctrl.io.sq_phys == 0 || g_ctrl.io.cq_phys == 0)
+    bool any_resumed = false;
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
     {
-        return;
-    }
-
-    // Restore BAR0 if S3 platform PCI reset cleared it (no MapMmio: cached VA
-    // still maps g_cached_bar0_phys), then re-enable MMIO decode + Bus Master.
-    if (g_cached_bar0_phys != 0)
-    {
-        const u32 cur_lo = pci::PciConfigRead32(g_ctrl.pci_addr, 0x10);
-        if (cur_lo != 0xFFFFFFFFu && (cur_lo & ~0xFu) == 0u)
+        const bool was_susp = __atomic_load_n(&g_ctrls[c].suspended, __ATOMIC_ACQUIRE);
+        ResumeController(g_ctrls[c]);
+        if (was_susp && __atomic_load_n(&g_ctrls[c].online, __ATOMIC_ACQUIRE))
         {
-            const u32 lo = static_cast<u32>(g_cached_bar0_phys & 0xFFFFFFF0ULL) | (cur_lo & 0xFu);
-            pci::PciConfigWrite32(g_ctrl.pci_addr, 0x10, lo);
-            if ((cur_lo & 0x6u) == 0x4u)
-            {
-                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x14, static_cast<u32>(g_cached_bar0_phys >> 32));
-            }
+            any_resumed = true;
         }
     }
-    EnablePciBusMaster(g_ctrl.pci_addr);
-    if (Reg32(kRegCsts) == kMmioGone)
-        return;
-
-    // Reset existing queue memory and ring pointers in place (zero allocations).
-    ZeroFrame(g_ctrl.admin.sq_phys);
-    ZeroFrame(g_ctrl.admin.cq_phys);
-    ZeroFrame(g_ctrl.io.sq_phys);
-    ZeroFrame(g_ctrl.io.cq_phys);
-    g_ctrl.admin.sq_tail = 0;
-    g_ctrl.admin.cq_head = 0;
-    g_ctrl.admin.expected_phase = 1;
-    g_ctrl.io.sq_tail = 0;
-    g_ctrl.io.cq_head = 0;
-    g_ctrl.io.expected_phase = 1;
-
-    // Disable CC.EN -> wait RDY=0 -> reprogram AQA/ASQ/ACQ -> enable CC.EN -> wait RDY=1.
-    const u32 cc_pre = Reg32(kRegCc);
-    if ((cc_pre & kCcEnable) != 0u)
+    if (any_resumed)
     {
-        Reg32(kRegCc) = cc_pre & ~kCcEnable;
-        if (!WaitReady(0))
-            return;
+        KLOG_INFO("drivers/nvme", "S3 resume complete (existing MMIO + DMA rings restored)");
     }
-
-    const u32 aqs0 = (g_ctrl.admin_queue_entries - 1u) & 0xFFFu;
-    Reg32(kRegAqa) = aqs0 | (aqs0 << 16u);
-    Reg64(kRegAsq) = g_ctrl.admin.sq_phys;
-    Reg64(kRegAcq) = g_ctrl.admin.cq_phys;
-
-    u32 cc = 0u;
-    cc |= (kHostMpsEncoding & 0xFu) << 7u;
-    cc |= (6u << 16u); // IOSQES
-    cc |= (4u << 20u); // IOCQES
-    cc |= kCcEnable;
-    Reg32(kRegCc) = cc;
-    if (!WaitReady(kCstsReady))
-        return;
-
-    // Re-program MSI-X table entry over existing mapped table VA (no MapMmio).
-    if (g_ctrl.irq_vector != 0u && g_ctrl.msix_route.table_base != nullptr)
-    {
-        const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
-        pci::PciMsixSetEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size, g_ctrl.msix_route.entry_index,
-                             bsp_id, g_ctrl.irq_vector);
-        pci::PciMsixUnmaskEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size,
-                                g_ctrl.msix_route.entry_index);
-        pci::PciMsixEnable(g_ctrl.pci_addr);
-        pci::PciMsixFunctionUnmask(g_ctrl.pci_addr);
-    }
-
-    // Re-create I/O CQ and I/O SQ using the existing DMA ring pages. S3 resume
-    // runs with interrupts disabled, so use PanicWriteScope to stay strictly
-    // polled without taking sleeping mutexes.
-    PanicWriteScope polled_scope;
-    const u32 qs0 = (g_ctrl.io_queue_entries - 1u) & 0xFFFFu;
-
-    SqEntry cq_cmd{};
-    cq_cmd.cdw0 = kAdminOpCreateCq;
-    cq_cmd.prp1 = g_ctrl.io.cq_phys;
-    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    cq_cmd.cdw11 = 0x1u | ((g_ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
-    if (!SubmitAndWait(g_ctrl.admin, cq_cmd))
-        return;
-
-    SqEntry sq_cmd{};
-    sq_cmd.cdw0 = kAdminOpCreateSq;
-    sq_cmd.prp1 = g_ctrl.io.sq_phys;
-    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    sq_cmd.cdw11 = 0x1u | (1u << 16u);
-    if (!SubmitAndWait(g_ctrl.admin, sq_cmd))
-        return;
-
-    __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
-    KLOG_INFO("drivers/nvme", "S3 resume complete (existing MMIO + DMA rings restored)");
 }
 
 void NvmeSelfTest()
@@ -2124,11 +2662,7 @@ void NvmeSelfTest()
     KLOG_TRACE_SCOPE("drivers/nvme", "NvmeSelfTest");
     using arch::SerialWrite;
 
-    // Surprise-removal predicate check — runs unconditionally (no
-    // controller required) so the device-gone classifier is exercised
-    // on every boot, including profiles with no NVMe controller.
-    // Healthy CSTS.RDY must read present; all-ones (BAR decode gone)
-    // and CFS-set (fatal status) must both read gone.
+    // Surprise-removal predicate check — runs unconditionally on every boot.
     {
         const bool ok = !NvmeCstsGone(kCstsReady) && NvmeCstsGone(kMmioGone) && NvmeCstsGone(kCstsReady | kCstsCfs);
         if (!ok)
@@ -2142,27 +2676,24 @@ void NvmeSelfTest()
         }
     }
 
-    if (!g_ctrl.online)
+    Controller& ctrl = g_ctrls[0];
+    if (!ctrl.online)
     {
         SerialWrite("[nvme] self-test skipped (no controller online)\n");
         return;
     }
 
-    const u32 ss = g_ctrl.ns_sector_size;
+    const u32 ss = ctrl.ns_sector_size;
     static u8 scratch[4096];
-    if (ss > sizeof(scratch))
+    if (ss == 0u || ss > sizeof(scratch))
     {
         SerialWrite("[nvme] self-test FAILED: sector size exceeds scratch\n");
         return;
     }
-    for (u32 i = 0; i < ss; ++i)
+    for (u32 i = 0u; i < ss; ++i)
         scratch[i] = 0;
 
-    // LBA 0 on a GPT disk is the Protective MBR, which ends in the classic
-    // 0x55 0xAA boot signature at offset 510/511. This is the cheapest
-    // "real disk content" assertion we can make without parsing the GPT
-    // — `fs/gpt::GptSelfTest` does the full parse after we return.
-    const i32 rc = BlockDeviceRead(g_ctrl.block_handle, 0, 1, scratch);
+    const i32 rc = BlockDeviceRead(ctrl.block_handle, 0, 1, scratch);
     if (rc != 0)
     {
         SerialWrite("[nvme] self-test FAILED: LBA 0 read returned error\n");
@@ -2178,331 +2709,79 @@ void NvmeSelfTest()
 
 void NvmeHealthPoll()
 {
-    // Catch a controller surprise-removed BETWEEN I/O operations, or finish
-    // a detach deferred from SubmitAndWait when surprise-removal happened
-    // mid-command.
-    if (__atomic_load_n(&g_ctrl.suspended, __ATOMIC_ACQUIRE))
-        return;
-    if (__atomic_load_n(&g_ctrl.pending_detach, __ATOMIC_ACQUIRE))
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
     {
-        (void)NvmeHandleDetach();
-        return;
-    }
-    if (!__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE))
-        return;
-    if (g_ctrl.mmio == nullptr)
-        return;
-    const u32 csts = Reg32(kRegCsts);
-    if (NvmeCstsGone(csts))
-    {
-        NvmeMarkGone(csts);
-        (void)NvmeHandleDetach();
+        Controller& ctrl = g_ctrls[c];
+        if (__atomic_load_n(&ctrl.suspended, __ATOMIC_ACQUIRE))
+            continue;
+        if (__atomic_load_n(&ctrl.pending_detach, __ATOMIC_ACQUIRE))
+        {
+            (void)HandleDetachController(ctrl);
+            continue;
+        }
+        if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE))
+            continue;
+        if (ctrl.mmio == nullptr)
+            continue;
+        const u32 csts = Reg32(ctrl, kRegCsts);
+        if (NvmeCstsGone(csts))
+        {
+            NvmeMarkGone(ctrl, csts);
+            (void)HandleDetachController(ctrl);
+        }
     }
 }
 
 bool NvmeHandleDetach()
 {
-    QueueSubmitScope lifecycle_guard(g_ctrl.lifecycle_lock);
-    NvmeLifecycleBusyScope busy_scope;
-
-    const bool was_online = __atomic_exchange_n(&g_ctrl.online, false, __ATOMIC_SEQ_CST);
-    const bool was_pending = __atomic_exchange_n(&g_ctrl.pending_detach, false, __ATOMIC_SEQ_CST);
-
-    // Drain any in-flight I/O or admin callers in canonical lock order
-    // (lifecycle_lock -> staging_lock -> io.lock -> admin.lock) before
-    // quiescing HW and unregistering block handles.
-    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
-    QueueSubmitScope io_guard(g_ctrl.io.lock);
-    QueueSubmitScope admin_guard(g_ctrl.admin.lock);
-
-    bool any_handle = false;
-    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
+    if (g_ctrl_count == 0u)
     {
-        if (g_ctrl.ns_block_handles[i] != kBlockHandleInvalid)
-        {
-            any_handle = true;
-            break;
-        }
-    }
-    if (!was_online && !was_pending && !any_handle && g_ctrl.detached)
         return false;
-
-    // Quiesce controller DMA when MMIO decode is still live.
-    if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
-    {
-        const u32 cc = Reg32(kRegCc);
-        if ((cc & kCcEnable) != 0u)
-        {
-            Reg32(kRegCc) = cc & ~kCcEnable;
-            (void)WaitReady(0);
-        }
     }
-    if (g_ctrl.has_pci_addr && g_ctrl.irq_vector != 0u)
-    {
-        pci::PciMsixFunctionMask(g_ctrl.pci_addr);
-    }
-
-    // Unregister every active namespace handle (`nvme0n1..nK`) cleanly while
-    // retaining cached BAR0 MMIO and DMA pages for zero-MapMmio re-attach.
-    for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
-    {
-        if (g_ctrl.ns_block_handles[i] != kBlockHandleInvalid)
-        {
-            g_ctrl.prev_ns_block_handles[i] = g_ctrl.ns_block_handles[i];
-            (void)BlockDeviceUnregister(g_ctrl.ns_block_handles[i]);
-            g_ctrl.ns_block_handles[i] = kBlockHandleInvalid;
-        }
-        g_ctrl.namespaces[i].active = false;
-    }
-    g_ctrl.ns_count = 0u;
-    g_ctrl.ns_sector_count = 0u;
-    g_ctrl.ns_sector_size = 0u;
-    g_ctrl.block_handle = kBlockHandleInvalid;
-    g_ctrl.detached = true;
-
-    KLOG_WARN("drivers/nvme", "controller detached — queues quiesced and namespace block handles unregistered");
-    return true;
+    return HandleDetachController(g_ctrls[0]);
 }
 
 bool NvmeReattach()
 {
-    QueueSubmitScope lifecycle_guard(g_ctrl.lifecycle_lock);
-    NvmeLifecycleBusyScope busy_scope;
-    if (__atomic_load_n(&g_ctrl.suspended, __ATOMIC_SEQ_CST))
-        return false;
-    if (__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE))
-        return true;
-
-    if (g_ctrl.mmio == nullptr && g_cached_mmio != nullptr)
-        g_ctrl.mmio = g_cached_mmio;
-    if (!g_ctrl.has_pci_addr || g_ctrl.mmio == nullptr)
-        return false;
-
-    // Drain any residual queue/staging activity under canonical lock order
-    // before touching BAR0/CC.EN or zeroing ring frames. Release the inner
-    // locks before Identify/CreateIoQueues (which acquire admin.lock via
-    // SubmitAndWait) while holding lifecycle_lock throughout.
+    if (g_ctrl_count == 0u)
     {
-        QueueSubmitScope staging_guard(g_ctrl.staging_lock);
-        QueueSubmitScope io_guard(g_ctrl.io.lock);
-        QueueSubmitScope admin_guard(g_ctrl.admin.lock);
-
-        // Restore BAR0 if link reset cleared it (no MapMmio: cached VA still
-        // backs g_cached_bar0_phys), then re-enable MMIO decode + Bus Master.
-        if (g_cached_bar0_phys != 0)
-        {
-            const u32 cur_lo = pci::PciConfigRead32(g_ctrl.pci_addr, 0x10);
-            if (cur_lo != 0xFFFFFFFFu && (cur_lo & ~0xFu) == 0u)
-            {
-                const u32 lo = static_cast<u32>(g_cached_bar0_phys & 0xFFFFFFF0ULL) | (cur_lo & 0xFu);
-                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x10, lo);
-                if ((cur_lo & 0x6u) == 0x4u)
-                {
-                    pci::PciConfigWrite32(g_ctrl.pci_addr, 0x14, static_cast<u32>(g_cached_bar0_phys >> 32));
-                }
-            }
-        }
-        EnablePciBusMaster(g_ctrl.pci_addr);
-
-        const u32 csts_pre = Reg32(kRegCsts);
-        if (csts_pre == kMmioGone)
-            return false;
-
-        g_ctrl.cap = Reg64(kRegCap);
-        g_ctrl.max_queue_entries = static_cast<u32>((g_ctrl.cap & 0xFFFFu) + 1u);
-        const u32 dstrd = static_cast<u32>((g_ctrl.cap >> 32u) & 0xFu);
-        g_ctrl.doorbell_stride_bytes = 4u << dstrd;
-        g_ctrl.cap_to_ms = ((g_ctrl.cap >> 24u) & 0xFFu) * 500u;
-        g_ctrl.mps_min = static_cast<u32>((g_ctrl.cap >> 48u) & 0xFu);
-        g_ctrl.mps_max = static_cast<u32>((g_ctrl.cap >> 52u) & 0xFu);
-        if (g_ctrl.mps_min > kHostMpsEncoding || g_ctrl.mps_max < kHostMpsEncoding)
-            return false;
-
-        g_ctrl.admin_queue_entries =
-            (kAdminQueueEntriesCap < g_ctrl.max_queue_entries) ? kAdminQueueEntriesCap : g_ctrl.max_queue_entries;
-        g_ctrl.io_queue_entries =
-            (kIoQueueEntriesCap < g_ctrl.max_queue_entries) ? kIoQueueEntriesCap : g_ctrl.max_queue_entries;
-        if (g_ctrl.admin_queue_entries < 2u || g_ctrl.io_queue_entries < 2u)
-            return false;
-
-        // Reset controller via CC.EN=0 -> wait CSTS.RDY=0.
-        const u32 cc_pre = Reg32(kRegCc);
-        if ((cc_pre & kCcEnable) != 0u)
-        {
-            Reg32(kRegCc) = cc_pre & ~kCcEnable;
-            if (!WaitReady(0))
-                return false;
-        }
-
-        // Reuse existing admin/IO queue pages in place when present; allocate only if absent.
-        if (g_ctrl.admin.sq_phys == 0 || g_ctrl.admin.cq_phys == 0)
-        {
-            if (!QueueInit(g_ctrl.admin, g_ctrl.admin_queue_entries, 0))
-                return false;
-        }
-        else
-        {
-            ZeroFrame(g_ctrl.admin.sq_phys);
-            ZeroFrame(g_ctrl.admin.cq_phys);
-            g_ctrl.admin.entries = g_ctrl.admin_queue_entries;
-            g_ctrl.admin.sq_tail = 0u;
-            g_ctrl.admin.cq_head = 0u;
-            g_ctrl.admin.expected_phase = 1u;
-            g_ctrl.admin.id = 0u;
-        }
-
-        if (g_ctrl.io.sq_phys == 0 || g_ctrl.io.cq_phys == 0)
-        {
-            if (!QueueInit(g_ctrl.io, g_ctrl.io_queue_entries, 1))
-                return false;
-        }
-        else
-        {
-            ZeroFrame(g_ctrl.io.sq_phys);
-            ZeroFrame(g_ctrl.io.cq_phys);
-            g_ctrl.io.entries = g_ctrl.io_queue_entries;
-            g_ctrl.io.sq_tail = 0u;
-            g_ctrl.io.cq_head = 0u;
-            g_ctrl.io.expected_phase = 1u;
-            g_ctrl.io.id = 1u;
-        }
-
-        const u32 aqs0 = (g_ctrl.admin_queue_entries - 1u) & 0xFFFu;
-        Reg32(kRegAqa) = aqs0 | (aqs0 << 16u);
-        Reg64(kRegAsq) = g_ctrl.admin.sq_phys;
-        Reg64(kRegAcq) = g_ctrl.admin.cq_phys;
-
-        u32 cc = 0u;
-        cc |= (kHostMpsEncoding & 0xFu) << 7u;
-        cc |= (6u << 16u); // IOSQES
-        cc |= (4u << 20u); // IOCQES
-        cc |= kCcEnable;
-        Reg32(kRegCc) = cc;
-        if (!WaitReady(kCstsReady))
-            return false;
-
-        if (g_ctrl.irq_vector != 0u && g_ctrl.msix_route.table_base != nullptr)
-        {
-            const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24u);
-            pci::PciMsixSetEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size,
-                                 g_ctrl.msix_route.entry_index, bsp_id, g_ctrl.irq_vector);
-            pci::PciMsixUnmaskEntry(g_ctrl.msix_route.table_base, g_ctrl.msix_route.table_size,
-                                    g_ctrl.msix_route.entry_index);
-            pci::PciMsixEnable(g_ctrl.pci_addr);
-            pci::PciMsixFunctionUnmask(g_ctrl.pci_addr);
-        }
+        return false;
     }
-
-    if (!IdentifyController())
-        return false;
-    if (!EnumerateNamespaces())
-        return false;
-
-    // Recreate I/O CQ + I/O SQ over existing DMA queue frames.
-    const u32 qs0 = (g_ctrl.io_queue_entries - 1u) & 0xFFFFu;
-    SqEntry cq_cmd{};
-    cq_cmd.cdw0 = kAdminOpCreateCq;
-    cq_cmd.prp1 = g_ctrl.io.cq_phys;
-    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    cq_cmd.cdw11 = 0x1u | ((g_ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
-    if (!SubmitAndWait(g_ctrl.admin, cq_cmd))
-        return false;
-
-    SqEntry sq_cmd{};
-    sq_cmd.cdw0 = kAdminOpCreateSq;
-    sq_cmd.prp1 = g_ctrl.io.sq_phys;
-    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    sq_cmd.cdw11 = 0x1u | (1u << 16u);
-    if (!SubmitAndWait(g_ctrl.admin, sq_cmd))
-        return false;
-
-    // Ensure staging + PRP buffers exist (reusing existing frames when present).
-    if (g_ctrl.io_buf_virt == nullptr || g_ctrl.io_buf_phys == 0)
-    {
-        auto stage_phys_r = mm::AllocateContiguousFrames(kIoBufPages);
-        if (!stage_phys_r)
-            return false;
-        g_ctrl.io_buf_phys = stage_phys_r.value();
-        g_ctrl.io_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_ctrl.io_buf_phys));
-        for (u64 i = 0; i < kIoBufBytes; ++i)
-            g_ctrl.io_buf_virt[i] = 0;
-    }
-    if (g_ctrl.prp_list_virt == nullptr || g_ctrl.prp_list_phys == 0)
-    {
-        const mm::PhysAddr list_phys = AllocZeroedPage();
-        if (list_phys == 0)
-            return false;
-        g_ctrl.prp_list_phys = list_phys;
-        g_ctrl.prp_list_virt = static_cast<u64*>(mm::PhysToVirt(list_phys));
-    }
-
-    // Re-register active namespaces (`nvme0n1..nK`), reclaiming previous block slots.
-    u32 registered = 0u;
-    for (u32 slot = 0u; slot < g_ctrl.ns_count && slot < kNvmeMaxNamespaces; ++slot)
-    {
-        BlockDesc desc{};
-        desc.name = kNvmeNsNames[slot];
-        desc.ops = &kNvmeBlockOps;
-        desc.cookie = &g_ctrl.ns_cookies[slot];
-        desc.sector_size = g_ctrl.namespaces[slot].sector_size;
-        desc.sector_count = g_ctrl.namespaces[slot].sector_count;
-        const u32 h = BlockDeviceReattach(g_ctrl.prev_ns_block_handles[slot], desc);
-        if (h == kBlockHandleInvalid)
-        {
-            if (slot == 0u)
-                return false;
-            for (u32 rem = slot; rem < kNvmeMaxNamespaces; ++rem)
-            {
-                g_ctrl.namespaces[rem].active = false;
-                g_ctrl.ns_block_handles[rem] = kBlockHandleInvalid;
-            }
-            break;
-        }
-        g_ctrl.ns_block_handles[slot] = h;
-        g_ctrl.prev_ns_block_handles[slot] = h;
-        ++registered;
-    }
-    if (registered == 0u)
-        return false;
-
-    g_ctrl.ns_count = registered;
-    g_ctrl.block_handle = g_ctrl.ns_block_handles[0];
-    g_ctrl.detached = false;
-    __atomic_store_n(&g_ctrl.pending_detach, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ctrl.online, true, __ATOMIC_RELEASE);
-    core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "re-attached online; namespaces", g_ctrl.ns_count);
-    return true;
+    return ReattachController(g_ctrls[0]);
 }
 
 void NvmeHotplugPoll()
 {
-    if (__atomic_load_n(&g_ctrl.suspended, __ATOMIC_ACQUIRE))
-        return;
-    volatile u8* mmio = (g_ctrl.mmio != nullptr) ? g_ctrl.mmio : g_cached_mmio;
-    if (mmio == nullptr)
-        return;
-    const bool was_online = __atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE);
-    const bool was_detached = g_ctrl.detached;
-    bool pending = __atomic_load_n(&g_ctrl.pending_detach, __ATOMIC_ACQUIRE);
-    if (!was_online && !was_detached && g_ctrl.block_handle != kBlockHandleInvalid)
-        pending = true;
-    const u32 csts = *reinterpret_cast<volatile u32*>(mmio + kRegCsts);
-    const NvmeHotplugAction action = NvmeEvaluateHotplugTransition(was_online, was_detached, csts, pending);
-    if (action == NvmeHotplugAction::Detach)
+    for (u32 c = 0u; c < g_ctrl_count && c < kMaxNvmeControllers; ++c)
     {
-        if (was_online)
-            NvmeMarkGone(csts);
-        (void)NvmeHandleDetach();
-    }
-    else if (action == NvmeHotplugAction::Reattach)
-    {
-        (void)NvmeReattach();
+        Controller& ctrl = g_ctrls[c];
+        if (__atomic_load_n(&ctrl.suspended, __ATOMIC_ACQUIRE))
+            continue;
+        volatile u8* mmio = (ctrl.mmio != nullptr) ? ctrl.mmio : g_cached_ctrls[c].mmio;
+        if (mmio == nullptr)
+            continue;
+        const bool was_online = __atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE);
+        const bool was_detached = ctrl.detached;
+        bool pending = __atomic_load_n(&ctrl.pending_detach, __ATOMIC_ACQUIRE);
+        if (!was_online && !was_detached && ctrl.block_handle != kBlockHandleInvalid)
+            pending = true;
+        const u32 csts = *reinterpret_cast<volatile u32*>(mmio + kRegCsts);
+        const NvmeHotplugAction action = NvmeEvaluateHotplugTransition(was_online, was_detached, csts, pending);
+        if (action == NvmeHotplugAction::Detach)
+        {
+            if (was_online)
+                NvmeMarkGone(ctrl, csts);
+            (void)HandleDetachController(ctrl);
+        }
+        else if (action == NvmeHotplugAction::Reattach)
+        {
+            (void)ReattachController(ctrl);
+        }
     }
 }
 
 const char* NvmeStatusName(u8 sct, u8 sc)
 {
-    // Generic Command Status (NVMe Base Spec 1.4 Figure 122).
     if (sct == 0)
     {
         switch (sc)
@@ -2541,7 +2820,6 @@ const char* NvmeStatusName(u8 sct, u8 sc)
             return "Generic Status (unknown)";
         }
     }
-    // Command Specific Status.
     if (sct == 1)
     {
         switch (sc)
@@ -2560,7 +2838,6 @@ const char* NvmeStatusName(u8 sct, u8 sc)
             return "Command-Specific Status (unknown)";
         }
     }
-    // Media and Data Integrity Errors.
     if (sct == 2)
     {
         switch (sc)
@@ -2594,7 +2871,6 @@ const char* NvmeOpcodeName(u8 set, u8 opcode)
 {
     if (set == 0)
     {
-        // Admin command set.
         switch (opcode)
         {
         case 0x00:
@@ -2631,7 +2907,6 @@ const char* NvmeOpcodeName(u8 set, u8 opcode)
             return "admin (unknown)";
         }
     }
-    // NVM I/O command set.
     switch (opcode)
     {
     case 0x00:
@@ -2658,11 +2933,6 @@ const char* NvmeOpcodeName(u8 set, u8 opcode)
 namespace
 {
 
-// Self-register NVMe as a fault domain via KERNEL_INITCALL
-// (Phase::Drivers). Migrated from the inline registration in
-// `kernel/core/main.cpp` so the registration lives next to the
-// subsystem it owns. Pattern documented in
-// `wiki/security/Kernel-Modularization.md`.
 ::duetos::core::Result<void> RegisterNvmeModule()
 {
     ::duetos::security::RegisterDriverDomain(

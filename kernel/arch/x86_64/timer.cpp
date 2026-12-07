@@ -1,6 +1,8 @@
 #include "arch/x86_64/timer.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/cpu_info.h"
+#include "arch/x86_64/hpet.h"
 #include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/nmi_watchdog.h"
@@ -74,6 +76,7 @@ constexpr u16 kPitCh0Divisor = static_cast<u16>(kPitHz / kTickFrequencyHz); // ~
 // observing the fresh value across loop iterations.
 constinit volatile u64 g_ticks = 0;
 constinit u64 g_lapic_ticks_per_period = 0;
+constinit TimerCalibrationResult g_calibration = {};
 
 // Set true by TimerVerifyDeliveryOrFallback when the LAPIC timer is
 // armed but its IRQ is never delivered (observed under VirtualBox:
@@ -303,13 +306,114 @@ bool WaitPitTerminal()
     return true;
 }
 
+struct CalibSample
+{
+    u32 lapic_ticks;
+    u64 tsc_ticks;
+    bool ok;
+};
+
+constexpr u32 kLapicTimerDivValue = 16u;
+constexpr u64 kCalibTimeoutCycles = 500ULL * 1000ULL * 1000ULL;
+
+// Measure LAPIC + TSC ticks across a `kCalibrationMs` (10 ms) HPET window.
+// Safe if HPET is absent or dead (returns ok=false under the TSC backstop).
+CalibSample MeasureWindowHpet()
+{
+    const u32 period_fs = HpetPeriodFemtoseconds();
+    const u64 target_ticks = TimerHpetTicksForMs(period_fs, kCalibrationMs);
+    if (target_ticks == 0ULL)
+    {
+        return CalibSample{};
+    }
+
+    LapicWrite(kLapicRegTimerDivide, kLapicTimerDivBy16);
+    LapicWrite(kLapicRegLvtTimer, kLvtTimerMaskBit | kTimerVector);
+
+    const u64 hpet_start = HpetReadCounter();
+    const u64 tsc_start = TscRead();
+    LapicWrite(kLapicRegTimerInit, 0xFFFFFFFFU);
+
+    bool ok = true;
+    while ((HpetReadCounter() - hpet_start) < target_ticks)
+    {
+        if ((TscRead() - tsc_start) > kCalibTimeoutCycles)
+        {
+            ok = false;
+            break;
+        }
+        asm volatile("pause" ::: "memory");
+    }
+
+    LapicWrite(kLapicRegLvtTimer, kLvtTimerMaskBit);
+    const u32 residual = LapicRead(kLapicRegTimerCount);
+    const u64 tsc_end = TscRead();
+    if (!ok)
+    {
+        return CalibSample{};
+    }
+    return CalibSample{
+        .lapic_ticks = 0xFFFFFFFFU - residual,
+        .tsc_ticks = tsc_end - tsc_start,
+        .ok = true,
+    };
+}
+
+// Measure LAPIC + TSC ticks across a `kCalibrationMs` (10 ms) ACPI PM Timer
+// window (3.579545 MHz from FADT `pm_tmr_blk`). Safe if absent or stuck.
+CalibSample MeasureWindowPmTimer()
+{
+    const u32 port32 = acpi::PmTimerPort();
+    if (port32 == 0u || port32 > 0xFFFFu)
+    {
+        return CalibSample{};
+    }
+    const u16 port = static_cast<u16>(port32);
+    const bool is_32bit = acpi::PmTimerIs32Bit();
+    const u32 target_ticks = TimerPmTimerTicksForMs(kCalibrationMs);
+    if (target_ticks == 0u)
+    {
+        return CalibSample{};
+    }
+
+    LapicWrite(kLapicRegTimerDivide, kLapicTimerDivBy16);
+    LapicWrite(kLapicRegLvtTimer, kLvtTimerMaskBit | kTimerVector);
+
+    const u32 pm_start = Inl(port);
+    const u64 tsc_start = TscRead();
+    LapicWrite(kLapicRegTimerInit, 0xFFFFFFFFU);
+
+    bool ok = true;
+    while (TimerPmTimerDelta(pm_start, Inl(port), is_32bit) < target_ticks)
+    {
+        if ((TscRead() - tsc_start) > kCalibTimeoutCycles)
+        {
+            ok = false;
+            break;
+        }
+        asm volatile("pause" ::: "memory");
+    }
+
+    LapicWrite(kLapicRegLvtTimer, kLvtTimerMaskBit);
+    const u32 residual = LapicRead(kLapicRegTimerCount);
+    const u64 tsc_end = TscRead();
+    if (!ok)
+    {
+        return CalibSample{};
+    }
+    return CalibSample{
+        .lapic_ticks = 0xFFFFFFFFU - residual,
+        .tsc_ticks = tsc_end - tsc_start,
+        .ok = true,
+    };
+}
+
 // Drive PIT channel 2 in mode 0 (one-shot, OUT goes high at terminal
-// count) so we can poll for a known interval without an IRQ. Returns the
-// LAPIC current count at the moment OUT2 went high.
-u32 CalibrateLapicTimer()
+// count) so we can poll for a known interval without an IRQ.
+CalibSample MeasureWindowPit()
 {
     // Enable channel 2 gate, disable speaker. Bit 0 = gate, bit 1 = speaker.
-    const u8 gate = (Inb(kPitGatePort) & 0xFC) | 0x01;
+    const u8 gate = static_cast<u8>((Inb(kPitGatePort) & 0xFC) | 0x01);
     Outb(kPitGatePort, gate);
 
     // Program channel 2: mode 0, lobyte/hibyte, binary. Mode 0 holds OUT
@@ -328,8 +432,7 @@ u32 CalibrateLapicTimer()
     Outb(kPitChannel2Port, static_cast<u8>((kCalibrationCount >> 8) & 0xFF));
 
     // Start the LAPIC timer immediately by writing a max initial count.
-    // From this point on, both clocks are running; the difference between
-    // PIT-go and LAPIC-go is one I/O write of latency.
+    const u64 tsc_start = TscRead();
     LapicWrite(kLapicRegTimerInit, 0xFFFFFFFFU);
 
     const bool pit_ok = WaitPitTerminal();
@@ -337,25 +440,87 @@ u32 CalibrateLapicTimer()
     // Stop the LAPIC timer ASAP and read the residual count.
     LapicWrite(kLapicRegLvtTimer, kLvtTimerMaskBit);
     const u32 residual = LapicRead(kLapicRegTimerCount);
+    const u64 tsc_end = TscRead();
     if (!pit_ok)
     {
-        // The PIT never raised OUT2 within our TSC budget. Either
-        // the firmware reports no PIT (FADT IAPC_BOOT_ARCH bit 4 set),
-        // the chipset has gated the PIT off, or the gate-port write
-        // didn't take. Real-hardware fallback: return a synthetic
-        // calibration value derived from a known-safe rate so the
-        // LAPIC timer starts ticking at a coarse-but-correct cadence.
-        // The downstream tick rate will be wrong by an order of
-        // magnitude on some hardware, but the box BOOTS — far better
-        // than the previous "hang here forever" behaviour. A future
-        // slice should re-calibrate against HPET once HpetInit runs.
-        SerialWrite("[arch/timer] WARN: PIT calibration timed out — using fallback estimate\n");
-        // 100 MHz bus / 16 divider = 6.25 MHz LAPIC ticks; over 10 ms
-        // that's 62500 ticks. Picked to be in the right order of
-        // magnitude for any commodity CPU.
-        return 62500;
+        return CalibSample{};
     }
-    return 0xFFFFFFFFU - residual;
+    return CalibSample{
+        .lapic_ticks = 0xFFFFFFFFU - residual,
+        .tsc_ticks = tsc_end - tsc_start,
+        .ok = true,
+    };
+}
+
+// Multi-source LAPIC + TSC calibration: cross-check HPET and ACPI PM Timer
+// alongside PIT channel 2, preferring CPUID 0x15 / 0x16 for TSC rate when
+// available and keeping the existing periodic LAPIC/PIT fallback safe.
+u32 CalibrateLapicTimer()
+{
+    const CalibSample hpet = MeasureWindowHpet();
+    const CalibSample pmtmr = MeasureWindowPmTimer();
+    CalibSample pit = {};
+
+    // Run PIT ch2 when we lack two agreeing hardware references so a drifted
+    // HPET or absent PM timer still gets a 2-of-3 quorum or clean fallback.
+    const bool need_pit = !(hpet.ok && pmtmr.ok) || !TimerRatesWithinTolerance(hpet.lapic_ticks, pmtmr.lapic_ticks, 5u);
+    if (need_pit)
+    {
+        pit = MeasureWindowPit();
+    }
+
+    const CpuInfo& ci = CpuInfoGet();
+    const u32 crystal_fallback = CpuVendorIsIntel() ? CpuIntelDefaultCrystalHz(ci.microarch, ci.model) : 0u;
+    const u32 effective_crystal = (ci.cpuid15_crystal_hz != 0u) ? ci.cpuid15_crystal_hz : crystal_fallback;
+    const u64 cpuid15_tsc_hz =
+        CpuComputeTscHzFromCpuid15(ci.cpuid15_denom, ci.cpuid15_numer, ci.cpuid15_crystal_hz, crystal_fallback);
+
+    const u64 scale_to_hz = 1000ULL / kCalibrationMs; // 100 for 10 ms window
+    const u64 hpet_tsc_hz = hpet.ok ? (hpet.tsc_ticks * scale_to_hz) : 0ULL;
+    const u64 pmtmr_tsc_hz = pmtmr.ok ? (pmtmr.tsc_ticks * scale_to_hz) : 0ULL;
+    const u64 pit_tsc_hz = pit.ok ? (pit.tsc_ticks * scale_to_hz) : 0ULL;
+
+    TimerCalibSource tsc_source = TimerCalibSource::None;
+    const u64 tsc_hz = TimerSelectTscHz(cpuid15_tsc_hz, ci.base_mhz, ci.invariant_tsc, hpet_tsc_hz, pmtmr_tsc_hz,
+                                        pit_tsc_hz, &tsc_source);
+
+    TimerCalibSource lapic_source = TimerCalibSource::FallbackSynthetic;
+    bool cross_agreed = false;
+    const u32 lapic_ticks = TimerSelectLapicTicksPer10Ms(
+        hpet.ok ? hpet.lapic_ticks : 0u, pmtmr.ok ? pmtmr.lapic_ticks : 0u, pit.ok ? pit.lapic_ticks : 0u,
+        effective_crystal, kLapicTimerDivValue, &lapic_source, &cross_agreed);
+
+    const TscDeadlineValidation tscdl =
+        TimerValidateTscDeadline(CpuHas(kCpuFeatTscDeadline), ci.invariant_tsc, tsc_hz, kTickFrequencyHz);
+
+    g_calibration = TimerCalibrationResult{
+        .tsc_hz = tsc_hz,
+        .lapic_ticks_per_10ms = lapic_ticks,
+        .tsc_source = tsc_source,
+        .lapic_source = lapic_source,
+        .tsc_deadline_supported = tscdl.cpuid_supported,
+        .tsc_deadline_rate_valid = tscdl.usable,
+        .cross_check_agreed = cross_agreed,
+        ._pad = 0,
+    };
+
+    if (lapic_source == TimerCalibSource::FallbackSynthetic)
+    {
+        SerialWrite("[arch/timer] WARN: HPET/PM-timer/PIT calibration unavailable — using fallback estimate\n");
+    }
+    SerialWrite("[arch/timer] calib lapic_src=");
+    SerialWrite(TimerCalibSourceName(lapic_source));
+    SerialWrite(" tsc_src=");
+    SerialWrite(TimerCalibSourceName(tsc_source));
+    SerialWrite(" tsc_hz=");
+    SerialWriteHex(tsc_hz);
+    SerialWrite(" cross_ok=");
+    SerialWriteHex(cross_agreed ? 1u : 0u);
+    SerialWrite(" tscdl_ok=");
+    SerialWriteHex(tscdl.usable ? 1u : 0u);
+    SerialWrite("\n");
+
+    return lapic_ticks;
 }
 
 // Switch the scheduler tick off the (non-delivering) LAPIC timer and
@@ -494,6 +659,16 @@ void TimerVerifyDeliveryOrFallback()
 u64 TimerTicks()
 {
     return g_ticks;
+}
+
+const TimerCalibrationResult& TimerCalibrationGet()
+{
+    return g_calibration;
+}
+
+u64 TimerTscFrequencyHz()
+{
+    return g_calibration.tsc_hz;
 }
 
 void LapicTimerStartOnCurrent()

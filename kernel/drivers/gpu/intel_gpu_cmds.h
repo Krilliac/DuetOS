@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/intel_forcewake.h"
 #include "util/types.h"
 
 /*
@@ -124,6 +125,59 @@ constexpr ColorBltPacket EncodeColorBlt(u64 dst_va, u32 pitch_bytes, u32 x1, u32
     return {{kXyColorBltCmd | kBltWriteRgba | (7u - 2u), kBltDepth32 | kBltRopFill | (pitch_bytes & 0xFFFFu),
              (y1 << 16) | (x1 & 0xFFFFu), (y2 << 16) | (x2 & 0xFFFFu), static_cast<u32>(dst_va & 0xFFFFFFFFu),
              static_cast<u32>((dst_va >> 32) & 0xFFFFFFFFu), argb}};
+}
+
+// ---- Gen12+ / Xe / Arc / Xe2 XY_FAST_COLOR_BLT (16 DWORDs) --------
+// Replaces legacy XY_COLOR_BLT on Gen12+ (Tiger Lake, Alder Lake,
+// Raptor Lake, Arc Alchemist DG2, Meteor Lake, Lunar Lake, Battlemage).
+// 2D client (0x2 << 29) | opcode 0x44 << 22 = 0x51000000.
+// Color depth 32-bpp is encoded in DW0[21:19] = 2 (0x00100000).
+// Linear destination pitch is encoded as (pitch_bytes - 1) in DW1[15:0].
+// DW6 bit 31 selects System Memory (1) vs Local VRAM (0) on discrete parts.
+inline constexpr u32 kXyFastColorBltCmd = (2u << 29) | (0x44u << 22); // 0x51000000
+inline constexpr u32 kXyFastColorBltDepth32 = 2u << 19;               // 0x00100000 (32 bpp)
+inline constexpr u32 kXyFastColorBltDwords = 16u;
+inline constexpr u32 kXyFastColorBltTargetSysMem = 1u << 31;
+
+enum class IntelBltKind : u8
+{
+    LegacyColorBlt = 0, // Gen9–Gen11: XY_COLOR_BLT (7 DWORDs)
+    FastColorBlt = 1,   // Gen12+ / Xe / Arc / Xe2: XY_FAST_COLOR_BLT (16 DWORDs)
+};
+
+constexpr IntelBltKind IntelSelectBltKind(u16 device_id)
+{
+    switch (IntelClassifyGen(device_id))
+    {
+    case IntelGpuGen::Gen12XeLp:
+    case IntelGpuGen::XeHpgAlchemist:
+    case IntelGpuGen::XeLpgMeteorLake:
+    case IntelGpuGen::Xe2Battlemage:
+        return IntelBltKind::FastColorBlt;
+    case IntelGpuGen::Gen9:
+    case IntelGpuGen::Gen11:
+    case IntelGpuGen::Unknown:
+        break;
+    }
+    return IntelBltKind::LegacyColorBlt;
+}
+
+struct FastColorBltPacket
+{
+    u32 dw[kXyFastColorBltDwords];
+};
+
+// Solid-fill `argb` into the rect [x1,y1)..[x2,y2) of a 32-bpp linear
+// surface at GPU VA `dst_va` on Gen12+/Xe/Xe2 parts. Set `target_sysmem`
+// true on discrete GPUs (DG2/BMG) when filling GGTT-mapped host DRAM.
+constexpr FastColorBltPacket EncodeFastColorBlt(u64 dst_va, u32 pitch_bytes, u32 x1, u32 y1, u32 x2, u32 y2, u32 argb,
+                                                bool target_sysmem = false)
+{
+    const u32 encoded_pitch = (pitch_bytes > 0u) ? ((pitch_bytes - 1u) & 0xFFFFu) : 0u;
+    return {{kXyFastColorBltCmd | kXyFastColorBltDepth32 | (kXyFastColorBltDwords - 2u), encoded_pitch,
+             (y1 << 16) | (x1 & 0xFFFFu), (y2 << 16) | (x2 & 0xFFFFu), static_cast<u32>(dst_va & 0xFFFFFFFFu),
+             static_cast<u32>((dst_va >> 32) & 0xFFFFFFFFu), target_sysmem ? kXyFastColorBltTargetSysMem : 0u, argb, 0u,
+             0u, 0u, 0u, 0u, 0u, 0u, 0u}};
 }
 
 struct SrcCopyBltPacket

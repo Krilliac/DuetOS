@@ -9,6 +9,7 @@
 
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "drivers/storage/block.h"
 #include "fs/fat32_internal.h"
@@ -129,16 +130,14 @@ void Fat32SelfTest()
         return;
     }
 
-    // Under a hypervisor the NVMe / AHCI front-ends QEMU emulates
-    // are MMIO-trap-heavy, so the 13 CRUD phases below collapse a
-    // ~100ms-on-bare-metal smoke into a multi-minute boot-smoke
-    // hang. Stop after probe + volume-mount (still proves the FS
-    // type detector + cluster math + LFN parser work end to end);
-    // the full CRUD coverage runs on bare metal where it always
-    // ran fast.
-    if (arch::IsEmulator())
+    // Stop after probe + volume-mount when running under an emulator (slow
+    // MMIO traps) or when `no-disk-write=1` / `hw-safe=1` is active (must not
+    // mutate persistent storage on physical hardware).
+    if (arch::IsEmulator() || duetos::core::BootNoDiskWrite())
     {
-        SerialWrite("[fs/fat32] self-test: emulator detected — skipping CRUD phases (probe + mount only)\n");
+        SerialWrite(duetos::core::BootNoDiskWrite()
+                        ? "[fs/fat32] self-test: no-disk-write=1 active — skipping CRUD phases (probe + mount only)\n"
+                        : "[fs/fat32] self-test: emulator detected — skipping CRUD phases (probe + mount only)\n");
         return;
     }
 

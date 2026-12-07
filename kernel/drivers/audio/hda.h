@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/audio/audio.h"
+#include "drivers/audio/hda_codec_quirks.h"
 #include "drivers/audio/hda_jack.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -168,6 +169,10 @@ void Teardown();
 /// Diagnostic accessors — used by audio shell logging.
 bool IsBroughtUp();
 bool IsPosBufEnabled();
+/// Returns the active brought-up HDA controller (which may differ from PCI
+/// index 0 when onboard analog PCH/FCH HDA was preferred over a discrete GPU
+/// HDMI/DP controller), or nullptr before BringUp / after Teardown.
+const AudioControllerInfo* ActiveController();
 u32 CodecVendorId(u8 slot);
 u32 CodecDacCount(u8 slot);
 u32 CodecAdcCount(u8 slot);
@@ -243,9 +248,24 @@ struct BdlEntry
                                                      u8 channel);
 
 /// SET_PIN_WIDGET_CONTROL — verb 0x707. payload bits: 6 = output
-/// enabled, 5 = input enabled, 7 = headphone amp enabled. For
-/// "drive the speaker pin" pass 0x40.
+/// enabled, 5 = input enabled, 7 = headphone amp enabled, 2:0 = VREF.
 ::duetos::core::Result<void> CodecSetPinWidgetControl(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+
+/// SET_EAPD_BTLENABLE — verb 0x70C. Bit 1 (0x02) enables the external
+/// amplifier (EAPD) required by Realtek ALC887/892/897/1150/1200/1220,
+/// Conexant, and Cirrus speaker/headphone pins.
+::duetos::core::Result<void> CodecSetEapdBtlEnable(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+
+/// SET_POWER_STATE — verb 0x705. Payload 0x00 brings an AFG or widget to D0.
+::duetos::core::Result<void> CodecSetPowerState(const AudioControllerInfo& a, u8 codec, u8 node, u8 power_state);
+
+/// GET_PIN_SENSE — verb 0xF09. Bit 31 (0x80000000) reports jack presence.
+u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
+
+/// Re-poll GET_PIN_SENSE across all wired analog jacks in the jack inventory
+/// and refresh their cached presence bits. Safe to call after hot-plugging
+/// headphones or speakers to drive headphone-vs-speaker auto-selection.
+void RefreshJackSense(const AudioControllerInfo& a);
 
 /// Best-effort output routing tuple selected from the codec
 /// inventory. `codec`/`dac_node`/`pin_node` are suitable inputs

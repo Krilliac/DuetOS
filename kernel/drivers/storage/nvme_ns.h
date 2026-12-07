@@ -138,8 +138,15 @@ inline bool NvmeParseIdentifyNamespace(u32 nsid, const u8 page[kNvmeIdentifyPage
         return false;
     }
 
+    const u8 nlbaf = page[25u];
     const u8 flbas = page[26u];
-    const u32 lbaf_idx = static_cast<u32>(flbas & 0x0Fu);
+    u32 lbaf_idx = static_cast<u32>(flbas & 0x0Fu);
+    if (nlbaf >= 16u && nlbaf < 64u)
+    {
+        // NVMe 2.0 §4.1.5.1: when NLBAF >= 16, FLBAS bits 6:5 supply
+        // the upper two bits of the 6-bit LBA format index (0..63).
+        lbaf_idx |= (static_cast<u32>((flbas >> 5u) & 0x03u) << 4u);
+    }
     const u32 lbaf_off = 128u + lbaf_idx * 4u;
     const u16 ms = detail::NvmeReadLe16(page + lbaf_off);
     const u8 lbads = page[lbaf_off + 2u];

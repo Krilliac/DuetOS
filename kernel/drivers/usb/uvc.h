@@ -297,4 +297,96 @@ void FrameTrackerReset(UvcFrameTracker* tracker);
 /// if `tracker == nullptr` or `hdr.error` is set (after accounting the error).
 bool FrameTrackerIngest(UvcFrameTracker* tracker, const UvcPayloadHeader& hdr);
 
+// ---------------------------------------------------------------------------
+// Wave 23: Freestanding UVC Isochronous Microframe Payload Reassembler
+// ---------------------------------------------------------------------------
+
+/// Metadata accompanying one reassembled video frame delivered to a frame ring
+/// or consumer callback (decoupled from `xhci*` and `print_spooler.h`).
+struct UvcCompletedFrameMeta
+{
+    bool fid;
+    bool has_pts;
+    bool has_scr;
+    bool still_image;
+    u32 frame_seq;
+    u32 pts;
+    u32 scr_stc;
+    u16 scr_sof;
+    u32 byte_length;
+};
+
+/// Outcome of ingesting one UVC isochronous microframe payload packet.
+enum class UvcIsoIngestResult : u8
+{
+    Ok = 0,
+    FrameCommitted = 1,
+    ZeroLength = 2,
+    ErrorDropped = 3,
+    OverflowDropped = 4,
+    Malformed = 5,
+};
+
+/// Consumer callback invoked when a clean frame is flushed via EOF or FID toggle.
+using UvcFrameCommitFn = void (*)(void* ctx, const u8* frame_data, u32 frame_len, const UvcCompletedFrameMeta& meta);
+
+/// Decoupled isochronous microframe polling callback (implemented by xHCI iso
+/// ring adapter or synthetic host test without coupling `uvc` to `xhci*`).
+using UvcIsoPollFn = bool (*)(void* ctx, u8 ep_addr, u8* out_buf, usize out_cap, usize* out_len);
+
+struct UvcIsoTransportOps
+{
+    void* ctx;
+    UvcIsoPollFn poll_microframe;
+};
+
+/// Freestanding UVC isochronous microframe payload reassembler using a
+/// caller-owned staging buffer (`staging_buf[0..staging_cap)`).
+struct UvcIsoReassembler
+{
+    u8* staging_buf;
+    usize staging_cap;
+    UvcFrameTracker tracker;
+    bool staging_active;
+    bool staging_errored;
+    bool staging_oversized;
+    UvcCompletedFrameMeta staging_meta;
+    u32 next_frame_seq;
+
+    // Telemetry counters.
+    u32 microframes_ingested;
+    u32 zero_length_microframes;
+    u32 microframes_malformed;
+    u32 frames_committed;
+    u32 frames_dropped_err;
+    u32 frames_dropped_overflow;
+
+    // Decoupled frame-ring sink & iso transport hooks.
+    UvcFrameCommitFn commit_fn;
+    void* commit_ctx;
+    UvcIsoTransportOps transport_ops;
+    u8 iso_ep_addr;
+};
+
+/// Bind `r` to a caller-owned staging buffer and optional frame-commit sink.
+void IsoReassemblerInit(UvcIsoReassembler* r, u8* staging_buf, usize staging_cap, UvcFrameCommitFn commit_fn,
+                        void* commit_ctx);
+
+/// Reset staging state and counters while preserving buffer/callback bindings.
+void IsoReassemblerReset(UvcIsoReassembler* r);
+
+/// Register a decoupled isochronous microframe transport callback for `iso_ep_addr`.
+void IsoReassemblerSetTransport(UvcIsoReassembler* r, u8 iso_ep_addr, const UvcIsoTransportOps& ops);
+
+/// Ingest one raw UVC isochronous microframe packet (`pkt[0..pkt_len)`):
+///   - `pkt_len == 0` is treated as a valid idle microframe (`ZeroLength`).
+///   - FID toggle flushes any completed prior frame and begins a new frame.
+///   - ERR flag drops the current frame cleanly without poisoning future frames.
+///   - EOF flushes the current frame to `commit_fn` (or drops if errored/overflowed).
+UvcIsoIngestResult IsoReassemblerIngestMicroframe(UvcIsoReassembler* r, const u8* pkt, usize pkt_len);
+
+/// Pull up to `max_microframes` packets from the registered `transport_ops`
+/// into `scratch_pkt[0..scratch_cap)` and ingest each one. Returns microframes pulled.
+u32 IsoReassemblerPollTransport(UvcIsoReassembler* r, u8* scratch_pkt, usize scratch_cap, u32 max_microframes);
+
 } // namespace duetos::drivers::usb::uvc

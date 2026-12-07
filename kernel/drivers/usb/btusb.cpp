@@ -1,9 +1,11 @@
 #include "drivers/usb/btusb.h"
 
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
+#include "loader/firmware_loader.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -12,12 +14,106 @@
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/l2cap.h"
 #include "sched/sched.h"
+#endif
 
 namespace duetos::drivers::usb
 {
 
 namespace
 {
+
+void ZeroMemLocal(void* dst, usize n)
+{
+    auto* p = static_cast<u8*>(dst);
+    for (usize i = 0u; i < n; ++i)
+    {
+        p[i] = 0u;
+    }
+}
+
+void WriteLe16Local(u8* dst, u16 v)
+{
+    dst[0] = static_cast<u8>(v & 0xFFu);
+    dst[1] = static_cast<u8>((v >> 8u) & 0xFFu);
+}
+
+u16 ReadLe16Local(const u8* src)
+{
+    return static_cast<u16>(static_cast<u16>(src[0]) | (static_cast<u16>(src[1]) << 8u));
+}
+
+u32 ReadLe32Local(const u8* src)
+{
+    return static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8u) | (static_cast<u32>(src[2]) << 16u) |
+           (static_cast<u32>(src[3]) << 24u);
+}
+
+u64 ReadLe64Local(const u8* src)
+{
+    return static_cast<u64>(ReadLe32Local(src)) | (static_cast<u64>(ReadLe32Local(src + 4u)) << 32u);
+}
+
+constexpr BtusbDeviceMatch kKnownBtusbDevices[] = {
+    // Intel Wireless Bluetooth (0x8087)
+    {kBtusbVendorIntel, 0x0A2Bu, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel 8265", "intel-bt",
+     "intel/ibt-12-16.sfi", true, false},
+    {kBtusbVendorIntel, 0x0AAAu, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel 9560", "intel-bt",
+     "intel/ibt-17-16-1.sfi", true, false},
+    {kBtusbVendorIntel, 0x0025u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel 9260", "intel-bt",
+     "intel/ibt-18-16-1.sfi", true, false},
+    {kBtusbVendorIntel, 0x0026u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel AX201", "intel-bt",
+     "intel/ibt-19-0-4.sfi", true, false},
+    {kBtusbVendorIntel, 0x0029u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel AX200", "intel-bt",
+     "intel/ibt-20-1-3.sfi", true, false},
+    {kBtusbVendorIntel, 0x0032u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel AX210", "intel-bt",
+     "intel/ibt-0041-0041.sfi", true, false},
+    {kBtusbVendorIntel, 0x0033u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel AX211", "intel-bt",
+     "intel/ibt-0040-0041.sfi", true, false},
+    {kBtusbVendorIntel, 0x0036u, BtusbVendorFamily::Intel, BtusbFwFormat::IntelTlv, "Intel BE200", "intel-bt",
+     "intel/ibt-0291-0291.sfi", true, false},
+
+    // Realtek Semiconductor (0x0BDA) & IMC/AzureWave Realtek modules (0x13D3)
+    {kBtusbVendorRealtek, 0xC821u, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "Realtek RTL8821CE", "realtek-bt",
+     "rtl_bt/rtl8821c_fw.bin", true, false},
+    {kBtusbVendorRealtek, 0xB00Cu, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "Realtek RTL8822CE", "realtek-bt",
+     "rtl_bt/rtl8822cu_fw.bin", true, false},
+    {kBtusbVendorRealtek, 0x2852u, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "Realtek RTL8852AE", "realtek-bt",
+     "rtl_bt/rtl8852au_fw.bin", true, false},
+    {kBtusbVendorRealtek, 0xB85Bu, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "Realtek RTL8852BE", "realtek-bt",
+     "rtl_bt/rtl8852bu_fw.bin", true, false},
+    {kBtusbVendorRealtek, 0x887Bu, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "Realtek RTL8852CE", "realtek-bt",
+     "rtl_bt/rtl8852cu_fw.bin", true, false},
+    {kBtusbVendorImcRealtek, 0x3548u, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "AzureWave RTL8821CE",
+     "realtek-bt", "rtl_bt/rtl8821c_fw.bin", true, false},
+    {kBtusbVendorImcRealtek, 0x3557u, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "AzureWave RTL8822CE",
+     "realtek-bt", "rtl_bt/rtl8822cu_fw.bin", true, false},
+    {kBtusbVendorImcRealtek, 0x3570u, BtusbVendorFamily::Realtek, BtusbFwFormat::RtlFw, "AzureWave RTL8852BE",
+     "realtek-bt", "rtl_bt/rtl8852bu_fw.bin", true, false},
+
+    // MediaTek Bluetooth (0x0E8D)
+    {kBtusbVendorMediaTek, 0x7961u, BtusbVendorFamily::MediaTek, BtusbFwFormat::MtkRomPatch, "MediaTek MT7921",
+     "mediatek-bt", "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin", true, true},
+    {kBtusbVendorMediaTek, 0x0608u, BtusbVendorFamily::MediaTek, BtusbFwFormat::MtkRomPatch, "MediaTek MT7921K",
+     "mediatek-bt", "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin", true, true},
+    {kBtusbVendorMediaTek, 0x7922u, BtusbVendorFamily::MediaTek, BtusbFwFormat::MtkRomPatch, "MediaTek MT7922",
+     "mediatek-bt", "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin", true, true},
+    {kBtusbVendorMediaTek, 0x0616u, BtusbVendorFamily::MediaTek, BtusbFwFormat::MtkRomPatch, "MediaTek MT7922A",
+     "mediatek-bt", "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin", true, true},
+    {kBtusbVendorMediaTek, 0x7925u, BtusbVendorFamily::MediaTek, BtusbFwFormat::MtkRomPatch, "MediaTek MT7925",
+     "mediatek-bt", "mediatek/BT_RAM_CODE_MT7925_1_1_hdr.bin", true, true},
+
+    // Qualcomm Atheros Bluetooth (0x0CF3)
+    {kBtusbVendorQualcomm, 0xE300u, BtusbVendorFamily::Qualcomm, BtusbFwFormat::QcaRampatch, "Qualcomm QCA6174A",
+     "qca-bt", "qca/rampatch_usb_00000302.bin", true, false},
+    {kBtusbVendorQualcomm, 0xE500u, BtusbVendorFamily::Qualcomm, BtusbFwFormat::QcaRampatch, "Qualcomm QCA9377",
+     "qca-bt", "qca/rampatch_usb_00000201.bin", true, false},
+    {kBtusbVendorQualcomm, 0xE600u, BtusbVendorFamily::Qualcomm, BtusbFwFormat::QcaRampatch, "Qualcomm WCN6855",
+     "qca-bt", "qca/hpbtfw21.tlv", true, false},
+};
+
+constexpr u32 kKnownBtusbDeviceCount = static_cast<u32>(sizeof(kKnownBtusbDevices) / sizeof(kKnownBtusbDevices[0]));
+
+#if !defined(DUETOS_HOST_TEST)
 
 // EP0 request-type bytes (mirrors cdc_ecm.cpp's local set).
 constexpr u8 kReqTypeStandardIn = 0x80;  // dev->host | standard | device
@@ -82,12 +178,6 @@ struct BtusbState
 constinit BtusbState g_state{};
 
 constexpr u16 kOcfLeCreateConnection = 0x000Du;
-
-void WriteLe16Local(u8* dst, u16 v)
-{
-    dst[0] = static_cast<u8>(v & 0xFFu);
-    dst[1] = static_cast<u8>((v >> 8) & 0xFFu);
-}
 
 // Pure: a received bulk-IN length is worth handing to the HID
 // stack iff it could contain at least an ACL header. Exposed shape
@@ -485,7 +575,395 @@ bool BringUp(u8 slot_id)
     return true;
 }
 
+#endif // !defined(DUETOS_HOST_TEST)
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Wave 23: Real-Silicon USB BT Vendor Table & Firmware Patch Dispatch
+// ---------------------------------------------------------------------------
+
+bool BtusbClassifyDevice(u16 vendor_id, u16 product_id, BtusbDeviceMatch* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ZeroMemLocal(out, sizeof(*out));
+    for (u32 i = 0u; i < kKnownBtusbDeviceCount; ++i)
+    {
+        if (kKnownBtusbDevices[i].vendor_id == vendor_id && kKnownBtusbDevices[i].product_id == product_id)
+        {
+            *out = kKnownBtusbDevices[i];
+            return true;
+        }
+    }
+
+    out->vendor_id = vendor_id;
+    out->product_id = product_id;
+    out->family = BtusbVendorFamily::Generic;
+    out->fw_format = BtusbFwFormat::None;
+    out->chip_name = "Generic USB Bluetooth";
+    out->fw_vendor_key = nullptr;
+    out->fw_basename = nullptr;
+    out->requires_firmware = false;
+    out->uses_bulk_fw_download = false;
+    return false;
+}
+
+u32 BtusbKnownDeviceCount()
+{
+    return kKnownBtusbDeviceCount;
+}
+
+const BtusbDeviceMatch* BtusbKnownDeviceAt(u32 index)
+{
+    if (index >= kKnownBtusbDeviceCount)
+    {
+        return nullptr;
+    }
+    return &kKnownBtusbDevices[index];
+}
+
+bool BtusbParseFwEnvelope(BtusbFwFormat expected_format, const u8* blob, u32 blob_len, BtusbFwEnvelopeInfo* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ZeroMemLocal(out, sizeof(*out));
+    if (blob == nullptr || blob_len < 16u || expected_format == BtusbFwFormat::None)
+    {
+        return false;
+    }
+
+    switch (expected_format)
+    {
+    case BtusbFwFormat::IntelTlv:
+    {
+        // Intel_TLV envelope:
+        //   [0..3]   magic "ITLV" (kBtIntelTlvMagic)
+        //   [4..7]   fw_version LE u32
+        //   [8..9]   tlv_count LE u16
+        //   [10..11] header_bytes LE u16 (>= 12)
+        //   [12..header_bytes) TLV stream of (u8 type, u8 len, u8 val[len])
+        //   [header_bytes..blob_len) patch payload bytes
+        if (ReadLe32Local(blob + 0u) != kBtIntelTlvMagic)
+        {
+            return false;
+        }
+        const u32 fw_ver = ReadLe32Local(blob + 4u);
+        const u16 declared_tlvs = ReadLe16Local(blob + 8u);
+        const u16 hdr_bytes = ReadLe16Local(blob + 10u);
+        if (hdr_bytes < 12u || static_cast<u32>(hdr_bytes) >= blob_len)
+        {
+            return false;
+        }
+        u32 off = 12u;
+        u16 parsed_tlvs = 0u;
+        while (off < static_cast<u32>(hdr_bytes))
+        {
+            if (off + 2u > static_cast<u32>(hdr_bytes))
+            {
+                return false;
+            }
+            const u8 tlv_len = blob[off + 1u];
+            if (off + 2u + static_cast<u32>(tlv_len) > static_cast<u32>(hdr_bytes))
+            {
+                return false;
+            }
+            off += 2u + static_cast<u32>(tlv_len);
+            ++parsed_tlvs;
+        }
+        if (declared_tlvs != 0u && parsed_tlvs != declared_tlvs)
+        {
+            return false;
+        }
+        out->valid = true;
+        out->format = BtusbFwFormat::IntelTlv;
+        out->payload_offset = static_cast<u32>(hdr_bytes);
+        out->payload_bytes = blob_len - static_cast<u32>(hdr_bytes);
+        out->fw_version = fw_ver;
+        out->patch_count = parsed_tlvs;
+        out->chunk_size = 252u;
+        out->hci_download_opcode = kHciOpIntelSecureSend;
+        return out->payload_bytes > 0u;
+    }
+
+    case BtusbFwFormat::RtlFw:
+    {
+        // Realtek RTL_FW (btrtl epatch header):
+        //   [0..7]   "Realtech" (kBtRtlFwMagic)
+        //   [8..11]  fw_version LE u32
+        //   [12..13] num_patches LE u16 (> 0)
+        //   [14..blob_len) patch table + firmware body
+        if (ReadLe64Local(blob + 0u) != kBtRtlFwMagic)
+        {
+            return false;
+        }
+        const u32 fw_ver = ReadLe32Local(blob + 8u);
+        const u16 num_patches = ReadLe16Local(blob + 12u);
+        if (num_patches == 0u || blob_len <= 14u)
+        {
+            return false;
+        }
+        out->valid = true;
+        out->format = BtusbFwFormat::RtlFw;
+        out->payload_offset = 14u;
+        out->payload_bytes = blob_len - 14u;
+        out->fw_version = fw_ver;
+        out->patch_count = num_patches;
+        out->chunk_size = 252u;
+        out->hci_download_opcode = kHciOpRtlDownload;
+        return true;
+    }
+
+    case BtusbFwFormat::MtkRomPatch:
+    {
+        // MediaTek BT ROM patch header:
+        //   [0..3]   magic "MTKP" (kBtMtkPatchMagic)
+        //   [4..7]   fw_version LE u32
+        //   [8..11]  section_count LE u32 (> 0)
+        //   [12..15] payload_len LE u32
+        //   [16..16+payload_len) patch body
+        if (ReadLe32Local(blob + 0u) != kBtMtkPatchMagic)
+        {
+            return false;
+        }
+        const u32 fw_ver = ReadLe32Local(blob + 4u);
+        const u32 sections = ReadLe32Local(blob + 8u);
+        const u32 payload_len = ReadLe32Local(blob + 12u);
+        if (sections == 0u || payload_len == 0u || payload_len > (blob_len - 16u))
+        {
+            return false;
+        }
+        out->valid = true;
+        out->format = BtusbFwFormat::MtkRomPatch;
+        out->payload_offset = 16u;
+        out->payload_bytes = payload_len;
+        out->fw_version = fw_ver;
+        out->patch_count = static_cast<u16>((sections > 0xFFFFu) ? 0xFFFFu : sections);
+        out->chunk_size = 250u;
+        out->hci_download_opcode = kHciOpMtkWmtDownload;
+        return true;
+    }
+
+    case BtusbFwFormat::QcaRampatch:
+    {
+        // Qualcomm QCA rampatch header:
+        //   [0..3]   magic "RQCA" (kBtQcaRampatchMagic)
+        //   [4..7]   rom_version LE u32
+        //   [8..11]  patch_version LE u32
+        //   [12..15] payload_len LE u32
+        //   [16..16+payload_len) TLV / rampatch payload
+        if (ReadLe32Local(blob + 0u) != kBtQcaRampatchMagic)
+        {
+            return false;
+        }
+        const u32 patch_ver = ReadLe32Local(blob + 8u);
+        const u32 payload_len = ReadLe32Local(blob + 12u);
+        if (payload_len == 0u || payload_len > (blob_len - 16u))
+        {
+            return false;
+        }
+        out->valid = true;
+        out->format = BtusbFwFormat::QcaRampatch;
+        out->payload_offset = 16u;
+        out->payload_bytes = payload_len;
+        out->fw_version = patch_ver;
+        out->patch_count = 1u;
+        out->chunk_size = 243u;
+        out->hci_download_opcode = kHciOpQcaDownload;
+        return true;
+    }
+
+    case BtusbFwFormat::None:
+    default:
+        return false;
+    }
+}
+
+void BtusbFwPatchInit(BtusbFwPatchState* st, const BtusbDeviceMatch& dev)
+{
+    if (st == nullptr)
+    {
+        return;
+    }
+    ZeroMemLocal(st, sizeof(*st));
+    st->device = dev;
+    st->phase = dev.requires_firmware ? BtusbFwPhase::QueryVersion : BtusbFwPhase::Complete;
+}
+
+bool BtusbFwPatchLoadBuffer(BtusbFwPatchState* st, const u8* blob, u32 blob_len)
+{
+    if (st == nullptr)
+    {
+        return false;
+    }
+    if (!st->device.requires_firmware)
+    {
+        st->phase = BtusbFwPhase::Complete;
+        return true;
+    }
+    st->phase = BtusbFwPhase::LoadingBlob;
+    BtusbFwEnvelopeInfo info{};
+    if (!BtusbParseFwEnvelope(st->device.fw_format, blob, blob_len, &info) || info.chunk_size == 0u)
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return false;
+    }
+    st->envelope = info;
+    st->bytes_sent = 0u;
+    st->chunks_sent = 0u;
+    const u32 cs = static_cast<u32>(info.chunk_size);
+    st->total_chunks = (info.payload_bytes + cs - 1u) / cs;
+    st->last_hci_status = 0u;
+    st->phase = BtusbFwPhase::StreamingChunks;
+    return true;
+}
+
+u32 BtusbFwPatchNextChunk(BtusbFwPatchState* st, const u8* blob, u32 blob_len, u8* out_hci_cmd, u32 out_cap)
+{
+    if (st == nullptr || blob == nullptr || out_hci_cmd == nullptr || st->phase != BtusbFwPhase::StreamingChunks ||
+        !st->envelope.valid)
+    {
+        return 0u;
+    }
+    if (st->bytes_sent >= st->envelope.payload_bytes)
+    {
+        return 0u;
+    }
+    const u32 rem = st->envelope.payload_bytes - st->bytes_sent;
+    const u32 max_chunk = static_cast<u32>(st->envelope.chunk_size);
+    const u32 slice = (rem > max_chunk) ? max_chunk : rem;
+    const u32 src_off = st->envelope.payload_offset + st->bytes_sent;
+    if (src_off > blob_len || slice > (blob_len - src_off))
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return 0u;
+    }
+
+    // HCI Command wire format: [0..1]=opcode LE, [2]=param_len, [3]=vendor chunk index/sub-id, [4..]=payload.
+    const u32 param_len = 1u + slice;
+    const u32 total_len = 3u + param_len;
+    if (param_len > 255u || total_len > out_cap)
+    {
+        return 0u;
+    }
+
+    WriteLe16Local(out_hci_cmd + 0u, st->envelope.hci_download_opcode);
+    out_hci_cmd[2] = static_cast<u8>(param_len);
+
+    const bool is_final = (st->bytes_sent + slice) >= st->envelope.payload_bytes;
+    u8 sub_hdr = static_cast<u8>(st->chunks_sent & 0x7Fu);
+    if (st->envelope.format == BtusbFwFormat::RtlFw && is_final)
+    {
+        // Realtek RTL_FW marks the last download fragment with bit 7 set (0x80 | idx).
+        sub_hdr = static_cast<u8>(sub_hdr | 0x80u);
+    }
+    else if (st->envelope.format == BtusbFwFormat::IntelTlv)
+    {
+        // Intel_Secure_Send fragment type: 0x01 = firmware data chunk.
+        sub_hdr = 0x01u;
+    }
+    out_hci_cmd[3] = sub_hdr;
+
+    for (u32 i = 0u; i < slice; ++i)
+    {
+        out_hci_cmd[4u + i] = blob[src_off + i];
+    }
+
+    st->bytes_sent += slice;
+    ++st->chunks_sent;
+    return total_len;
+}
+
+bool BtusbFwPatchAckChunk(BtusbFwPatchState* st, u8 hci_status)
+{
+    if (st == nullptr || st->phase != BtusbFwPhase::StreamingChunks)
+    {
+        return false;
+    }
+    st->last_hci_status = hci_status;
+    if (hci_status != 0u)
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return false;
+    }
+    if (st->bytes_sent >= st->envelope.payload_bytes)
+    {
+        st->phase = BtusbFwPhase::WaitingReset;
+    }
+    return true;
+}
+
+bool BtusbFwPatchCompleteReset(BtusbFwPatchState* st, u8 hci_status)
+{
+    if (st == nullptr || st->phase != BtusbFwPhase::WaitingReset)
+    {
+        return false;
+    }
+    st->last_hci_status = hci_status;
+    if (hci_status != 0u)
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return false;
+    }
+    st->phase = BtusbFwPhase::Complete;
+    return true;
+}
+
+bool BtusbTryLoadFirmware(BtusbFwPatchState* st, u32* out_blob_size)
+{
+    if (out_blob_size != nullptr)
+    {
+        *out_blob_size = 0u;
+    }
+    if (st == nullptr)
+    {
+        return false;
+    }
+    if (!st->device.requires_firmware)
+    {
+        st->phase = BtusbFwPhase::Complete;
+        return true;
+    }
+    st->fw_load_attempted = true;
+    st->fw_load_succeeded = false;
+#if !defined(DUETOS_HOST_TEST)
+    if (st->device.fw_vendor_key == nullptr || st->device.fw_basename == nullptr)
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return false;
+    }
+    ::duetos::core::FwLoadRequest req{};
+    req.vendor = st->device.fw_vendor_key;
+    req.basename = st->device.fw_basename;
+    req.min_bytes = 16u;
+    req.max_bytes = 2u * 1024u * 1024u;
+    req.allow_custom_lab_image = false;
+
+    auto loaded = ::duetos::core::FwLoad(req);
+    if (!loaded.has_value())
+    {
+        st->phase = BtusbFwPhase::Failed;
+        return false;
+    }
+    const ::duetos::core::FwBlob blob = loaded.value();
+    const bool ok = BtusbFwPatchLoadBuffer(st, blob.data, blob.size);
+    if (ok && out_blob_size != nullptr)
+    {
+        *out_blob_size = blob.size;
+    }
+    st->fw_load_succeeded = ok;
+    ::duetos::core::FwRelease(blob);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+#if !defined(DUETOS_HOST_TEST)
 
 bool BtusbProbe()
 {
@@ -917,7 +1395,35 @@ void BtusbSelfTest()
         g_state.stats.acl_packets_tx = saved_tx_pkts;
     }
 
+    // ---- Wave 23: Vendor classification & firmware envelope patch FSM. ----
+    {
+        BtusbDeviceMatch m{};
+        Expect(BtusbClassifyDevice(kBtusbVendorIntel, 0x0032u, &m), "Intel AX210 match");
+        Expect(m.family == BtusbVendorFamily::Intel && m.fw_format == BtusbFwFormat::IntelTlv, "Intel TLV format");
+        Expect(BtusbClassifyDevice(kBtusbVendorRealtek, 0xB85Bu, &m), "Realtek RTL8852BE match");
+        Expect(m.family == BtusbVendorFamily::Realtek && m.fw_format == BtusbFwFormat::RtlFw, "RTL_FW format");
+        Expect(BtusbClassifyDevice(kBtusbVendorMediaTek, 0x7961u, &m), "MediaTek MT7921 match");
+        Expect(BtusbClassifyDevice(kBtusbVendorQualcomm, 0xE300u, &m), "Qualcomm QCA6174A match");
+
+        u8 rtl_blob[32] = {};
+        const char sig[] = "Realtech";
+        for (u32 i = 0u; i < 8u; ++i)
+            rtl_blob[i] = static_cast<u8>(sig[i]);
+        rtl_blob[12] = 1u; // num_patches = 1
+        BtusbClassifyDevice(kBtusbVendorRealtek, 0xB85Bu, &m);
+        BtusbFwPatchState st{};
+        BtusbFwPatchInit(&st, m);
+        Expect(BtusbFwPatchLoadBuffer(&st, rtl_blob, sizeof(rtl_blob)), "RTL_FW load ok");
+        u8 cmd[260] = {};
+        const u32 n = BtusbFwPatchNextChunk(&st, rtl_blob, sizeof(rtl_blob), cmd, sizeof(cmd));
+        Expect(n == 4u + 18u && (cmd[3] & 0x80u) != 0u, "RTL_FW final chunk marker");
+        Expect(BtusbFwPatchAckChunk(&st, 0u) && st.phase == BtusbFwPhase::WaitingReset, "RTL_FW waiting reset");
+        Expect(BtusbFwPatchCompleteReset(&st, 0u) && st.phase == BtusbFwPhase::Complete, "RTL_FW complete");
+    }
+
     arch::SerialWrite("[btusb] selftest pass\n");
 }
+
+#endif // !defined(DUETOS_HOST_TEST)
 
 } // namespace duetos::drivers::usb

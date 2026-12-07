@@ -1,7 +1,11 @@
 #include "drivers/video/framebuffer.h"
 
+#include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
+#include "cpu/ipi_call.h"
+#include "cpu/percpu.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/video/backdrop_blur.h"
@@ -29,6 +33,8 @@ using mm::MultibootTagHeader;
 constinit bool g_available = false;
 constinit bool g_init_called = false;
 constinit FramebufferInfo g_info{};
+constinit FramebufferColorLayout g_color_layout = FramebufferDefaultBgrxLayout();
+constinit bool g_wc_enabled = false;
 // Multiboot2 info physical address captured by the first call to
 // FramebufferInit. Re-used by FramebufferReinit so a driver fault-
 // domain restart can find the framebuffer tag again without
@@ -184,6 +190,101 @@ inline WriteTarget GetWriteTarget()
     return {reinterpret_cast<u8*>(g_info.virt), g_info.pitch};
 }
 
+inline bool UsingComposeShadow()
+{
+    return g_compose_active && g_shadow_base != nullptr;
+}
+
+inline u32 ReadLivePixelCanonical(u32 x, u32 y)
+{
+    const auto* live = reinterpret_cast<const u8*>(g_info.virt);
+    const u64 row_off = static_cast<u64>(y) * g_info.pitch;
+    if (g_color_layout.is_native_bgrx)
+    {
+        const auto* row = reinterpret_cast<const volatile u32*>(live + row_off);
+        return row[x];
+    }
+    if (g_info.bpp == 32U)
+    {
+        const auto* row = reinterpret_cast<const volatile u32*>(live + row_off);
+        return FramebufferUnpackColor(row[x], g_color_layout);
+    }
+    const auto* row = reinterpret_cast<const volatile u8*>(live + row_off);
+    const u64 px_off = static_cast<u64>(x) * 3ULL;
+    const u32 raw = static_cast<u32>(row[px_off]) | (static_cast<u32>(row[px_off + 1ULL]) << 8) |
+                    (static_cast<u32>(row[px_off + 2ULL]) << 16);
+    return FramebufferUnpackColor(raw, g_color_layout);
+}
+
+inline void WriteLivePixelPacked(u32 x, u32 y, u32 packed)
+{
+    auto* live = reinterpret_cast<u8*>(g_info.virt);
+    const u64 row_off = static_cast<u64>(y) * g_info.pitch;
+    if (g_info.bpp == 32U)
+    {
+        auto* row = reinterpret_cast<volatile u32*>(live + row_off);
+        row[x] = packed;
+        return;
+    }
+    auto* row = reinterpret_cast<volatile u8*>(live + row_off);
+    const u64 px_off = static_cast<u64>(x) * 3ULL;
+    row[px_off + 0ULL] = static_cast<u8>(packed & 0xFFU);
+    row[px_off + 1ULL] = static_cast<u8>((packed >> 8) & 0xFFU);
+    row[px_off + 2ULL] = static_cast<u8>((packed >> 16) & 0xFFU);
+}
+
+inline void WriteLivePixelCanonical(u32 x, u32 y, u32 rgb)
+{
+    const u32 packed = g_color_layout.is_native_bgrx ? rgb : FramebufferPackColor(rgb, g_color_layout);
+    WriteLivePixelPacked(x, y, packed);
+}
+
+bool CpuSupportsPat()
+{
+    u32 eax = 0u;
+    u32 ebx = 0u;
+    u32 ecx = 0u;
+    u32 edx = 0u;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    if (eax < 1u)
+    {
+        return false;
+    }
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    return (edx & (1u << 16)) != 0u;
+}
+
+struct PatWcProgramCtx
+{
+    volatile u32 failures;
+};
+
+void ProgramPatWcOnThisCpu(void* opaque)
+{
+    auto* ctx = static_cast<PatWcProgramCtx*>(opaque);
+    u64 pat_msr = 0ULL;
+    if (!arch::ReadMsrSafe(kMsrIa32Pat, &pat_msr))
+    {
+        __atomic_fetch_add(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    if (PatDecodeSlot(pat_msr, kPatWcSlotIndex) == kPatTypeWc)
+    {
+        return;
+    }
+    const u64 updated = PatEncodeSlot(pat_msr, kPatWcSlotIndex, kPatTypeWc);
+    if (!arch::WriteMsrSafe(kMsrIa32Pat, updated))
+    {
+        __atomic_fetch_add(&ctx->failures, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    u64 verify = 0ULL;
+    if (!arch::ReadMsrSafe(kMsrIa32Pat, &verify) || PatDecodeSlot(verify, kPatWcSlotIndex) != kPatTypeWc)
+    {
+        __atomic_fetch_add(&ctx->failures, 1u, __ATOMIC_RELAXED);
+    }
+}
+
 bool TryIntelComposeFill(u32 x, u32 y, u32 width, u32 height, u32 rgb)
 {
     // The firmware framebuffer may belong to any display backend and its
@@ -203,25 +304,42 @@ bool TryIntelComposeFill(u32 x, u32 y, u32 width, u32 height, u32 rgb)
 
 // Walk the Multiboot2 tag list for tag 8. Returns a pointer into the
 // live info struct (no copy) so fields can be read directly, or
-// nullptr if the tag is absent.
+// nullptr if the tag is absent or malformed.
 const MultibootFramebufferTag* FindFramebufferTag(uptr info_phys)
 {
     const auto* info = reinterpret_cast<const MultibootInfoHeader*>(info_phys);
+    if (info->total_size < sizeof(MultibootInfoHeader))
+    {
+        return nullptr;
+    }
     uptr cursor = info_phys + sizeof(MultibootInfoHeader);
     const uptr end = info_phys + info->total_size;
 
-    while (cursor < end)
+    while (cursor + sizeof(MultibootTagHeader) <= end)
     {
         const auto* tag = reinterpret_cast<const MultibootTagHeader*>(cursor);
+        if (tag->size < sizeof(MultibootTagHeader) || tag->size > end - cursor)
+        {
+            break;
+        }
         if (tag->type == mm::kMultibootTagEnd)
         {
             break;
         }
         if (tag->type == mm::kMultibootTagFramebuffer)
         {
+            if (tag->size < sizeof(MultibootFramebufferTag))
+            {
+                return nullptr;
+            }
             return reinterpret_cast<const MultibootFramebufferTag*>(cursor);
         }
-        cursor += (tag->size + 7u) & ~uptr{7};
+        const uptr adv = (static_cast<uptr>(tag->size) + 7u) & ~uptr{7};
+        if (adv == 0u || adv > end - cursor)
+        {
+            break;
+        }
+        cursor += adv;
     }
     return nullptr;
 }
@@ -253,10 +371,6 @@ void FramebufferInit(uptr multiboot_info_phys)
         return;
     }
 
-    // Only direct-RGB mode is useful today. Indexed (palette) mode
-    // would need a DAC-programming helper we don't have; EGA-text
-    // mode is an 80x25 character cell buffer at 0xB8000, a totally
-    // different code path.
     if (tag->framebuffer_type != mm::kFramebufferTypeRgb)
     {
         SerialWrite("[video/fb] unsupported framebuffer type=");
@@ -265,48 +379,45 @@ void FramebufferInit(uptr multiboot_info_phys)
         return;
     }
 
-    // 32-bpp only for v0. 24-bpp packed RGB would need a different
-    // pixel-store inner loop; 15/16-bpp need channel packing. Land
-    // those when a real machine reports them.
-    if (tag->bpp != 32)
+    // Overflow-safe validation supporting 32-bpp, 24-bpp packed fallback,
+    // and >4 GiB 64-bit PCIe/Resizable BAR physical framebuffer addresses.
+    const FramebufferGeometryValidation geom =
+        ValidateFramebufferGeometry(tag->addr, tag->width, tag->height, tag->pitch, tag->bpp);
+    if (!geom.valid)
     {
-        SerialWrite("[video/fb] unsupported bpp=");
-        SerialWriteHex(tag->bpp);
-        SerialWrite(" (need 32) — disabled\n");
-        return;
-    }
-
-    // Sanity check pitch. A sane pitch is >= width * 4 and a multiple
-    // of 4 (since we write 32-bit pixels). Firmware has been known
-    // to lie here — better a boot-time refuse than garbled output.
-    if (tag->pitch < tag->width * 4 || (tag->pitch & 3) != 0)
-    {
-        SerialWrite("[video/fb] insane pitch=");
-        SerialWriteHex(tag->pitch);
-        SerialWrite(" for width=");
+        SerialWrite("[video/fb] rejected geometry phys=");
+        SerialWriteHex(tag->addr);
+        SerialWrite(" ");
         SerialWriteHex(tag->width);
+        SerialWrite("x");
+        SerialWriteHex(tag->height);
+        SerialWrite(" pitch=");
+        SerialWriteHex(tag->pitch);
+        SerialWrite(" bpp=");
+        SerialWriteHex(tag->bpp);
         SerialWrite(" — disabled\n");
         return;
     }
 
-    // MapMmio the whole surface. Cache-disabled is the right posture
-    // for framebuffer MMIO — write-combining is better but needs PAT
-    // programming we don't have yet; uncached works universally and
-    // 1024x768x32 @ 60 Hz is well under the bandwidth budget.
-    const u64 bytes = static_cast<u64>(tag->pitch) * tag->height;
-    // Multiplication-overflow invariant. `pitch` and `height` are
-    // firmware-supplied u32 fields; a malicious/buggy bootloader
-    // that reports pitch=0xFFFFFFFF + height=0xFFFFFFFF wraps `bytes`
-    // to a tiny value, MapMmio succeeds for the truncated range, and
-    // FramebufferPresent below scribbles past the mapped region into
-    // adjacent MMIO arena (or kernel memory if the arena is exhausted).
-    // The sanity checks above bound `pitch >= width*4` but don't cap
-    // either dimension — the multiplication itself is the only place
-    // the wraparound is observable. KASSERT, not silent: a corrupt
-    // bytes here means EVERY later pixel write is a wild store.
-    KASSERT_WITH_VALUE(tag->height == 0 || bytes / tag->height == tag->pitch, "video/fb", "pitch * height overflow",
-                       bytes);
-    void* virt = mm::MapMmio(tag->addr, bytes);
+    // Parse Multiboot2 §3.6.12 RGB colour-info trailer when present so BGRX,
+    // RGBX, 24-bit packed, and custom 32-bit bitmask panels pack accurately.
+    FramebufferColorLayout layout = FramebufferMakeColorLayout(tag->bpp, 0u, 0u, 0u, 0u, 0u, 0u);
+    if (tag->size >= sizeof(MultibootFramebufferTag) + 6u)
+    {
+        const u8* color_info = reinterpret_cast<const u8*>(tag) + sizeof(MultibootFramebufferTag);
+        const FramebufferColorLayout parsed = FramebufferMakeColorLayout(
+            tag->bpp, color_info[0], color_info[1], color_info[2], color_info[3], color_info[4], color_info[5]);
+        if (FramebufferColorLayoutValid(parsed))
+        {
+            layout = parsed;
+        }
+        else
+        {
+            SerialWrite("[video/fb] malformed RGB masks in Multiboot2 tag 8 — using default layout\n");
+        }
+    }
+
+    void* virt = mm::MapMmio(tag->addr, geom.total_bytes);
     if (virt == nullptr)
     {
         SerialWrite("[video/fb] MapMmio failed for framebuffer — disabled\n");
@@ -319,6 +430,8 @@ void FramebufferInit(uptr multiboot_info_phys)
     g_info.height = tag->height;
     g_info.pitch = tag->pitch;
     g_info.bpp = tag->bpp;
+    g_color_layout = layout;
+    g_wc_enabled = false;
     g_available = true;
 
     SerialWrite("[video/fb] online phys=");
@@ -331,7 +444,22 @@ void FramebufferInit(uptr multiboot_info_phys)
     SerialWriteHex(tag->height);
     SerialWrite(" pitch=");
     SerialWriteHex(tag->pitch);
-    SerialWrite("\n");
+    SerialWrite(" bpp=");
+    SerialWriteHex(tag->bpp);
+    SerialWrite(" above4g=");
+    SerialWrite(geom.above_4gib ? "yes" : "no");
+    SerialWrite(" dpi=");
+    SerialWriteHex(FramebufferComputeDpiScale(tag->width));
+    SerialWrite("x\n");
+
+    if (core::BootIsSafeMode())
+    {
+        SerialWrite("[video/fb] hw-safe=1 active — keeping framebuffer UC (skipping PAT WC)\n");
+    }
+    else
+    {
+        (void)FramebufferEnableWriteCombining();
+    }
 }
 
 void FramebufferTeardown()
@@ -345,6 +473,8 @@ void FramebufferTeardown()
     // arena). A future slice that adds an actual unmap path can
     // wire it in here.
     g_info = FramebufferInfo{};
+    g_color_layout = FramebufferDefaultBgrxLayout();
+    g_wc_enabled = false;
     // Compose state — drop the shadow buffer reference. The
     // backing pages stay allocated (we don't free here either)
     // but the next BeginCompose/EndCompose pair runs through the
@@ -431,20 +561,15 @@ bool FramebufferAvailable()
 
 bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
 {
-    if (bpp != 32)
+    const FramebufferGeometryValidation geom = ValidateFramebufferGeometry(phys, width, height, pitch, bpp);
+    if (!geom.valid)
     {
-        SerialWrite("[video/fb] rebind rejected: unsupported bpp=");
+        SerialWrite("[video/fb] rebind rejected: invalid geometry/bpp=");
         SerialWriteHex(bpp);
         SerialWrite("\n");
         return false;
     }
-    if (pitch < width * 4 || (pitch & 3) != 0 || width == 0 || height == 0)
-    {
-        SerialWrite("[video/fb] rebind rejected: invalid pitch/width/height\n");
-        return false;
-    }
-    const u64 bytes = static_cast<u64>(pitch) * height;
-    void* virt = mm::MapMmio(phys, bytes);
+    void* virt = mm::MapMmio(phys, geom.total_bytes);
     if (virt == nullptr)
     {
         // MMIO arena (the kernel's MapMmio reservation pool) is
@@ -452,7 +577,7 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
         // we reserved smaller than the framebuffer needs. Klog
         // captures the byte count so a post-mortem can sanity-
         // check against the arena cap.
-        KLOG_ERROR_V("drivers/video/fb", "rebind MapMmio failed — MMIO arena exhausted? (bytes)", bytes);
+        KLOG_ERROR_V("drivers/video/fb", "rebind MapMmio failed — MMIO arena exhausted? (bytes)", geom.total_bytes);
         return false;
     }
     g_info.virt = virt;
@@ -461,6 +586,8 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
     g_info.height = height;
     g_info.pitch = pitch;
     g_info.bpp = bpp;
+    g_color_layout = FramebufferMakeColorLayout(bpp, 16u, 8u, 8u, 8u, 0u, 8u);
+    g_wc_enabled = false;
     g_available = true;
     // Match FramebufferRebindExternal: a fresh live FB target moves
     // the snapshot out of sync with reality, so force the next
@@ -486,9 +613,15 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
 
 bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
 {
-    if (bpp != 32 || virt == nullptr || pitch < width * 4 || (pitch & 3) != 0 || width == 0 || height == 0)
+    if (virt == nullptr || width == 0u || height == 0u || bpp != 32u || (pitch & 3u) != 0u)
     {
         SerialWrite("[video/fb] rebind-ext rejected (bad geometry or null virt)\n");
+        return false;
+    }
+    const u64 min_pitch = static_cast<u64>(width) * 4ULL;
+    if (static_cast<u64>(pitch) < min_pitch || static_cast<u64>(pitch) > (~0ULL / static_cast<u64>(height)))
+    {
+        SerialWrite("[video/fb] rebind-ext rejected (pitch/size overflow)\n");
         return false;
     }
     g_info.virt = virt;
@@ -497,6 +630,8 @@ bool FramebufferRebindExternal(void* virt, u64 phys, u32 width, u32 height, u32 
     g_info.height = height;
     g_info.pitch = pitch;
     g_info.bpp = bpp;
+    g_color_layout = FramebufferDefaultBgrxLayout();
+    g_wc_enabled = false;
     g_available = true;
     // The new live buffer (e.g. virtio-gpu's host-side scanout backing
     // populated by the driver's boot-proof test pattern) is OUT OF SYNC
@@ -737,19 +872,50 @@ namespace
 {
 
 // Copy the inclusive-exclusive rect [bx, bx_end) x [by, by_end) from
-// the shadow surface to the live framebuffer. Pitches differ in
-// general (live may have padding); the shadow is tightly packed.
+// the canonical 0x00RRGGBB shadow surface to the live framebuffer,
+// packing to the hardware pixel layout (BGRX fast path, RGBX / custom
+// 32-bpp masks, or 24-bpp packed fallback).
 inline void BlitShadowRectToLive(u32 bx, u32 by, u32 bx_end, u32 by_end)
 {
     const auto* src_bytes = reinterpret_cast<const u8*>(g_shadow_base);
     auto* dst_bytes = reinterpret_cast<u8*>(g_info.virt);
+    if (g_color_layout.is_native_bgrx)
+    {
+        for (u32 yi = by; yi < by_end; ++yi)
+        {
+            const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
+            auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
+            for (u32 xi = bx; xi < bx_end; ++xi)
+            {
+                dst_row[xi] = src_row[xi];
+            }
+        }
+        return;
+    }
+    if (g_info.bpp == 32U)
+    {
+        for (u32 yi = by; yi < by_end; ++yi)
+        {
+            const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
+            auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
+            for (u32 xi = bx; xi < bx_end; ++xi)
+            {
+                dst_row[xi] = FramebufferPackColor(src_row[xi], g_color_layout);
+            }
+        }
+        return;
+    }
     for (u32 yi = by; yi < by_end; ++yi)
     {
         const auto* src_row = reinterpret_cast<const u32*>(src_bytes + static_cast<u64>(yi) * g_shadow_pitch);
-        auto* dst_row = reinterpret_cast<volatile u32*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
+        auto* dst_row = reinterpret_cast<volatile u8*>(dst_bytes + static_cast<u64>(yi) * g_info.pitch);
         for (u32 xi = bx; xi < bx_end; ++xi)
         {
-            dst_row[xi] = src_row[xi];
+            const u32 packed = FramebufferPackColor(src_row[xi], g_color_layout);
+            const u64 px_off = static_cast<u64>(xi) * 3ULL;
+            dst_row[px_off + 0ULL] = static_cast<u8>(packed & 0xFFU);
+            dst_row[px_off + 1ULL] = static_cast<u8>((packed >> 8) & 0xFFU);
+            dst_row[px_off + 2ULL] = static_cast<u8>((packed >> 16) & 0xFFU);
         }
     }
 }
@@ -986,6 +1152,85 @@ FramebufferInfo FramebufferGet()
     return g_info;
 }
 
+FramebufferColorLayout FramebufferGetColorLayout()
+{
+    return g_color_layout;
+}
+
+u32 FramebufferDpiScale()
+{
+    if (!g_available)
+    {
+        return 1U;
+    }
+    return FramebufferComputeDpiScale(g_info.width);
+}
+
+bool FramebufferWriteCombiningEnabled()
+{
+    return g_wc_enabled;
+}
+
+bool FramebufferEnableWriteCombining()
+{
+    if (!g_available || g_info.virt == nullptr || g_info.phys == 0ULL || g_info.width == 0U || g_info.height == 0U)
+    {
+        return false;
+    }
+    if (g_wc_enabled)
+    {
+        return true;
+    }
+
+    // Only rewrite PTEs for MMIO-arena mappings owned by MapMmio (never touch
+    // external RAM scanouts installed via FramebufferRebindExternal).
+    const uptr va = reinterpret_cast<uptr>(g_info.virt);
+    const u64 fb_bytes = static_cast<u64>(g_info.pitch) * static_cast<u64>(g_info.height);
+    if (va < mm::kMmioArenaBase || va >= mm::kMmioArenaBase + mm::kMmioArenaBytes)
+    {
+        return false;
+    }
+    if (fb_bytes == 0ULL || fb_bytes > (mm::kMmioArenaBase + mm::kMmioArenaBytes - va))
+    {
+        return false;
+    }
+
+    if (!CpuSupportsPat())
+    {
+        SerialWrite("[video/fb] PAT unsupported by CPUID — staying UC\n");
+        return false;
+    }
+
+    PatWcProgramCtx ctx{0u};
+    if (cpu::BspInstalled())
+    {
+        (void)cpu::IpiCallEach(&ProgramPatWcOnThisCpu, &ctx, /*wait=*/true);
+    }
+    else
+    {
+        ProgramPatWcOnThisCpu(&ctx);
+    }
+
+    if (__atomic_load_n(&ctx.failures, __ATOMIC_ACQUIRE) != 0u)
+    {
+        SerialWrite("[video/fb] IA32_PAT WC unavailable on VM/CPU — staying UC\n");
+        return false;
+    }
+
+    const u64 page_off = va & (mm::kPageSize - 1ULL);
+    const u64 base_va = va & ~(mm::kPageSize - 1ULL);
+    const u64 total = (page_off + fb_bytes + (mm::kPageSize - 1ULL)) & ~(mm::kPageSize - 1ULL);
+    const u64 wc_flags =
+        mm::kPagePresent | mm::kPageWritable | mm::kPageNoExecute | PatSlotToPteFlags4K(kPatWcSlotIndex);
+    for (u64 off = 0ULL; off < total; off += mm::kPageSize)
+    {
+        mm::SetPteFlags4K(base_va + off, wc_flags);
+    }
+    g_wc_enabled = true;
+    SerialWrite("[video/fb] PAT write-combining enabled (slot=0x6)\n");
+    return true;
+}
+
 u32 FramebufferReadPixel(u32 x, u32 y)
 {
     // Always sample from the LIVE framebuffer, not the compose
@@ -998,9 +1243,7 @@ u32 FramebufferReadPixel(u32 x, u32 y)
     {
         return 0;
     }
-    const auto* row = reinterpret_cast<const volatile u32*>(reinterpret_cast<const u8*>(g_info.virt) +
-                                                            static_cast<u64>(y) * g_info.pitch);
-    return row[x];
+    return ReadLivePixelCanonical(x, y);
 }
 
 u32 FramebufferReadComposePixel(u32 x, u32 y)
@@ -1009,13 +1252,17 @@ u32 FramebufferReadComposePixel(u32 x, u32 y)
     {
         return 0;
     }
-    const WriteTarget wt = GetWriteTarget();
-    if (wt.base == nullptr)
+    if (UsingComposeShadow())
+    {
+        const auto* row = reinterpret_cast<const volatile u32*>(reinterpret_cast<const u8*>(g_shadow_base) +
+                                                                static_cast<u64>(y) * g_shadow_pitch);
+        return row[x];
+    }
+    if (g_info.virt == nullptr)
     {
         return 0;
     }
-    const auto* row = reinterpret_cast<const volatile u32*>(wt.base + static_cast<u64>(y) * wt.pitch);
-    return row[x];
+    return ReadLivePixelCanonical(x, y);
 }
 
 bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 passes, u32 tint_argb, u32 corner_radius)
@@ -1113,9 +1360,16 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
     {
         return;
     }
-    const WriteTarget wt = GetWriteTarget();
-    auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(y) * wt.pitch);
-    row[x] = rgb;
+    if (UsingComposeShadow())
+    {
+        auto* row = reinterpret_cast<volatile u32*>(reinterpret_cast<u8*>(g_shadow_base) +
+                                                    static_cast<u64>(y) * g_shadow_pitch);
+        row[x] = rgb;
+    }
+    else
+    {
+        WriteLivePixelCanonical(x, y, rgb);
+    }
     MarkDamage(x, y, 1, 1);
 }
 
@@ -1134,15 +1388,31 @@ void FramebufferBlendPixel(u32 x, u32 y, u32 argb)
     {
         return;
     }
-    const WriteTarget wt = GetWriteTarget();
-    auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(y) * wt.pitch);
-    if (alpha == 0xFFU)
+    if (UsingComposeShadow())
     {
-        row[x] = argb & 0x00FFFFFFU;
+        auto* row = reinterpret_cast<volatile u32*>(reinterpret_cast<u8*>(g_shadow_base) +
+                                                    static_cast<u64>(y) * g_shadow_pitch);
+        if (alpha == 0xFFU)
+        {
+            row[x] = argb & 0x00FFFFFFU;
+        }
+        else
+        {
+            row[x] = BlendOver(row[x], argb & 0x00FFFFFFU, static_cast<u8>(alpha));
+        }
         MarkDamage(x, y, 1, 1);
         return;
     }
-    row[x] = BlendOver(row[x], argb & 0x00FFFFFFU, static_cast<u8>(alpha));
+    if (alpha == 0xFFU)
+    {
+        WriteLivePixelCanonical(x, y, argb & 0x00FFFFFFU);
+    }
+    else
+    {
+        const u32 dst = ReadLivePixelCanonical(x, y);
+        const u32 blended = BlendOver(dst, argb & 0x00FFFFFFU, static_cast<u8>(alpha));
+        WriteLivePixelCanonical(x, y, blended);
+    }
     MarkDamage(x, y, 1, 1);
 }
 
@@ -1166,13 +1436,49 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
         return;
     }
 
-    const WriteTarget wt = GetWriteTarget();
-    for (u32 yi = y; yi < y_end; ++yi)
+    if (UsingComposeShadow())
     {
-        auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
-        for (u32 xi = x; xi < x_end; ++xi)
+        auto* base = reinterpret_cast<u8*>(g_shadow_base);
+        for (u32 yi = y; yi < y_end; ++yi)
         {
-            row[xi] = rgb;
+            auto* row = reinterpret_cast<volatile u32*>(base + static_cast<u64>(yi) * g_shadow_pitch);
+            for (u32 xi = x; xi < x_end; ++xi)
+            {
+                row[xi] = rgb;
+            }
+        }
+    }
+    else
+    {
+        const u32 packed = g_color_layout.is_native_bgrx ? rgb : FramebufferPackColor(rgb, g_color_layout);
+        auto* live = reinterpret_cast<u8*>(g_info.virt);
+        if (g_info.bpp == 32U)
+        {
+            for (u32 yi = y; yi < y_end; ++yi)
+            {
+                auto* row = reinterpret_cast<volatile u32*>(live + static_cast<u64>(yi) * g_info.pitch);
+                for (u32 xi = x; xi < x_end; ++xi)
+                {
+                    row[xi] = packed;
+                }
+            }
+        }
+        else
+        {
+            const u8 b0 = static_cast<u8>(packed & 0xFFU);
+            const u8 b1 = static_cast<u8>((packed >> 8) & 0xFFU);
+            const u8 b2 = static_cast<u8>((packed >> 16) & 0xFFU);
+            for (u32 yi = y; yi < y_end; ++yi)
+            {
+                auto* row = reinterpret_cast<volatile u8*>(live + static_cast<u64>(yi) * g_info.pitch);
+                for (u32 xi = x; xi < x_end; ++xi)
+                {
+                    const u64 px_off = static_cast<u64>(xi) * 3ULL;
+                    row[px_off + 0ULL] = b0;
+                    row[px_off + 1ULL] = b1;
+                    row[px_off + 2ULL] = b2;
+                }
+            }
         }
     }
     MarkDamage(x, y, x_end - x, y_end - y);
@@ -1195,14 +1501,28 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     // pool is not a published physically-contiguous GPU surface), so this
     // slice deliberately keeps the existing CPU copy here. The fill path
     // above is the only operation with a complete ownership descriptor.
-    const WriteTarget wt = GetWriteTarget();
-    for (u32 yi = dst_y; yi < y_end; ++yi)
+    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
     {
-        auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
-        const u32* src_row = src + static_cast<u64>(yi - dst_y) * src_pitch_px;
-        for (u32 xi = dst_x; xi < x_end; ++xi)
+        const WriteTarget wt = GetWriteTarget();
+        for (u32 yi = dst_y; yi < y_end; ++yi)
         {
-            row[xi] = src_row[xi - dst_x];
+            auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
+            const u32* src_row = src + static_cast<u64>(yi - dst_y) * src_pitch_px;
+            for (u32 xi = dst_x; xi < x_end; ++xi)
+            {
+                row[xi] = src_row[xi - dst_x];
+            }
+        }
+    }
+    else
+    {
+        for (u32 yi = dst_y; yi < y_end; ++yi)
+        {
+            const u32* src_row = src + static_cast<u64>(yi - dst_y) * src_pitch_px;
+            for (u32 xi = dst_x; xi < x_end; ++xi)
+            {
+                WriteLivePixelCanonical(xi, yi, src_row[xi - dst_x]);
+            }
         }
     }
     MarkDamage(dst_x, dst_y, x_end - dst_x, y_end - dst_y);
@@ -1431,13 +1751,27 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
-    const WriteTarget wt = GetWriteTarget();
-    for (u32 yi = y; yi < y_end; ++yi)
+    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
     {
-        auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
-        for (u32 xi = x; xi < x_end; ++xi)
+        const WriteTarget wt = GetWriteTarget();
+        for (u32 yi = y; yi < y_end; ++yi)
         {
-            row[xi] = BlendOver(row[xi], src_rgb, src_a);
+            auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
+            for (u32 xi = x; xi < x_end; ++xi)
+            {
+                row[xi] = BlendOver(row[xi], src_rgb, src_a);
+            }
+        }
+    }
+    else
+    {
+        for (u32 yi = y; yi < y_end; ++yi)
+        {
+            for (u32 xi = x; xi < x_end; ++xi)
+            {
+                const u32 dst = ReadLivePixelCanonical(xi, yi);
+                WriteLivePixelCanonical(xi, yi, BlendOver(dst, src_rgb, src_a));
+            }
         }
     }
     MarkDamage(x, y, x_end - x, y_end - y);
@@ -1462,30 +1796,60 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
 
     const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
-    const WriteTarget wt = GetWriteTarget();
     usize dirty = 0;
-    for (u32 yi = y; yi < y_end; ++yi)
+    if (UsingComposeShadow() || g_color_layout.is_native_bgrx)
     {
-        const u32 src_row = yi - y;
-        const u32* src = src_rgba + static_cast<u64>(src_row) * src_pitch_px;
-        auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
-        for (u32 xi = x; xi < x_end; ++xi)
+        const WriteTarget wt = GetWriteTarget();
+        for (u32 yi = y; yi < y_end; ++yi)
         {
-            const u32 s = src[xi - x];
-            const u8 a = static_cast<u8>((s >> 24) & 0xFFU);
-            if (a == 0)
+            const u32 src_row = yi - y;
+            const u32* src = src_rgba + static_cast<u64>(src_row) * src_pitch_px;
+            auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
+            for (u32 xi = x; xi < x_end; ++xi)
             {
-                continue; // sparse-atlas fast path
+                const u32 s = src[xi - x];
+                const u8 a = static_cast<u8>((s >> 24) & 0xFFU);
+                if (a == 0)
+                {
+                    continue; // sparse-atlas fast path
+                }
+                if (a == 0xFFU)
+                {
+                    row[xi] = s & 0x00FFFFFFU;
+                }
+                else
+                {
+                    row[xi] = BlendOver(row[xi], s & 0x00FFFFFFU, a);
+                }
+                ++dirty;
             }
-            if (a == 0xFFU)
+        }
+    }
+    else
+    {
+        for (u32 yi = y; yi < y_end; ++yi)
+        {
+            const u32 src_row = yi - y;
+            const u32* src = src_rgba + static_cast<u64>(src_row) * src_pitch_px;
+            for (u32 xi = x; xi < x_end; ++xi)
             {
-                row[xi] = s & 0x00FFFFFFU;
+                const u32 s = src[xi - x];
+                const u8 a = static_cast<u8>((s >> 24) & 0xFFU);
+                if (a == 0)
+                {
+                    continue;
+                }
+                if (a == 0xFFU)
+                {
+                    WriteLivePixelCanonical(xi, yi, s & 0x00FFFFFFU);
+                }
+                else
+                {
+                    const u32 dst = ReadLivePixelCanonical(xi, yi);
+                    WriteLivePixelCanonical(xi, yi, BlendOver(dst, s & 0x00FFFFFFU, a));
+                }
+                ++dirty;
             }
-            else
-            {
-                row[xi] = BlendOver(row[xi], s & 0x00FFFFFFU, a);
-            }
-            ++dirty;
         }
     }
     if (dirty != 0)
@@ -1522,6 +1886,7 @@ void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bo
     const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     const u32 span = h - 1U; // we know h >= 2 here
 
+    const bool shadow_or_native = UsingComposeShadow() || g_color_layout.is_native_bgrx;
     const WriteTarget wt = GetWriteTarget();
     for (u32 yi = y; yi < y_end; ++yi)
     {
@@ -1534,10 +1899,40 @@ void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bo
         const i32 g = tg + ((bg - tg) * static_cast<i32>(t)) / 256;
         const i32 b = tb + ((bb - tb) * static_cast<i32>(t)) / 256;
         const u32 c = (static_cast<u32>(r) << 16) | (static_cast<u32>(g) << 8) | static_cast<u32>(b);
-        auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
-        for (u32 xi = x; xi < x_end; ++xi)
+        if (shadow_or_native)
         {
-            row[xi] = c;
+            auto* row = reinterpret_cast<volatile u32*>(wt.base + static_cast<u64>(yi) * wt.pitch);
+            for (u32 xi = x; xi < x_end; ++xi)
+            {
+                row[xi] = c;
+            }
+        }
+        else
+        {
+            const u32 packed = FramebufferPackColor(c, g_color_layout);
+            auto* live = reinterpret_cast<u8*>(g_info.virt);
+            if (g_info.bpp == 32U)
+            {
+                auto* row = reinterpret_cast<volatile u32*>(live + static_cast<u64>(yi) * g_info.pitch);
+                for (u32 xi = x; xi < x_end; ++xi)
+                {
+                    row[xi] = packed;
+                }
+            }
+            else
+            {
+                const u8 b0 = static_cast<u8>(packed & 0xFFU);
+                const u8 b1 = static_cast<u8>((packed >> 8) & 0xFFU);
+                const u8 b2 = static_cast<u8>((packed >> 16) & 0xFFU);
+                auto* row = reinterpret_cast<volatile u8*>(live + static_cast<u64>(yi) * g_info.pitch);
+                for (u32 xi = x; xi < x_end; ++xi)
+                {
+                    const u64 px_off = static_cast<u64>(xi) * 3ULL;
+                    row[px_off + 0ULL] = b0;
+                    row[px_off + 1ULL] = b1;
+                    row[px_off + 2ULL] = b2;
+                }
+            }
         }
     }
     MarkDamage(x, y, x_end - x, y_end - y);

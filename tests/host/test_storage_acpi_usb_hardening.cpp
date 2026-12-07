@@ -9,6 +9,7 @@
 #include "acpi/aml_eval.h"
 #include "acpi/ec.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/cleanroom_trace.h"
@@ -276,6 +277,100 @@ void TestStorageHardening()
     EXPECT_EQ(BlockDeviceDiscard(ram, 1ULL, 1u), -1);
     EXPECT_EQ(BlockDeviceWrite(ram, 2ULL, 1u, sector.data()), 0);
     EXPECT_EQ(BlockDeviceDiscard(ram, 2ULL, 1u), 0);
+
+    // Wave 23 BLOCKING #2: BootNoDiskWrite() must fail-closed on non-RAM
+    // persistent block devices & their partitions while allowing RAM disks
+    // and partition views over RAM disks.
+    {
+        BlockWriteGuardSetMode(WriteGuardMode::Off);
+        struct PersistOpsState
+        {
+            std::atomic<int> writes{0};
+            std::atomic<int> flushes{0};
+            std::atomic<int> discards{0};
+        } state;
+        static const BlockOps persist_ops = {
+            [](void*, u64, u32, void*) -> i32 { return 0; },
+            [](void* c, u64, u32, const void*) -> i32
+            {
+                static_cast<PersistOpsState*>(c)->writes.fetch_add(1);
+                return 0;
+            },
+            [](void* c) -> i32
+            {
+                static_cast<PersistOpsState*>(c)->flushes.fetch_add(1);
+                return 0;
+            },
+            [](void* c, u64, u32) -> i32
+            {
+                static_cast<PersistOpsState*>(c)->discards.fetch_add(1);
+                return 0;
+            },
+        };
+        BlockDesc persist_desc{};
+        persist_desc.name = "nvme_mock";
+        persist_desc.ops = &persist_ops;
+        persist_desc.cookie = &state;
+        persist_desc.sector_size = 512u;
+        persist_desc.sector_count = 16ULL;
+
+        BlockDesc ram_composite_desc{};
+        ram_composite_desc.name = "ram_raid_mock";
+        ram_composite_desc.ops = &persist_ops;
+        ram_composite_desc.cookie = &state;
+        ram_composite_desc.sector_size = 512u;
+        ram_composite_desc.sector_count = 16ULL;
+        ram_composite_desc.is_ram_backed = true;
+
+        const u32 persist_h = BlockDeviceRegister(persist_desc);
+        const u32 persist_part = PartitionBlockDeviceCreate("nvme_mock_p1", persist_h, 1ULL, 15ULL);
+        const u32 ram_part = PartitionBlockDeviceCreate("ram0_p1", ram, 2ULL, 15ULL);
+        const u32 ram_composite_h = BlockDeviceRegister(ram_composite_desc);
+        EXPECT_NE(persist_h, kBlockHandleInvalid);
+        EXPECT_NE(persist_part, kBlockHandleInvalid);
+        EXPECT_NE(ram_part, kBlockHandleInvalid);
+        EXPECT_NE(ram_composite_h, kBlockHandleInvalid);
+
+        EXPECT_FALSE(BlockDeviceIsRamBacked(persist_h));
+        EXPECT_FALSE(BlockDeviceIsRamBacked(persist_part));
+        EXPECT_TRUE(BlockDeviceIsRamBacked(ram));
+        EXPECT_TRUE(BlockDeviceIsRamBacked(ram_part));
+        EXPECT_TRUE(BlockDeviceIsRamBacked(ram_composite_h));
+
+        core::BootSafetyPolicyInit("");
+        EXPECT_TRUE(BlockDeviceIsWritable(persist_h));
+        EXPECT_TRUE(BlockDeviceIsWritable(persist_part));
+        EXPECT_TRUE(BlockDeviceSupportsDiscard(persist_h));
+
+        core::BootSafetyPolicyInit("no-disk-write=1");
+        EXPECT_FALSE(BlockDeviceIsWritable(persist_h));
+        EXPECT_FALSE(BlockDeviceIsWritable(persist_part));
+        EXPECT_FALSE(BlockDeviceSupportsDiscard(persist_h));
+        EXPECT_EQ(BlockDeviceWrite(persist_h, 0ULL, 1u, sector.data()), -1);
+        EXPECT_EQ(BlockDeviceWrite(persist_part, 0ULL, 1u, sector.data()), -1);
+        EXPECT_EQ(BlockDeviceDiscard(persist_h, 0ULL, 1u), -1);
+        EXPECT_EQ(BlockDeviceDiscard(persist_part, 0ULL, 1u), -1);
+        EXPECT_EQ(BlockDeviceFlush(persist_h), 0);
+        EXPECT_EQ(state.writes.load(), 0);
+        EXPECT_EQ(state.flushes.load(), 0);
+        EXPECT_EQ(state.discards.load(), 0);
+
+        EXPECT_TRUE(BlockDeviceIsWritable(ram));
+        EXPECT_TRUE(BlockDeviceIsWritable(ram_part));
+        EXPECT_TRUE(BlockDeviceIsWritable(ram_composite_h));
+        EXPECT_EQ(BlockDeviceWrite(ram_part, 0ULL, 1u, sector.data()), 0);
+        EXPECT_EQ(BlockDeviceDiscard(ram_part, 0ULL, 1u), 0);
+        EXPECT_EQ(BlockDeviceWrite(ram_composite_h, 0ULL, 1u, sector.data()), 0);
+        EXPECT_EQ(state.writes.load(), 1);
+
+        core::BootSafetyPolicyInit("");
+        EXPECT_TRUE(BlockDeviceIsWritable(persist_h));
+        EXPECT_TRUE(BlockDeviceUnregister(persist_h));
+        EXPECT_FALSE(BlockDeviceIsAlive(persist_part));
+        EXPECT_TRUE(BlockDeviceUnregister(ram_part));
+        EXPECT_TRUE(BlockDeviceUnregister(ram_composite_h));
+        EXPECT_TRUE(BlockDeviceUnregister(ram));
+    }
 
     // S7: Signed modular HPET deadline comparison across 64-bit counter wrap.
     const u64 start_near_max = ~0ULL - 5ULL;

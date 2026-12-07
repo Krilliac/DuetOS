@@ -98,6 +98,7 @@ namespace cap1
 inline constexpr u32 kSdr50Support = (1u << 0u);
 inline constexpr u32 kSdr104Support = (1u << 1u);
 inline constexpr u32 kDdr50Support = (1u << 2u);
+inline constexpr u32 kUseTuningForSdr50 = (1u << 13u);
 inline constexpr u32 kClockMultShift = 16u;
 inline constexpr u32 kClockMultMask = 0xFFu;
 inline constexpr u32 kAdma3Support = (1u << 27u);
@@ -115,6 +116,7 @@ inline constexpr u32 kCardStateStable = (1u << 17u);
 inline constexpr u32 kCardDetectPin = (1u << 18u);
 inline constexpr u32 kWriteProtectPin = (1u << 19u);
 inline constexpr u32 kDat0LineLevel = (1u << 20u);
+inline constexpr u32 kDat3To0LineMask = 0x00F00000u;
 
 } // namespace present_state
 
@@ -247,6 +249,8 @@ inline constexpr u8 kCmdSwitchFunc = 6u;       // CMD6
 inline constexpr u8 kCmdSelectCard = 7u;       // CMD7
 inline constexpr u8 kCmdSendIfCond = 8u;       // CMD8
 inline constexpr u8 kCmdSendCsd = 9u;          // CMD9
+inline constexpr u8 kCmdVoltageSwitch = 11u;   // CMD11 (UHS-I 1.8V signaling switch)
+inline constexpr u8 kCmdSendTuningBlock = 19u; // CMD19 (UHS-I SDR50/SDR104 tuning)
 inline constexpr u8 kCmdAppCmd = 55u;          // CMD55
 inline constexpr u8 kAcmdSetBusWidth = 6u;     // ACMD6
 inline constexpr u8 kAcmdSdSendOpCond = 41u;   // ACMD41
@@ -425,6 +429,190 @@ struct Adma2Desc64
 };
 static_assert(sizeof(Adma2Desc64) == 16u, "Adma2Desc64 (v4 128-bit) must be 16 bytes");
 
+/// SDHCI v3 96-bit (12-byte) 64-bit-addressing ADMA2 descriptor.
+struct Adma2Desc64V3
+{
+    u16 attr;
+    u16 length; // 0 represents 65536 bytes
+    u32 addr_lo;
+    u32 addr_hi;
+};
+static_assert(sizeof(Adma2Desc64V3) == 12u, "Adma2Desc64V3 (v3 96-bit) must be 12 bytes");
+
+enum class Adma2Mode : u8
+{
+    None = 0,
+    Bit32 = 1,
+    Bit64V3 = 2,
+    Bit64V4 = 3,
+};
+
+// ---------------------------------------------------------------------------
+// PCI SDHCI & Realtek rtsx_pci Card-Reader Classification + Quirks
+// ---------------------------------------------------------------------------
+inline constexpr u8 kPciClassBaseSystem = 0x08u;
+inline constexpr u8 kPciSubClassSdhci = 0x05u;
+inline constexpr u8 kPciClassUnassigned = 0xFFu;
+
+inline constexpr u16 kPciVendorRealtek = 0x10ECu;
+inline constexpr u16 kRtsxDev5227 = 0x5227u;
+inline constexpr u16 kRtsxDev5229 = 0x5229u;
+inline constexpr u16 kRtsxDev522A = 0x522Au;
+inline constexpr u16 kRtsxDev525A = 0x525Au;
+inline constexpr u16 kRtsxDev5260 = 0x5260u;
+inline constexpr u16 kRtsxDev5287 = 0x5287u;
+inline constexpr u16 kRtsxDev5289 = 0x5289u;
+
+namespace quirk
+{
+
+inline constexpr u32 kNone = 0u;
+inline constexpr u32 kRealtekRtsxCommandRing = (1u << 0u);
+inline constexpr u32 kBroken64BitDma = (1u << 1u);
+inline constexpr u32 kNo1v8Signaling = (1u << 2u);
+inline constexpr u32 kNeedsClockDelay = (1u << 3u);
+inline constexpr u32 kSupportsUhsSdr104 = (1u << 4u);
+inline constexpr u32 kSupportsUhsDdr50 = (1u << 5u);
+inline constexpr u32 kNeedsL1SubstateDisable = (1u << 6u);
+
+} // namespace quirk
+
+enum class SdCardReaderKind : u8
+{
+    None = 0,
+    StandardSdhci = 1,
+    RealtekRtsxPci = 2,
+};
+
+enum class RtsxChipFamily : u8
+{
+    Unknown = 0,
+    Rts5227,
+    Rts5229,
+    Rts522A,
+    Rts525A,
+    Rts5260,
+    Rts5287,
+    Rts5289,
+};
+
+struct PciSdReaderMatch
+{
+    SdCardReaderKind kind;
+    RtsxChipFamily rtsx_family;
+    u16 vendor_id;
+    u16 device_id;
+    u8 pci_class;
+    u8 pci_subclass;
+    u8 pci_prog_if;
+    u32 quirks;
+    const char* name;
+};
+
+// Realtek rtsx_pci Host Command Ring & SDMMC register framing constants.
+namespace rtsx
+{
+
+inline constexpr u32 kRegHcbar = 0x0000u;
+inline constexpr u32 kRegHcbctlr = 0x0004u;
+inline constexpr u32 kRegBipr = 0x0014u;
+inline constexpr u32 kCardExistSd = (1u << 25u);
+inline constexpr u32 kHcbStartCmd = (1u << 31u);
+inline constexpr u32 kHcbStopCmd = (1u << 28u);
+
+inline constexpr u16 kSdCfg1 = 0xFDA0u;
+inline constexpr u16 kSdCfg2 = 0xFDA1u;
+inline constexpr u16 kSdCfg3 = 0xFDA2u;
+inline constexpr u16 kSdStat1 = 0xFDA3u;
+inline constexpr u16 kSdStat2 = 0xFDA4u;
+inline constexpr u16 kSdBusStat = 0xFDA5u;
+inline constexpr u16 kSdCmd0 = 0xFDA9u;
+inline constexpr u16 kSdCmd1 = 0xFDAAu;
+inline constexpr u16 kSdCmd2 = 0xFDABu;
+inline constexpr u16 kSdCmd3 = 0xFDACu;
+inline constexpr u16 kSdCmd4 = 0xFDADu;
+inline constexpr u16 kSdTransfer = 0xFDB3u;
+
+inline constexpr u8 kSdTransferStart = 0x80u;
+inline constexpr u8 kSdTransferEnd = 0x40u;
+inline constexpr u8 kSdTmCmdRsp = 0x01u;
+
+inline constexpr u8 kSdRspTypeR0 = 0x00u;
+inline constexpr u8 kSdRspTypeR1 = 0x01u;
+inline constexpr u8 kSdRspTypeR1b = 0x09u;
+inline constexpr u8 kSdRspTypeR2 = 0x02u;
+inline constexpr u8 kSdRspTypeR3 = 0x05u;
+inline constexpr u8 kSdRspNoCheckCrc7 = 0x20u;
+inline constexpr u8 kSdCalculateCrc7 = 0x00u;
+
+inline constexpr u32 kCmdOpReadReg = 0u;
+inline constexpr u32 kCmdOpWriteReg = 1u;
+inline constexpr u32 kCmdOpCheckReg = 2u;
+
+inline constexpr u32 PackReadReg(u16 reg_addr)
+{
+    return (kCmdOpReadReg << 30u) | ((static_cast<u32>(reg_addr) & 0x3FFFu) << 16u);
+}
+
+inline constexpr u32 PackWriteReg(u16 reg_addr, u8 mask, u8 value)
+{
+    return (kCmdOpWriteReg << 30u) | ((static_cast<u32>(reg_addr) & 0x3FFFu) << 16u) | (static_cast<u32>(mask) << 8u) |
+           static_cast<u32>(value);
+}
+
+inline constexpr u32 PackCheckReg(u16 reg_addr, u8 mask, u8 expected)
+{
+    return (kCmdOpCheckReg << 30u) | ((static_cast<u32>(reg_addr) & 0x3FFFu) << 16u) | (static_cast<u32>(mask) << 8u) |
+           static_cast<u32>(expected);
+}
+
+} // namespace rtsx
+
+struct RtsxSdCommandFrame
+{
+    u32 cmds[16];
+    u32 count;
+    u8 sd_cmd_index;
+    u32 sd_arg;
+    u8 rsp_type;
+};
+
+// ---------------------------------------------------------------------------
+// UHS-I Capability Evaluation & 1.8V Voltage Switch Sequence (CMD11)
+// ---------------------------------------------------------------------------
+struct UhsCapabilities
+{
+    bool can_switch_1v8;
+    bool supports_sdr50;
+    bool supports_ddr50;
+    bool supports_sdr104;
+    bool tuning_required_sdr50;
+    SdhciSpeedMode best_mode;
+    u32 best_clock_khz;
+};
+
+enum class UhsSwitchStage : u8
+{
+    NotStarted = 0,
+    Cmd11Sent,
+    ClockStopped,
+    DatLowConfirmed,
+    Signaling1v8Latched,
+    ClockRestarted,
+    DatHighConfirmed,
+    Complete,
+    Failed,
+};
+
+struct UhsVoltageSwitchResult
+{
+    SdhciStatus status;
+    UhsSwitchStage reached_stage;
+    SdhciSpeedMode negotiated_mode;
+    u32 negotiated_clock_khz;
+    bool signaling_1v8_active;
+};
+
 struct Adma2ScatterSegment
 {
     u64 phys_addr;
@@ -492,6 +680,51 @@ u64 Adma2TotalBytes32(const Adma2Desc32* descs, u32 count);
 
 /// Compute total transfer bytes encoded in a validated 64-bit ADMA2 chain.
 u64 Adma2TotalBytes64(const Adma2Desc64* descs, u32 count);
+
+/// Select the highest safe ADMA2 descriptor format for `caps` and `v4_enabled`.
+Adma2Mode SelectAdma2Mode(const Capabilities& caps, bool v4_enabled);
+
+/// Build an SDHCI v3 96-bit (12-byte) 64-bit ADMA2 descriptor table from
+/// scatter-gather segments.
+SdhciStatus BuildAdma2Descriptors64V3(const Adma2ScatterSegment* segs, u32 seg_count, Adma2Desc64V3* out_descs,
+                                      u32 max_descs, u32* out_count, bool interrupt_on_end = true);
+
+/// Convenience single-contiguous-buffer SDHCI v3 96-bit 64-bit ADMA2 builder.
+SdhciStatus BuildAdma2Table64V3(u64 phys_addr, u64 total_bytes, Adma2Desc64V3* out_descs, u32 max_descs, u32* out_count,
+                                bool interrupt_on_end = true);
+
+/// Compute total transfer bytes encoded in a validated SDHCI v3 64-bit ADMA2 chain.
+u64 Adma2TotalBytes64V3(const Adma2Desc64V3* descs, u32 count);
+
+/// Validate structural invariants (Valid bits, End termination, non-zero total)
+/// of a 64-bit ADMA2 V3 (12-byte) or V4 (16-byte) descriptor chain.
+bool ValidateAdma2Chain64V3(const Adma2Desc64V3* descs, u32 count, u64* out_total_bytes = nullptr);
+bool ValidateAdma2Chain64V4(const Adma2Desc64* descs, u32 count, u64* out_total_bytes = nullptr);
+
+/// Classify a PCI device as a standard PCI SDHCI controller (`0x08/0x05`) or a
+/// Realtek `rtsx_pci` card reader (`0x10EC:0x5227/5229/522A/525A/5260/5287/5289`).
+bool ClassifyPciSdReader(u16 vendor_id, u16 device_id, u8 pci_class, u8 pci_subclass, u8 pci_prog_if,
+                         PciSdReaderMatch* out);
+
+/// Pack a Realtek `rtsx_pci` Host Command Ring SDMMC command frame for `cmd_index`.
+SdhciStatus RtsxBuildSdCommandFrame(u8 cmd_index, u32 arg, u16 sdhci_cmd_flags, RtsxSdCommandFrame* out);
+
+/// Fail-closed safe probe for a Realtek `rtsx_pci` BAR (checks `BIPR != 0xFFFFFFFF`
+/// and extracts SD card insertion status without touching raw SDHCI registers).
+SdhciStatus RtsxProbeSafe(const PciSdReaderMatch& match, const SdhciRegOps* ops, bool* out_card_present);
+
+/// Pure evaluation of UHS-I SDR104 / DDR50 / SDR50 capability against host
+/// `Capabilities`, card OCR (`S18A`), and PCI/silicon quirks.
+UhsCapabilities EvaluateUhsCapabilities(const Capabilities& caps, u32 card_ocr, u32 quirks = 0u);
+
+/// Execute the SD Physical Layer §4.2.4.2 1.8V Signal Voltage Switch sequence
+/// (CMD11 -> stop SDCLK -> DAT[3:0] low -> HostControl2 1.8V -> start SDCLK -> DAT[3:0] high).
+UhsVoltageSwitchResult ExecuteUhsVoltageSwitch(SdhciController* ctrl, u32 quirks = 0u);
+
+/// Quirk-aware safe controller probe that routes `StandardSdhci` through
+/// `ProbeController` (applying `quirk::kBroken64BitDma` / `kNo1v8Signaling`) and
+/// prevents raw SDHCI MMIO probing on `RealtekRtsxPci` BARs.
+SdhciStatus SafeProbeWithQuirks(SdhciController* ctrl, const SdhciRegOps* ops, const PciSdReaderMatch& pci_match);
 
 } // namespace duetos::drivers::storage::sdhci
 

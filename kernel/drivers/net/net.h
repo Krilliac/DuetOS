@@ -182,6 +182,7 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up);
 const char* IntelNicTag(u16 device_id);
 const char* RealtekNicTag(u16 device_id);
 const char* BroadcomNicTag(u16 device_id, u16 subsystem_vendor_id, u16 subsystem_device_id, bool subsystem_known);
+const char* AquantiaNicTag(u16 device_id);
 const char* VirtioNetTag(u16 device_id);
 const char* MediatekNicTag(u16 vendor_id, u16 device_id);
 

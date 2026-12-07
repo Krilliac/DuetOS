@@ -1,0 +1,261 @@
+#pragma once
+
+#include "net/http.h"
+#include "util/types.h"
+
+/*
+ * DuetOS — Freestanding HTTP/1.1 Keep-Alive Connection Pool &
+ * RFC 7234 / RFC 9111 Response Cache.
+ *
+ * Zero heap allocation, no STL, deterministic fixed-capacity tables:
+ *   - Keep-Alive Connection Pool (`kMaxPooledConns = 8`), keyed by
+ *     `(scheme_https, host, port)`, honoring `Connection: close`,
+ *     `Keep-Alive: timeout=/max=`, strict body-complete framing before
+ *     returning idle transports to the pool, LRU eviction, and transparent
+ *     single retry on stale EOF before status line.
+ *   - RFC 7234 / 9111 HTTP Response Cache (`kMaxCacheEntries = 16`),
+ *     fixed-size body & header slots, GET-only caching, `Cache-Control`
+ *     (`no-store`, `no-cache`, `must-revalidate`, `max-age=N`, `private`,
+ *     `public`), `ETag` + conditional `If-None-Match` -> `304 Not Modified`
+ *     body preservation & age refresh, and POST invalidation.
+ *
+ * Compiles cleanly freestanding in kernel/ and with `DUETOS_HOST_TEST=1`
+ * under both Clang-18 (`-Werror`) and MSVC (`/W4 /WX`).
+ */
+
+namespace duetos::net::http
+{
+
+// ---------------------------------------------------------------------------
+// Bounds & Defaults
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kMaxPooledConns = 8u;
+inline constexpr u64 kDefaultKeepAliveTimeoutSecs = 60u;
+
+inline constexpr u32 kMaxCacheEntries = 16u;
+inline constexpr u32 kMaxCacheBodyBytes = 4096u;
+inline constexpr u32 kMaxCacheHeaders = 8u;
+inline constexpr u32 kMaxCacheHeaderValueLen = 256u;
+inline constexpr u32 kMaxCacheEtagLen = 128u;
+inline constexpr u32 kMaxCacheUrlLen = 512u;
+
+/// Optional transport-close callback invoked when a pooled or finished
+/// connection is discarded, evicted, expired, or replaced after stale EOF.
+using HttpClose = void (*)(HttpTransport* transport, void* ctx);
+
+// ---------------------------------------------------------------------------
+// Header Directive Parsers
+// ---------------------------------------------------------------------------
+
+struct KeepAliveDirective
+{
+    bool has_timeout = false;
+    u64 timeout_secs = 0u;
+    bool has_max = false;
+    u32 max_requests = 0u;
+};
+
+struct CacheControlDirectives
+{
+    bool no_store = false;
+    bool no_cache = false;
+    bool must_revalidate = false;
+    bool is_private = false;
+    bool is_public = false;
+    bool has_max_age = false;
+    u32 max_age_secs = 0u;
+};
+
+/// Case-insensitive comma-separated token match (e.g. `Connection: keep-alive, close`).
+bool HeaderHasTokenCi(const char* header_value, const char* token);
+
+/// Parse an HTTP `Keep-Alive` header value (`timeout=N, max=M`).
+bool ParseKeepAliveHeader(const char* header_value, KeepAliveDirective* out);
+
+/// Determine whether `res` permits returning its transport to the idle pool:
+/// requires `res.body_framing_complete`, no `Connection: close`, and no
+/// `Keep-Alive: max=0`. Optionally populates `*out_directive`.
+bool ResponseAllowsKeepAlive(const HttpResult& res, KeepAliveDirective* out_directive = nullptr);
+
+/// Parse one `Cache-Control` header value, merging directives into `*out`.
+void ParseCacheControl(const char* header_value, CacheControlDirectives* out);
+
+/// Parse and merge all `Cache-Control` headers present on `res`.
+void ParseResultCacheControl(const HttpResult& res, CacheControlDirectives* out);
+
+// ---------------------------------------------------------------------------
+// Keep-Alive Connection Pool (`kMaxPooledConns = 8`)
+// ---------------------------------------------------------------------------
+
+struct PooledConn
+{
+    bool in_use = false;
+    bool scheme_https = false;
+    char host[kMaxHostLen] = {};
+    u16 port = 0u;
+    HttpTransport transport{};
+    u64 idle_since_sec = 0u;
+    u64 timeout_secs = kDefaultKeepAliveTimeoutSecs;
+    u32 uses = 0u;
+    u32 max_requests = 0u; // 0 = no server-advertised max cap
+    u64 last_used_seq = 0u;
+};
+
+struct HttpPoolStats
+{
+    u64 acquires = 0u;
+    u64 pool_hits = 0u;
+    u64 pool_misses = 0u;
+    u64 returns_pooled = 0u;
+    u64 closed_by_header = 0u;
+    u64 closed_unframed = 0u;
+    u64 closed_expired = 0u;
+    u64 closed_max_reached = 0u;
+    u64 evicted_lru = 0u;
+    u64 stale_eof_retries = 0u;
+};
+
+struct HttpConnectionPool
+{
+    PooledConn slots[kMaxPooledConns] = {};
+    HttpPoolStats stats = {};
+    HttpClose on_close = nullptr;
+    void* close_ctx = nullptr;
+    u64 seq = 0u;
+
+    void Reset(HttpClose close_cb = nullptr, void* cb_ctx = nullptr);
+    void CloseAll();
+
+    /// Close and evict all idle connections whose `timeout_secs` has elapsed
+    /// at `now_sec`. Returns number of connections closed.
+    u32 PurgeExpired(u64 now_sec);
+
+    /// Pop an idle connection for `(scheme_https, host, port)` if one is live
+    /// at `now_sec`. Transfers ownership of `*out_transport` to caller.
+    bool Acquire(bool scheme_https, const char* host, u16 port, u64 now_sec, HttpTransport* out_transport,
+                 u32* out_prior_uses = nullptr);
+
+    /// Return `transport` to the pool if `res` allows keep-alive and its
+    /// `Keep-Alive` max/timeout limits permit reuse; otherwise closes it via
+    /// `on_close`. Returns `true` iff the connection was kept idle in the pool.
+    bool Release(bool scheme_https, const char* host, u16 port, const HttpTransport& transport, const HttpResult& res,
+                 u32 uses_so_far, u64 now_sec);
+
+    void RecordStaleEofRetry();
+    u32 LiveCount() const;
+    HttpPoolStats Stats() const;
+};
+
+/// Execute an HTTP/1.1 request using `pool` (when non-null):
+///   - Acquires a pooled idle transport for `(scheme_https, host, port)` or
+///     opens a fresh one via `on_connect`.
+///   - Transparently retries ONCE on a fresh transport if a reused pooled
+///     connection fails with stale EOF before receiving any status bytes.
+///   - Returns cleanly framed keep-alive transports to `pool` (or closes them).
+bool HttpPooledRequest(HttpConnectionPool* pool, const HttpRequestSpec& spec, HttpConnect on_connect,
+                       HttpClose on_close, void* conn_ctx, u64 now_sec, HttpResult* out);
+
+// ---------------------------------------------------------------------------
+// RFC 7234 / RFC 9111 Response Cache (`kMaxCacheEntries = 16`)
+// ---------------------------------------------------------------------------
+
+struct HttpCacheHeader
+{
+    char name[kMaxHeaderNameLen] = {};
+    char value[kMaxCacheHeaderValueLen] = {};
+};
+
+struct HttpCacheEntry
+{
+    bool in_use = false;
+    char url[kMaxCacheUrlLen] = {};
+    u32 status_code = 0u;
+    char reason[kMaxReasonLen] = {};
+    char etag[kMaxCacheEtagLen] = {};
+    u32 header_count = 0u;
+    HttpCacheHeader headers[kMaxCacheHeaders] = {};
+    u32 body_len = 0u;
+    u8 body[kMaxCacheBodyBytes] = {};
+    bool no_cache = false;
+    bool must_revalidate = false;
+    bool has_max_age = false;
+    u32 max_age_secs = 0u;
+    u64 stored_at_sec = 0u;
+    u64 last_accessed_seq = 0u;
+};
+
+enum class HttpCacheLookupStatus : u8
+{
+    Miss = 0u,
+    FreshHit,
+    NeedsRevalidation,
+};
+
+struct HttpCacheStats
+{
+    u64 lookups = 0u;
+    u64 fresh_hits = 0u;
+    u64 revalidations = 0u;
+    u64 not_modified_304 = 0u;
+    u64 misses = 0u;
+    u64 stores = 0u;
+    u64 bypassed_method = 0u;
+    u64 bypassed_no_store = 0u;
+    u64 bypassed_too_large = 0u;
+    u64 evictions = 0u;
+};
+
+struct HttpResponseCache
+{
+    HttpCacheEntry entries[kMaxCacheEntries] = {};
+    HttpCacheStats stats = {};
+    u64 seq = 0u;
+
+    void Reset();
+
+    /// Check whether a response to `method` is eligible for caching.
+    bool IsCacheableResponse(HttpMethod method, const HttpResult& res, u32 body_len,
+                             CacheControlDirectives* out_cc = nullptr) const;
+
+    /// Lookup `canonical_url` at `now_sec`. Only GET may hit.
+    /// On `FreshHit` or `NeedsRevalidation`, sets `*out_entry` to the slot.
+    HttpCacheLookupStatus Lookup(HttpMethod method, const char* canonical_url, u64 now_sec,
+                                 const HttpCacheEntry** out_entry = nullptr);
+
+    /// Store a cacheable GET response in the bounded cache (LRU eviction at cap).
+    bool Store(HttpMethod method, const char* canonical_url, const HttpResult& res, const u8* body, u32 body_len,
+               u64 now_sec);
+
+    /// Apply a `304 Not Modified` revalidation response to an existing cached
+    /// entry: preserves stored status + body, refreshes `stored_at_sec`, and
+    /// merges updated `Cache-Control` / `ETag` / metadata headers.
+    bool RefreshOn304(const char* canonical_url, const HttpResult& res_304, u64 now_sec,
+                      const HttpCacheEntry** out_entry = nullptr);
+
+    /// Remove any cached entry for `canonical_url` (e.g. on POST / `no-store`).
+    bool Invalidate(const char* canonical_url);
+
+    void RecordRevalidation();
+    u32 LiveCount() const;
+    HttpCacheStats Stats() const;
+};
+
+/// Execute a GET/POST HTTP/1.1 request backed by both `cache` (RFC 7234/9111)
+/// and `pool` (keep-alive reuse + stale-EOF retry).
+///   - Fresh GET cache hit returns immediately without network I/O.
+///   - Stale / `no-cache` GET entry with an `ETag` sends conditional
+///     `If-None-Match`; on `304 Not Modified`, preserves the cached body,
+///     refreshes cache age, and returns the combined `200` response.
+///   - Non-GET requests bypass caching and invalidate any cached entry for the
+///     target URL.
+bool HttpCachedPooledRequest(HttpConnectionPool* pool, HttpResponseCache* cache, const HttpRequestSpec& spec,
+                             HttpConnect on_connect, HttpClose on_close, void* conn_ctx, u64 now_sec, HttpResult* out,
+                             bool* out_served_from_cache = nullptr);
+
+/// Boot-time and hosted self-test verifying keep-alive reuse, Connection: close,
+/// stale-EOF transparent retry, RFC 7234 cache hits, `no-store`, and `304`
+/// conditional revalidation. Emits `[net/http-pool-selftest] PASS (...)`.
+void HttpPoolSelfTest();
+
+} // namespace duetos::net::http

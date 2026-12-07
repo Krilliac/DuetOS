@@ -1,14 +1,15 @@
 /*
  * DuetOS — UEFI boot loader (Phase A + B.1 + B.2 + B.3).
  *
- * Loads `\duetos-kernel.elf` from the boot ESP, picks a random 2 MiB-aligned
- * physical KASLR slide within a 64 MiB window (CPUID-gated RDRAND mixed with
- * RDTSC), loads every PT_LOAD segment, locates `entry_uefi` via the
- * magic-tagged `DuetosUefiEntryHeader`, captures GOP framebuffer + ACPI RSDP,
- * builds 4-level page tables (0..4 GiB identity + slid higher-half kernel),
- * synthesizes a Multiboot2 info buffer + versioned `DuetosBootInfo`, exits
- * UEFI Boot Services with a bounded retry loop, switches CR3, and jumps to
- * `entry_uefi(boot_info_phys)` using the SysV x86_64 ABI.
+ * Loads `\duetos-kernel.elf` (with `\boot\duetos-kernel.elf` fallback) from the
+ * boot ESP, picks a random 2 MiB-aligned physical KASLR slide within a 64 MiB
+ * window (CPUID-gated RDRAND mixed with RDTSC), loads every PT_LOAD segment,
+ * locates `entry_uefi` via the magic-tagged `DuetosUefiEntryHeader`, captures
+ * GOP framebuffer + ACPI RSDP, builds 4-level page tables (0..4 GiB identity +
+ * >4 GiB GOP aperture + slid higher-half kernel), synthesizes a Multiboot2 info
+ * buffer + versioned `DuetosBootInfo`, exits UEFI Boot Services with a bounded
+ * retry loop, switches CR3, and jumps to `entry_uefi(boot_info_phys)` using
+ * the SysV x86_64 ABI.
  *
  * Build target: PE32+ with Subsystem=10 (EFI Application), Microsoft x64 ABI,
  * `-nostdinc -nostdlib -fno-builtin`.
@@ -76,18 +77,21 @@ constexpr UINT8 kMbFramebufferRgb = 1u;
 // Page table entry flags.
 constexpr UINT64 kPtePresent = 1ULL << 0;
 constexpr UINT64 kPteWritable = 1ULL << 1;
+constexpr UINT64 kPteCacheDisable = 1ULL << 4;
 constexpr UINT64 kPtePs = 1ULL << 7;
 
-// Persistent reserved block layout (14 pages = 56 KiB):
+// Persistent reserved block layout (18 pages = 72 KiB):
 //   page 0       : PML4
-//   page 1       : identity PDPT (0..4 GiB)
+//   page 1       : identity PDPT (0..4 GiB + optional >4 GiB GOP PDs in PML4[0])
 //   pages 2..5   : identity PDs [0..3] (2 MiB PS pages covering 0..4 GiB)
 //   page 6       : higher-half PDPT (PML4[511])
 //   page 7       : higher-half PD (PDPT[510], covers 0xFFFFFFFF80000000..+1 GiB)
 //   page 8       : higher-half PT0 (PD[0], 4 KiB pages for [0..2 MiB))
 //   page 9       : DuetosBootInfo
 //   pages 10..13 : synthesized Multiboot2 info buffer (16 KiB)
-constexpr UINTN kReservedPages = 14u;
+//   pages 14..15 : optional >512 GiB GOP identity PDPTs [0..1]
+//   pages 16..17 : optional >4 GiB GOP identity PDs [0..1] (2 MiB PS pages)
+constexpr UINTN kReservedPages = 18u;
 constexpr UINTN kPageIdxPml4 = 0u;
 constexpr UINTN kPageIdxIdPdpt = 1u;
 constexpr UINTN kPageIdxIdPd0 = 2u;
@@ -96,18 +100,24 @@ constexpr UINTN kPageIdxHhPd = 7u;
 constexpr UINTN kPageIdxHhPt0 = 8u;
 constexpr UINTN kPageIdxBootInfo = 9u;
 constexpr UINTN kPageIdxMbInfo = 10u;
+constexpr UINTN kPageIdxGopPdpt0 = 14u;
+constexpr UINTN kPageIdxGopPd0 = 16u;
 
 const CHAR16 kBanner[] = u"DuetOS UEFI loader v0 (Phase B: ELF + KASLR + direct handoff)\r\n";
 constexpr CHAR16 kKernelPath[] = u"\\duetos-kernel.elf";
+constexpr CHAR16 kKernelFallbackPath[] = u"\\boot\\duetos-kernel.elf";
 constexpr char kDefaultCmdline[] = "boot=tty";
 
 // Static loader scratch buffers (keep stack frames well below 4 KiB).
 elf::Elf64_Phdr g_phdrs[kMaxProgramHeaders];
 UINT8 g_static_mmap_buf[kStaticMmapBufBytes];
+char g_cmdline_buf[kMaxUefiCmdlineBytes];
 
 struct GopInfo
 {
     bool present;
+    bool above_4gib;
+    bool mode_switched;
     UINT64 phys;
     UINT32 width;
     UINT32 height;
@@ -119,6 +129,8 @@ struct GopInfo
     UINT8 green_size;
     UINT8 blue_pos;
     UINT8 blue_size;
+    UINT8 format_tag;
+    GopAperturePlan aperture;
 };
 
 struct AcpiRsdpInfo
@@ -476,28 +488,76 @@ bool AllocateReservedBlock(EFI_BOOT_SERVICES* bs, UINTN pages, UINT64 min_addr, 
 // GOP framebuffer & ACPI RSDP discovery.
 // ---------------------------------------------------------------
 
-void DecodeMask(UINT32 mask, UINT8* out_pos, UINT8* out_size)
+using EFI_GOP_QUERY_MODE = EFI_STATUS (*)(EFI_GRAPHICS_OUTPUT_PROTOCOL* self, UINT32 mode_number, UINTN* size_of_info,
+                                          EFI_GRAPHICS_OUTPUT_MODE_INFORMATION** info);
+using EFI_GOP_SET_MODE = EFI_STATUS (*)(EFI_GRAPHICS_OUTPUT_PROTOCOL* self, UINT32 mode_number);
+
+bool TryExtractCurrentGopMode(const EFI_GRAPHICS_OUTPUT_PROTOCOL* gop, GopInfo* out)
 {
-    if (mask == 0u)
+    GopInfo cand{};
+    if (gop == nullptr || gop->Mode == nullptr || gop->Mode->Info == nullptr)
     {
-        *out_pos = 0u;
-        *out_size = 0u;
-        return;
+        return false;
     }
-    UINT8 pos = 0u;
-    while ((mask & 1u) == 0u)
+
+    const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mode_info = gop->Mode->Info;
+    if (gop->Mode->FrameBufferBase == 0ULL || mode_info->HorizontalResolution == 0u ||
+        mode_info->VerticalResolution == 0u || mode_info->PixelsPerScanLine < mode_info->HorizontalResolution)
     {
-        mask >>= 1;
-        ++pos;
+        return false;
     }
-    UINT8 size = 0u;
-    while ((mask & 1u) != 0u)
+
+    UINT64 min_32bpp_bytes = 0ULL;
+    if (mode_info->PixelsPerScanLine <= (0xFFFFFFFFu / 4u))
     {
-        mask >>= 1;
-        ++size;
+        const UINT64 pitch32 = static_cast<UINT64>(mode_info->PixelsPerScanLine) * 4ULL;
+        const UINT64 h64 = static_cast<UINT64>(mode_info->VerticalResolution);
+        if (pitch32 <= (~0ULL / h64))
+        {
+            min_32bpp_bytes = pitch32 * h64;
+        }
     }
-    *out_pos = pos;
-    *out_size = size;
+
+    const GopPixelLayout layout = ClassifyGopPixelFormat(
+        static_cast<UINT32>(mode_info->PixelFormat), mode_info->PixelInformation.RedMask,
+        mode_info->PixelInformation.GreenMask, mode_info->PixelInformation.BlueMask,
+        mode_info->PixelInformation.ReservedMask, static_cast<UINT64>(gop->Mode->FrameBufferSize), min_32bpp_bytes);
+    if (!layout.valid)
+    {
+        return false;
+    }
+
+    const UINT32 bytes_per_pixel = static_cast<UINT32>(layout.bpp / 8u);
+    if (bytes_per_pixel == 0u || mode_info->PixelsPerScanLine > (0xFFFFFFFFu / bytes_per_pixel))
+    {
+        return false;
+    }
+    const UINT32 pitch = mode_info->PixelsPerScanLine * bytes_per_pixel;
+    const GopAperturePlan aperture = ComputeGopAperturePlan(gop->Mode->FrameBufferBase, mode_info->HorizontalResolution,
+                                                            mode_info->VerticalResolution, pitch, layout.bpp,
+                                                            static_cast<UINT64>(gop->Mode->FrameBufferSize));
+    if (!aperture.valid)
+    {
+        return false;
+    }
+
+    cand.present = true;
+    cand.above_4gib = aperture.above_4gib;
+    cand.phys = gop->Mode->FrameBufferBase;
+    cand.width = mode_info->HorizontalResolution;
+    cand.height = mode_info->VerticalResolution;
+    cand.pitch = pitch;
+    cand.bpp = layout.bpp;
+    cand.red_pos = layout.red_pos;
+    cand.red_size = layout.red_size;
+    cand.green_pos = layout.green_pos;
+    cand.green_size = layout.green_size;
+    cand.blue_pos = layout.blue_pos;
+    cand.blue_size = layout.blue_size;
+    cand.format_tag = layout.format_tag;
+    cand.aperture = aperture;
+    *out = cand;
+    return true;
 }
 
 GopInfo ProbeGop(EFI_BOOT_SERVICES* bs)
@@ -511,78 +571,72 @@ GopInfo ProbeGop(EFI_BOOT_SERVICES* bs)
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
     EFI_GUID gop_guid = kEfiGraphicsOutputProtocolGuid;
     if (bs->LocateProtocol(&gop_guid, nullptr, reinterpret_cast<void**>(&gop)) != EFI_SUCCESS || gop == nullptr ||
-        gop->Mode == nullptr || gop->Mode->Info == nullptr)
+        gop->Mode == nullptr)
     {
         return info;
     }
 
-    const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mode_info = gop->Mode->Info;
-    if (gop->Mode->FrameBufferBase == 0ULL || mode_info->HorizontalResolution == 0u ||
-        mode_info->VerticalResolution == 0u || mode_info->PixelsPerScanLine < mode_info->HorizontalResolution)
+    const bool cur_ok = TryExtractCurrentGopMode(gop, &info);
+    const bool cur_preferred =
+        cur_ok && info.bpp == 32u && info.width <= kGopPreferredMaxWidth && info.height <= kGopPreferredMaxHeight;
+    if (cur_preferred)
     {
         return info;
     }
 
-    if (mode_info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)
+    // Current mode is PixelBltOnly, invalid, non-32bpp, or above preferred 4K:
+    // inspect firmware GOP mode list via QueryMode and switch to the best linear
+    // 32-bpp mode (preferring native <= 3840x2160).
+    if (gop->QueryMode == nullptr || gop->SetMode == nullptr || gop->Mode->MaxMode == 0u)
     {
-        info.red_pos = 0u;
-        info.red_size = 8u;
-        info.green_pos = 8u;
-        info.green_size = 8u;
-        info.blue_pos = 16u;
-        info.blue_size = 8u;
+        return info;
     }
-    else if (mode_info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor)
+
+    auto query_mode = reinterpret_cast<EFI_GOP_QUERY_MODE>(gop->QueryMode);
+    auto set_mode = reinterpret_cast<EFI_GOP_SET_MODE>(gop->SetMode);
+    const UINT32 mode_limit = gop->Mode->MaxMode > 128u ? 128u : gop->Mode->MaxMode;
+
+    UINT32 best_mode = 0u;
+    UINT64 best_score = 0ULL;
+    bool found_candidate = false;
+
+    for (UINT32 m = 0u; m < mode_limit; ++m)
     {
-        info.blue_pos = 0u;
-        info.blue_size = 8u;
-        info.green_pos = 8u;
-        info.green_size = 8u;
-        info.red_pos = 16u;
-        info.red_size = 8u;
-    }
-    else if (mode_info->PixelFormat == PixelBitMask)
-    {
-        DecodeMask(mode_info->PixelInformation.RedMask, &info.red_pos, &info.red_size);
-        DecodeMask(mode_info->PixelInformation.GreenMask, &info.green_pos, &info.green_size);
-        DecodeMask(mode_info->PixelInformation.BlueMask, &info.blue_pos, &info.blue_size);
-        if (info.red_size == 0u || info.green_size == 0u || info.blue_size == 0u)
+        UINTN info_size = 0u;
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* qinfo = nullptr;
+        if (query_mode(gop, m, &info_size, &qinfo) != EFI_SUCCESS || qinfo == nullptr)
         {
-            return info;
+            continue;
+        }
+        if (info_size >= sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION))
+        {
+            const UINT64 score =
+                ScoreGopModeCandidate(qinfo->HorizontalResolution, qinfo->VerticalResolution, qinfo->PixelsPerScanLine,
+                                      static_cast<UINT32>(qinfo->PixelFormat), qinfo->PixelInformation.RedMask,
+                                      qinfo->PixelInformation.GreenMask, qinfo->PixelInformation.BlueMask,
+                                      qinfo->PixelInformation.ReservedMask);
+            if (score > best_score)
+            {
+                best_score = score;
+                best_mode = m;
+                found_candidate = true;
+            }
+        }
+        if (bs->FreePool != nullptr)
+        {
+            (void)bs->FreePool(qinfo);
         }
     }
-    else
-    {
-        return info; // PixelBltOnly or unsupported format
-    }
 
-    if (mode_info->PixelsPerScanLine > (0xFFFFFFFFu / 4u))
+    if (found_candidate && set_mode(gop, best_mode) == EFI_SUCCESS)
     {
-        return info;
+        GopInfo switched{};
+        if (TryExtractCurrentGopMode(gop, &switched))
+        {
+            switched.mode_switched = true;
+            return switched;
+        }
     }
-    const UINT32 pitch = mode_info->PixelsPerScanLine * 4u;
-    const UINT64 pitch64 = static_cast<UINT64>(pitch);
-    const UINT64 height64 = static_cast<UINT64>(mode_info->VerticalResolution);
-    if (pitch64 > (~0ULL / height64))
-    {
-        return info;
-    }
-    const UINT64 fb_bytes = pitch64 * height64;
-    if (fb_bytes == 0ULL || fb_bytes > (~0ULL - gop->Mode->FrameBufferBase))
-    {
-        return info;
-    }
-    if (gop->Mode->FrameBufferSize != 0u && fb_bytes > static_cast<UINT64>(gop->Mode->FrameBufferSize))
-    {
-        return info;
-    }
-
-    info.present = true;
-    info.phys = gop->Mode->FrameBufferBase;
-    info.width = mode_info->HorizontalResolution;
-    info.height = mode_info->VerticalResolution;
-    info.pitch = pitch;
-    info.bpp = 32u;
     return info;
 }
 
@@ -718,6 +772,8 @@ bool FindUefiEntryHeader(UINT64 load_phys_base, UINT64 span_bytes, const elf::El
 // ---------------------------------------------------------------
 // Build 4-level page tables in `uefi_reserved`.
 //   - Identity map 0..4 GiB (2 MiB PS pages)
+//   - Optional >4 GiB 64-bit GOP aperture identity map (2 MiB PS UC pages)
+//     for Resizable BAR / Above-4G Decoding GPUs (up to 128 TiB low half)
 //   - Higher-half 0xFFFFFFFF80000000..+1 GiB:
 //       [0..1 MiB)                  -> 1:1 via 4 KiB PT (preserves 0x8000/0x9000)
 //       [1 MiB..2 MiB)              -> [load_phys_base .. load_phys_base + 1 MiB)
@@ -725,7 +781,7 @@ bool FindUefiEntryHeader(UINT64 load_phys_base, UINT64 span_bytes, const elf::El
 //       [aligned_max_paddr..1 GiB)  -> 1:1 direct map via 2 MiB PS
 // ---------------------------------------------------------------
 
-void BuildPageTables(UINT64 reserved_base, UINT64 load_phys_base, UINT64 aligned_max_paddr)
+void BuildPageTables(UINT64 reserved_base, UINT64 load_phys_base, UINT64 aligned_max_paddr, const GopInfo& gop)
 {
     auto page_phys = [&](UINTN idx) -> UINT64 { return reserved_base + static_cast<UINT64>(idx) * kPageSize; };
     auto page_ptr = [&](UINTN idx) -> UINT64* { return reinterpret_cast<UINT64*>(page_phys(idx)); };
@@ -746,6 +802,60 @@ void BuildPageTables(UINT64 reserved_base, UINT64 load_phys_base, UINT64 aligned
         {
             const UINT64 phys = (static_cast<UINT64>(g) * 512ULL + static_cast<UINT64>(i)) * kTwoMiB;
             pd[i] = phys | kPtePresent | kPteWritable | kPtePs;
+        }
+    }
+
+    // Optional 2 MiB-aligned identity map for >4 GiB 64-bit GOP BARs.
+    if (gop.present && gop.aperture.valid && gop.aperture.needs_high_map)
+    {
+        UINTN next_pdpt_slot = 0u;
+        UINTN next_pd_slot = 0u;
+        for (UINT64 phys = gop.aperture.map_aligned_base; phys < gop.aperture.map_aligned_end; phys += kTwoMiB)
+        {
+            const UINTN pml4_idx = static_cast<UINTN>((phys >> 39) & 0x1FFULL);
+            const UINTN pdpt_idx = static_cast<UINTN>((phys >> 30) & 0x1FFULL);
+            const UINTN pd_idx = static_cast<UINTN>((phys >> 21) & 0x1FFULL);
+            if (pml4_idx >= 256u)
+            {
+                break;
+            }
+            if (pml4_idx == 0u && pdpt_idx < 4u)
+            {
+                continue;
+            }
+
+            UINT64* target_pdpt = nullptr;
+            if (pml4_idx == 0u)
+            {
+                target_pdpt = id_pdpt;
+            }
+            else
+            {
+                if ((pml4[pml4_idx] & kPtePresent) == 0ULL)
+                {
+                    if (next_pdpt_slot >= 2u)
+                    {
+                        break;
+                    }
+                    const UINT64 pdpt_phys = page_phys(kPageIdxGopPdpt0 + next_pdpt_slot);
+                    ++next_pdpt_slot;
+                    pml4[pml4_idx] = pdpt_phys | kPtePresent | kPteWritable;
+                }
+                target_pdpt = reinterpret_cast<UINT64*>(pml4[pml4_idx] & ~0xFFFULL);
+            }
+
+            if ((target_pdpt[pdpt_idx] & kPtePresent) == 0ULL)
+            {
+                if (next_pd_slot >= 2u)
+                {
+                    break;
+                }
+                const UINT64 pd_phys = page_phys(kPageIdxGopPd0 + next_pd_slot);
+                ++next_pd_slot;
+                target_pdpt[pdpt_idx] = pd_phys | kPtePresent | kPteWritable;
+            }
+            UINT64* target_pd = reinterpret_cast<UINT64*>(target_pdpt[pdpt_idx] & ~0xFFFULL);
+            target_pd[pd_idx] = phys | kPtePresent | kPteWritable | kPtePs | kPteCacheDisable;
         }
     }
 
@@ -849,7 +959,7 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     if (cmdline != nullptr && cmdline[0] != '\0')
     {
         UINTN len = 0u;
-        while (cmdline[len] != '\0' && len < 255u)
+        while (cmdline[len] != '\0' && len < (kMaxUefiCmdlineBytes - 1u))
         {
             ++len;
         }
@@ -1041,6 +1151,23 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         Halt();
     }
 
+    // Forward UEFI LoadedImage->LoadOptions (UTF-16LE -> bounded ASCII) into
+    // the synthesized Multiboot2 cmdline tag when present; fall back to
+    // kDefaultCmdline cleanly if absent or whitespace-only.
+    const char* active_cmdline = kDefaultCmdline;
+    bool load_options_used = false;
+    if (loaded_image->LoadOptions != nullptr && loaded_image->LoadOptionsSize >= 2u)
+    {
+        const UINT32 converted_len =
+            ConvertUefiLoadOptionsToAscii(reinterpret_cast<const UINT16*>(loaded_image->LoadOptions),
+                                          loaded_image->LoadOptionsSize, g_cmdline_buf, kMaxUefiCmdlineBytes);
+        if (converted_len > 0u)
+        {
+            active_cmdline = g_cmdline_buf;
+            load_options_used = true;
+        }
+    }
+
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
     EFI_GUID fs_guid = kEfiSimpleFileSystemProtocolGuid;
     s = bs->HandleProtocol(loaded_image->DeviceHandle, &fs_guid, reinterpret_cast<void**>(&fs));
@@ -1063,14 +1190,26 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     }
 
     EFI_FILE_PROTOCOL* kernel_file = nullptr;
+    bool used_fallback_path = false;
     s = root->Open(root, &kernel_file, const_cast<CHAR16*>(kKernelPath), kEfiFileModeRead, 0);
+    if (s == EFI_NOT_FOUND)
+    {
+        kernel_file = nullptr;
+        used_fallback_path = true;
+        s = root->Open(root, &kernel_file, const_cast<CHAR16*>(kKernelFallbackPath), kEfiFileModeRead, 0);
+    }
     (void)root->Close(root);
     if (s != EFI_SUCCESS || kernel_file == nullptr)
     {
-        Com1Write("[uefi-b1] Open(duetos-kernel.elf) FAIL status=");
+        Com1Write(used_fallback_path ? "[uefi-b1] Open(\\duetos-kernel.elf|\\boot\\duetos-kernel.elf) FAIL status="
+                                     : "[uefi-b1] Open(\\duetos-kernel.elf) FAIL status=");
         Com1WriteHex(s);
         Com1Write("\r\n");
         Halt();
+    }
+    if (used_fallback_path)
+    {
+        Com1Write("[uefi-b1] opened fallback kernel \\boot\\duetos-kernel.elf\r\n");
     }
 
     elf::Elf64_Ehdr ehdr{};
@@ -1247,7 +1386,7 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     const UINT64 reserved_end = reserved_base + static_cast<UINT64>(kReservedPages) * kPageSize;
     ZeroMem(reinterpret_cast<void*>(reserved_base), static_cast<UINTN>(reserved_end - reserved_base));
 
-    BuildPageTables(reserved_base, load_phys_base, aligned_max_paddr);
+    BuildPageTables(reserved_base, load_phys_base, aligned_max_paddr, gop);
 
     const UINT64 pml4_phys = reserved_base + static_cast<UINT64>(kPageIdxPml4) * kPageSize;
     const UINT64 boot_info_phys = reserved_base + static_cast<UINT64>(kPageIdxBootInfo) * kPageSize;
@@ -1272,8 +1411,15 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     Com1Write("[uefi-b3] page tables ready; gop=");
 #endif
     Com1Write(gop.present ? "yes" : "no");
+    if (gop.present)
+    {
+        Com1Write(" above4g=");
+        Com1Write(gop.above_4gib ? "yes" : "no");
+    }
     Com1Write(" acpi=");
     Com1Write(acpi.present ? "yes" : "no");
+    Com1Write(" cmdline=");
+    Com1Write(load_options_used ? "uefi" : "default");
     Com1Write(" — exiting boot services\r\n");
 
     // Bounded GetMemoryMap -> synthesize -> ExitBootServices retry loop.
@@ -1290,7 +1436,7 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         UINT64 usable_bytes = 0ULL;
         UINT32 mmap_entries = 0u;
         if (!SynthesizeMultiboot2Info(reinterpret_cast<UINT8*>(mb_info_phys), kMaxSynthesizedMbInfoBytes, final_mm, gop,
-                                      acpi, reinterpret_cast<UINT64>(st), kDefaultCmdline, &mb_size, &usable_bytes,
+                                      acpi, reinterpret_cast<UINT64>(st), active_cmdline, &mb_size, &usable_bytes,
                                       &mmap_entries))
         {
             break;
@@ -1328,12 +1474,16 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
             bi->fb_blue_pos = gop.blue_pos;
             bi->fb_blue_size = gop.blue_size;
             bi->fb_present = 1u;
+            bi->fb_pixel_format = gop.format_tag;
         }
         bi->mmap_total_bytes = usable_bytes;
         bi->mmap_entry_count = mmap_entries;
         bi->flags = (kaslr_slide != 0ULL ? kBootInfoFlagKaslrApplied : 0u) |
                     (gop.present ? kBootInfoFlagGopPresent : 0u) | (acpi.present ? kBootInfoFlagAcpiRsdpPresent : 0u) |
-                    (rdrand_used ? kBootInfoFlagRdrandUsed : 0u);
+                    (rdrand_used ? kBootInfoFlagRdrandUsed : 0u) |
+                    (gop.present && gop.above_4gib ? kBootInfoFlagGopAbove4G : 0u) |
+                    (load_options_used ? kBootInfoFlagLoadOptionsCmdline : 0u) |
+                    (gop.present && gop.mode_switched ? kBootInfoFlagGopModeSwitched : 0u);
 
         if (!ValidateDuetosBootInfo(bi))
         {

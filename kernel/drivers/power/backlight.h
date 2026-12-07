@@ -53,7 +53,13 @@ enum class BacklightStatus : u8
 {
     Unavailable = 0,
     AvailableAcpi = 1,
+    AvailableVendorPwm = 2,
 };
+
+constexpr bool BacklightIsAvailable(BacklightStatus s)
+{
+    return s == BacklightStatus::AvailableAcpi || s == BacklightStatus::AvailableVendorPwm;
+}
 
 enum class BacklightOpResult : u8
 {
@@ -90,6 +96,8 @@ constexpr const char* BacklightStatusName(BacklightStatus s)
     {
     case BacklightStatus::AvailableAcpi:
         return "ACPI _BCL";
+    case BacklightStatus::AvailableVendorPwm:
+        return "Vendor PWM";
     case BacklightStatus::Unavailable:
         break;
     }
@@ -332,9 +340,137 @@ constexpr u32 BacklightFormatActionMessage(BacklightOpResult res, u8 level_pct, 
     return o;
 }
 
+// ---------------------------------------------------------------------------
+// Per-vendor laptop PWM backlight pure register math (Intel PCH/Gen9+ & AMD DCN).
+// ---------------------------------------------------------------------------
+
+// Intel PCH / Gen9+ South Display PWM registers (BAR0 MMIO).
+//   BLC_PWM_PCH_CTL1 (0xC8250): bit 31 = PWM enable, bit 29 = active-low polarity.
+//   BLC_PWM_PCH_CTL2 (0xC8254): bits [31:16] = modulation frequency (max),
+//                               bits [15:0]  = duty cycle.
+inline constexpr u64 kIntelBlcPwmPchCtl1 = 0xC8250u;
+inline constexpr u64 kIntelBlcPwmPchCtl2 = 0xC8254u;
+inline constexpr u32 kIntelBlcPwmEnableBit = 1u << 31;
+inline constexpr u32 kIntelBlcPwmPolarityBit = 1u << 29;
+inline constexpr u32 kIntelBlcPwmFreqShift = 16u;
+inline constexpr u32 kIntelBlcPwmFreqMask = 0xFFFF0000u;
+inline constexpr u32 kIntelBlcPwmDutyMask = 0x0000FFFFu;
+inline constexpr u8 kIntelBlcPwmMinSafePercent = 1u;
+
+struct IntelPchPwmState
+{
+    u16 freq = 0u;
+    u16 duty = 0u;
+    bool enabled = false;
+    bool inverted = false;
+    bool valid = false;
+};
+
+/// Decode `BLC_PWM_PCH_CTL1` (0xC8250) and `BLC_PWM_PCH_CTL2` (0xC8254).
+/// Returns `valid == true` only when registers are live (!= 0xFFFFFFFF),
+/// PWM is enabled (CTL1 bit 31), and modulation frequency > 0.
+constexpr IntelPchPwmState IntelPchPwmDecode(u32 ctl1, u32 ctl2)
+{
+    IntelPchPwmState out{};
+    if (ctl1 == 0xFFFFFFFFu || ctl2 == 0xFFFFFFFFu)
+        return out;
+    out.freq = static_cast<u16>((ctl2 >> kIntelBlcPwmFreqShift) & 0xFFFFu);
+    out.duty = static_cast<u16>(ctl2 & kIntelBlcPwmDutyMask);
+    out.enabled = (ctl1 & kIntelBlcPwmEnableBit) != 0u;
+    out.inverted = (ctl1 & kIntelBlcPwmPolarityBit) != 0u;
+    out.valid = out.enabled && (out.freq > 0u);
+    return out;
+}
+
+/// Convert raw Intel PCH PWM `(duty, freq)` into a rounded `0..100` percent.
+/// Returns `kBacklightLevelUnknown` (255) if `freq == 0`.
+constexpr u8 IntelPchPwmDutyToPercent(u16 duty, u16 freq, bool inverted = false)
+{
+    if (freq == 0u)
+        return kBacklightLevelUnknown;
+    u16 eff = (duty > freq) ? freq : duty;
+    if (inverted)
+        eff = static_cast<u16>(freq - eff);
+    const u64 num = static_cast<u64>(eff) * 100ull + (static_cast<u64>(freq) / 2ull);
+    const u64 pct = num / static_cast<u64>(freq);
+    return (pct > 100ull) ? kBacklightMaxPercent : static_cast<u8>(pct);
+}
+
+/// Convert `requested_pct` into a safe hardware duty value strictly within
+/// `[1%, max]` (`[min_duty, freq]`) so software never blanks the panel to 0.
+/// Returns 0 only when `freq == 0`.
+constexpr u16 IntelPchPwmPercentToSafeDuty(i32 requested_pct, u16 freq, bool inverted = false)
+{
+    if (freq == 0u)
+        return 0u;
+    u8 pct = BacklightClampPercent(requested_pct);
+    if (pct < kIntelBlcPwmMinSafePercent)
+        pct = kIntelBlcPwmMinSafePercent;
+
+    u64 min_duty = (static_cast<u64>(freq) + 99ull) / 100ull; // ceil(1% of freq)
+    if (min_duty == 0ull)
+        min_duty = 1ull;
+    if (min_duty > static_cast<u64>(freq))
+        min_duty = static_cast<u64>(freq);
+
+    u64 active = (static_cast<u64>(pct) * static_cast<u64>(freq) + 50ull) / 100ull;
+    if (active < min_duty)
+        active = min_duty;
+    if (active > static_cast<u64>(freq))
+        active = static_cast<u64>(freq);
+
+    const u16 active16 = static_cast<u16>(active);
+    return inverted ? static_cast<u16>(freq - active16) : active16;
+}
+
+/// Produce a duty-only updated `BLC_PWM_PCH_CTL2` word within `[1%, max]`
+/// while preserving the upper 16-bit modulation frequency verbatim.
+/// Returns `current_ctl2` unchanged if frequency is zero or register is dead.
+constexpr u32 IntelPchPwmUpdateCtl2DutyOnly(u32 current_ctl2, i32 requested_pct, bool inverted = false)
+{
+    if (current_ctl2 == 0xFFFFFFFFu)
+        return current_ctl2;
+    const u16 freq = static_cast<u16>((current_ctl2 >> kIntelBlcPwmFreqShift) & 0xFFFFu);
+    if (freq == 0u)
+        return current_ctl2;
+    const u16 new_duty = IntelPchPwmPercentToSafeDuty(requested_pct, freq, inverted);
+    return (current_ctl2 & kIntelBlcPwmFreqMask) | static_cast<u32>(new_duty);
+}
+
+// AMD DCN read-only ABM/PWM backlight level probe registers (BAR5 MMIO).
+inline constexpr u64 kAmdDcnBl1PwmUserLevel = 0x5814u;
+inline constexpr u64 kAmdDcnBl1PwmCurrentLevel = 0x5818u;
+inline constexpr u32 kAmdDcnPwmLevelShift = 16u;
+inline constexpr u32 kAmdDcnPwmLevelMax = 0xFFFFu;
+
+struct AmdDcnPwmProbeResult
+{
+    bool valid = false;
+    u16 raw_level = 0u;
+    u8 level_pct = kBacklightLevelUnknown;
+};
+
+/// Read-only decoder for AMD DCN `BL1_PWM_CURRENT_ABM_LEVEL` (bits [31:16]
+/// carry a 16-bit fractional backlight level `0..0xFFFF`). Rejects dead-bus
+/// `0xFFFFFFFF` and inactive `0`.
+constexpr AmdDcnPwmProbeResult AmdDcnPwmDecodeLevel(u32 raw_reg)
+{
+    AmdDcnPwmProbeResult out{};
+    if (raw_reg == 0xFFFFFFFFu || raw_reg == 0u)
+        return out;
+    const u16 level = static_cast<u16>((raw_reg >> kAmdDcnPwmLevelShift) & kAmdDcnPwmLevelMax);
+    if (level == 0u)
+        return out;
+    out.valid = true;
+    out.raw_level = level;
+    const u64 pct = (static_cast<u64>(level) * 100ull + static_cast<u64>(kAmdDcnPwmLevelMax / 2u)) / kAmdDcnPwmLevelMax;
+    out.level_pct = (pct > 100ull) ? kBacklightMaxPercent : static_cast<u8>(pct);
+    return out;
+}
+
 /// Freestanding backlight controller state machine. Used directly by the
-/// kernel wrapper (`backlight.cpp`) and exercised with mock ACPI ops in host
-/// unit tests (`tests/host/test_backlight_control.cpp`).
+/// kernel wrapper (`backlight.cpp`) and exercised with mock ACPI/PWM ops in
+/// host unit tests (`tests/host/test_backlight_control.cpp`).
 struct BacklightController
 {
     BacklightOps ops{};
@@ -354,12 +490,12 @@ struct BacklightController
         probed = false;
     }
 
-    bool Probe(const BacklightOps& backend)
+    bool Probe(const BacklightOps& backend, BacklightStatus available_status = BacklightStatus::AvailableAcpi)
     {
         Reset();
         ops = backend;
         probed = true;
-        if (ops.read_levels == nullptr)
+        if (!BacklightIsAvailable(available_status) || ops.read_levels == nullptr)
             return false;
 
         u32 raw[kBacklightMaxLevels]{};
@@ -373,7 +509,7 @@ struct BacklightController
         if (table.count == 0u)
             return false;
 
-        status = BacklightStatus::AvailableAcpi;
+        status = available_status;
         if (ops.get_level != nullptr)
         {
             u32 hw_level = 0u;
@@ -398,7 +534,7 @@ struct BacklightController
 
     BacklightOpResult Refresh(u8* out_pct = nullptr)
     {
-        if (status != BacklightStatus::AvailableAcpi)
+        if (!BacklightIsAvailable(status))
         {
             if (out_pct != nullptr)
                 *out_pct = kBacklightLevelUnknown;
@@ -426,7 +562,7 @@ struct BacklightController
 
     BacklightOpResult SetPercent(i32 requested_pct, u8* out_applied = nullptr)
     {
-        if (status != BacklightStatus::AvailableAcpi || table.count == 0u || ops.set_level == nullptr)
+        if (!BacklightIsAvailable(status) || table.count == 0u || ops.set_level == nullptr)
         {
             if (out_applied != nullptr)
                 *out_applied = kBacklightLevelUnknown;
@@ -448,7 +584,7 @@ struct BacklightController
 
     BacklightOpResult StepUp(u8* out_applied = nullptr, u8 step_pct = kBacklightDefaultStep)
     {
-        if (status != BacklightStatus::AvailableAcpi || table.count == 0u || ops.set_level == nullptr)
+        if (!BacklightIsAvailable(status) || table.count == 0u || ops.set_level == nullptr)
         {
             if (out_applied != nullptr)
                 *out_applied = kBacklightLevelUnknown;
@@ -478,7 +614,7 @@ struct BacklightController
 
     BacklightOpResult StepDown(u8* out_applied = nullptr, u8 step_pct = kBacklightDefaultStep)
     {
-        if (status != BacklightStatus::AvailableAcpi || table.count == 0u || ops.set_level == nullptr)
+        if (!BacklightIsAvailable(status) || table.count == 0u || ops.set_level == nullptr)
         {
             if (out_applied != nullptr)
                 *out_applied = kBacklightLevelUnknown;

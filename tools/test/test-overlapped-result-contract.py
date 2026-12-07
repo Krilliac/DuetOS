@@ -20,6 +20,7 @@ THUNKS = read("kernel/subsystems/win32/thunks_table.inc")
 RETIRED = read("kernel/subsystems/win32/thunk_retirement_wave1.inc")
 KERNELBASE = read("userland/libs/kernelbase/kernelbase.def")
 KERNEL32_32_FS = read("userland/libs/kernel32_32/kernel32_32_fs.c")
+KERNEL32_32_MISC = read("userland/libs/kernel32_32/kernel32_32_misc.c")
 KERNEL32_32_DEF = read("userland/libs/kernel32_32/kernel32_32.def")
 CMAKE = read("kernel/CMakeLists.txt")
 RING3 = read("kernel/proc/ring3_smoke.cpp")
@@ -72,10 +73,14 @@ class OverlappedResultContract(unittest.TestCase):
         self.assertNotIn('{"kernel32.dll", "CreateFileA"', THUNKS)
         self.assertIn('DUETOS_RETIRED_KERNEL32_IMPORT("CreateFileA")', RETIRED)
 
-    def test_pe32_remains_explicitly_unsupported(self) -> None:
+    def test_pe32_overlapped_and_fs_rejection(self) -> None:
         self.assertIn("if (lpOverlapped != (void*)0)", KERNEL32_32_FS)
         self.assertIn("DUET32_ERROR_INVALID_PARAMETER", KERNEL32_32_FS)
-        self.assertNotIn("GetOverlappedResult", KERNEL32_32_DEF)
+        self.assertIn("GetOverlappedResultEx(", KERNEL32_32_MISC)
+        self.assertIn("GetOverlappedResult(", KERNEL32_32_MISC)
+        self.assertIn("GetOverlappedResult", KERNEL32_32_DEF)
+        self.assertIn("GetOverlappedResultEx", KERNEL32_32_DEF)
+        self.assertIn("GetQueuedCompletionStatusEx", KERNEL32_32_DEF)
 
 
 if __name__ == "__main__":

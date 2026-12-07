@@ -93,9 +93,11 @@ struct SdhciBlockDevice
     // Embedded ADMA2 descriptor tables (zero heap; caller keeps struct off-stack
     // in kernel code to respect the < 2 KiB stack budget).
     Adma2Desc32 adma32[kSdhciMaxAdma2Descs];
+    Adma2Desc64V3 adma64_v3[kSdhciMaxAdma2Descs];
     Adma2Desc64 adma64[kSdhciMaxAdma2Descs];
     u32 last_adma_desc_count;
     bool last_adma_used_64bit;
+    Adma2Mode last_adma_mode;
 
     // Block geometry & media state.
     u32 sector_size;
@@ -138,8 +140,8 @@ void ResetBlockDevice(SdhciBlockDevice* dev);
 SdhciBlkStatus MountBlockDevice(SdhciBlockDevice* dev, const SdhciRegOps* reg_ops, const SdhciDmaOps* dma_ops,
                                 bool force_read_only = false);
 
-/// Validate and build an ADMA2 descriptor chain in `dev->adma32` or `dev->adma64`
-/// for a contiguous physical buffer `[buf_phys, buf_phys + total_bytes)`.
+/// Validate and build an ADMA2 descriptor chain in `dev->adma32`, `dev->adma64_v3`,
+/// or `dev->adma64` for a contiguous physical buffer `[buf_phys, buf_phys + total_bytes)`.
 SdhciStatus PrepareAdma2Transfer(SdhciBlockDevice* dev, u64 buf_phys, u64 total_bytes, u32* out_desc_count,
                                  bool* out_use_64bit);
 

@@ -1,27 +1,23 @@
 /*
  * DuetOS — AHCI / SATA storage driver: implementation.
  *
- * Companion to ahci.h — see there for the controller / port
- * record shapes and the block-layer integration.
- *
- * WHAT
- *   Drives AHCI host bus adapters: maps the ABAR MMIO window,
- *   resets each port, allocates command-list + FIS-receive
- *   buffers, IDENTIFYs the attached drive, and exposes
- *   /dev/sda* through the block layer.
- *
- * HOW
- *   Polling at v0 — same rationale as nvme.cpp. Each command is
- *   built into the port's CL slot 0, the issue register is
- *   written, and the caller polls PxCI until the slot bit
- *   clears. PxIS is checked for taskfile errors after every
- *   completion.
+ * Companion to ahci.h — real-hardware AHCI 1.3.1 / ACS-4 support:
+ *   - Multi-HBA discovery (up to 4 controllers, 32 ports total)
+ *   - 64-bit ABAR (BAR5) + CAP.S64A DMA address enforcement
+ *   - Staggered spin-up (CAP.SSS + PxCMD.SUD / PxCMD.POD + ICC=Active)
+ *   - PxSERR RW1C error clearing across spin-up, bring-up, I/O, and TFES
+ *   - ATA IDENTIFY 512n / 512e / 4Kn native 4 KiB logical sector support
+ *   - Optional single-MSI interrupt completion path alongside polling fallback
+ *   - Fail-closed `no-disk-write=1` write/discard/panic-dump protection
  */
 
 #include "drivers/storage/ahci.h"
 
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
+#include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
@@ -33,9 +29,10 @@
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
-#include "sched/sched.h"
 #include "mm/paging.h"
 #include "mm/zone.h"
+#include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::storage
 {
@@ -44,18 +41,18 @@ namespace
 {
 
 // ---------------------------------------------------------------
-// AHCI spec numbers. All offsets come from Serial ATA AHCI 1.3.1
-// §3 (HBA registers) and §3.3 (port registers). ATA commands +
-// FIS layouts come from ACS-4 and Serial ATA 3.3.
+// AHCI spec constants (Serial ATA AHCI 1.3.1 §3, ACS-4).
 // ---------------------------------------------------------------
 
 constexpr u64 kHbaRegCap = 0x00;
 constexpr u64 kHbaRegGhc = 0x04;
+constexpr u64 kHbaRegIs = 0x08;
 constexpr u64 kHbaRegPi = 0x0C;
 constexpr u64 kHbaRegVs = 0x10;
 constexpr u64 kHbaPortsBase = 0x100;
 constexpr u64 kHbaPortStride = 0x80;
 
+constexpr u32 kGhcIe = 1u << 1;  // Global Interrupt Enable
 constexpr u32 kGhcAe = 1u << 31; // AHCI Enable
 
 constexpr u64 kPortRegClb = 0x00;
@@ -63,6 +60,7 @@ constexpr u64 kPortRegClbu = 0x04;
 constexpr u64 kPortRegFb = 0x08;
 constexpr u64 kPortRegFbu = 0x0C;
 constexpr u64 kPortRegIs = 0x10;
+constexpr u64 kPortRegIe = 0x14;
 constexpr u64 kPortRegCmd = 0x18;
 constexpr u64 kPortRegTfd = 0x20;
 constexpr u64 kPortRegSig = 0x24;
@@ -70,19 +68,31 @@ constexpr u64 kPortRegSsts = 0x28;
 constexpr u64 kPortRegSerr = 0x30;
 constexpr u64 kPortRegCi = 0x38;
 
-constexpr u32 kCmdSt = 1u << 0;  // Start
-constexpr u32 kCmdFre = 1u << 4; // FIS Receive Enable
-constexpr u32 kCmdFr = 1u << 14; // FIS Receive Running
-constexpr u32 kCmdCr = 1u << 15; // Command List Running
+constexpr u32 kCmdSt = 1u << 0;         // Start
+constexpr u32 kCmdSud = 1u << 1;        // Spin-Up Device
+constexpr u32 kCmdPod = 1u << 2;        // Power On Device
+constexpr u32 kCmdFre = 1u << 4;        // FIS Receive Enable
+constexpr u32 kCmdFr = 1u << 14;        // FIS Receive Running
+constexpr u32 kCmdCr = 1u << 15;        // Command List Running
+constexpr u32 kCmdIccMask = 0xFu << 28; // Interface Communication Control
+constexpr u32 kCmdIccActive = 1u << 28; // Active state
 
 constexpr u32 kTfdBsy = 1u << 7;
 constexpr u32 kTfdDrq = 1u << 3;
 
 constexpr u32 kIsTfes = 1u << 30; // Task File Error Status
 
+// Port Interrupt Enable mask for single-MSI completion wakeups.
+constexpr u32 kPortIeDhr = 1u << 0;   // Device to Host Register FIS
+constexpr u32 kPortIeDs = 1u << 2;    // DMA Setup FIS
+constexpr u32 kPortIeDps = 1u << 5;   // Descriptor Processed
+constexpr u32 kPortIeTfee = 1u << 30; // Task File Error Enable
+constexpr u32 kPortIeMask = kPortIeDhr | kPortIeDs | kPortIeDps | kPortIeTfee;
+
 constexpr u32 kAhciSigSata = 0x00000101u;
 constexpr u32 kAhciSigAtapi = 0xEB140101u;
-constexpr u32 kSstsDetReady = 0x3;
+constexpr u32 kSstsDetPresentNoPhy = 0x1u;
+constexpr u32 kSstsDetReady = 0x3u;
 
 constexpr u8 kPciClassMassStorage = 0x01;
 constexpr u8 kPciSubclassSata = 0x06;
@@ -93,23 +103,21 @@ constexpr u8 kFisH2dRegister = 0x27;
 constexpr u8 kAtaCmdIdentify = 0xEC;
 constexpr u8 kAtaCmdReadDmaExt = 0x25;
 constexpr u8 kAtaCmdWriteDmaExt = 0x35;
-constexpr u8 kAtaCmdFlushCacheExt = 0xEA;     // ACS-4 §7.10 — commit cache to media.
-constexpr u8 kAtaCmdDataSetManagement = 0x06; // ACS-4 §7.11 — TRIM and friends.
-constexpr u8 kAtaDsmFeatureTrim = 0x01;       // FEATURES = 0x01 selects TRIM.
-constexpr u16 kAtaDsmRangeBytes = 8;          // 6-byte LBA + 2-byte count, little-endian.
-// FLUSH CACHE EXT can legitimately take seconds when the drive
-// commits a deep write cache. ACS-4 doesn't bound this — vendors
-// document worst-case under 30 s. Use the same window as IDENTIFY
-// (already 30 s in IssueSlot0) so a flush during a real-disk
-// background relocation doesn't false-fail.
+constexpr u8 kAtaCmdFlushCacheExt = 0xEA;
+constexpr u8 kAtaCmdDataSetManagement = 0x06;
+constexpr u8 kAtaDsmFeatureTrim = 0x01;
+constexpr u16 kAtaDsmRangeBytes = 8;
 
-constexpr u32 kSectorSize = 512;      // v1: hard-assume 512 B sectors.
-constexpr u32 kMaxSectorsPerXfer = 8; // 4 KiB — fits one frame.
+constexpr u32 kAtaIdentifyBytes = 512u;  // IDENTIFY payload is always 512 B
+constexpr u32 kAtaDsmSectorBytes = 512u; // DSM TRIM range block is always 512 B
+constexpr u32 kMaxSectorsPerXfer = 8u;   // 4 KiB at 512 B, 32 KiB at 4Kn
+constexpr u32 kPrdtMaxBytes = 0x400000u; // 4 MiB AHCI PRDT single-entry limit
+constexpr u32 kPrdtIocBit = 1u << 31;
 
 constexpr u64 kCmdListOffset = 0;     // bytes 0..1023   (1 KiB)
 constexpr u64 kFisOffset = 1024;      // bytes 1024..1279 (256 B, 256-aligned)
 constexpr u64 kCmdTableOffset = 1280; // bytes 1280..1535 (256 B, 128-aligned)
-constexpr u64 kIdentOffset = 1536;    // bytes 1536..2047 (512 B IDENTIFY reply)
+constexpr u64 kIdentOffset = 1536;    // bytes 1536..2047 (512 B IDENTIFY / TRIM scratch)
 
 constexpr u64 kMaxPorts = 32;
 constexpr u64 kMaxControllers = 4;
@@ -166,30 +174,37 @@ struct [[gnu::packed]] CmdTable
     u8 cfis_pad[64 - sizeof(FisH2dReg)];
     u8 acmd[16];
     u8 reserved[48];
-    PrdtEntry prdt[1]; // v1: one PRD per command
+    PrdtEntry prdt[1];
 };
 static_assert(sizeof(CmdTable) == 128 + sizeof(PrdtEntry));
 
 // ---------------------------------------------------------------
-// Per-port driver state.
+// Per-port and per-controller driver state.
 // ---------------------------------------------------------------
 
 struct Port
 {
-    volatile u8* regs; // per-port MMIO window (hba + 0x100 + idx*0x80)
+    volatile u8* regs;
     u32 port_idx;
-    u32 ctrl_idx;              // which AHCI controller this port lives on
-    mm::DmaBuffer scratch_dma; // owns the 4 KiB DMA-coherent allocation
-    mm::PhysAddr scratch_phys; // mirror of scratch_dma.phys for tight call sites
-    u8* scratch_virt;          // mirror of scratch_dma.virt for tight call sites
-    u64 sector_count;          // from IDENTIFY
-    u32 block_handle;          // block layer handle, or kBlockHandleInvalid
-    u32 last_block_handle;     // last registered handle, reclaimed on re-attach
-    char name[12];             // "sata0".."sata7"
+    u32 ctrl_idx;
+    mm::DmaBuffer scratch_dma;
+    mm::PhysAddr scratch_phys;
+    u8* scratch_virt;
+    u64 sector_count;
+    u32 sector_size;
+    u32 physical_sector_size;
+    u32 block_handle;
+    u32 last_block_handle;
+    char name[12];
     bool online;
     bool detached;
     bool suspended_online;
     sched::Mutex lock; // Serialises slot-0 + scratch_dma across SMP callers.
+    // Leaf IRQ synchronization for optional single-MSI completion path.
+    sync::SpinLock irq_lock;
+    u64 irq_seq;
+    u32 irq_status_latched;
+    sched::WaitQueue io_wait;
 };
 
 struct CachedCtrl
@@ -197,9 +212,15 @@ struct CachedCtrl
     pci::DeviceAddress addr;
     u64 bar5_phys;
     u64 bar5_size;
+    bool bar5_is_64bit;
+    bool supports_64bit_dma;
+    u32 cap;
     volatile u8* mmio;
     u32 pi;
     u32 num_ports;
+    u8 msi_cap_offset;
+    u8 msi_vector;
+    bool msi_64bit;
     bool active;
 };
 
@@ -207,6 +228,8 @@ Port g_ports[kMaxPorts];
 u32 g_port_count = 0;
 bool g_init_done = false;
 constinit bool g_ahci_suspended = false;
+constinit bool g_ahci_no_disk_write = false;
+constinit bool g_ahci_panic_write_active = false;
 constinit u32 g_ahci_in_flight = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
 
@@ -216,6 +239,14 @@ struct AhciIoFlightScope
     ~AhciIoFlightScope() { __atomic_fetch_sub(&g_ahci_in_flight, 1u, __ATOMIC_ACQ_REL); }
     AhciIoFlightScope(const AhciIoFlightScope&) = delete;
     AhciIoFlightScope& operator=(const AhciIoFlightScope&) = delete;
+};
+
+struct AhciPanicWriteScope
+{
+    AhciPanicWriteScope() { g_ahci_panic_write_active = true; }
+    ~AhciPanicWriteScope() { g_ahci_panic_write_active = false; }
+    AhciPanicWriteScope(const AhciPanicWriteScope&) = delete;
+    AhciPanicWriteScope& operator=(const AhciPanicWriteScope&) = delete;
 };
 
 struct PortLockScope
@@ -238,33 +269,37 @@ void CpuPause()
     asm volatile("pause" ::: "memory");
 }
 
-// All-ones is what a PCIe root complex synthesises for a read to a
-// device whose config/BAR decode is gone — the canonical "the card
-// isn't there any more" signal. A live AHCI port never reads all-ones
-// from a real status register (reserved bits read 0), so this is an
-// unambiguous surprise-removal sentinel.
 constexpr u32 kMmioGone = 0xFFFFFFFFu;
 
-// True when the port's hardware has vanished out from under us: the
-// HBA's MMIO decode reads all-ones (controller surprise-removed), OR
-// the SATA link's DET field no longer reports an established device
-// (the drive itself was unplugged while the HBA stayed put). Reading
-// PxSSTS is side-effect-free, so this is safe to call from any context
-// — including the heartbeat poll while an I/O is in flight on the port.
+bool ControllerSupports64BitDma(u32 ctrl_idx)
+{
+    return ctrl_idx < kMaxControllers && g_ctrls[ctrl_idx].supports_64bit_dma;
+}
+
+bool ControllerUsesMsi(u32 ctrl_idx)
+{
+    return ctrl_idx < kMaxControllers && g_ctrls[ctrl_idx].msi_vector != 0u;
+}
+
 bool AhciPortVanished(volatile u8* port)
 {
     const u32 ssts = Reg(port, kPortRegSsts);
     if (ssts == kMmioGone)
         return true;
-    return (ssts & 0xF) != kSstsDetReady;
+    return (ssts & 0xFu) != kSstsDetReady;
 }
 
 void PortStop(volatile u8* port);
 
-// Internal locked detach path: caller holds `p.lock`. Halts PxCMD.ST/FRE
-// when MMIO is still decoded, unregisters `p.block_handle` (cleaning owned
-// regions and child partitions), retains `p.scratch_dma` for fast re-attach,
-// and records the detach event. Idempotent.
+void ClearPortSerrRw1c(volatile u8* port)
+{
+    const u32 serr = Reg(port, kPortRegSerr);
+    if (serr != 0u && serr != kMmioGone)
+    {
+        Reg(port, kPortRegSerr) = serr;
+    }
+}
+
 bool DetachPortLocked(Port& p, const char* where)
 {
     const bool was_online = __atomic_exchange_n(&p.online, false, __ATOMIC_SEQ_CST);
@@ -275,7 +310,9 @@ bool DetachPortLocked(Port& p, const char* where)
     const u32 ssts = (p.regs != nullptr) ? Reg(p.regs, kPortRegSsts) : kMmioGone;
     if (p.regs != nullptr && ssts != kMmioGone)
     {
+        Reg(p.regs, kPortRegIe) = 0u;
         PortStop(p.regs);
+        ClearPortSerrRw1c(p.regs);
     }
 
     if (p.block_handle != kBlockHandleInvalid)
@@ -286,6 +323,8 @@ bool DetachPortLocked(Port& p, const char* where)
     }
 
     p.sector_count = 0;
+    p.sector_size = 0;
+    p.physical_sector_size = 0;
     p.detached = true;
 
     KLOG_WARN_2V("drivers/ahci", "port detached — marking offline (surprise-removal / link loss)", "port_idx",
@@ -297,16 +336,11 @@ bool DetachPortLocked(Port& p, const char* where)
     return true;
 }
 
-// Latch a vanished port offline (called from I/O paths while `p.lock` is held).
 void AhciMarkGone(Port& p, const char* where)
 {
     (void)DetachPortLocked(p, where);
 }
 
-// HPET-deadline helpers, sibling to the NVMe driver's pair. Letting
-// each driver carry its own copy keeps the TU self-contained and
-// avoids a kernel/util/timer.h cross-cutting header. The two
-// drivers will share a common helper once a third consumer arrives.
 bool AhciHpetOnline()
 {
     return arch::HpetPeriodFemtoseconds() != 0;
@@ -326,10 +360,6 @@ bool AhciHpetDeadlinePassed(u64 deadline)
     return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
 }
 
-// Spec-faithful bounded poll. Uses HPET when available, otherwise
-// falls back to a generous pause-count budget that scales with
-// `max_pause_iters`. Returns true when (Reg & mask) == match held
-// within the budget. Pattern matches the NVMe driver's WaitReady.
 bool AhciPollMmio(volatile u8* port, u64 reg_off, u32 mask, u32 match, u64 budget_ms, u64 max_pause_iters)
 {
     const bool have_hpet = AhciHpetOnline();
@@ -342,21 +372,18 @@ bool AhciPollMmio(volatile u8* port, u64 reg_off, u32 mask, u32 match, u64 budge
         if (have_hpet)
         {
             if (AhciHpetDeadlinePassed(deadline))
-                return false;
+            {
+                return (Reg(port, reg_off) & mask) == match;
+            }
         }
         else if (++iters >= max_pause_iters)
         {
-            return false;
+            return (Reg(port, reg_off) & mask) == match;
         }
         CpuPause();
     }
 }
 
-// Byte-wise zero. Written through a volatile pointer so clang's
-// loop idiom recognizer does NOT lower the loop to a libc memset
-// call — we have no libc in the freestanding kernel. Use for every
-// zero-before-use in this driver (cmd list, cmd table, scratch
-// frame); using it at DMA-visible memory also inhibits reordering.
 void VolatileZero(void* p, u64 n)
 {
     auto* b = reinterpret_cast<volatile u8*>(p);
@@ -366,25 +393,84 @@ void VolatileZero(void* p, u64 n)
 
 void PortStop(volatile u8* port)
 {
-    // Clear ST and FRE, then wait for CR and FR to clear. AHCI 1.3.1
-    // §10.3.2 mandates a 500 ms timeout for each transition; if the
-    // controller misses it the port is wedged and the driver
-    // should give up on it rather than burning CPU forever.
     Reg(port, kPortRegCmd) &= ~kCmdSt;
     (void)AhciPollMmio(port, kPortRegCmd, kCmdCr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
     Reg(port, kPortRegCmd) &= ~kCmdFre;
     (void)AhciPollMmio(port, kPortRegCmd, kCmdFr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
 }
 
+// AHCI 1.3.1 §10.1.1: handle Staggered Spin-Up (CAP.SSS) + cold power-on.
+// Sets PxCMD.SUD | PxCMD.POD and transitions ICC to Active, clears transient
+// PxSERR bits (RW1C), and waits boundedly only when a device is detected.
+void SpinUpPortIfNeeded(volatile u8* port, u32 hba_cap)
+{
+    const u32 cmd = Reg(port, kPortRegCmd);
+    const u32 ssts = Reg(port, kPortRegSsts);
+    if (cmd == kMmioGone || ssts == kMmioGone)
+    {
+        return;
+    }
+    if (!AhciNeedsStaggeredSpinup(hba_cap, cmd, ssts))
+    {
+        return;
+    }
+
+    u32 next_cmd = (cmd | kCmdSud | kCmdPod);
+    next_cmd = (next_cmd & ~kCmdIccMask) | kCmdIccActive;
+    Reg(port, kPortRegCmd) = next_cmd;
+    ClearPortSerrRw1c(port);
+
+    if (AhciSstsLinkUp(Reg(port, kPortRegSsts)))
+    {
+        return;
+    }
+
+    // Brief 15 ms window for DET != 0 so empty ports don't stall boot; if a
+    // cold-spinning drive reports DET=1 (present, negotiating PHY), extend to
+    // 1000 ms for COMINIT / link training.
+    const bool have_hpet = AhciHpetOnline();
+    const u64 detect_deadline = have_hpet ? AhciHpetDeadlineMs(15) : 0;
+    u64 detect_iters = 0;
+    bool present = false;
+    for (;;)
+    {
+        const u32 cur = Reg(port, kPortRegSsts);
+        if (cur == kMmioGone)
+            return;
+        const u32 det = cur & 0xFu;
+        if (det == kSstsDetReady)
+        {
+            ClearPortSerrRw1c(port);
+            return;
+        }
+        if (det == kSstsDetPresentNoPhy)
+        {
+            present = true;
+            break;
+        }
+        if (have_hpet)
+        {
+            if (AhciHpetDeadlinePassed(detect_deadline))
+                break;
+        }
+        else if (++detect_iters >= 10000ULL)
+        {
+            break;
+        }
+        CpuPause();
+    }
+
+    if (present)
+    {
+        (void)AhciPollMmio(port, kPortRegSsts, 0xFu, kSstsDetReady, /*budget_ms=*/1000, /*max_pause_iters=*/200000);
+        ClearPortSerrRw1c(port);
+    }
+}
+
 bool PortStart(volatile u8* port)
 {
-    // Per spec: wait for BSY and DRQ in PxTFD to be clear before
-    // starting. Then set FRE and ST. AHCI 1.3.1 allows up to 1 s for
-    // link / COMRESET to train on a slow disk; bumping our poll
-    // window to that budget closes a real-hardware false-fail where
-    // a healthy spinning disk gets refused at bring-up.
-    if (!AhciPollMmio(port, kPortRegTfd, kTfdBsy | kTfdDrq, 0, /*budget_ms=*/1000,
-                      /*max_pause_iters=*/10000))
+    ClearPortSerrRw1c(port);
+    if (!AhciPollMmio(port, kPortRegTfd, kTfdBsy | kTfdDrq, 0, /*budget_ms=*/1000, /*max_pause_iters=*/10000))
     {
         return false;
     }
@@ -393,98 +479,361 @@ bool PortStart(volatile u8* port)
     return true;
 }
 
-// Returns true + leaves PxCI zeroed if the command issued on slot
-// 0 finishes without the TFES error bit. Polls PxCI for up to the
-// ATA command timeout (30 s for IDENTIFY; spec-defined floor); a
-// real-hardware spinning drive servicing an internal relocation
-// can legitimately take seconds to respond, and the previous
-// iter-count poll declared false-fail well below that.
-bool IssueSlot0(volatile u8* port)
+// Per-controller single-MSI IRQ handler. Drains HBA.IS + per-port PxIS
+// under each port's leaf irq_lock (never calling KLOG under spinlock), then
+// wakes waiting tasks outside all spinlocks via WaitQueueWakeAll.
+void AhciIrqHandlerFor(u32 ctrl_idx)
 {
-    // Clear stale interrupt status + task-file errors.
-    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
-    Reg(port, kPortRegSerr) = 0xFFFFFFFFu;
-    // Memory fence: every BuildCmd write (cmd-list header, PRDT)
-    // must be globally visible before PxCI tells the HBA "go".
-    // QEMU TCG tolerates the missing fence; some real-hardware
-    // AHCI HBAs (Marvell, JMicron) fetch the cmd table before the
-    // PRDT writes drain and either error or DMA garbage.
-    asm volatile("sfence" ::: "memory");
-    Reg(port, kPortRegCi) = 1u << 0;
+    if (ctrl_idx >= kMaxControllers)
+    {
+        return;
+    }
+    CachedCtrl& cc = g_ctrls[ctrl_idx];
+    if (!cc.active || cc.mmio == nullptr)
+    {
+        return;
+    }
+    const u32 hba_is = Reg(cc.mmio, kHbaRegIs);
+    if (hba_is == 0u || hba_is == kMmioGone)
+    {
+        return;
+    }
 
+    u32 wake_slots[kMaxPorts] = {};
+    u32 wake_count = 0u;
+
+    for (u32 port_idx = 0u; port_idx < 32u; ++port_idx)
+    {
+        if ((hba_is & (1u << port_idx)) == 0u)
+        {
+            continue;
+        }
+        volatile u8* port_regs = cc.mmio + kHbaPortsBase + static_cast<u64>(port_idx) * kHbaPortStride;
+        const u32 port_is = Reg(port_regs, kPortRegIs);
+        if (port_is == kMmioGone)
+        {
+            continue;
+        }
+        if (port_is != 0u)
+        {
+            // RW1C clear port interrupt status before acknowledging HBA.IS.
+            Reg(port_regs, kPortRegIs) = port_is;
+        }
+
+        // Match tracked port slot for this (ctrl_idx, port_idx).
+        const u32 tracked = __atomic_load_n(&g_port_count, __ATOMIC_ACQUIRE);
+        for (u32 s = 0u; s < tracked && s < kMaxPorts; ++s)
+        {
+            Port& p = g_ports[s];
+            if (p.ctrl_idx == ctrl_idx && p.port_idx == port_idx)
+            {
+                {
+                    sync::SpinLockGuard irq_guard(p.irq_lock);
+                    p.irq_status_latched |= port_is;
+                    __atomic_fetch_add(&p.irq_seq, 1u, __ATOMIC_SEQ_CST);
+                }
+                if (wake_count < kMaxPorts)
+                {
+                    wake_slots[wake_count++] = s;
+                }
+                break;
+            }
+        }
+    }
+
+    // RW1C clear HBA global interrupt status.
+    Reg(cc.mmio, kHbaRegIs) = hba_is;
+
+    for (u32 i = 0u; i < wake_count; ++i)
+    {
+        sched::WaitQueueWakeAll(&g_ports[wake_slots[i]].io_wait);
+    }
+}
+
+void AhciIrqHandler0()
+{
+    AhciIrqHandlerFor(0u);
+}
+
+void AhciIrqHandler1()
+{
+    AhciIrqHandlerFor(1u);
+}
+
+void AhciIrqHandler2()
+{
+    AhciIrqHandlerFor(2u);
+}
+
+void AhciIrqHandler3()
+{
+    AhciIrqHandlerFor(3u);
+}
+
+constexpr arch::IrqHandler kAhciIrqHandlers[kMaxControllers] = {
+    &AhciIrqHandler0,
+    &AhciIrqHandler1,
+    &AhciIrqHandler2,
+    &AhciIrqHandler3,
+};
+
+bool ProgramControllerMsi(CachedCtrl& cc, u8 vector)
+{
+    const u8 cap = cc.msi_cap_offset;
+    if (cap == 0u || vector == 0u)
+    {
+        return false;
+    }
+    const u32 hdr = pci::PciConfigRead32(cc.addr, cap);
+    if (hdr == 0xFFFFFFFFu || (hdr & 0xFFu) != pci::kPciCapMsi)
+    {
+        return false;
+    }
+    u16 msg_ctrl = static_cast<u16>((hdr >> 16u) & 0xFFFFu);
+    const bool is_64 = (msg_ctrl & (1u << 7u)) != 0u;
+    cc.msi_64bit = is_64;
+
+    const u8 bsp_id = static_cast<u8>((arch::LapicRead(arch::kLapicRegId) >> 24u) & 0xFFu);
+    const u32 msg_addr_lo = 0xFEE00000u | (static_cast<u32>(bsp_id) << 12u);
+    pci::PciConfigWrite32(cc.addr, static_cast<u8>(cap + 0x04u), msg_addr_lo);
+    if (is_64)
+    {
+        pci::PciConfigWrite32(cc.addr, static_cast<u8>(cap + 0x08u), 0u);
+        const u32 data_dw = pci::PciConfigRead32(cc.addr, static_cast<u8>(cap + 0x0Cu));
+        pci::PciConfigWrite32(cc.addr, static_cast<u8>(cap + 0x0Cu),
+                              (data_dw & 0xFFFF0000u) | static_cast<u32>(vector));
+    }
+    else
+    {
+        const u32 data_dw = pci::PciConfigRead32(cc.addr, static_cast<u8>(cap + 0x08u));
+        pci::PciConfigWrite32(cc.addr, static_cast<u8>(cap + 0x08u),
+                              (data_dw & 0xFFFF0000u) | static_cast<u32>(vector));
+    }
+
+    // Set PCI Command Interrupt Disable (bit 10) while MSI is active.
+    const u32 cmd_status = pci::PciConfigRead32(cc.addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu)
+    {
+        const u16 new_cmd = static_cast<u16>((cmd_status & 0xFFFFu) | (1u << 10u));
+        pci::PciConfigWrite32(cc.addr, 0x04, (cmd_status & 0xFFFF0000u) | new_cmd);
+    }
+
+    // Multiple Message Enable = 000b (single MSI message), MSI Enable = 1.
+    msg_ctrl = static_cast<u16>((msg_ctrl & ~(0x7u << 4u)) | 0x1u);
+    pci::PciConfigWrite32(cc.addr, cap, (hdr & 0x0000FFFFu) | (static_cast<u32>(msg_ctrl) << 16u));
+    return true;
+}
+
+void DisableControllerMsi(CachedCtrl& cc)
+{
+    if (cc.mmio != nullptr && Reg(cc.mmio, kHbaRegCap) != kMmioGone)
+    {
+        Reg(cc.mmio, kHbaRegGhc) &= ~kGhcIe;
+    }
+    if (cc.msi_cap_offset != 0u)
+    {
+        const u32 hdr = pci::PciConfigRead32(cc.addr, cc.msi_cap_offset);
+        if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
+        {
+            const u16 msg_ctrl = static_cast<u16>(((hdr >> 16u) & 0xFFFFu) & ~0x1u);
+            pci::PciConfigWrite32(cc.addr, cc.msi_cap_offset,
+                                  (hdr & 0x0000FFFFu) | (static_cast<u32>(msg_ctrl) << 16u));
+        }
+    }
+}
+
+void TryBindControllerMsi(CachedCtrl& cc, u32 ctrl_idx)
+{
+    if (ctrl_idx >= kMaxControllers || cc.mmio == nullptr)
+    {
+        return;
+    }
+    const u8 msi_cap = pci::PciFindCapability(cc.addr, pci::kPciCapMsi);
+    if (msi_cap == 0u)
+    {
+        core::LogWithValue(core::LogLevel::Info, "drivers/ahci", "MSI unavailable — polling completion; ctrl",
+                           ctrl_idx);
+        return;
+    }
+    const u8 vector = arch::IrqAllocVector();
+    if (vector == 0u)
+    {
+        core::LogWithValue(core::LogLevel::Info, "drivers/ahci", "IRQ vector pool full — polling completion; ctrl",
+                           ctrl_idx);
+        return;
+    }
+
+    cc.msi_cap_offset = msi_cap;
+    arch::IrqInstall(vector, kAhciIrqHandlers[ctrl_idx]);
+    if (!ProgramControllerMsi(cc, vector))
+    {
+        arch::IrqInstall(vector, nullptr);
+        cc.msi_cap_offset = 0u;
+        return;
+    }
+
+    cc.msi_vector = vector;
+    // Clear any stale HBA / port interrupt status before enabling GHC.IE + PxIE.
+    Reg(cc.mmio, kHbaRegIs) = 0xFFFFFFFFu;
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        if (p.ctrl_idx == ctrl_idx && p.online && p.regs != nullptr)
+        {
+            Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
+            Reg(p.regs, kPortRegIe) = kPortIeMask;
+        }
+    }
+    Reg(cc.mmio, kHbaRegGhc) |= kGhcIe;
+    core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "single-MSI bound", "ctrl", ctrl_idx, "vector", vector);
+}
+
+// Issue command on slot 0 and wait for completion via optional single-MSI
+// interrupt path (`allow_irq == true` and controller MSI active) or polling
+// fallback. Clears PxSERR RW1C before issue and on TFES error.
+bool IssueSlot0(Port& p, bool allow_irq)
+{
+    volatile u8* port = p.regs;
+    if (port == nullptr)
+    {
+        return false;
+    }
+
+    // Clear stale interrupt status, latched ISR error bits, and RW1C PxSERR.
+    // Skip irq_lock during panic writes in case a peer CPU panicked while holding it.
+    if (!g_ahci_panic_write_active)
+    {
+        sync::SpinLockGuard irq_guard(p.irq_lock);
+        p.irq_status_latched = 0u;
+    }
+    else
+    {
+        p.irq_status_latched = 0u;
+    }
+    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
+    ClearPortSerrRw1c(port);
+
+    // Full fence before ringing PxCI so CmdHeader + CmdTable + PRDT are visible.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    asm volatile("sfence" ::: "memory");
+    Reg(port, kPortRegCi) = 1u << 0u;
+
+    const bool use_irq = allow_irq && !g_ahci_panic_write_active && ControllerUsesMsi(p.ctrl_idx);
     const bool have_hpet = AhciHpetOnline();
-    // 30 s spec timeout for IDENTIFY / common ATA commands. WRITE
-    // FLUSH can take longer on a busy disk; we use the same window
-    // for v0 (correctness over throughput) and let a future slice
-    // tune per-command budgets.
     constexpr u64 kCommandBudgetMs = 30'000;
     const u64 deadline = have_hpet ? AhciHpetDeadlineMs(kCommandBudgetMs) : 0;
     u64 iters = 0;
+
     for (;;)
     {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const u32 is = Reg(port, kPortRegIs);
         if (is == kMmioGone)
         {
-            // PxIS reading all-ones means the HBA's MMIO decode is gone:
-            // the controller was surprise-removed (PCIe hot-unplug) or
-            // the link dropped hard. Bail in microseconds instead of
-            // spinning the full 30 s command budget against absent
-            // hardware. The caller re-checks AhciPortVanished and latches
-            // the port offline so the NEXT I/O fails fast too.
             return false;
         }
-        if ((is & kIsTfes) != 0)
+        u32 latched = 0u;
+        if (use_irq)
         {
-            // Task-file error. PxTFD carries the ATA Status (bits
-            // 7:0) and ATA Error (bits 15:8) registers; PxSERR
-            // carries the SATA-link error/diagnostic bits. A bare
-            // `return false` left a real-disk error (UNC / IDNF /
-            // ABRT, or a link CRC/PHY fault) completely undiagnosable
-            // — surface both so the failure is triageable, same
-            // principle as the #MC / NMI decodes. Caller still bails;
-            // v0 has no per-command COMRESET retry path (GAP).
+            sync::SpinLockGuard irq_guard(p.irq_lock);
+            latched = p.irq_status_latched;
+        }
+        if (((is | latched) & kIsTfes) != 0u)
+        {
             const u32 tfd = Reg(port, kPortRegTfd);
             const u32 serr = Reg(port, kPortRegSerr);
+            if (serr != 0u && serr != kMmioGone)
+            {
+                Reg(port, kPortRegSerr) = serr; // RW1C clear
+            }
+            if (is != 0u)
+            {
+                Reg(port, kPortRegIs) = is; // RW1C clear
+            }
             core::LogWith2Values(core::LogLevel::Error, "drivers/ahci", "slot0 task-file error (PxIS.TFES)", "PxTFD",
                                  tfd, "PxSERR", serr);
             return false;
         }
         const u32 ci = Reg(port, kPortRegCi);
-        if ((ci & 1u) == 0)
+        if ((ci & 1u) == 0u)
         {
             return true;
         }
+
+        bool expired = false;
         if (have_hpet)
         {
-            if (AhciHpetDeadlinePassed(deadline))
-                return false;
+            expired = AhciHpetDeadlinePassed(deadline);
         }
         else if (++iters >= 4'000'000ULL)
         {
-            // Fallback budget when HPET isn't online (e.g. firmware
-            // didn't advertise it). 4M pause iters is wallclock-
-            // sloppy but bounded — better than the previous
-            // 1M-iter cap which was below the spec's command-time
-            // floor on any real disk.
+            expired = true;
+        }
+        if (expired)
+        {
+            // One final fenced recheck before reporting timeout.
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const u32 final_is = Reg(port, kPortRegIs);
+            u32 final_latched = 0u;
+            if (use_irq)
+            {
+                sync::SpinLockGuard irq_guard(p.irq_lock);
+                final_latched = p.irq_status_latched;
+            }
+            const u32 final_ci = Reg(port, kPortRegCi);
+            if (final_is != kMmioGone && ((final_is | final_latched) & kIsTfes) == 0u && (final_ci & 1u) == 0u)
+            {
+                return true;
+            }
             return false;
         }
-        CpuPause();
+
+        if (use_irq)
+        {
+            u64 observed_seq = 0u;
+            bool done_now = false;
+            {
+                sync::SpinLockGuard irq_guard(p.irq_lock);
+                observed_seq = __atomic_load_n(&p.irq_seq, __ATOMIC_ACQUIRE);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if ((Reg(port, kPortRegCi) & 1u) == 0u || (p.irq_status_latched & kIsTfes) != 0u)
+                {
+                    done_now = true;
+                }
+            }
+            if (done_now)
+            {
+                continue;
+            }
+            arch::Cli();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const bool seq_changed = (__atomic_load_n(&p.irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
+            if (seq_changed || (Reg(port, kPortRegCi) & 1u) == 0u)
+            {
+                arch::Sti();
+                continue;
+            }
+            sched::WaitQueueBlockTimeout(&p.io_wait, /*ticks=*/1);
+            arch::Sti();
+        }
+        else
+        {
+            CpuPause();
+        }
     }
 }
 
-// Build the command header + command table for a single-PRD
-// transfer. `dir_write` toggles the H bit; we only use it=false
-// in v1 (no writes) but parametrise for the future write path.
-void BuildCmd(Port& p, u8 ata_cmd, u64 lba, u16 sectors, mm::PhysAddr buf_phys, u32 buf_bytes, bool dir_write)
+void BuildCmd(Port& p, u8 ata_cmd, u64 lba, u16 sectors, mm::PhysAddr buf_phys, u32 buf_bytes, bool dir_write,
+              bool ioc = false)
 {
     auto* hdr = reinterpret_cast<CmdHeader*>(p.scratch_virt + kCmdListOffset);
     auto* tbl = reinterpret_cast<CmdTable*>(p.scratch_virt + kCmdTableOffset);
     const mm::PhysAddr tbl_phys = p.scratch_phys + kCmdTableOffset;
+    const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
 
     VolatileZero(hdr, sizeof(CmdHeader) * 32);
 
-    // Slot 0 only.
-    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4); // CFL in DWORDs
+    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4);
     if (dir_write)
     {
         hdr[0].flags |= 1u << 6; // W bit
@@ -492,50 +841,62 @@ void BuildCmd(Port& p, u8 ata_cmd, u64 lba, u16 sectors, mm::PhysAddr buf_phys, 
     hdr[0].prdtl = 1;
     hdr[0].prdbc = 0;
     hdr[0].ctba = static_cast<u32>(tbl_phys & 0xFFFFFFFFu);
-    hdr[0].ctbau = static_cast<u32>(tbl_phys >> 32);
+    hdr[0].ctbau = s64a ? static_cast<u32>(tbl_phys >> 32u) : 0u;
 
     VolatileZero(tbl, sizeof(CmdTable));
 
     tbl->cfis.fis_type = kFisH2dRegister;
-    tbl->cfis.pmport_c = 1u << 7; // C = 1 (Command)
+    tbl->cfis.pmport_c = 1u << 7;
     tbl->cfis.command = ata_cmd;
     tbl->cfis.device = 1u << 6; // LBA mode
-    tbl->cfis.lba0 = static_cast<u8>(lba & 0xFF);
-    tbl->cfis.lba1 = static_cast<u8>((lba >> 8) & 0xFF);
-    tbl->cfis.lba2 = static_cast<u8>((lba >> 16) & 0xFF);
-    tbl->cfis.lba3 = static_cast<u8>((lba >> 24) & 0xFF);
-    tbl->cfis.lba4 = static_cast<u8>((lba >> 32) & 0xFF);
-    tbl->cfis.lba5 = static_cast<u8>((lba >> 40) & 0xFF);
-    tbl->cfis.countl = static_cast<u8>(sectors & 0xFF);
-    tbl->cfis.counth = static_cast<u8>((sectors >> 8) & 0xFF);
+    tbl->cfis.lba0 = static_cast<u8>(lba & 0xFFu);
+    tbl->cfis.lba1 = static_cast<u8>((lba >> 8u) & 0xFFu);
+    tbl->cfis.lba2 = static_cast<u8>((lba >> 16u) & 0xFFu);
+    tbl->cfis.lba3 = static_cast<u8>((lba >> 24u) & 0xFFu);
+    tbl->cfis.lba4 = static_cast<u8>((lba >> 32u) & 0xFFu);
+    tbl->cfis.lba5 = static_cast<u8>((lba >> 40u) & 0xFFu);
+    tbl->cfis.countl = static_cast<u8>(sectors & 0xFFu);
+    tbl->cfis.counth = static_cast<u8>((sectors >> 8u) & 0xFFu);
 
     tbl->prdt[0].dba = static_cast<u32>(buf_phys & 0xFFFFFFFFu);
-    tbl->prdt[0].dbau = static_cast<u32>(buf_phys >> 32);
-    tbl->prdt[0].dbc = buf_bytes - 1; // HBA expects byte-count - 1
+    tbl->prdt[0].dbau = s64a ? static_cast<u32>(buf_phys >> 32u) : 0u;
+    tbl->prdt[0].dbc = (buf_bytes - 1u) | (ioc ? kPrdtIocBit : 0u);
 }
 
-// Run IDENTIFY DEVICE on the port. Fills `out_sector_count`.
-// Returns false on any AHCI or ATA failure.
+// Run IDENTIFY DEVICE on the port (polled). Decodes LBA48/LBA28 + 512n/512e/4Kn
+// logical & physical sector geometry via `AhciParseIdentifyGeometry`.
 bool IdentifyDevice(Port& p)
 {
     const mm::PhysAddr ident_phys = p.scratch_phys + kIdentOffset;
-    BuildCmd(p, kAtaCmdIdentify, 0, 1, ident_phys, kSectorSize, /*dir_write=*/false);
+    BuildCmd(p, kAtaCmdIdentify, 0, 1, ident_phys, kAtaIdentifyBytes, /*dir_write=*/false, /*ioc=*/false);
 
-    if (!IssueSlot0(p.regs))
+    if (!IssueSlot0(p, /*allow_irq=*/false))
     {
         return false;
     }
 
-    // IDENTIFY reply: 512 bytes of little-endian u16 words.
-    const auto* words = reinterpret_cast<u16*>(p.scratch_virt + kIdentOffset);
-    // Word 83 bit 10 = LBA48 supported. Word 88 bit n = UDMA mode.
-    // For v1 we assume LBA48 is fine (any modern SATA disk).
-    // Words 100..103 = 48-bit user addressable sectors (u64, LE).
-    const u64 lba48 = static_cast<u64>(words[100]) | (static_cast<u64>(words[101]) << 16) |
-                      (static_cast<u64>(words[102]) << 32) | (static_cast<u64>(words[103]) << 48);
-    const u64 lba28 = static_cast<u64>(words[60]) | (static_cast<u64>(words[61]) << 16);
-    p.sector_count = (lba48 != 0) ? lba48 : lba28;
-    return p.sector_count > 0;
+    const auto* words = reinterpret_cast<const u16*>(p.scratch_virt + kIdentOffset);
+    AhciIdentifyGeometry geom{};
+    if (!AhciParseIdentifyGeometry(words, &geom))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "IDENTIFY geometry invalid/unsupported; port",
+                           p.port_idx);
+        return false;
+    }
+    p.sector_count = geom.sector_count;
+    p.sector_size = geom.logical_sector_size;
+    p.physical_sector_size = geom.physical_sector_size;
+    if (geom.is_4kn)
+    {
+        core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  4Kn native sector drive", "logical_B",
+                             p.sector_size, "physical_B", p.physical_sector_size);
+    }
+    else if (geom.is_512e)
+    {
+        core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  512e emulated sector drive", "logical_B",
+                             p.sector_size, "physical_B", p.physical_sector_size);
+    }
+    return true;
 }
 
 const char* SignatureName(u32 sig)
@@ -565,25 +926,25 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0 || count > kMaxSectorsPerXfer)
+    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
         return -1;
-    // Subtractive bound: `lba + count` could wrap if a caller passes
-    // an lba near u64-max. Test the upper edge by subtracting from
-    // `sector_count` instead so the sum is never computed.
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
-    // Translate caller buffer to phys. Block layer guarantees
-    // direct-map alias.
+    const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
+    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+        return -1;
+
     const mm::PhysAddr buf_phys = mm::VirtToPhys(buf);
-    if (buf_phys == 0)
+    if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
-        core::Log(core::LogLevel::Error, "drivers/ahci", "read: VirtToPhys returned 0");
+        core::Log(core::LogLevel::Error, "drivers/ahci", "read: DMA buffer address invalid or above 32-bit HBA limit");
         return -1;
     }
-    BuildCmd(*p, kAtaCmdReadDmaExt, lba, static_cast<u16>(count), buf_phys, count * kSectorSize,
-             /*dir_write=*/false);
-    if (!IssueSlot0(p->regs))
+    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
+    BuildCmd(*p, kAtaCmdReadDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
+             /*dir_write=*/false, ioc);
+    if (!IssueSlot0(*p, /*allow_irq=*/true))
     {
         if (AhciPortVanished(p->regs))
             AhciMarkGone(*p, "read");
@@ -597,30 +958,34 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockWrite", "lba", lba, "count", count);
+    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return -1;
+    }
     AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0 || count > kMaxSectorsPerXfer)
+    if (count == 0u || count > kMaxSectorsPerXfer || p->sector_size == 0u || buf == nullptr)
         return -1;
-    // Subtractive bound — mirror of the read path's overflow guard.
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
-    // Mirror of read path: translate caller buffer, issue slot 0
-    // with WRITE_DMA_EXT + the H2D W bit. BuildCmd already toggles
-    // the command-header H/W bit when dir_write=true; the FIS body
-    // is identical to a read.
+    const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
+    if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
+        return -1;
+
     const mm::PhysAddr buf_phys = mm::VirtToPhys(const_cast<void*>(buf));
-    if (buf_phys == 0)
+    if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
-        core::Log(core::LogLevel::Error, "drivers/ahci", "write: VirtToPhys returned 0");
+        core::Log(core::LogLevel::Error, "drivers/ahci", "write: DMA buffer address invalid or above 32-bit HBA limit");
         return -1;
     }
-    BuildCmd(*p, kAtaCmdWriteDmaExt, lba, static_cast<u16>(count), buf_phys, count * kSectorSize,
-             /*dir_write=*/true);
-    if (!IssueSlot0(p->regs))
+    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
+    BuildCmd(*p, kAtaCmdWriteDmaExt, lba, static_cast<u16>(count), buf_phys, static_cast<u32>(total_bytes_64),
+             /*dir_write=*/true, ioc);
+    if (!IssueSlot0(*p, /*allow_irq=*/true))
     {
         if (AhciPortVanished(p->regs))
             AhciMarkGone(*p, "write");
@@ -631,49 +996,41 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     return 0;
 }
 
-// Build a "no PRDT" command — used for FLUSH CACHE EXT which
-// transfers no data. The command header carries PRDTL=0 and the
-// command table only fills the CFIS. Spec-faithful equivalent of
-// BuildCmd with sectors=0 and PRDT omitted.
 void BuildNonDataCmd(Port& p, u8 ata_cmd)
 {
     auto* hdr = reinterpret_cast<CmdHeader*>(p.scratch_virt + kCmdListOffset);
     auto* tbl = reinterpret_cast<CmdTable*>(p.scratch_virt + kCmdTableOffset);
     const mm::PhysAddr tbl_phys = p.scratch_phys + kCmdTableOffset;
+    const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
 
     VolatileZero(hdr, sizeof(CmdHeader) * 32);
-    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4); // CFL in DWORDs, no W bit
+    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4);
     hdr[0].prdtl = 0;
     hdr[0].prdbc = 0;
     hdr[0].ctba = static_cast<u32>(tbl_phys & 0xFFFFFFFFu);
-    hdr[0].ctbau = static_cast<u32>(tbl_phys >> 32);
+    hdr[0].ctbau = s64a ? static_cast<u32>(tbl_phys >> 32u) : 0u;
 
     VolatileZero(tbl, sizeof(CmdTable));
     tbl->cfis.fis_type = kFisH2dRegister;
-    tbl->cfis.pmport_c = 1u << 7; // C = 1 (Command)
+    tbl->cfis.pmport_c = 1u << 7;
     tbl->cfis.command = ata_cmd;
-    tbl->cfis.device = 1u << 6; // LBA mode (FLUSH CACHE EXT is LBA-addressed by spec)
+    tbl->cfis.device = 1u << 6;
 }
 
-// FLUSH CACHE EXT (ATA 0xEA) — instructs the drive to commit its
-// write cache to non-volatile media. ACS-4 §7.10. Required for
-// power-loss durability: without this, every write that hit the
-// drive's DRAM cache can be lost on a power cut even though
-// AhciBlockWrite returned 0. FAT32 / DuetFS / ext4 journal
-// commit points call BlockDeviceFlush(); that routes through here.
-//
-// IssueSlot0 already uses a 30 s budget which is consistent with
-// the ACS-4 worst-case for FLUSH CACHE on a busy drive.
 i32 AhciBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
+    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return 0;
+    }
     AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     BuildNonDataCmd(*p, kAtaCmdFlushCacheExt);
-    if (!IssueSlot0(p->regs))
+    if (!IssueSlot0(*p, /*allow_irq=*/true))
     {
         if (AhciPortVanished(p->regs))
             AhciMarkGone(*p, "flush");
@@ -684,109 +1041,83 @@ i32 AhciBlockFlush(void* cookie)
     return 0;
 }
 
-// DATA SET MANAGEMENT TRIM (ATA 0x06, FEATURES=0x01). ACS-4 §7.11.
-// Builds a single 512-byte LBA-range buffer with one 8-byte
-// {lba48, count16} descriptor and issues the command on slot 0.
-// The buffer is reused — it lives in our per-port DMA scratch
-// region at the IDENTIFY-reply offset (the bring-up read of
-// IDENTIFY has already finished by the time any FS layer would
-// trim, and the scratch is unused between commands).
-//
-// v0 issues one range per call. A 16-bit COUNT field per range
-// caps each at 65,535 sectors; the block layer's u32 count is
-// already bounded against the device's sector_count so a 32-bit
-// argument that fits the device fits one range here too. Ranges
-// longer than 0xFFFF sectors are split into multiple 8-byte
-// descriptors within the one 512-byte buffer (up to 64
-// descriptors per command).
 i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockDiscard", "lba", lba, "count", count);
+    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return -1;
+    }
     AhciIoFlightScope flight;
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
     if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
-    if (count == 0)
+    if (count == 0u)
         return -1;
     if (lba > p->sector_count || count > p->sector_count - lba)
         return -1;
 
-    // Reuse the IDENTIFY-reply slot in the per-port DMA scratch
-    // (512 bytes — exactly one TRIM payload sector). The IDENTIFY
-    // data is consumed once at bring-up and never read again, so
-    // overwriting it here is safe.
     u8* payload = p->scratch_virt + kIdentOffset;
-    for (u32 i = 0; i < kSectorSize; ++i)
+    for (u32 i = 0u; i < kAtaDsmSectorBytes; ++i)
         payload[i] = 0;
 
-    // Pack [lba, count) into 8-byte descriptors. Each descriptor:
-    //   bytes 0..5 = starting LBA (48-bit, little-endian)
-    //   bytes 6..7 = range length in sectors (16-bit, little-endian)
-    // A length of 0 terminates the list — we explicitly zero the
-    // tail (already done above) so the drive stops at our last
-    // populated entry.
-    constexpr u32 kMaxRangesPerSector = kSectorSize / kAtaDsmRangeBytes; // 64
+    constexpr u32 kMaxRangesPerSector = kAtaDsmSectorBytes / kAtaDsmRangeBytes; // 64
     u32 desc_count = 0;
     u64 cur_lba = lba;
     u32 remaining = count;
     while (remaining > 0 && desc_count < kMaxRangesPerSector)
     {
-        const u16 chunk = (remaining > 0xFFFF) ? 0xFFFF : static_cast<u16>(remaining);
+        const u16 chunk = (remaining > 0xFFFFu) ? 0xFFFFu : static_cast<u16>(remaining);
         u8* d = payload + desc_count * kAtaDsmRangeBytes;
-        d[0] = static_cast<u8>(cur_lba & 0xFF);
-        d[1] = static_cast<u8>((cur_lba >> 8) & 0xFF);
-        d[2] = static_cast<u8>((cur_lba >> 16) & 0xFF);
-        d[3] = static_cast<u8>((cur_lba >> 24) & 0xFF);
-        d[4] = static_cast<u8>((cur_lba >> 32) & 0xFF);
-        d[5] = static_cast<u8>((cur_lba >> 40) & 0xFF);
-        d[6] = static_cast<u8>(chunk & 0xFF);
-        d[7] = static_cast<u8>((chunk >> 8) & 0xFF);
+        d[0] = static_cast<u8>(cur_lba & 0xFFu);
+        d[1] = static_cast<u8>((cur_lba >> 8u) & 0xFFu);
+        d[2] = static_cast<u8>((cur_lba >> 16u) & 0xFFu);
+        d[3] = static_cast<u8>((cur_lba >> 24u) & 0xFFu);
+        d[4] = static_cast<u8>((cur_lba >> 32u) & 0xFFu);
+        d[5] = static_cast<u8>((cur_lba >> 40u) & 0xFFu);
+        d[6] = static_cast<u8>(chunk & 0xFFu);
+        d[7] = static_cast<u8>((chunk >> 8u) & 0xFFu);
         cur_lba += chunk;
         remaining -= chunk;
         ++desc_count;
     }
     if (remaining > 0)
     {
-        // 64 ranges * 65535 sectors = 32 MiB-1; any caller asking
-        // for more than that in one BlockDeviceDiscard should split
-        // already. Refuse rather than silently dropping the tail.
         core::LogWithValue(core::LogLevel::Warn, "drivers/ahci", "discard: oversized request, tail dropped, remaining",
                            remaining);
         return -1;
     }
 
-    // Build the command — DSM TRIM with COUNT=1 (one 512-byte
-    // sector of LBA descriptors), W bit set (we transfer the
-    // descriptor list to the drive), single PRD pointing at our
-    // payload buffer.
     auto* hdr = reinterpret_cast<CmdHeader*>(p->scratch_virt + kCmdListOffset);
     auto* tbl = reinterpret_cast<CmdTable*>(p->scratch_virt + kCmdTableOffset);
     const mm::PhysAddr tbl_phys = p->scratch_phys + kCmdTableOffset;
     const mm::PhysAddr payload_phys = p->scratch_phys + kIdentOffset;
+    const bool s64a = ControllerSupports64BitDma(p->ctrl_idx);
+    const bool ioc = ControllerUsesMsi(p->ctrl_idx);
 
     VolatileZero(hdr, sizeof(CmdHeader) * 32);
-    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4); // CFL DWORDs
-    hdr[0].flags |= 1u << 6;                                // W bit — host writes to drive
+    hdr[0].flags = static_cast<u16>(sizeof(FisH2dReg) / 4);
+    hdr[0].flags |= 1u << 6;
     hdr[0].prdtl = 1;
     hdr[0].prdbc = 0;
     hdr[0].ctba = static_cast<u32>(tbl_phys & 0xFFFFFFFFu);
-    hdr[0].ctbau = static_cast<u32>(tbl_phys >> 32);
+    hdr[0].ctbau = s64a ? static_cast<u32>(tbl_phys >> 32u) : 0u;
 
     VolatileZero(tbl, sizeof(CmdTable));
     tbl->cfis.fis_type = kFisH2dRegister;
     tbl->cfis.pmport_c = 1u << 7;
     tbl->cfis.command = kAtaCmdDataSetManagement;
-    tbl->cfis.featurel = kAtaDsmFeatureTrim; // FEATURES = TRIM
-    tbl->cfis.device = 1u << 6;              // LBA mode
-    tbl->cfis.countl = 1;                    // 1 × 512 B payload sector
+    tbl->cfis.featurel = kAtaDsmFeatureTrim;
+    tbl->cfis.device = 1u << 6;
+    tbl->cfis.countl = 1;
     tbl->cfis.counth = 0;
 
     tbl->prdt[0].dba = static_cast<u32>(payload_phys & 0xFFFFFFFFu);
-    tbl->prdt[0].dbau = static_cast<u32>(payload_phys >> 32);
-    tbl->prdt[0].dbc = kSectorSize - 1; // byte count - 1
+    tbl->prdt[0].dbau = s64a ? static_cast<u32>(payload_phys >> 32u) : 0u;
+    tbl->prdt[0].dbc = (kAtaDsmSectorBytes - 1u) | (ioc ? kPrdtIocBit : 0u);
 
-    if (!IssueSlot0(p->regs))
+    if (!IssueSlot0(*p, /*allow_irq=*/true))
     {
         if (AhciPortVanished(p->regs))
             AhciMarkGone(*p, "discard");
@@ -806,7 +1137,6 @@ constexpr BlockOps kAhciOps{
 
 void NamePort(Port& p, u32 idx)
 {
-    // "sata" + decimal idx. idx < 32 so one digit (< 10) or two.
     const char* prefix = "sata";
     u32 w = 0;
     while (prefix[w] != 0)
@@ -824,15 +1154,18 @@ void NamePort(Port& p, u32 idx)
 
 bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
 {
-    if (g_port_count >= kMaxPorts)
+    if (g_port_count >= kMaxPorts || ctrl_idx >= kMaxControllers)
     {
         return false;
     }
-    volatile u8* port_regs = hba_base + kHbaPortsBase + port_idx * kHbaPortStride;
+    volatile u8* port_regs = hba_base + kHbaPortsBase + static_cast<u64>(port_idx) * kHbaPortStride;
+
+    // AHCI 1.3.1 §10.1.1: perform staggered spin-up when CAP.SSS is advertised.
+    SpinUpPortIfNeeded(port_regs, g_ctrls[ctrl_idx].cap);
 
     const u32 sig = Reg(port_regs, kPortRegSig);
     const u32 ssts = Reg(port_regs, kPortRegSsts);
-    if ((ssts & 0xF) != kSstsDetReady)
+    if ((ssts & 0xFu) != kSstsDetReady)
     {
         return false;
     }
@@ -844,19 +1177,25 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     }
 
     Port& p = g_ports[g_port_count];
-    p = Port{};
     p.regs = port_regs;
     p.port_idx = port_idx;
     p.ctrl_idx = ctrl_idx;
+    p.scratch_dma = {};
+    p.scratch_phys = 0;
+    p.scratch_virt = nullptr;
+    p.sector_count = 0;
+    p.sector_size = 0;
+    p.physical_sector_size = 0;
     p.block_handle = kBlockHandleInvalid;
     p.last_block_handle = kBlockHandleInvalid;
+    p.online = false;
     p.detached = false;
+    p.suspended_online = false;
+    p.irq_seq = 0;
+    p.irq_status_latched = 0;
+    p.io_wait = {};
     NamePort(p, g_port_count);
 
-    // Allocate the shared 4 KiB DMA-coherent region. AHCI is 32-bit
-    // DMA-addressable for command-list / FIS-receive / command-table
-    // pointers (the actual data buffers can be 64-bit), so Dma32 is
-    // the right zone. AllocDmaCoherent zeroes the buffer for us.
     {
         auto r = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
         if (!r.has_value())
@@ -870,15 +1209,16 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         p.scratch_virt = static_cast<u8*>(p.scratch_dma.virt);
     }
 
-    // Stop the port, program CLB/FB, clear error bits, re-start.
     PortStop(port_regs);
 
+    const bool s64a = ControllerSupports64BitDma(ctrl_idx);
     const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
     const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
     Reg(port_regs, kPortRegClb) = static_cast<u32>(clb_phys & 0xFFFFFFFFu);
-    Reg(port_regs, kPortRegClbu) = static_cast<u32>(clb_phys >> 32);
+    Reg(port_regs, kPortRegClbu) = s64a ? static_cast<u32>(clb_phys >> 32u) : 0u;
     Reg(port_regs, kPortRegFb) = static_cast<u32>(fb_phys & 0xFFFFFFFFu);
-    Reg(port_regs, kPortRegFbu) = static_cast<u32>(fb_phys >> 32);
+    Reg(port_regs, kPortRegFbu) = s64a ? static_cast<u32>(fb_phys >> 32u) : 0u;
+    Reg(port_regs, kPortRegIe) = 0u;
     Reg(port_regs, kPortRegSerr) = 0xFFFFFFFFu;
     Reg(port_regs, kPortRegIs) = 0xFFFFFFFFu;
 
@@ -897,12 +1237,11 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         return false;
     }
 
-    // Register with the block layer.
     BlockDesc desc{};
     desc.name = p.name;
     desc.ops = &kAhciOps;
     desc.cookie = &p;
-    desc.sector_size = kSectorSize;
+    desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
     p.block_handle = BlockDeviceRegister(desc);
     if (p.block_handle == kBlockHandleInvalid)
@@ -915,7 +1254,13 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     p.last_block_handle = p.block_handle;
     p.online = true;
     p.detached = false;
-    ++g_port_count;
+    __atomic_fetch_add(&g_port_count, 1u, __ATOMIC_RELEASE);
+
+    if (ControllerUsesMsi(ctrl_idx))
+    {
+        Reg(port_regs, kPortRegIs) = 0xFFFFFFFFu;
+        Reg(port_regs, kPortRegIe) = kPortIeMask;
+    }
 
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  online", "port_idx", port_idx, "sectors",
                          p.sector_count);
@@ -923,15 +1268,12 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     return true;
 }
 
-// Set the PCI Bus Master + Memory Space bits on the AHCI device
-// so MMIO reads/writes and DMA by the device are permitted.
 void EnableMmioAndBusMaster(pci::DeviceAddress addr)
 {
     const u16 cmd = pci::PciConfigRead16(addr, 0x04);
-    const u16 new_cmd = static_cast<u16>(cmd | 0x4 /*BM*/ | 0x2 /*MEM*/);
+    const u16 new_cmd = static_cast<u16>(cmd | 0x4u /*BM*/ | 0x2u /*MEM*/);
     if (new_cmd != cmd)
     {
-        // Low 16 bits of the 32-bit dword at offset 4.
         const u32 dword = pci::PciConfigRead32(addr, 0x04);
         const u32 new_dword = (dword & 0xFFFF0000u) | new_cmd;
         pci::PciConfigWrite32(addr, 0x04, new_dword);
@@ -964,9 +1306,6 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         void* mapped = mm::MapMmio(bar5.address, bar5.size);
         if (mapped == nullptr)
         {
-            // Debug: panic. Release: log and skip this controller —
-            // matches the "BAR5 missing" early-return above and lets
-            // the rest of the storage subsystem keep enumerating.
             core::DebugPanicOrWarn("drivers/ahci", "MapMmio failed for HBA window");
             return;
         }
@@ -974,30 +1313,32 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         cc.addr = dev.addr;
         cc.bar5_phys = bar5.address;
         cc.bar5_size = bar5.size;
+        cc.bar5_is_64bit = bar5.is_64bit;
         cc.mmio = hba;
     }
     cc.active = true;
+    cc.msi_cap_offset = 0u;
+    cc.msi_vector = 0u;
+    cc.msi_64bit = false;
 
-    // Force AHCI-mode operation (GHC.AE=1).
-    Reg(hba, kHbaRegGhc) |= kGhcAe;
+    // Force AHCI-mode operation (GHC.AE=1); keep GHC.IE disabled until ports are up.
+    Reg(hba, kHbaRegGhc) = (Reg(hba, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
 
     const u32 cap = Reg(hba, kHbaRegCap);
     const u32 vs = Reg(hba, kHbaRegVs);
     const u32 pi = Reg(hba, kHbaRegPi);
     const u32 ghc = Reg(hba, kHbaRegGhc);
-    const u32 num_ports = (cap & 0x1F) + 1;
+    const u32 num_ports = (cap & 0x1Fu) + 1u;
+    cc.cap = cap;
     cc.pi = pi;
     cc.num_ports = num_ports;
+    cc.supports_64bit_dma = (cap & kAhciCapS64a) != 0u;
 
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "controller", "bar5_phys",
                          static_cast<u64>(bar5.address), "abar_mmio", reinterpret_cast<u64>(hba));
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  caps", "cap", cap, "vs", vs);
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "  state", "ghc", ghc, "pi", pi);
-    // Decoded register breakdown — surface the bits a reader needs
-    // to triage. CAP is the controller's capability snapshot
-    // (NCQ / 64-bit DMA / hot-plug / max ports), VS is major.minor
-    // (e.g. 0x00010300 = 1.3.0), GHC is the live mode (AE/IE/HR)
-    // and PI is the bitmask of populated ports.
+
     arch::SerialWrite("[I] drivers/ahci :   cap [");
     bool first = true;
     auto cap_bit = [&](u32 b, const char* n)
@@ -1027,7 +1368,7 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     arch::SerialWrite("NP=");
     {
         char d[3] = {0, 0, 0};
-        u32 n = (cap & 0x1F) + 1;
+        u32 n = (cap & 0x1Fu) + 1u;
         if (n >= 10)
         {
             d[0] = static_cast<char>('0' + (n / 10));
@@ -1088,19 +1429,32 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         }
         BringUpPort(hba, i, ctrl_idx);
     }
+
+    // Bind optional single-MSI after initial polled IDENTIFY bring-up completes.
+    TryBindControllerMsi(cc, ctrl_idx);
 }
 
 } // namespace
+
+void AhciSetNoDiskWrite(bool enable)
+{
+    __atomic_store_n(&g_ahci_no_disk_write, enable, __ATOMIC_SEQ_CST);
+    if (enable)
+    {
+        KLOG_WARN("drivers/ahci", "no-disk-write=1 active — all AHCI writes/discards/panic-dumps refused fail-closed");
+    }
+}
+
+bool AhciNoDiskWriteEnabled()
+{
+    return __atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE);
+}
 
 void AhciInit()
 {
     KLOG_TRACE_SCOPE("drivers/ahci", "AhciInit");
     if (g_init_done)
     {
-        // Idempotent: a re-init without an intervening AhciTeardown
-        // is a no-op so single-call boot paths keep their fast
-        // return. The driver-fault-domain restart path runs
-        // Teardown first which clears g_init_done.
         return;
     }
     g_init_done = true;
@@ -1134,14 +1488,15 @@ void AhciTeardown()
     {
         return;
     }
-    // Free every per-port DMA-coherent scratch buffer + reset
-    // the row to its constinit defaults. The block-layer handle
-    // (p.block_handle) leaks because BlockDeviceRegister has no
-    // matching BlockDeviceUnregister yet — same caveat the
-    // framebuffer / pci teardowns document for their MMIO
-    // mappings; a future block-layer slice can wire in the
-    // matching unregister hook here.
-    // Pass 1: per port under p.lock, mark offline and stop port DMA.
+    // Pass 1: disable controller MSI + GHC.IE first so no IRQ fires during teardown.
+    for (u32 c = 0; c < kMaxControllers; ++c)
+    {
+        if (g_ctrls[c].active)
+        {
+            DisableControllerMsi(g_ctrls[c]);
+        }
+    }
+    // Pass 2: per port under p.lock, mark offline and stop port DMA.
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
@@ -1149,7 +1504,9 @@ void AhciTeardown()
         __atomic_store_n(&p.online, false, __ATOMIC_RELEASE);
         if (p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
         {
+            Reg(p.regs, kPortRegIe) = 0u;
             PortStop(p.regs);
+            ClearPortSerrRw1c(p.regs);
         }
         if (p.block_handle != kBlockHandleInvalid)
         {
@@ -1158,7 +1515,7 @@ void AhciTeardown()
         }
         p.regs = nullptr;
     }
-    // Pass 2: disable PCI Bus Master Enable across active controllers.
+    // Pass 3: disable PCI Bus Master Enable across active controllers.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active)
@@ -1175,9 +1532,11 @@ void AhciTeardown()
                 pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
             }
         }
+        g_ctrls[c].msi_vector = 0u;
+        g_ctrls[c].msi_cap_offset = 0u;
         g_ctrls[c].active = false;
     }
-    // Pass 3: per port under p.lock, free scratch_dma and reset non-lock fields.
+    // Pass 4: per port under p.lock, free scratch_dma and reset non-lock fields.
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
@@ -1192,11 +1551,15 @@ void AhciTeardown()
         p.scratch_phys = 0;
         p.scratch_virt = nullptr;
         p.sector_count = 0;
+        p.sector_size = 0;
+        p.physical_sector_size = 0;
         p.block_handle = kBlockHandleInvalid;
         p.last_block_handle = kBlockHandleInvalid;
         p.name[0] = '\0';
         p.online = false;
         p.detached = false;
+        p.irq_seq = 0;
+        p.irq_status_latched = 0;
     }
     g_port_count = 0;
     g_init_done = false;
@@ -1211,8 +1574,6 @@ void AhciTeardown()
     if (__atomic_load_n(&g_ahci_in_flight, __ATOMIC_ACQUIRE) != 0u)
         return ::duetos::power::SuspendVerdict::Refuse;
 
-    // Close admission on all online ports and verify no I/O raced in
-    // using SEQ_CST Dekker ordering (paired with AhciIoFlightScope + online load).
     for (u32 i = 0u; i < g_port_count; ++i)
     {
         g_ports[i].suspended_online = __atomic_load_n(&g_ports[i].online, __ATOMIC_ACQUIRE);
@@ -1229,13 +1590,21 @@ void AhciTeardown()
         return ::duetos::power::SuspendVerdict::Refuse;
     }
 
-    // Stop port command engines and clear PCI Bus Master Enable while
-    // retaining all mapped ABAR MMIO pointers and per-port DMA scratch buffers.
+    for (u32 c = 0u; c < kMaxControllers; ++c)
+    {
+        if (g_ctrls[c].active)
+        {
+            DisableControllerMsi(g_ctrls[c]);
+        }
+    }
     for (u32 i = 0u; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
         if (p.suspended_online && p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
+        {
+            Reg(p.regs, kPortRegIe) = 0u;
             PortStop(p.regs);
+        }
     }
     for (u32 c = 0u; c < kMaxControllers; ++c)
     {
@@ -1262,15 +1631,27 @@ void AhciSuspendResume()
         return;
     g_ahci_suspended = false;
 
-    // Re-enable PCI MMIO/BME and AHCI mode using cached MMIO pointers ONLY
-    // (never call mm::MapMmio or AllocDmaCoherent during S3 resume).
     for (u32 c = 0u; c < kMaxControllers; ++c)
     {
-        if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
+        CachedCtrl& cc = g_ctrls[c];
+        if (!cc.active || cc.mmio == nullptr)
             continue;
-        EnableMmioAndBusMaster(g_ctrls[c].addr);
-        if (Reg(g_ctrls[c].mmio, kHbaRegCap) != kMmioGone)
-            Reg(g_ctrls[c].mmio, kHbaRegGhc) |= kGhcAe;
+        // Restore ABAR (BAR5) if S3 platform reset cleared it (zero MapMmio).
+        if (cc.bar5_phys != 0u)
+        {
+            const u32 cur_lo = pci::PciConfigRead32(cc.addr, 0x24);
+            if (cur_lo != 0xFFFFFFFFu && (cur_lo & ~0xFu) == 0u)
+            {
+                const u32 lo = static_cast<u32>(cc.bar5_phys & 0xFFFFFFF0ULL) | (cur_lo & 0xFu);
+                pci::PciConfigWrite32(cc.addr, 0x24, lo);
+            }
+        }
+        EnableMmioAndBusMaster(cc.addr);
+        if (Reg(cc.mmio, kHbaRegCap) != kMmioGone)
+        {
+            Reg(cc.mmio, kHbaRegGhc) = (Reg(cc.mmio, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
+            Reg(cc.mmio, kHbaRegIs) = 0xFFFFFFFFu;
+        }
     }
 
     for (u32 i = 0u; i < g_port_count; ++i)
@@ -1279,19 +1660,44 @@ void AhciSuspendResume()
         if (!p.suspended_online)
             continue;
         p.suspended_online = false;
-        if (p.regs == nullptr || p.scratch_phys == 0 || AhciPortVanished(p.regs))
+        if (p.regs == nullptr || p.scratch_phys == 0)
+            continue;
+        if (p.ctrl_idx < kMaxControllers)
+        {
+            SpinUpPortIfNeeded(p.regs, g_ctrls[p.ctrl_idx].cap);
+        }
+        if (AhciPortVanished(p.regs))
             continue;
         PortStop(p.regs);
+        const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
         const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
         const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
         Reg(p.regs, kPortRegClb) = static_cast<u32>(clb_phys & 0xFFFFFFFFu);
-        Reg(p.regs, kPortRegClbu) = static_cast<u32>(clb_phys >> 32u);
+        Reg(p.regs, kPortRegClbu) = s64a ? static_cast<u32>(clb_phys >> 32u) : 0u;
         Reg(p.regs, kPortRegFb) = static_cast<u32>(fb_phys & 0xFFFFFFFFu);
-        Reg(p.regs, kPortRegFbu) = static_cast<u32>(fb_phys >> 32u);
+        Reg(p.regs, kPortRegFbu) = s64a ? static_cast<u32>(fb_phys >> 32u) : 0u;
         Reg(p.regs, kPortRegSerr) = 0xFFFFFFFFu;
         Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
         if (PortStart(p.regs))
+        {
+            if (ControllerUsesMsi(p.ctrl_idx))
+            {
+                Reg(p.regs, kPortRegIe) = kPortIeMask;
+            }
             __atomic_store_n(&p.online, true, __ATOMIC_RELEASE);
+        }
+    }
+
+    for (u32 c = 0u; c < kMaxControllers; ++c)
+    {
+        CachedCtrl& cc = g_ctrls[c];
+        if (cc.active && cc.mmio != nullptr && cc.msi_vector != 0u && Reg(cc.mmio, kHbaRegCap) != kMmioGone)
+        {
+            if (ProgramControllerMsi(cc, cc.msi_vector))
+            {
+                Reg(cc.mmio, kHbaRegGhc) |= kGhcIe;
+            }
+        }
     }
     KLOG_INFO("drivers/ahci", "S3 resume complete (existing MMIO + DMA buffers restored)");
 }
@@ -1301,27 +1707,19 @@ void AhciSelfTest()
     KLOG_TRACE_SCOPE("drivers/ahci", "AhciSelfTest");
     using arch::SerialWrite;
 
-    // Surprise-removal predicate check — runs unconditionally (no
-    // SATA drive required) so the device-gone detection logic is
-    // exercised on every boot, including the QEMU `-vga std` profile
-    // that ships no AHCI controller. Drives AhciPortVanished over a
-    // synthetic 0x40-byte register window with PxSSTS planted at the
-    // four boundary values: established-link (DET=3) must read present;
-    // all-ones (MMIO decode gone), absent-link (DET=0) and
-    // PHY-not-established (DET=1) must all read vanished.
     {
         static volatile u32 fake_port[0x40 / 4];
         for (u32 i = 0; i < 0x40 / 4; ++i)
             fake_port[i] = 0;
         auto* fp = reinterpret_cast<volatile u8*>(fake_port);
         bool ok = true;
-        Reg(fp, kPortRegSsts) = 0x00000133u; // IPM=1, SPD=3, DET=3 — live link
+        Reg(fp, kPortRegSsts) = 0x00000133u;
         ok = ok && !AhciPortVanished(fp);
-        Reg(fp, kPortRegSsts) = kMmioGone; // controller surprise-removed
+        Reg(fp, kPortRegSsts) = kMmioGone;
         ok = ok && AhciPortVanished(fp);
-        Reg(fp, kPortRegSsts) = 0x00000000u; // DET=0 — no device
+        Reg(fp, kPortRegSsts) = 0x00000000u;
         ok = ok && AhciPortVanished(fp);
-        Reg(fp, kPortRegSsts) = 0x00000131u; // DET=1 — present, no PHY comm
+        Reg(fp, kPortRegSsts) = 0x00000131u;
         ok = ok && AhciPortVanished(fp);
         if (!ok)
         {
@@ -1347,13 +1745,14 @@ void AhciSelfTest()
         return;
     }
 
-    static u8 scratch[kSectorSize];
-    VolatileZero(scratch, kSectorSize);
+    static u8 scratch[kAhciMaxSectorBytes];
+    if (p.sector_size == 0u || p.sector_size > sizeof(scratch))
+    {
+        SerialWrite("[ahci] self-test FAILED: sector size exceeds scratch\n");
+        return;
+    }
+    VolatileZero(scratch, p.sector_size);
 
-    // Mirror the NVMe self-test: LBA 0 on a GPT disk ends in 0x55AA.
-    // If the attached SATA backing store isn't GPT-formatted the
-    // signature check will (correctly) fail — the test image we
-    // use in QEMU (`tools/qemu/run.sh`) seeds a GPT copy.
     const i32 rc = BlockDeviceRead(p.block_handle, 0, 1, scratch);
     if (rc != 0)
     {
@@ -1370,12 +1769,6 @@ void AhciSelfTest()
 
 void AhciHealthPoll()
 {
-    // Catch a port that was surprise-removed BETWEEN I/O operations:
-    // the per-command path only notices a vanished device when it next
-    // issues a command, so without this poll a yanked-but-idle drive
-    // stays marked online indefinitely and the kernel keeps believing
-    // a dead device is alive. Called from the heartbeat. Silent when
-    // clean (DetachPortLocked only logs the first transition).
     if (g_ahci_suspended)
         return;
     for (u32 i = 0; i < g_port_count; ++i)
@@ -1417,9 +1810,13 @@ bool ReattachPortSlot(u32 slot_idx)
     if (p.regs == nullptr)
     {
         if (p.ctrl_idx < kMaxControllers && g_ctrls[p.ctrl_idx].active && g_ctrls[p.ctrl_idx].mmio != nullptr)
-            p.regs = g_ctrls[p.ctrl_idx].mmio + kHbaPortsBase + p.port_idx * kHbaPortStride;
+            p.regs = g_ctrls[p.ctrl_idx].mmio + kHbaPortsBase + static_cast<u64>(p.port_idx) * kHbaPortStride;
         else
             return false;
+    }
+    if (p.ctrl_idx < kMaxControllers)
+    {
+        SpinUpPortIfNeeded(p.regs, g_ctrls[p.ctrl_idx].cap);
     }
     const u32 ssts = Reg(p.regs, kPortRegSsts);
     const u32 sig = Reg(p.regs, kPortRegSig);
@@ -1442,12 +1839,14 @@ bool ReattachPortSlot(u32 slot_idx)
     VolatileZero(p.scratch_virt, mm::kPageSize);
 
     PortStop(p.regs);
+    const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
     const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
     const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
     Reg(p.regs, kPortRegClb) = static_cast<u32>(clb_phys & 0xFFFFFFFFu);
-    Reg(p.regs, kPortRegClbu) = static_cast<u32>(clb_phys >> 32u);
+    Reg(p.regs, kPortRegClbu) = s64a ? static_cast<u32>(clb_phys >> 32u) : 0u;
     Reg(p.regs, kPortRegFb) = static_cast<u32>(fb_phys & 0xFFFFFFFFu);
-    Reg(p.regs, kPortRegFbu) = static_cast<u32>(fb_phys >> 32u);
+    Reg(p.regs, kPortRegFbu) = s64a ? static_cast<u32>(fb_phys >> 32u) : 0u;
+    Reg(p.regs, kPortRegIe) = 0u;
     Reg(p.regs, kPortRegSerr) = 0xFFFFFFFFu;
     Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
 
@@ -1467,7 +1866,7 @@ bool ReattachPortSlot(u32 slot_idx)
     desc.name = p.name;
     desc.ops = &kAhciOps;
     desc.cookie = &p;
-    desc.sector_size = kSectorSize;
+    desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
     const u32 h = BlockDeviceReattach(p.last_block_handle, desc);
     if (h == kBlockHandleInvalid)
@@ -1479,6 +1878,11 @@ bool ReattachPortSlot(u32 slot_idx)
     p.block_handle = h;
     p.last_block_handle = h;
     p.detached = false;
+    if (ControllerUsesMsi(p.ctrl_idx))
+    {
+        Reg(p.regs, kPortRegIs) = 0xFFFFFFFFu;
+        Reg(p.regs, kPortRegIe) = kPortIeMask;
+    }
     __atomic_store_n(&p.online, true, __ATOMIC_RELEASE);
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "port re-attached online", "port_idx", port_idx,
                          "sectors", p.sector_count);
@@ -1503,8 +1907,6 @@ bool AhciReattachPort(u32 port_idx)
     if (g_ahci_suspended || !g_init_done)
         return false;
 
-    // Fast path: re-attach a previously known port slot, reusing its
-    // per-port DMA scratch buffer (or allocating one if absent).
     for (u32 i = 0; i < g_port_count; ++i)
     {
         if (g_ports[i].port_idx != port_idx)
@@ -1512,7 +1914,6 @@ bool AhciReattachPort(u32 port_idx)
         return ReattachPortSlot(i);
     }
 
-    // Newly plugged drive on a previously empty implemented HBA port.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
@@ -1533,9 +1934,6 @@ void AhciHotplugPoll()
     if (g_ahci_suspended || !g_init_done)
         return;
 
-    // Pass 1: evaluate transitions on every tracked port. Dispatch directly by
-    // g_ports[] slot index so multi-HBA port_idx collisions (e.g. ctrl 0 port 0
-    // vs ctrl 1 port 0) always target the exact controller+port slot.
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
@@ -1555,7 +1953,6 @@ void AhciHotplugPoll()
         }
     }
 
-    // Pass 2: detect drives plugged into implemented ports that were empty at boot.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active || g_ctrls[c].mmio == nullptr)
@@ -1578,7 +1975,7 @@ void AhciHotplugPoll()
             }
             if (tracked)
                 continue;
-            volatile u8* port_regs = g_ctrls[c].mmio + kHbaPortsBase + pi_idx * kHbaPortStride;
+            volatile u8* port_regs = g_ctrls[c].mmio + kHbaPortsBase + static_cast<u64>(pi_idx) * kHbaPortStride;
             const u32 ssts = Reg(port_regs, kPortRegSsts);
             if (!AhciSstsLinkUp(ssts))
                 continue;
@@ -1595,18 +1992,14 @@ void AhciHotplugPoll()
 namespace
 {
 
-// Outcome of the most recent AhciPanicWriteDump call. Read by
-// the `lastdump` shell + the panic-path fallback chain.
 constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
 
-// First online port — the panic path writes here. Recomputed on
-// every call (the port table can change across teardown / re-init).
 Port* PanicPrimaryPort()
 {
     for (u32 i = 0; i < g_port_count; ++i)
     {
-        if (g_ports[i].online && g_ports[i].block_handle != kBlockHandleInvalid)
+        if (g_ports[i].online && g_ports[i].block_handle != kBlockHandleInvalid && g_ports[i].sector_size != 0u)
         {
             return &g_ports[i];
         }
@@ -1614,16 +2007,16 @@ Port* PanicPrimaryPort()
     return nullptr;
 }
 
-// Walk a byte buffer through BuildCmd + IssueSlot0 in chunks
-// of up to kMaxSectorsPerXfer sectors. No allocations, no log
-// emission on the hot path — safe to call from panic context.
-// Returns the number of bytes successfully landed; sets the
-// global ok flag.
 u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reserved_first, u64 reserved_last)
 {
+    AhciPanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
-    if (bytes == nullptr || len == 0)
+    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        return 0;
+    }
+    if (bytes == nullptr || len == 0 || p.sector_size == 0u)
     {
         return 0;
     }
@@ -1631,16 +2024,16 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     {
         return 0;
     }
+    const u32 ss = p.sector_size;
+    const u32 max_chunk_bytes = kMaxSectorsPerXfer * ss;
     u64 written = 0;
     u64 cur_lba = base_lba;
     while (written < len)
     {
         const u64 chunk_bytes_raw = len - written;
-        const u32 chunk_bytes = chunk_bytes_raw > (kMaxSectorsPerXfer * kSectorSize)
-                                    ? (kMaxSectorsPerXfer * kSectorSize)
-                                    : static_cast<u32>(chunk_bytes_raw);
-        const u32 sectors = (chunk_bytes + kSectorSize - 1) / kSectorSize;
-        if (sectors == 0)
+        const u32 chunk_bytes = chunk_bytes_raw > max_chunk_bytes ? max_chunk_bytes : static_cast<u32>(chunk_bytes_raw);
+        const u32 sectors = (chunk_bytes + ss - 1u) / ss;
+        if (sectors == 0u)
         {
             break;
         }
@@ -1648,19 +2041,16 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
         {
             break;
         }
-        // BuildCmd reads from `bytes + written` via PRD physical
-        // address. The caller buffer (typically minidump's BSS
-        // staging buffer) is direct-mapped in the kernel's address
-        // space, so VirtToPhys returns a valid PA.
         const mm::PhysAddr buf_phys = mm::VirtToPhys(const_cast<u8*>(bytes + written));
-        if (buf_phys == 0)
+        const u32 xfer_bytes = sectors * ss;
+        if (!AhciDmaAddrSupported(buf_phys, xfer_bytes, ControllerSupports64BitDma(p.ctrl_idx)))
         {
             g_panic_last_bytes = written;
             return written;
         }
-        BuildCmd(p, kAtaCmdWriteDmaExt, cur_lba, static_cast<u16>(sectors), buf_phys, sectors * kSectorSize,
-                 /*dir_write=*/true);
-        if (!IssueSlot0(p.regs))
+        BuildCmd(p, kAtaCmdWriteDmaExt, cur_lba, static_cast<u16>(sectors), buf_phys, xfer_bytes, /*dir_write=*/true,
+                 /*ioc=*/false);
+        if (!IssueSlot0(p, /*allow_irq=*/false))
         {
             g_panic_last_bytes = written;
             return written;
@@ -1682,7 +2072,8 @@ bool AhciAvailable()
 
 u32 AhciNamespaceSectorSize()
 {
-    return AhciAvailable() ? kSectorSize : 0u;
+    Port* p = PanicPrimaryPort();
+    return (p != nullptr) ? p->sector_size : 0u;
 }
 
 u64 AhciNamespaceSectorCount()
@@ -1698,13 +2089,6 @@ u64 AhciDumpReservedLba()
     {
         return 0;
     }
-    // Crash dumps are written ONLY into a GPT region DuetOS positively
-    // owns (a kDuetCrashDumpTypeGuid partition the installer laid),
-    // bounds-checked sane. Same policy as NvmeDumpReservedLba — there is
-    // NO "tail of drive" fallback, because on a disk DuetOS didn't
-    // partition that tail is the user's data + the backup GPT and a
-    // dump written there corrupts the partition table. No owned, sane
-    // region → 0 → the panic path skips the disk write.
     u64 gpt_first = 0;
     u64 gpt_count = 0;
     if (!fs::gpt::GptFindCrashDumpRegion(p->block_handle, &gpt_first, &gpt_count))
@@ -1720,6 +2104,12 @@ u64 AhciDumpReservedLba()
 
 bool AhciPanicWriteDump(const u8* bytes, u64 len)
 {
+    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    {
+        g_panic_last_ok = false;
+        g_panic_last_bytes = 0;
+        return false;
+    }
     Port* p = PanicPrimaryPort();
     if (p == nullptr)
     {
@@ -1734,8 +2124,6 @@ bool AhciPanicWriteDump(const u8* bytes, u64 len)
         g_panic_last_bytes = 0;
         return false;
     }
-    // Determine the reservation's extent so writes can't escape
-    // the recorded region. Mirror NvmeDumpReservedLba's policy.
     u64 reserved_count = kAhciDumpReservedSectors;
     {
         u64 gpt_first = 0;
@@ -1746,13 +2134,9 @@ bool AhciPanicWriteDump(const u8* bytes, u64 len)
         }
     }
     const u64 reserved_last = base_lba + reserved_count;
-    const u64 reserved_bytes = reserved_count * kSectorSize;
+    const u64 reserved_bytes = reserved_count * static_cast<u64>(p->sector_size);
     const u64 capped_len = (len > reserved_bytes) ? reserved_bytes : len;
     const u64 written = PanicWriteChunked(*p, base_lba, bytes, capped_len, base_lba, reserved_last);
-    // Compare against what was actually attempted (capped_len), not
-    // the uncapped len: an oversize-but-fully-persisted dump writes
-    // capped_len bytes successfully and must report success, or the
-    // crash-dump caller falls back as if the persist failed.
     return written == capped_len;
 }
 

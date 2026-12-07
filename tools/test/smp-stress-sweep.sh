@@ -101,18 +101,20 @@ for ((i = 1; i <= REPEATS; ++i)); do
     DUETOS_PRESET="${PRESET}" DUETOS_SMP="${SMP_STR}" DUETOS_TIMEOUT="${TIMEOUT_SECS}" \
         "${REPO_ROOT}/tools/qemu/run-stress.sh" "${MODE}" "${SECS}" "${WORKERS}" 0 \
         2>&1 | tail -10
+    RUN_RC="${PIPESTATUS[0]}"
     if [ -f "${BUILD_DIR}/stress-${MODE}.log" ]; then
         cp "${BUILD_DIR}/stress-${MODE}.log" "${PER_LOG}"
     else
-        echo "[smp-stress-sweep] warn: per-mode log not produced; analyzer will skip" >&2
+        echo "[smp-stress-sweep] warn: per-mode log not produced; counting failure" >&2
+        FAIL=$((FAIL + 1))
         continue
     fi
 
-    if "${REPO_ROOT}/tools/test/boot-log-analyze.sh" "${PER_LOG}" >/dev/null 2>&1; then
+    if [ "${RUN_RC}" -eq 0 ] && "${REPO_ROOT}/tools/test/boot-log-analyze.sh" "${PER_LOG}" >/dev/null 2>&1; then
         echo "[smp-stress-sweep] repeat ${i}: OK"
         PASS=$((PASS + 1))
     else
-        echo "[smp-stress-sweep] repeat ${i}: ATTENTION — see ${PER_LOG}"
+        echo "[smp-stress-sweep] repeat ${i}: ATTENTION (run_rc=${RUN_RC}) — see ${PER_LOG}"
         if [ -z "$FIRST_FAIL_LOG" ]; then
             FIRST_FAIL_LOG="${PER_LOG}"
         fi

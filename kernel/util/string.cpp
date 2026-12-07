@@ -173,6 +173,7 @@ void StringSelfTest()
     // beforehand so an operator can see both numbers in the
     // serial log even if the panic dump truncates.
     KLOG_ERROR_2V("core/string", "bounds-checked op overflow", "requested", requested, "bound", bound);
+    (void)bound;
     arch::SerialWrite("[bounds-check] FAIL: ");
     arch::SerialWrite(op);
     arch::SerialWrite(" requested>bound\n");

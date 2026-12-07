@@ -1259,7 +1259,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--purple-live-shell",
         dest="run_purple",
         action="store_true",
-        help="authenticate as admin and verify live purple 20/20 (100% coverage) scorecard",
+        help="authenticate as admin and verify live purple 20/20 (100%% coverage) scorecard",
     )
     parser.add_argument("--keep-ppm", action="store_true")
     return parser.parse_args(argv)

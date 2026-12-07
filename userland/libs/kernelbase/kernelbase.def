@@ -102,6 +102,8 @@ EXPORTS
     GetOverlappedResultEx           = kernel32.GetOverlappedResultEx
     GetProcAddress                  = kernel32.GetProcAddress
     GetProcessHeap                  = kernel32.GetProcessHeap
+    GetQueuedCompletionStatus       = kernel32.GetQueuedCompletionStatus
+    GetQueuedCompletionStatusEx     = kernel32.GetQueuedCompletionStatusEx
     GetStdHandle                    = kernel32.GetStdHandle
     GetStringTypeW                  = kernel32.GetStringTypeW
     GetSystemDefaultLCID            = kernel32.GetSystemDefaultLCID

@@ -1,6 +1,7 @@
 #include "drivers/usb/usb4_pci.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "debug/probes.h"
 #include "drivers/storage/sdhci_blk.h"
 
@@ -699,6 +700,10 @@ DUETOS_BUS_W21_NOINLINE bool SelfTestSdhciBlockAdapter()
     using namespace storage;
     using namespace storage::sdhci;
 
+    for (u32 i = 0u; i < sizeof(g_bus_selftest_sd_backing); ++i)
+    {
+        g_bus_selftest_sd_backing[i] = 0u;
+    }
     SdhciSyntheticCardInit(&g_bus_selftest_sd_card, g_bus_selftest_sd_backing, kSelfTestBackingSectors, true, true);
     const SdhciRegOps reg_ops = SdhciSyntheticMakeRegOps(&g_bus_selftest_sd_card);
     const SdhciDmaOps dma_ops = SdhciSyntheticMakeDmaOps(&g_bus_selftest_sd_card);
@@ -717,27 +722,54 @@ DUETOS_BUS_W21_NOINLINE bool SelfTestSdhciBlockAdapter()
     }
 
     // Multi-sector write (CMD25) + readback (CMD18) + flush (CMD13) via BlockOps.
+    const bool no_disk_write = core::BootNoDiskWrite();
     for (u32 i = 0u; i < 4u * kSdhciSectorSize; ++i)
     {
         g_bus_selftest_tx_buf[i] = static_cast<u8>((i * 13u + 7u) & 0xFFu);
         g_bus_selftest_rx_buf[i] = 0u;
     }
-    if (desc.ops->write(desc.cookie, 2ULL, 4u, g_bus_selftest_tx_buf) != 0 || desc.ops->flush(desc.cookie) != 0 ||
-        desc.ops->read(desc.cookie, 2ULL, 4u, g_bus_selftest_rx_buf) != 0)
+    if (no_disk_write)
     {
-        return false;
-    }
-    for (u32 i = 0u; i < 4u * kSdhciSectorSize; ++i)
-    {
-        if (g_bus_selftest_rx_buf[i] != g_bus_selftest_tx_buf[i])
+        // Under `no-disk-write=1` (`safe` / live-probe boots), persistent block writes
+        // must fail closed without issuing CMD25 while reads and flushes still succeed.
+        if (desc.ops->write(desc.cookie, 2ULL, 4u, g_bus_selftest_tx_buf) == 0 ||
+            WriteSectors(&g_bus_selftest_sd_blk, 2ULL, 4u, g_bus_selftest_tx_buf) != SdhciBlkStatus::WriteProtected ||
+            desc.ops->flush(desc.cookie) != 0 || desc.ops->read(desc.cookie, 2ULL, 4u, g_bus_selftest_rx_buf) != 0)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < 4u * kSdhciSectorSize; ++i)
+        {
+            if (g_bus_selftest_rx_buf[i] != 0u)
+            {
+                return false;
+            }
+        }
+        if (g_bus_selftest_sd_card.cmd25_count != 0u || g_bus_selftest_sd_card.cmd18_count != 1u ||
+            g_bus_selftest_sd_card.cmd13_count != 1u)
         {
             return false;
         }
     }
-    if (g_bus_selftest_sd_card.cmd25_count != 1u || g_bus_selftest_sd_card.cmd18_count != 1u ||
-        g_bus_selftest_sd_card.cmd13_count != 1u)
+    else
     {
-        return false;
+        if (desc.ops->write(desc.cookie, 2ULL, 4u, g_bus_selftest_tx_buf) != 0 || desc.ops->flush(desc.cookie) != 0 ||
+            desc.ops->read(desc.cookie, 2ULL, 4u, g_bus_selftest_rx_buf) != 0)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < 4u * kSdhciSectorSize; ++i)
+        {
+            if (g_bus_selftest_rx_buf[i] != g_bus_selftest_tx_buf[i])
+            {
+                return false;
+            }
+        }
+        if (g_bus_selftest_sd_card.cmd25_count != 1u || g_bus_selftest_sd_card.cmd18_count != 1u ||
+            g_bus_selftest_sd_card.cmd13_count != 1u)
+        {
+            return false;
+        }
     }
 
     // Write-protect pin refusal (present_state::kWriteProtectPin cleared).
@@ -766,8 +798,9 @@ DUETOS_BUS_W21_NOINLINE bool SelfTestSdhciBlockAdapter()
     {
         return false;
     }
+    const u8 expected_byte0 = no_disk_write ? 0u : g_bus_selftest_tx_buf[0];
     if (ReadSectors(&g_bus_selftest_sd_blk, 2ULL, 1u, g_bus_selftest_rx_buf) != SdhciBlkStatus::Ok ||
-        g_bus_selftest_rx_buf[0] != g_bus_selftest_tx_buf[0])
+        g_bus_selftest_rx_buf[0] != expected_byte0)
     {
         return false;
     }

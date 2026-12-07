@@ -25,6 +25,7 @@ inline constexpr u8 kUsbAudioProtocolUac2 = 0x20u;
 inline constexpr u8 kUsbDescTypeConfig = 0x02u;
 inline constexpr u8 kUsbDescTypeInterface = 0x04u;
 inline constexpr u8 kUsbDescTypeEndpoint = 0x05u;
+inline constexpr u8 kUsbDescTypeIad = 0x0Bu;
 inline constexpr u8 kUsbDescTypeCsInterface = 0x24u;
 inline constexpr u8 kUsbDescTypeCsEndpoint = 0x25u;
 
@@ -33,13 +34,16 @@ inline constexpr u8 kUacAcHeader = 0x01u;
 inline constexpr u8 kUacAcInputTerminal = 0x02u;
 inline constexpr u8 kUacAcOutputTerminal = 0x03u;
 inline constexpr u8 kUacAcFeatureUnit = 0x06u;
-inline constexpr u8 kUacAcClockSource = 0x0Au; // UAC 2.0
+inline constexpr u8 kUacAcClockSource = 0x0Au;     // UAC 2.0
+inline constexpr u8 kUacAcClockSelector = 0x0Bu;   // UAC 2.0
+inline constexpr u8 kUacAcClockMultiplier = 0x0Cu; // UAC 2.0
 
 // Audio Streaming (AS) class-specific interface descriptor subtypes.
 inline constexpr u8 kUacAsGeneral = 0x01u;
 inline constexpr u8 kUacAsFormatType = 0x02u;
 inline constexpr u8 kUacFormatTypeI = 0x01u;
 inline constexpr u16 kUacFormatTagPcm = 0x0001u;
+inline constexpr u32 kUac2FormatPcmBit = 0x00000001u;
 
 // Common USB Audio terminal types.
 inline constexpr u16 kUacTermUsbStreaming = 0x0101u;
@@ -47,8 +51,20 @@ inline constexpr u16 kUacTermMicrophone = 0x0201u;
 inline constexpr u16 kUacTermSpeaker = 0x0301u;
 inline constexpr u16 kUacTermHeadphones = 0x0302u;
 inline constexpr u16 kUacTermHeadset = 0x0402u;
+inline constexpr u16 kUacTermLineConnector = 0x0603u;
+inline constexpr u16 kUacTermSpdif = 0x0605u;
 
-inline constexpr u32 kUsbAudioMaxTerminals = 8u;
+// Realtek ALC4080 / ALC4082 OEM USB Audio 2.0 motherboard vendor IDs.
+inline constexpr u16 kUsbVidRealtek = 0x0BDAu;
+inline constexpr u16 kUsbVidAsus = 0x0B05u;
+inline constexpr u16 kUsbVidMsi = 0x0DB0u;
+inline constexpr u16 kUsbVidMsiAlt = 0x1462u;
+inline constexpr u16 kUsbVidGigabyte = 0x0414u;
+
+inline constexpr u32 kUsbAudioMaxTerminals = 16u;
+inline constexpr u32 kUsbAudioMaxClockSources = 8u;
+inline constexpr u32 kUsbAudioMaxClockSelectors = 4u;
+inline constexpr u32 kUsbAudioMaxClockSelectorPins = 8u;
 inline constexpr u32 kUsbAudioMaxDiscreteRates = 8u;
 inline constexpr u32 kUsbAudioMaxDevices = 4u;
 inline constexpr u32 kUsbAudioRingFrames = 1024u; // 1024 stereo S16 frames = 4096 B
@@ -67,6 +83,30 @@ struct UsbAudioTerminal
     u8 channels;
     u8 source_id;
     bool is_output;
+    u8 assoc_terminal;
+    u8 clock_source_id; // UAC 2.0 bCSourceID (Clock Source or Clock Selector ID)
+    u32 channel_config; // bmChannelConfig
+    u16 controls;       // UAC 2.0 bmControls
+};
+
+struct UsbAudioClockSource
+{
+    u8 id;
+    u8 attributes;      // bmAttributes (bits 1:0 = clock type, bit 2 = SOF sync)
+    u8 controls;        // bmControls (bits 1:0 = freq, bits 3:2 = validity)
+    u8 assoc_terminal;  // bAssocTerminal
+    bool freq_readable; // Clock Frequency Control readable
+    bool freq_writable; // Clock Frequency Control writable
+    bool validity_readable;
+};
+
+struct UsbAudioClockSelector
+{
+    u8 id;
+    u8 pin_count;
+    u8 source_ids[kUsbAudioMaxClockSelectorPins];
+    u8 controls;
+    bool selector_writable; // (controls & 0x03) == 0x03
 };
 
 struct UsbAudioFeatureUnit
@@ -89,7 +129,7 @@ struct UsbAudioFormatDesc
     u16 ep_max_packet;
     u8 ep_interval;
     u8 channels;       // 1 (mono) or 2 (stereo)
-    u8 bit_resolution; // 16 or 24 bits
+    u8 bit_resolution; // 16, 24, or 32 bits
     u8 subslot_bytes;  // 2, 3, or 4 bytes per sample slot
     u8 terminal_link;
     bool continuous_rates;
@@ -97,6 +137,10 @@ struct UsbAudioFormatDesc
     u32 max_sample_rate_hz;
     u8 discrete_rate_count;
     u32 discrete_rates_hz[kUsbAudioMaxDiscreteRates];
+    u8 format_type;     // kUacFormatTypeI (0x01)
+    u32 bm_formats;     // UAC 2.0 AS_GENERAL bmFormats (bit 0 = PCM)
+    u32 channel_config; // UAC 2.0 AS_GENERAL bmChannelConfig
+    u8 clock_source_id; // resolved UAC 2.0 Clock Source ID for this stream
 };
 
 struct UsbAudioDescriptorInfo
@@ -112,6 +156,11 @@ struct UsbAudioDescriptorInfo
     UsbAudioFeatureUnit feature_unit;
     UsbAudioFormatDesc playback;
     UsbAudioFormatDesc capture;
+    u8 ac_category; // UAC 2.0 AC Header bCategory
+    u8 clock_source_count;
+    UsbAudioClockSource clock_sources[kUsbAudioMaxClockSources];
+    u8 clock_selector_count;
+    UsbAudioClockSelector clock_selectors[kUsbAudioMaxClockSelectors];
 };
 
 /// Bounded USB Audio device instance with stereo S16LE ring transport and
@@ -140,10 +189,34 @@ struct UsbAudioDevice
 };
 
 /// Parse a USB Configuration descriptor tree for UAC 1.0 / UAC 2.0 Audio
-/// Control (Header, Input/Output Terminals, Feature Unit, Clock Source) and
-/// Audio Streaming (AS_GENERAL, Type-I FORMAT_TYPE, Isochronous IN/OUT
-/// endpoints). Rejects truncated or malformed descriptor chains cleanly.
+/// Control (Header, Input/Output Terminals, Feature Unit, Clock Source 0x0A,
+/// Clock Selector 0x0B) and Audio Streaming (AS_GENERAL, Type-I FORMAT_TYPE,
+/// Isochronous IN/OUT endpoints). Rejects truncated or malformed descriptor
+/// chains cleanly.
 bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInfo* out);
+
+/// True iff `vendor_id` is a known Realtek ALC4080 / ALC4082 motherboard USB
+/// Audio 2.0 OEM vendor ID (Realtek 0x0BDA, ASUS 0x0B05, MSI 0x0DB0/0x1462,
+/// Gigabyte 0x0414).
+inline constexpr bool UsbAudioIsAlc4080Vendor(u16 vendor_id)
+{
+    return vendor_id == kUsbVidRealtek || vendor_id == kUsbVidAsus || vendor_id == kUsbVidMsi ||
+           vendor_id == kUsbVidMsiAlt || vendor_id == kUsbVidGigabyte;
+}
+
+/// True iff `(vendor_id, product_id)` matches a known Realtek ALC4080/4082
+/// onboard USB Audio 2.0 bridge (AM5 / Intel 600-800 series motherboards).
+bool UsbAudioIsKnownAlc4080Device(u16 vendor_id, u16 product_id);
+
+/// Lookup helpers over a parsed `UsbAudioDescriptorInfo`.
+const UsbAudioTerminal* UsbAudioFindTerminal(const UsbAudioDescriptorInfo& info, u8 terminal_id);
+const UsbAudioClockSource* UsbAudioFindClockSource(const UsbAudioDescriptorInfo& info, u8 clock_id);
+const UsbAudioClockSelector* UsbAudioFindClockSelector(const UsbAudioDescriptorInfo& info, u8 selector_id);
+
+/// Resolve a UAC 2.0 `bCSourceID` (which on Realtek ALC4080 often references a
+/// Clock Selector 0x0B rather than a Clock Source 0x0A directly) to its
+/// underlying Clock Source ID. Cycle-safe (bounded hops); returns 0 if none.
+u8 UsbAudioResolveClockSourceId(const UsbAudioDescriptorInfo& info, u8 clock_entity_id);
 
 /// True iff `fmt` advertises support for `rate_hz` (via continuous range or
 /// discrete frequency list).

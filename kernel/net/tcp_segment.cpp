@@ -14,6 +14,7 @@
  * Callers that enter the state machine are responsible for holding it.
  */
 
+#include "net/ipv6.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
@@ -84,7 +85,7 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_em
         // MSS
         opts[i++] = kOptMss;
         opts[i++] = 4;
-        const u16 mss = kDefaultMss;
+        const u16 mss = t.is_ipv6 ? static_cast<u16>(kDefaultMssV6) : static_cast<u16>(kDefaultMss);
         opts[i++] = u8(mss >> 8);
         opts[i++] = u8(mss & 0xFF);
         // Window scale (RFC-7323). We always advertise 0 on SYN —
@@ -478,6 +479,51 @@ DUETOS_NO_SANITIZE_WRAP bool EcnOnEce(Tcb& t)
     return true;
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TCP_SEG_NOINLINE __declspec(noinline)
+#else
+#define TCP_SEG_NOINLINE __attribute__((noinline))
+#endif
+
+static TCP_SEG_NOINLINE bool SendSegmentV6(const Tcb& t, u8 flags, u8 byte12_off, u8 ip_tos, u32 seq, u32 ack,
+                                           const u8* opt_block, u32 opt_len, const u8* payload, u32 payload_len)
+{
+    constexpr u32 kMaxIpv6TcpBytes = static_cast<u32>(kEthFrameMaxBytes - 14u - kIpv6HeaderBytes);
+    const u32 tcp_header_len = 20u + opt_len;
+    if (tcp_header_len > kMaxIpv6TcpBytes || payload_len > kMaxIpv6TcpBytes - tcp_header_len)
+        return false;
+    const u32 tcp_len = tcp_header_len + payload_len;
+    u8 tcp[kMaxIpv6TcpBytes];
+    tcp[0] = u8(t.local_port >> 8);
+    tcp[1] = u8(t.local_port & 0xFF);
+    tcp[2] = u8(t.peer_port >> 8);
+    tcp[3] = u8(t.peer_port & 0xFF);
+    tcp[4] = u8(seq >> 24);
+    tcp[5] = u8(seq >> 16);
+    tcp[6] = u8(seq >> 8);
+    tcp[7] = u8(seq);
+    tcp[8] = u8(ack >> 24);
+    tcp[9] = u8(ack >> 16);
+    tcp[10] = u8(ack >> 8);
+    tcp[11] = u8(ack);
+    tcp[12] = byte12_off;
+    tcp[13] = flags;
+    const u32 advertised = t.rcv_wnd >> t.rcv_wscale;
+    const u16 win = (advertised > 0xFFFF) ? 0xFFFF : u16(advertised);
+    tcp[14] = u8(win >> 8);
+    tcp[15] = u8(win & 0xFF);
+    tcp[16] = 0;
+    tcp[17] = 0;
+    tcp[18] = 0;
+    tcp[19] = 0;
+    for (u32 i = 0; i < opt_len; ++i)
+        tcp[20 + i] = opt_block[i];
+    for (u32 i = 0; i < payload_len; ++i)
+        tcp[tcp_header_len + i] = payload[i];
+    return ::duetos::net::Ipv6SendTcpSegment(t.interface_binding, t.peer_mac, t.local_mac, t.local_ip6, t.remote_ip6,
+                                             ip_tos, tcp, tcp_len);
+}
+
 bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payload_len)
 {
     if (payload_len > kSegmentBytes)
@@ -488,15 +534,26 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     if (opt_len > sizeof(opt_block))
         return false;
     const u32 tcp_header_len = 20 + opt_len;
-    const u32 frame_len = 14 + 20 + tcp_header_len + payload_len;
-    if (frame_len > kEthFrameMaxBytes)
-        return false;
     // RFC 9768 / RFC 3168 TX transform: fold AE/CWR/ECE into byte 12/13
-    // and select the IP TOS ECN codepoint before checksumming.
+    // and select the IP TOS/Traffic-Class ECN codepoint before checksumming.
     u8 byte12_off = u8((tcp_header_len / 4) << 4);
     const u8 ip_tos = EcnApplyTx(t, byte12_off, flags, payload_len);
     if (emitted_accecn && (flags & kFlagSyn) == 0)
         t.accecn.option_pending = false;
+    if (t.is_ipv6)
+    {
+        const bool ok = SendSegmentV6(t, flags, byte12_off, ip_tos, seq, ack, opt_block, opt_len, payload, payload_len);
+        if (ok)
+        {
+            ++g_stats.segs_tx;
+            if ((flags & kFlagRst) != 0)
+                ++g_stats.rst_tx;
+        }
+        return ok;
+    }
+    const u32 frame_len = 14 + 20 + tcp_header_len + payload_len;
+    if (frame_len > kEthFrameMaxBytes)
+        return false;
     u8 frame[kEthFrameMaxBytes];
     // Ethernet.
     for (u32 i = 0; i < 6; ++i)
@@ -590,6 +647,38 @@ void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& 
     // (SEQ=ACK_in, no-ACK). Otherwise RST carries SEQ=0 + ACK=peer_seq +
     // len; we use the second form so the peer's half-open state can
     // tear down without needing to validate our ACK.
+    u32 seq;
+    u32 ack;
+    u8 flags;
+    if ((peer_flags & kFlagAck) != 0)
+    {
+        seq = peer_ack;
+        ack = 0;
+        flags = kFlagRst;
+    }
+    else
+    {
+        seq = 0;
+        ack = peer_seq + 1;
+        flags = kFlagRst | kFlagAck;
+    }
+    SendSegment(t, flags, seq, ack, nullptr, 0);
+}
+
+void SendStandaloneRstV6(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, const Ipv6Address& peer_ip6,
+                         const Ipv6Address& local_ip6, u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack,
+                         u8 peer_flags)
+{
+    Tcb t = {};
+    t.interface_binding = interface.binding;
+    t.is_ipv6 = true;
+    t.local_ip6 = local_ip6;
+    t.remote_ip6 = peer_ip6;
+    t.local_mac = interface.mac;
+    t.peer_mac = peer_mac;
+    t.local_port = local_port;
+    t.peer_port = peer_port;
+    t.rcv_wnd = 0;
     u32 seq;
     u32 ack;
     u8 flags;
@@ -1819,6 +1908,109 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     child.rtx_deadline = NowTicks() + child.rto_ticks;
 }
 
+void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, const MacAddress& peer_mac,
+                       const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6, u16 peer_port, u16 local_port,
+                       u32 peer_seq, u8 peer_byte12, u8 peer_flags, u8 ip_ecn, const ParsedOptions& po,
+                       sync::IrqFlags& lock_flags)
+{
+    Tcb& parent = g_tcbs[listener_idx];
+    if (parent.backlog_count + parent.syn_backlog_count >= parent.backlog_max)
+    {
+        ++g_stats.backlog_drops;
+        return;
+    }
+    const u32 idx = AllocSlot();
+    if (idx == kTcbCap)
+    {
+        ++g_stats.backlog_drops;
+        return;
+    }
+    Tcb& child = g_tcbs[idx];
+    const u8 gen = u8(child.generation + 1);
+    const TcbId parent_id = MakeId(listener_idx, parent.generation);
+    ResetTcbStorage(child);
+    child.generation = gen;
+    child.in_use = true;
+    child.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, lock_flags);
+    if (!AllocTcbBuffers(child))
+    {
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+    Tcb* current_parent = TcbFromId(parent_id);
+    if (current_parent == nullptr || !current_parent->is_listener || !current_parent->is_ipv6 ||
+        LookupExactV6(interface.binding, dst_ip6, local_port, peer_ip6, peer_port) != kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        FreeTcbBuffers(child);
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    Tcb& parent_after_alloc = *current_parent;
+    if (parent_after_alloc.backlog_count + parent_after_alloc.syn_backlog_count >= parent_after_alloc.backlog_max)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        FreeTcbBuffers(child);
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    child.initializing = false;
+    child.cc_algo = CcAlgo::Cubic;
+    child.bbr = BbrState{};
+    child.is_listener = false;
+    child.is_ipv6 = true;
+    child.state = State::SynRcvd;
+    child.interface_binding = interface.binding;
+    child.local_ip6 = dst_ip6;
+    child.remote_ip6 = peer_ip6;
+    child.local_mac = interface.mac;
+    child.peer_mac = peer_mac;
+    child.local_port = local_port;
+    child.peer_port = peer_port;
+    child.refs = 1;
+    child.parent_listener = parent_id;
+    ++parent_after_alloc.syn_backlog_count;
+    child.iss = GenIsnV6(child.local_ip6, child.local_port, child.remote_ip6, child.peer_port);
+    child.snd_una = child.iss;
+    child.snd_nxt = child.iss + 1;
+    child.snd_wl1 = peer_seq;
+    child.snd_wl2 = 0;
+    child.irs = peer_seq;
+    child.rcv_nxt = peer_seq + 1;
+    {
+        constexpr u16 kMinPeerMss = 536;
+        u16 clamped = (po.mss > 0 && po.mss < kDefaultMssV6) ? po.mss : static_cast<u16>(kDefaultMssV6);
+        if (clamped < kMinPeerMss)
+            clamped = kMinPeerMss;
+        child.mss_send = clamped;
+    }
+    child.cwnd = 4u * child.mss_send;
+    child.peer_supports_wscale = po.has_wscale;
+    child.snd_wscale = po.has_wscale ? po.wscale : 0;
+    child.peer_supports_timestamps = po.has_timestamp;
+    child.peer_supports_sack = po.sack_permitted;
+    if (po.has_timestamp)
+        child.ts_recent = po.tsval;
+    const u8 syn_ace = AccEcnUnpackAce(peer_byte12, peer_flags);
+    AccEcnInitServerOnSyn(child.accecn, syn_ace, ip_ecn);
+    child.ecn_ok = (child.accecn.mode != AccEcnMode::Off);
+    child.ecn_react_seq = child.iss;
+    BucketInsert(idx);
+    SendSegment(child, u8(kFlagSyn | kFlagAck), child.iss, child.rcv_nxt, nullptr, 0);
+    child.rtx_deadline = NowTicks() + child.rto_ticks;
+}
+
 } // namespace internal
 
 void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
@@ -1873,6 +2065,58 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     // Anything else gets an RST (unless it itself is an RST).
     if ((flags & kFlagRst) == 0)
         SendStandaloneRst(interface, peer_mac, peer_ip, src_port, dst_port, seq, ack, flags);
+    sync::SpinLockRelease(g_tcb_lock, lock_flags);
+}
+
+void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6,
+                 const u8* tcp, u64 tcp_len, u8 ip_ecn)
+{
+    using namespace internal;
+    if (tcp == nullptr || tcp_len < 20)
+        return;
+    const StackInterfacePinGuard interface_guard(iface_index);
+    if (!interface_guard)
+        return;
+    const NetInterfaceSnapshot& interface = interface_guard.snapshot();
+    auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+    ++g_stats.segs_rx;
+    const u16 src_port = (u16(tcp[0]) << 8) | u16(tcp[1]);
+    const u16 dst_port = (u16(tcp[2]) << 8) | u16(tcp[3]);
+    const u32 seq = (u32(tcp[4]) << 24) | (u32(tcp[5]) << 16) | (u32(tcp[6]) << 8) | u32(tcp[7]);
+    const u32 ack = (u32(tcp[8]) << 24) | (u32(tcp[9]) << 16) | (u32(tcp[10]) << 8) | u32(tcp[11]);
+    const u8 data_off_bytes = static_cast<u8>((tcp[12] >> 4) * 4);
+    const u8 flags = tcp[13];
+    if (data_off_bytes < 20 || static_cast<u64>(data_off_bytes) > tcp_len)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
+
+    const u32 idx = LookupExactV6(interface.binding, dst_ip6, dst_port, peer_ip6, src_port);
+    if (idx != kTcbCap)
+    {
+        DeliverSegment(idx, peer_mac, Ipv4Address{}, tcp, tcp_len, ip_ecn);
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
+
+    if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) == 0)
+    {
+        const u32 lidx = LookupListenerV6(interface.binding, dst_ip6, dst_port);
+        if (lidx != kTcbCap)
+        {
+            const u8* opts = tcp + 20;
+            const u32 opts_len = static_cast<u32>(data_off_bytes - 20);
+            ParsedOptions po = ParseOptions(opts, opts_len);
+            HandleListenSynV6(lidx, interface, peer_mac, peer_ip6, dst_ip6, src_port, dst_port, seq, tcp[12], flags,
+                              ip_ecn, po, lock_flags);
+            sync::SpinLockRelease(g_tcb_lock, lock_flags);
+            return;
+        }
+    }
+
+    if ((flags & kFlagRst) == 0)
+        SendStandaloneRstV6(interface, peer_mac, peer_ip6, dst_ip6, src_port, dst_port, seq, ack, flags);
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
 }
 

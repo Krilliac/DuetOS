@@ -73,20 +73,23 @@ constinit sync::SpinLock g_pci_config_lock{
 constinit Device g_devices[kMaxDevices] = {};
 constinit u64 g_device_count = 0;
 
-// MCFG / ECAM state. Populated by PciEnumerateInit() if the ACPI
-// MCFG table was found. When non-null, every PciConfigRead*/Write
-// routes through the MMIO region instead of 0xCF8/0xCFC; this is
-// the only way to see devices on bus numbers >= 1 on real PCIe
-// hardware (legacy port IO supports bus 0 only on many boards, and
-// even on q35 the port-IO path races the config-address register
-// on SMP while ECAM is per-function addressable).
-//
-// Bounds: we map McfgEndBus() - McfgStartBus() + 1 buses × 256
-// devices × 8 functions × 4 KiB = (end-start+1) × 1 MiB.
-constinit u64 g_ecam_mmio_phys = 0;
-constinit volatile u8* g_ecam_mmio_virt = nullptr;
-constinit u8 g_ecam_start_bus = 0;
-constinit u8 g_ecam_end_bus = 0;
+// MCFG / ECAM state. Populated by PciEnumerate() from every ACPI MCFG
+// entry (multi-segment capable; up to 64 buses / 64 MiB bounded total
+// MMIO arena budget). When a window covers `(segment=0, addr.bus)`, every
+// PciConfigRead*/Write routes through the flat MMIO region instead of
+// legacy 0xCF8/0xCFC, and 12-bit extended config space (`0x100..0xFFC`)
+// becomes directly readable via `PciConfigReadExt*`.
+struct EcamWindow
+{
+    u64 phys;
+    volatile u8* virt;
+    u16 segment;
+    u8 start_bus;
+    u8 end_bus;
+};
+
+constinit EcamWindow g_ecam_windows[kMaxEcamWindows] = {};
+constinit u32 g_ecam_window_count = 0;
 // Init-once gate, hoisted out of PciEnumerate so PciTeardown can
 // reset it. Init returns early if already enumerated; teardown
 // clears it so a subsequent enumerate runs the bus walk again.
@@ -100,19 +103,17 @@ inline u32 MakeAddress(DeviceAddress addr, u8 offset)
            (static_cast<u32>(addr.function & 0x07) << 8) | (static_cast<u32>(offset & 0xFC));
 }
 
-// ECAM offset within the mapped MMIO aperture. PCIe spec §7.2.2:
-// per-bus (relative to start_bus) stride 1 MiB, per-device 32 KiB,
-// per-function 4 KiB, per-register byte-addressable up to 4 KiB.
-inline u64 EcamOffset(DeviceAddress addr, u16 offset)
+inline const EcamWindow* FindEcamWindow(u16 segment, u8 bus)
 {
-    const u32 rel_bus = u32(addr.bus) - u32(g_ecam_start_bus);
-    return (u64(rel_bus) << 20) | (u64(addr.device & 0x1F) << 15) | (u64(addr.function & 0x07) << 12) |
-           u64(offset & 0xFFF);
-}
-
-inline bool EcamCovers(DeviceAddress addr)
-{
-    return g_ecam_mmio_virt != nullptr && addr.bus >= g_ecam_start_bus && addr.bus <= g_ecam_end_bus;
+    for (u32 i = 0; i < g_ecam_window_count; ++i)
+    {
+        const EcamWindow& w = g_ecam_windows[i];
+        if (w.virt != nullptr && w.segment == segment && bus >= w.start_bus && bus <= w.end_bus)
+        {
+            return &w;
+        }
+    }
+    return nullptr;
 }
 
 // Callers must hold g_pci_config_lock. Keeping both ECAM and legacy
@@ -120,10 +121,11 @@ inline bool EcamCovers(DeviceAddress addr)
 // transaction rather than a collection of individually atomic accesses.
 u32 PciConfigRead32LockHeld(DeviceAddress addr, u8 offset)
 {
-    if (EcamCovers(addr))
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win != nullptr)
     {
-        const u64 off = EcamOffset(addr, u16(offset) & 0xFFCu);
-        return *reinterpret_cast<const volatile u32*>(g_ecam_mmio_virt + off);
+        const u64 off = detail::EcamByteOffset(win->start_bus, addr, static_cast<u16>(offset & 0xFCu));
+        return *reinterpret_cast<const volatile u32*>(win->virt + off);
     }
 
     const u32 address = MakeAddress(addr, offset);
@@ -133,14 +135,34 @@ u32 PciConfigRead32LockHeld(DeviceAddress addr, u8 offset)
     return value;
 }
 
+u32 PciConfigReadExt32LockHeld(DeviceAddress addr, u16 offset)
+{
+    if (offset >= 0x1000u)
+    {
+        return 0xFFFFFFFFu;
+    }
+    if (offset < 0x100u)
+    {
+        return PciConfigRead32LockHeld(addr, static_cast<u8>(offset));
+    }
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win == nullptr)
+    {
+        return 0xFFFFFFFFu;
+    }
+    const u64 off = detail::EcamByteOffset(win->start_bus, addr, static_cast<u16>(offset & 0xFFCu));
+    return *reinterpret_cast<const volatile u32*>(win->virt + off);
+}
+
 // Callers must hold g_pci_config_lock and must have passed the ME/PSP
 // write fence before entering the transaction.
 void PciConfigWrite32LockHeld(DeviceAddress addr, u8 offset, u32 value)
 {
-    if (EcamCovers(addr))
+    const EcamWindow* win = FindEcamWindow(0u, addr.bus);
+    if (win != nullptr)
     {
-        const u64 off = EcamOffset(addr, u16(offset) & 0xFFCu);
-        *reinterpret_cast<volatile u32*>(g_ecam_mmio_virt + off) = value;
+        const u64 off = detail::EcamByteOffset(win->start_bus, addr, static_cast<u16>(offset & 0xFCu));
+        *reinterpret_cast<volatile u32*>(win->virt + off) = value;
         return;
     }
 
@@ -208,6 +230,34 @@ void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value)
     }
     sync::SpinLockGuard guard(g_pci_config_lock);
     PciConfigWrite32LockHeld(addr, offset, value);
+}
+
+u32 PciConfigReadExt32(DeviceAddress addr, u16 offset)
+{
+    sync::SpinLockGuard guard(g_pci_config_lock);
+    return PciConfigReadExt32LockHeld(addr, offset);
+}
+
+u16 PciConfigReadExt16(DeviceAddress addr, u16 offset)
+{
+    if (offset >= 0x1000u)
+    {
+        return 0xFFFFu;
+    }
+    const u32 word = PciConfigReadExt32(addr, static_cast<u16>(offset & 0xFFCu));
+    const u32 shift = static_cast<u32>(offset & 0x02u) * 8u;
+    return static_cast<u16>((word >> shift) & 0xFFFFu);
+}
+
+u8 PciConfigReadExt8(DeviceAddress addr, u16 offset)
+{
+    if (offset >= 0x1000u)
+    {
+        return 0xFFu;
+    }
+    const u32 word = PciConfigReadExt32(addr, static_cast<u16>(offset & 0xFFCu));
+    const u32 shift = static_cast<u32>(offset & 0x03u) * 8u;
+    return static_cast<u8>((word >> shift) & 0xFFu);
 }
 
 Bar PciReadBar(DeviceAddress addr, u8 index)
@@ -601,20 +651,107 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id)
 
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id)
 {
-    // PCIe extended caps live in ECAM (offset 0x100+). The legacy
-    // I/O-port mechanism (PORT_CONFIG_ADDRESS) only addresses the
-    // first 256 bytes; without an MMCONFIG mapping for this device
-    // we can't read the extended chain. Return 0 to signal "no
-    // ext-cap surface" so callers fall back to whatever path
-    // doesn't require AER / SR-IOV / ATS.
-    //
-    // A future slice that adds an MMCONFIG-routed read primitive
-    // (PciEcamRead*) would materialise [0..4096] into a 4 KiB
-    // buffer and call duetos_pci_caps_find_extended on it; the
-    // Rust walker doesn't care which path the bytes came from.
-    (void)addr;
-    (void)ext_cap_id;
-    return 0;
+    if (ext_cap_id == 0u)
+    {
+        return 0u;
+    }
+
+    // Walk PCIe extended capabilities (0x100..0xFFC) directly via bounded
+    // 32-bit ECAM reads with cycle protection. Legacy CF8/CFC devices return
+    // 0xFFFFFFFF at 0x100 and terminate immediately on hop 0.
+    u8 visited[128]{};
+    u16 cursor = 0x100u;
+    for (u32 hop = 0u; hop < 256u; ++hop)
+    {
+        if (cursor < 0x100u || cursor > 0xFFCu || (cursor & 0x3u) != 0u)
+        {
+            return 0u;
+        }
+        const u32 slot = static_cast<u32>(cursor >> 2u);
+        if ((visited[slot >> 3u] & static_cast<u8>(1u << (slot & 7u))) != 0u)
+        {
+            return 0u;
+        }
+        visited[slot >> 3u] |= static_cast<u8>(1u << (slot & 7u));
+
+        const u32 raw = PciConfigReadExt32(addr, cursor);
+        const detail::PcieExtCapHeader hdr = detail::DecodeExtCapHeader(raw, cursor);
+        if (!hdr.valid)
+        {
+            return 0u;
+        }
+        if (hdr.cap_id == ext_cap_id)
+        {
+            return cursor;
+        }
+        if (hdr.next_offset == 0u)
+        {
+            return 0u;
+        }
+        cursor = hdr.next_offset;
+    }
+    return 0u;
+}
+
+bool PciReadPcieLinkInfo(DeviceAddress addr, PcieLinkInfo* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    *out = PcieLinkInfo{};
+    const u8 cap = PciFindCapability(addr, kPciCapPcie);
+    if (cap == 0u || cap > 0xECu)
+    {
+        return false;
+    }
+    const u16 pcie_caps = PciConfigRead16(addr, static_cast<u8>(cap + 0x02u));
+    const u32 dev_caps = PciConfigRead32(addr, static_cast<u8>(cap + 0x04u));
+    const u16 dev_ctrl = PciConfigRead16(addr, static_cast<u8>(cap + 0x08u));
+    const u32 link_caps = PciConfigRead32(addr, static_cast<u8>(cap + 0x0Cu));
+    const u16 link_status = PciConfigRead16(addr, static_cast<u8>(cap + 0x12u));
+    *out = detail::DecodePcieLinkInfo(cap, pcie_caps, dev_caps, dev_ctrl, link_caps, link_status);
+    return true;
+}
+
+bool PciReadResizableBarInfo(DeviceAddress addr, PcieResizableBarInfo* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    *out = PcieResizableBarInfo{};
+    const u16 off = PciFindExtCapability(addr, kPciExtCapResizableBar);
+    if (off == 0u || off > 0xFF0u)
+    {
+        return false;
+    }
+    const u32 ctrl0 = PciConfigReadExt32(addr, static_cast<u16>(off + 8u));
+    const u8 count = detail::DecodeRebarEntryCount(ctrl0);
+    if (count == 0u)
+    {
+        return false;
+    }
+    out->ext_cap_offset = off;
+    u8 valid_entries = 0u;
+    for (u8 i = 0u; i < count; ++i)
+    {
+        const u16 entry_off = static_cast<u16>(off + 4u + static_cast<u16>(i) * 8u);
+        if (entry_off > 0xFF8u)
+        {
+            break;
+        }
+        const u32 cap_reg = PciConfigReadExt32(addr, entry_off);
+        const u32 ctrl_reg = PciConfigReadExt32(addr, static_cast<u16>(entry_off + 4u));
+        const PcieResizableBarEntry entry = detail::DecodeRebarEntry(cap_reg, ctrl_reg);
+        if (entry.bar_index >= 6u)
+        {
+            continue;
+        }
+        out->entries[valid_entries++] = entry;
+    }
+    out->entry_count = valid_entries;
+    return valid_entries > 0u;
 }
 
 u64 PciDeviceCount()
@@ -916,55 +1053,91 @@ void PciEnumerate()
     }
     g_pci_enumerated = true;
 
-    // If ACPI parsed an MCFG table, map the ECAM aperture into the
-    // kernel MMIO arena. ECAM covers (end_bus - start_bus + 1) MiB
-    // of physical space; cap the mapping at the MMIO arena budget
-    // so a firmware reporting 256 MiB doesn't burn the entire
-    // arena on a bus range we'll never fully populate.
-    const u64 mcfg_base = ::duetos::acpi::McfgAddress();
-    const u8 mcfg_start = ::duetos::acpi::McfgStartBus();
-    const u8 mcfg_end = ::duetos::acpi::McfgEndBus();
-    if (mcfg_base != 0 && mcfg_end >= mcfg_start)
+    // Map ACPI MCFG ECAM apertures into the kernel MMIO arena within a
+    // bounded 64 MiB total budget (up to 64 buses per segment entry) so
+    // real desktop/laptop PCIe hierarchies beyond bus 15 are reachable
+    // without exhausting the 512 MiB MMIO arena.
+    auto map_mcfg_record = [](const ::duetos::acpi::McfgRecord& rec, u64& remaining_budget)
     {
-        const u64 bus_count = u64(mcfg_end - mcfg_start) + 1;
-        constexpr u64 kMaxEcamBytes = 16ULL * 1024 * 1024; // 16 MiB = 16 buses
-        u64 wanted = bus_count << 20;                      // 1 MiB per bus
-        if (wanted > kMaxEcamBytes)
-            wanted = kMaxEcamBytes;
-        void* virt = mm::MapMmio(mcfg_base, wanted);
+        if (g_ecam_window_count >= kMaxEcamWindows)
+        {
+            return;
+        }
+        const detail::EcamWindowPlan plan = detail::PlanEcamWindow(
+            rec.base_address, rec.segment_group, rec.start_bus, rec.end_bus, remaining_budget, kMaxEcamBytesPerEntry);
+        if (!plan.valid)
+        {
+            return;
+        }
+
+        // Graceful fallback if the MMIO arena is tight: halve the requested
+        // bus window down to a 16 MiB floor before giving up.
+        u64 try_bytes = plan.map_bytes;
+        void* virt = mm::MapMmio(plan.phys_base, try_bytes);
+        while (virt == nullptr && try_bytes > (16ULL << 20u))
+        {
+            try_bytes >>= 1u;
+            virt = mm::MapMmio(plan.phys_base, try_bytes);
+        }
         if (virt != nullptr)
         {
-            g_ecam_mmio_phys = mcfg_base;
-            g_ecam_mmio_virt = static_cast<volatile u8*>(virt);
-            g_ecam_start_bus = mcfg_start;
-            // Recompute end_bus if the aperture was clamped; we
-            // can only reach (wanted / 1 MiB) buses from start_bus.
-            const u64 mapped_buses = wanted >> 20;
-            g_ecam_end_bus = u8(mcfg_start + mapped_buses - 1);
-            arch::SerialWrite("[pci] ECAM online base=");
-            arch::SerialWriteHex(mcfg_base);
+            const u64 mapped_buses = try_bytes >> 20u;
+            const u8 end_bus = static_cast<u8>(static_cast<u64>(plan.start_bus) + mapped_buses - 1ULL);
+            g_ecam_windows[g_ecam_window_count++] = EcamWindow{
+                .phys = plan.phys_base,
+                .virt = static_cast<volatile u8*>(virt),
+                .segment = plan.segment_group,
+                .start_bus = plan.start_bus,
+                .end_bus = end_bus,
+            };
+            remaining_budget = (remaining_budget >= try_bytes) ? (remaining_budget - try_bytes) : 0ULL;
+
+            arch::SerialWrite("[pci] ECAM online seg=");
+            arch::SerialWriteHex(plan.segment_group);
+            arch::SerialWrite(" base=");
+            arch::SerialWriteHex(plan.phys_base);
             arch::SerialWrite(" buses=");
-            arch::SerialWriteHex(u32(g_ecam_start_bus));
+            arch::SerialWriteHex(u32(plan.start_bus));
             arch::SerialWrite("..");
-            arch::SerialWriteHex(u32(g_ecam_end_bus));
+            arch::SerialWriteHex(u32(end_bus));
             arch::SerialWrite(" virt=");
             arch::SerialWriteHex(reinterpret_cast<u64>(virt));
             arch::SerialWrite("\n");
         }
         else
         {
-            // ACPI advertised an MCFG aperture but our paging path
-            // couldn't map it — almost always a kernel-side bug
-            // (insufficient direct-map coverage, conflicting region).
-            // We continue in port-IO mode (bus 0 only), but the bus
-            // sweep WILL miss devices behind any bridge; route this
-            // through klog so the regression is visible in the ring
-            // buffer and any post-mortem rather than buried in
-            // boot-only serial chatter.
-            KLOG_WARN_V("drivers/pci", "MCFG present but MapMmio failed — falling back to port-IO (base)", mcfg_base);
+            KLOG_WARN_V("drivers/pci", "MCFG present but MapMmio failed — falling back to port-IO (base)",
+                        plan.phys_base);
+        }
+    };
+
+    u64 ecam_budget = kMaxEcamTotalBytes;
+    const u32 mcfg_count = ::duetos::acpi::McfgEntryCount();
+    if (mcfg_count > 0u)
+    {
+        for (u32 i = 0u; i < mcfg_count; ++i)
+        {
+            map_mcfg_record(::duetos::acpi::McfgEntry(i), ecam_budget);
         }
     }
     else
+    {
+        const u64 mcfg_base = ::duetos::acpi::McfgAddress();
+        const u8 mcfg_start = ::duetos::acpi::McfgStartBus();
+        const u8 mcfg_end = ::duetos::acpi::McfgEndBus();
+        if (mcfg_base != 0ULL && mcfg_end >= mcfg_start)
+        {
+            const ::duetos::acpi::McfgRecord fallback_rec{
+                .base_address = mcfg_base,
+                .segment_group = 0u,
+                .start_bus = mcfg_start,
+                .end_bus = mcfg_end,
+            };
+            map_mcfg_record(fallback_rec, ecam_budget);
+        }
+    }
+
+    if (g_ecam_window_count == 0u)
     {
         // No MCFG at all — typical on QEMU TCG or very old firmware.
         // Not an error; logged at info so a regression that hides a
@@ -974,24 +1147,29 @@ void PciEnumerate()
     }
 
     // Walk bus 0 first; recursive bridge descent picks up the rest
-    // of the tree. When ECAM is online we cap at its end_bus; with
-    // port-IO only, stick to bus 0 (the actual reachable range).
+    // of the tree. When ECAM is online we also sweep every mapped
+    // segment-0 ECAM bus as a safety net for multi-root / hot-add layouts.
     u8 visited[32] = {};
     u8 highest = 0;
     EnumerateBus(0, highest, visited, 0);
-    // Some firmwares publish devices on buses reachable via MCFG
-    // that aren't behind a bridge we can find (multi-root, NUMA
-    // hot-add, buggy ACPI). If ECAM is live, sweep every declared
-    // bus as a safety net — empty slots return 0xFFFF instantly so
-    // the cost is (end_bus - start_bus + 1) × 32 MMIO reads.
-    if (g_ecam_mmio_virt != nullptr)
+    for (u32 w = 0u; w < g_ecam_window_count; ++w)
     {
-        for (u32 bus = u32(g_ecam_start_bus); bus <= u32(g_ecam_end_bus); ++bus)
+        if (g_ecam_windows[w].segment != 0u || g_ecam_windows[w].virt == nullptr)
         {
-            if (bus == 0 || BusVisited(visited, static_cast<u8>(bus)))
-                continue; // already walked
+            continue;
+        }
+        for (u32 bus = u32(g_ecam_windows[w].start_bus); bus <= u32(g_ecam_windows[w].end_bus); ++bus)
+        {
+            if (g_device_count >= kMaxDevices)
+            {
+                break;
+            }
+            if (bus == 0u || BusVisited(visited, static_cast<u8>(bus)))
+            {
+                continue;
+            }
             u8 stub = 0;
-            EnumerateBus(u8(bus), stub, visited, 0);
+            EnumerateBus(static_cast<u8>(bus), stub, visited, 0);
         }
     }
 
@@ -1031,20 +1209,30 @@ void PciEnumerate()
         }
         arch::SerialWrite(")");
 
-        // BAR0 — the "main" MMIO window for most endpoints. Header-type-1
-        // bridges have different layout (only 2 BARs, then secondary-bus
-        // fields); skip them to avoid printing bogus "BARs" decoded from
-        // bridge-control registers.
+        // Type-0 endpoints expose up to 6 BAR slots (64-bit BARs consume two
+        // adjacent slots). Inspect every slot so >4 GiB 64-bit GPU/ReBAR/NVMe
+        // apertures on BAR1/BAR2+ surface cleanly in the boot log while
+        // preserving the exact `bar0=` tag format.
         if ((d.header_type & 0x7F) == 0x00)
         {
-            const Bar bar0 = PciReadBar(d.addr, 0);
-            if (bar0.size != 0)
+            for (u8 slot = 0u; slot < 6u;)
             {
-                arch::SerialWrite(" bar0=");
-                arch::SerialWriteHex(bar0.address);
-                arch::SerialWrite("/");
-                arch::SerialWriteHex(bar0.size);
-                arch::SerialWrite(bar0.is_io ? "(io)" : bar0.is_64bit ? "(m64)" : "(m32)");
+                const Bar bar = PciReadBar(d.addr, slot);
+                if (bar.size != 0ULL)
+                {
+                    arch::SerialWrite(" bar");
+                    arch::SerialWriteByte(static_cast<u8>('0' + slot));
+                    arch::SerialWrite("=");
+                    arch::SerialWriteHex(bar.address);
+                    arch::SerialWrite("/");
+                    arch::SerialWriteHex(bar.size);
+                    arch::SerialWrite(bar.is_io ? "(io)" : bar.is_64bit ? "(m64)" : "(m32)");
+                    if (detail::BarIsAbove4GiB(bar))
+                    {
+                        arch::SerialWrite(">4g");
+                    }
+                }
+                slot = static_cast<u8>(slot + (bar.is_64bit ? 2u : 1u));
             }
 
             // Short capability summary: print IDs we recognise.
@@ -1059,6 +1247,18 @@ void PciEnumerate()
             if (PciFindCapability(d.addr, kPciCapPcie) != 0)
             {
                 arch::SerialWrite(" pcie");
+                PcieLinkInfo link{};
+                if (PciReadPcieLinkInfo(d.addr, &link) && link.current_link_gen != 0u && link.current_link_width != 0u)
+                {
+                    arch::SerialWrite(" link=");
+                    arch::SerialWrite(detail::PcieLinkGenName(link.current_link_gen));
+                    arch::SerialWrite("x");
+                    arch::SerialWriteHex(link.current_link_width);
+                }
+            }
+            if (PciFindExtCapability(d.addr, kPciExtCapResizableBar) != 0u)
+            {
+                arch::SerialWrite(" rebar");
             }
         }
         arch::SerialWrite("\n");
@@ -1078,14 +1278,15 @@ void PciTeardown()
         g_devices[i] = Device{};
     }
     g_device_count = 0;
-    // Forget the ECAM aperture. The MMIO mapping leaks because
+    // Forget every ECAM aperture. The MMIO mapping leaks because
     // the kernel arena is a bump allocator (same caveat the
     // framebuffer teardown documents). A future slice that
     // adds a real MMIO unmap path can wire it in here.
-    g_ecam_mmio_phys = 0;
-    g_ecam_mmio_virt = nullptr;
-    g_ecam_start_bus = 0;
-    g_ecam_end_bus = 0;
+    for (u32 i = 0u; i < kMaxEcamWindows; ++i)
+    {
+        g_ecam_windows[i] = EcamWindow{};
+    }
+    g_ecam_window_count = 0u;
     g_pci_enumerated = false;
     KLOG_INFO("drivers/pci", "teardown — bus enumeration cleared");
 }

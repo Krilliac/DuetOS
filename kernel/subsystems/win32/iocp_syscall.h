@@ -29,6 +29,67 @@ struct IocpPort;
 namespace duetos::subsystems::win32
 {
 
+/// Scheduler timer period in milliseconds (100 Hz).
+inline constexpr u64 kIocpMsPerTick = 10;
+
+/// Win32 INFINITE timeout sentinel (`0xFFFFFFFF`).
+inline constexpr u64 kIocpInfiniteMs = 0xFFFFFFFFu;
+
+/// Sentinel infinite tick count (matches `ipc::kIocpTimeoutInfinite`).
+inline constexpr u64 kIocpTimeoutInfiniteTicks = ~u64{0};
+
+/// Reserved flag bit in `SysIocpRemove`'s `timeout_ms` parameter requesting
+/// alertable wait awareness for 64-bit callers (`low 32 bits` = Win32 timeout
+/// `0..0xFFFFFFFF`). Legacy 32-bit `DWORD` values and legacy `(u64)-1`
+/// (`~u64{0}`) remain strictly non-alertable for full ABI compatibility.
+inline constexpr u64 kIocpRemoveFlagAlertable = (u64{1} << 62);
+
+/// Return codes for `SysIocpRemove` (backward-compatible with legacy 1/0/-1):
+///   `1`  — packet dequeued and copied to user buffers
+///   `0`  — timeout elapsed / empty non-blocking probe
+///   `2`  — alertable wait interrupted by pending user APC (only when alertable)
+///   `3`  — alertable wait interrupted by kernel thread alert (only when alertable)
+///   `-1` — invalid handle, probe/copy fault, or task cancellation
+///   `-2` — port closed while waiting (`ERROR_ABANDONED_WAIT_0`)
+inline constexpr i64 kIocpRemoveDequeued = 1;
+inline constexpr i64 kIocpRemoveTimedOut = 0;
+inline constexpr i64 kIocpRemoveUserApc = 2;
+inline constexpr i64 kIocpRemoveAlerted = 3;
+inline constexpr i64 kIocpRemoveInvalid = -1;
+inline constexpr i64 kIocpRemoveAbandoned = -2;
+
+/// Return true iff `raw_timeout_arg` requests alertable IOCP wait semantics.
+/// Legacy `(u64)-1` (`~u64{0}`) is never treated as alertable.
+inline constexpr bool IocpTimeoutArgIsAlertable(u64 raw_timeout_arg)
+{
+    return raw_timeout_arg != ~u64{0} && (raw_timeout_arg & kIocpRemoveFlagAlertable) != 0;
+}
+
+/// Extract the Win32 millisecond timeout from `raw_timeout_arg`, stripping any
+/// high reserved flag bits while preserving `~u64{0}` as `kIocpInfiniteMs`.
+inline constexpr u64 IocpTimeoutArgMs(u64 raw_timeout_arg)
+{
+    return (raw_timeout_arg == ~u64{0}) ? kIocpInfiniteMs : (raw_timeout_arg & 0xFFFFFFFFu);
+}
+
+/// Convert a Win32 millisecond timeout to 100 Hz scheduler ticks:
+///   - `0`                  -> `0` (non-blocking probe)
+///   - `>= kIocpInfiniteMs` -> `kIocpTimeoutInfiniteTicks`
+///   - `1..9`               -> `1` (ceil rounding; never truncates to 0)
+///   - general `ms`         -> `(ms + 9) / 10`
+inline constexpr u64 IocpTimeoutMsToTicks(u64 timeout_ms)
+{
+    if (timeout_ms == 0)
+    {
+        return 0;
+    }
+    if (timeout_ms >= kIocpInfiniteMs)
+    {
+        return kIocpTimeoutInfiniteTicks;
+    }
+    return (timeout_ms + (kIocpMsPerTick - 1)) / kIocpMsPerTick;
+}
+
 /// Detach a Win32 IOCP handle from `proc->kobj_handles`, close the underlying
 /// `ipc::IocpPort` (waking parked `IocpWait` consumers) ONLY when the last live
 /// handle-table reference has been detached (`KObjectHandleCount == 0`), and

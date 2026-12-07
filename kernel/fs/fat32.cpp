@@ -818,12 +818,14 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
     u32 log_root_cluster = 0;
     u32 log_data_start = 0;
 
+    const bool want_read_only = !drivers::storage::BlockDeviceIsWritable(block_handle);
+
     {
         Fat32MountGuard guard;
         for (u32 i = 0; i < kMaxVolumes; ++i)
         {
             if (AtomicLoadRelaxed(&g_volume_used[i]) && g_volumes[i].block_handle == block_handle &&
-                !g_volumes[i].read_only)
+                g_volumes[i].read_only == want_read_only)
             {
                 adopted_slot = i;
                 outcome = Outcome::AlreadyMounted;
@@ -855,7 +857,7 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
                 }
                 else
                 {
-                    v.read_only = false;
+                    v.read_only = want_read_only;
                     g_volume_locks[slot].alloc_rover = 2;
                     Fat32InvalidateFatCache(&v);
                     if (!WalkRootIntoSnapshot(v, v.root_cluster))

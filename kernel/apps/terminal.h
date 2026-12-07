@@ -261,6 +261,86 @@ duetos::u32 TerminalPumpPtySession(duetos::drivers::video::ConsoleSessionId sid)
 /// sessions (`DevPtsRead` -> `TerminalFeedBytesSession`). Returns total bytes pumped.
 duetos::u32 TerminalPumpPtySessions();
 
+// ---------------------------------------------------------------
+// Direct Usershell PTY Slave Attachment (Wave 23).
+//
+// Coordinates attaching a `usershell` slave endpoint to a PTY-backed
+// Terminal session:
+//   - Prevents master/slave double-echo by coordinating `PtyTermios`
+//     (`TerminalEchoMode::ShellLocalEcho` disables PTY ECHO/ICANON so
+//     `usershell` is the sole echoer; `PtyLineDisciplineEcho` keeps PTY
+//     ECHO active and instructs `usershell` to suppress local echo).
+//   - Exposes live `TIOCGWINSZ` geometry queries and `SIGWINCH` resize
+//     notifications whenever `TerminalResizeSession` updates the grid.
+//   - Restores pre-attach termios and releases owned slave handles cleanly
+//     on explicit detach, session close, or master-read EOF.
+// ---------------------------------------------------------------
+
+enum class TerminalEchoMode : duetos::u8
+{
+    /// Disable PTY ECHO/ICANON/ISIG while keeping ONLCR/ICRNL so `usershell`
+    /// owns interactive line editing and echoes each character exactly once.
+    ShellLocalEcho = 0u,
+    /// Keep PTY canonical line discipline + ECHO enabled; `usershell` suppresses
+    /// local character echo so only the PTY echoes.
+    PtyLineDisciplineEcho = 1u,
+};
+
+using TerminalResizeNotifyFn = void (*)(duetos::drivers::video::ConsoleSessionId sid,
+                                        const duetos::drivers::tty::DevPtsWinsize& winsize, void* user_ctx);
+
+struct TerminalUsershellAttachment
+{
+    bool attached = false;
+    bool eof_detached = false;
+    bool pty_echo_enabled = false;
+    bool shell_local_echo = true;
+    duetos::u32 pts_id = duetos::drivers::tty::kInvalidPtyId;
+    duetos::u32 shell_pid = 0u;
+    duetos::drivers::tty::DevPtsHandle slave_handle = duetos::drivers::tty::kInvalidDevPtsHandle;
+    duetos::drivers::tty::DevPtsWinsize winsize{};
+    duetos::u32 resize_generation = 0u;
+    bool resize_pending = false;
+};
+
+/// Attach a `usershell` PTY slave endpoint to an existing PTY-backed Terminal
+/// session `sid`. Unlocks the slave if locked, opens `/dev/pts/<N>` for
+/// `shell_pid` (unless `existing_slave` is already a valid Slave handle on the
+/// same PTY pair), coordinates termios per `echo_mode` to prevent double-echo,
+/// queries initial `TIOCGWINSZ`, and registers a `SIGWINCH` resize observer.
+bool TerminalAttachUsershellSlave(
+    duetos::drivers::video::ConsoleSessionId sid, duetos::u32 shell_pid = 0u,
+    TerminalEchoMode echo_mode = TerminalEchoMode::ShellLocalEcho,
+    TerminalUsershellAttachment* out_attachment = nullptr,
+    duetos::drivers::tty::DevPtsHandle existing_slave = duetos::drivers::tty::kInvalidDevPtsHandle,
+    bool owns_slave = true);
+
+/// Register (or clear with `cb == nullptr`) a resize notification callback for
+/// an attached usershell slave on session `sid`.
+bool TerminalSetUsershellResizeCallback(duetos::drivers::video::ConsoleSessionId sid, TerminalResizeNotifyFn cb,
+                                        void* user_ctx = nullptr);
+
+/// Query the attached usershell slave's live window geometry via `TIOCGWINSZ`
+/// and optionally return the current resize generation counter.
+bool TerminalGetUsershellWinsize(duetos::drivers::video::ConsoleSessionId sid,
+                                 duetos::drivers::tty::DevPtsWinsize* out_ws, duetos::u32* out_resize_gen = nullptr);
+
+/// Consume a pending resize notification for an attached usershell slave on
+/// `sid`. Returns true iff a resize occurred since the previous consumption
+/// and populates `*out_ws` from live `TIOCGWINSZ`.
+bool TerminalConsumeUsershellResize(duetos::drivers::video::ConsoleSessionId sid,
+                                    duetos::drivers::tty::DevPtsWinsize* out_ws);
+
+/// Snapshot the usershell attachment status for open session `sid` (including
+/// `eof_detached` after an automatic EOF detach).
+bool TerminalGetUsershellAttachment(duetos::drivers::video::ConsoleSessionId sid,
+                                    TerminalUsershellAttachment* out_attachment);
+
+/// Detach an attached usershell slave from `sid`, clearing its `SIGWINCH`
+/// callback, restoring pre-attach termios when the master is still live, and
+/// closing the slave handle if owned by the session.
+bool TerminalDetachUsershellSlave(duetos::drivers::video::ConsoleSessionId sid);
+
 /// Return the current localized Terminal header chrome buffer.
 const char* TerminalHeaderText();
 

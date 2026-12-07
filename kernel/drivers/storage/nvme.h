@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/storage/nvme_ns.h"
+#include "drivers/storage/nvme_quirks.h"
 #include "power/suspend.h"
 #include "util/types.h"
 
@@ -75,13 +76,19 @@
 namespace duetos::drivers::storage
 {
 
-/// Discover and bring up the first NVMe controller on the PCI
-/// bus. Registers the controller's namespace 1 as a block device
-/// on success. Logs one banner line per phase so boot-log grep
-/// can follow progress. No-op when no NVMe controller exists.
-/// Idempotent: returns early when the controller is already
-/// online (the fault-domain restart path runs Teardown first).
+/// Discover and bring up up to `kMaxNvmeControllers` (4) NVMe controllers
+/// on the PCI bus. Registers each controller's active namespaces as block
+/// devices (`nvme0n1..n8`, `nvme1n1..n8`, ...). Logs one banner line per
+/// phase so boot-log grep can follow progress. No-op when no NVMe
+/// controller exists. Idempotent: returns early when already initialized
+/// (the fault-domain restart path runs Teardown first).
 void NvmeInit();
+
+/// Global fail-closed write lock (`no-disk-write=1` cmdline safety).
+/// When enabled, refuses all NVMe block writes, discards, and panic-time
+/// crash-dump / fix-journal disk writes with zero hardware commands issued.
+void NvmeSetNoDiskWrite(bool enable);
+bool NvmeNoDiskWriteEnabled();
 
 /// Free the controller's DMA-backed queues, staging buffer, and
 /// PRP list, then reset every cached field so a subsequent
@@ -237,6 +244,39 @@ const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx);
 /// Block-layer handle for active namespace slot `idx` (0 .. NvmeNamespaceCount()-1).
 /// Returns kBlockHandleInvalid (0xFFFFFFFFu) when offline or `idx` is out of range.
 u32 NvmeBlockHandleAt(u32 idx);
+
+// -------------------------------------------------------------
+// Multi-controller (0 .. kMaxNvmeControllers-1) & telemetry surface (Wave 23).
+// -------------------------------------------------------------
+
+/// Number of discovered NVMe controllers tracked by the driver (0..kMaxNvmeControllers).
+u32 NvmeControllerCount();
+
+/// True iff controller slot `ctrl_idx` is currently online.
+bool NvmeControllerOnline(u32 ctrl_idx);
+
+/// Number of active namespaces on controller `ctrl_idx`.
+u32 NvmeControllerNamespaceCount(u32 ctrl_idx);
+
+/// Read-only descriptor for namespace `ns_idx` on controller `ctrl_idx`.
+const NvmeNamespaceDesc* NvmeControllerNamespaceInfo(u32 ctrl_idx, u32 ns_idx);
+
+/// Block-layer handle for namespace `ns_idx` on controller `ctrl_idx`.
+u32 NvmeControllerBlockHandleAt(u32 ctrl_idx, u32 ns_idx);
+
+/// Read-only Identify Controller capability snapshot (HMB/APST/MDTS/SANICAP/VWC)
+/// for controller `ctrl_idx`, or nullptr if out of range / not initialized.
+const NvmeControllerCaps* NvmeControllerCapsInfo(u32 ctrl_idx);
+
+/// Read-only CMB (Controller Memory Buffer) decode for controller `ctrl_idx`,
+/// or nullptr if out of range / not initialized.
+const NvmeCmbInfo* NvmeControllerCmbInfo(u32 ctrl_idx);
+
+/// Issue a read-only Admin `Get Log Page` (LID 0x02 SMART/Health Information)
+/// command against controller `ctrl_idx` and decode into `*out`. Returns true
+/// on success; safe to call on any online controller (returns false when
+/// offline, out of range, or unsupported).
+bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out);
 
 /// First LBA of the reserved crash-dump region — the start of the
 /// DuetOS-owned kDuetCrashDumpTypeGuid partition, bounds-checked sane.

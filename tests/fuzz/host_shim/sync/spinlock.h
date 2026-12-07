@@ -2,6 +2,10 @@
 
 #include "util/types.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 namespace duetos::sync
 {
 // Field-for-field mirror of kernel/sync/spinlock.h's SpinLock.
@@ -30,10 +34,20 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
     // as real atomics so their production critical sections remain serialized
     // and ThreadSanitizer can observe the acquire/release edge. LibFuzzer does
     // not define DUETOS_HOST_TEST and keeps the cheaper single-threaded shim.
+#if defined(_MSC_VER) && !defined(__clang__)
+    static_assert(sizeof(lock.next_ticket) == sizeof(long), "SpinLock ticket width");
+    const u32 ticket =
+        static_cast<u32>(_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&lock.next_ticket), 1L));
+    while (static_cast<u32>(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(&lock.now_serving), 0L, 0L)) !=
+           ticket)
+    {
+    }
+#else
     const u32 ticket = __atomic_fetch_add(&lock.next_ticket, 1u, __ATOMIC_RELAXED);
     while (__atomic_load_n(&lock.now_serving, __ATOMIC_ACQUIRE) != ticket)
     {
     }
+#endif
 #else
     (void)lock;
 #endif
@@ -42,7 +56,11 @@ inline IrqFlags SpinLockAcquire(SpinLock& lock)
 inline void SpinLockRelease(SpinLock& lock, IrqFlags)
 {
 #if defined(DUETOS_HOST_TEST)
+#if defined(_MSC_VER) && !defined(__clang__)
+    (void)_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&lock.now_serving), 1L);
+#else
     (void)__atomic_fetch_add(&lock.now_serving, 1u, __ATOMIC_RELEASE);
+#endif
 #else
     (void)lock;
 #endif

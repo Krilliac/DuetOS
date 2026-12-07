@@ -95,7 +95,7 @@ bool IocpTryPop(IocpPort* port, IocpCompletion* out)
     if (port == nullptr || out == nullptr)
         return false;
     sched::MutexLock(&port->inner);
-    if (port->count == 0)
+    if (port->closed || port->count == 0)
     {
         sched::MutexUnlock(&port->inner);
         return false;
@@ -109,6 +109,32 @@ bool IocpTryPop(IocpPort* port, IocpCompletion* out)
     --port->count;
     sched::MutexUnlock(&port->inner);
     return true;
+}
+
+u32 IocpTryDequeueBatch(IocpPort* port, IocpCompletion* out, u32 max_count)
+{
+    if (port == nullptr || out == nullptr || max_count == 0)
+        return 0;
+    sched::MutexLock(&port->inner);
+    if (port->closed || port->count == 0)
+    {
+        sched::MutexUnlock(&port->inner);
+        return 0;
+    }
+    const u32 to_pop = (max_count < port->count) ? max_count : port->count;
+    for (u32 i = 0; i < to_pop; ++i)
+    {
+        KASSERT_WITH_VALUE(port->tail < IocpPort::kCapacity, "ipc/iocp", "try-dequeue-batch: tail oob",
+                           static_cast<u64>(port->tail));
+        KASSERT_WITH_VALUE(port->count <= IocpPort::kCapacity, "ipc/iocp", "try-dequeue-batch: count > capacity",
+                           static_cast<u64>(port->count));
+        out[i] = port->slots[port->tail];
+        Zero(&port->slots[port->tail]);
+        port->tail = (port->tail + 1) % IocpPort::kCapacity;
+        --port->count;
+    }
+    sched::MutexUnlock(&port->inner);
+    return to_pop;
 }
 
 IocpWaitResult IocpWait(IocpPort* port, IocpCompletion* out, u64 timeout_ticks)
@@ -187,16 +213,15 @@ void IocpClose(IocpPort* port)
         return;
     sched::MutexLock(&port->inner);
     port->closed = true;
-    // Wake every blocked consumer so they observe `closed` and
-    // return false. Broadcast (not Signal) — multiple callers
-    // may be parked.
-    sched::CondvarBroadcast(&port->not_empty);
     for (u32 i = 0; i < IocpPort::kCapacity; ++i)
         Zero(&port->slots[i]);
     port->head = 0;
     port->tail = 0;
     port->count = 0;
     port->association_count = 0;
+    // Wake every blocked consumer AFTER draining state under the lock so
+    // multiple parked waiters all observe `closed == true` and `count == 0`.
+    sched::CondvarBroadcast(&port->not_empty);
     sched::MutexUnlock(&port->inner);
 }
 
@@ -264,6 +289,34 @@ void IocpSelfTest()
     }
     if (port.count != 0)
         ::duetos::core::Panic("ipc/iocp", "self-test: count != 0 after drain");
+
+    // Batch dequeue preserves FIFO order across partial and tail drains, and
+    // handles wrap-around + invalid args cleanly.
+    IocpCompletion batch_out[4] = {};
+    if (IocpTryDequeueBatch(nullptr, batch_out, 4) != 0 || IocpTryDequeueBatch(&port, nullptr, 4) != 0 ||
+        IocpTryDequeueBatch(&port, batch_out, 0) != 0 || IocpTryDequeueBatch(&port, batch_out, 4) != 0)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue empty/invalid returned non-zero");
+    }
+    for (u32 i = 0; i < 5; ++i)
+    {
+        IocpCompletion c = {};
+        c.overlapped_user_va = 0x5000ULL + i;
+        c.completion_key = 0x20 + i;
+        c.bytes_transferred = 200 + i;
+        if (!IocpTryPost(&port, c))
+            ::duetos::core::Panic("ipc/iocp", "self-test: try-post failed before batch dequeue");
+    }
+    if (IocpTryDequeueBatch(&port, batch_out, 3) != 3 || batch_out[0].completion_key != 0x20 ||
+        batch_out[1].completion_key != 0x21 || batch_out[2].completion_key != 0x22)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue first chunk mismatch");
+    }
+    if (IocpTryDequeueBatch(&port, batch_out, 4) != 2 || batch_out[0].completion_key != 0x23 ||
+        batch_out[1].completion_key != 0x24 || port.count != 0)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue tail chunk mismatch");
+    }
 
     // Fill to capacity, verify overflow returns false.
     for (u32 i = 0; i < IocpPort::kCapacity; ++i)

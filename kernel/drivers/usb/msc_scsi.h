@@ -18,19 +18,14 @@
  * No host-controller dependency. When a real xHCI slice delivers
  * bulk transfers, MscBuildCbw / MscParseCsw are what it calls.
  *
- * Scope (v0):
- *   - Encode CBW for TEST UNIT READY, INQUIRY, READ CAPACITY(10),
- *     READ(10).
- *   - Decode a CSW and extract status + residue.
- *   - Decode an INQUIRY response (36-byte standard data) to the
- *     peripheral type + vendor/product/rev strings.
- *   - Decode a READ CAPACITY(10) response to last-LBA + block-size.
- *
- * Not in scope:
- *   - Write CDBs (WRITE(10), WRITE(16)). Read-only today.
- *   - 16-byte CDBs (READ(16) / WRITE(16)) for >2 TiB LUNs.
- *   - REQUEST SENSE (CBW-stall recovery) — needs the stall signal
- *     from the bulk transport first.
+ * Scope:
+ *   - Encode CBW for TEST UNIT READY, INQUIRY, REQUEST SENSE,
+ *     READ CAPACITY(10), READ CAPACITY(16), READ(10), READ(12),
+ *     READ(16), WRITE(16), SYNCHRONIZE CACHE(10), and MMC optical ops.
+ *   - Decode a CSW and extract status + residue, plus BBB CSW stall
+ *     recovery state tracking.
+ *   - Decode INQUIRY, READ CAPACITY(10)/(16), REQUEST SENSE
+ *     (Fixed and Descriptor formats), and MMC responses.
  *
  * References:
  *   - USB MSC BBB 1.0
@@ -56,9 +51,33 @@ inline constexpr u8 kCbwFlagOut = 0x00;
 
 // SCSI opcodes we build CDBs for.
 inline constexpr u8 kScsiTestUnitReady = 0x00;
+inline constexpr u8 kScsiRequestSense = 0x03;
 inline constexpr u8 kScsiInquiry = 0x12;
 inline constexpr u8 kScsiReadCapacity10 = 0x25;
 inline constexpr u8 kScsiRead10 = 0x28;
+inline constexpr u8 kScsiWrite10 = 0x2A;
+inline constexpr u8 kScsiRead16 = 0x88;
+inline constexpr u8 kScsiWrite16 = 0x8A;
+inline constexpr u8 kScsiServiceActionIn16 = 0x9E;
+inline constexpr u8 kSaiReadCapacity16 = 0x10;
+
+// SCSI Sense Keys (T10 SPC-4 §4.5.6).
+inline constexpr u8 kSenseKeyNoSense = 0x00;
+inline constexpr u8 kSenseKeyRecoveredError = 0x01;
+inline constexpr u8 kSenseKeyNotReady = 0x02;
+inline constexpr u8 kSenseKeyMediumError = 0x03;
+inline constexpr u8 kSenseKeyHardwareError = 0x04;
+inline constexpr u8 kSenseKeyIllegalRequest = 0x05;
+inline constexpr u8 kSenseKeyUnitAttention = 0x06;
+inline constexpr u8 kSenseKeyDataProtect = 0x07;
+inline constexpr u8 kSenseKeyBlankCheck = 0x08;
+inline constexpr u8 kSenseKeyAbortedCommand = 0x0B;
+
+// SCSI REQUEST SENSE response codes.
+inline constexpr u8 kSenseRespFixedCurrent = 0x70;
+inline constexpr u8 kSenseRespFixedDeferred = 0x71;
+inline constexpr u8 kSenseRespDescCurrent = 0x72;
+inline constexpr u8 kSenseRespDescDeferred = 0x73;
 
 // MMC (optical-drive) opcodes. Built per T10 MMC-6:
 //   0x43 READ TOC/PMA/ATIP  — table-of-contents probe
@@ -129,6 +148,88 @@ struct ReadCapacity10
     u32 block_size; // bytes per logical block
 };
 
+// Decoded READ CAPACITY(16) response (32 bytes standard, >=12 bytes minimum).
+struct ReadCapacity16
+{
+    u64 last_lba;           // highest addressable 64-bit LBA (>2 TiB LUNs)
+    u32 block_size;         // bytes per logical block
+    u8 prot_en;             // protection enabled (byte 12 bit 0)
+    u8 p_type;              // protection type (byte 12 bits 3:1)
+    u8 lbppbe;              // logical blocks per physical block exponent
+    bool lbpme;             // thin provisioning management enabled
+    bool lbprz;             // read zeros after unmap
+    u16 lowest_aligned_lba; // 14-bit lowest aligned logical block address
+};
+
+enum class SenseFormat : u8
+{
+    Unknown = 0,
+    Fixed = 1,
+    Descriptor = 2,
+};
+
+// Decoded REQUEST SENSE data (Fixed 0x70/0x71 or Descriptor 0x72/0x73).
+struct SenseData
+{
+    SenseFormat format;
+    u8 response_code;
+    bool deferred;
+    bool valid;
+    bool filemark;
+    bool eom;
+    bool ili;
+    u8 sense_key;
+    u8 asc;
+    u8 ascq;
+    u32 information;
+    u8 additional_len;
+};
+
+// USB MSC Bulk-Only Transport (BBB §5.3.3.1 / §6.7) CSW stall & error recovery.
+enum class BbbRecoveryStep : u8
+{
+    Idle = 0,
+    ClearFeatureBulkIn,
+    RetryCsw,
+    RequestSense,
+    BulkOnlyMassStorageReset,
+    ClearFeatureBulkInAfterReset,
+    ClearFeatureBulkOutAfterReset,
+    Recovered,
+    Failed,
+};
+
+enum class BbbRecoveryEvent : u8
+{
+    CswOk = 0,
+    CswCheckCondition,
+    CswPhaseError,
+    CswInvalidSignatureOrTag,
+    BulkInStall,
+    BulkOutStall,
+    ClearFeatureOk,
+    ClearFeatureFail,
+    ResetOk,
+    ResetFail,
+    SenseOk,
+    SenseFail,
+};
+
+struct BbbStallRecovery
+{
+    BbbRecoveryStep step;
+    u32 expected_tag;
+    u8 bulk_in_ep;
+    u8 bulk_out_ep;
+    u8 retry_count;
+    u8 max_retries;
+    bool needs_reset;
+    bool needs_sense;
+    SenseData last_sense;
+    u32 reset_count;
+    u32 stall_clears;
+};
+
 // Decoded GET CONFIGURATION feature-header (8 bytes input — first
 // 8 bytes of the response). The current-profile dword names what
 // kind of media is loaded; "0" means no media. We don't walk the
@@ -193,6 +294,24 @@ bool MscBuildCbwRead10(u8* out, u32 out_size, u32 tag, u8 lun, u32 lba, u16 num_
 /// false on null/short buffer or `block_size==0`.
 bool MscBuildCbwRead12(u8* out, u32 out_size, u32 tag, u8 lun, u32 lba, u32 num_blocks, u32 block_size);
 
+/// Build a CBW for READ(16) (SBC-3, opcode 0x88) supporting 64-bit LBAs (>2 TiB LUNs).
+/// Returns false on null/short buffer, `num_blocks == 0`, `block_size == 0`,
+/// or `num_blocks * block_size > 0xFFFFFFFFu`.
+bool MscBuildCbwRead16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_blocks, u32 block_size);
+
+/// Build a CBW for WRITE(16) (SBC-3, opcode 0x8A) supporting 64-bit LBAs (>2 TiB LUNs).
+/// Uses `kCbwFlagOut` data direction.
+bool MscBuildCbwWrite16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_blocks, u32 block_size);
+
+/// Build a CBW for READ CAPACITY(16) (SERVICE ACTION IN(16) 0x9E / SA 0x10).
+/// `alloc_len` must be >= 12 (32 recommended for full SBC-3 response).
+bool MscBuildCbwReadCapacity16(u8* out, u32 out_size, u32 tag, u8 lun, u32 alloc_len = 32u);
+
+/// Build a CBW for REQUEST SENSE (SPC-4, opcode 0x03).
+/// `alloc_len` must be >= 8 (18 recommended for fixed format).
+bool MscBuildCbwRequestSense(u8* out, u32 out_size, u32 tag, u8 lun, u8 alloc_len = 18u,
+                             bool descriptor_format = false);
+
 /// Build a CBW for GET CONFIGURATION (MMC-6 §6.6). `request_type`
 /// is one of `kGetCfgRtAll`/`kGetCfgRtCurrent`/`kGetCfgRtOne`;
 /// when `kGetCfgRtOne`, `feature_code` is the BE u16 starting
@@ -229,6 +348,25 @@ bool MscParseInquiryData(const u8* buf, u32 len, InquiryData* out);
 /// Parse a READ CAPACITY(10) response (8 bytes). Returns true if
 /// `len >= 8`.
 bool MscParseReadCapacity10(const u8* buf, u32 len, ReadCapacity10* out);
+
+/// Parse a READ CAPACITY(16) response (32 bytes standard, >= 12 bytes minimum).
+bool MscParseReadCapacity16(const u8* buf, u32 len, ReadCapacity16* out);
+
+/// Parse a REQUEST SENSE response in Fixed (`0x70`/`0x71`, >= 14 bytes) or
+/// Descriptor (`0x72`/`0x73`, >= 8 bytes) format.
+bool MscParseRequestSense(const u8* buf, u32 len, SenseData* out);
+
+/// Return a short human-readable label for a 4-bit SCSI Sense Key.
+const char* MscSenseKeyName(u8 sense_key);
+
+/// Initialize a BBB CSW stall recovery tracker for a command with `expected_tag`.
+void MscBbbRecoveryInit(BbbStallRecovery* state, u8 bulk_in_ep, u8 bulk_out_ep, u32 expected_tag, u8 max_retries = 2u);
+
+/// Advance BBB recovery state on a transport or SCSI event and return the next required action.
+BbbRecoveryStep MscBbbRecoveryOnEvent(BbbStallRecovery* state, BbbRecoveryEvent ev);
+
+/// Classify a decoded CSW against `state->expected_tag` and advance the recovery state machine.
+BbbRecoveryStep MscBbbRecoveryEvaluateCsw(BbbStallRecovery* state, const Csw& csw);
 
 /// Parse the first 8 bytes of a GET CONFIGURATION response (the
 /// feature header). Returns true if `len >= 8`.

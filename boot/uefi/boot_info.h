@@ -66,6 +66,23 @@ inline constexpr u32 kBootInfoFlagKaslrApplied = 1U << 0;
 inline constexpr u32 kBootInfoFlagGopPresent = 1U << 1;
 inline constexpr u32 kBootInfoFlagAcpiRsdpPresent = 1U << 2;
 inline constexpr u32 kBootInfoFlagRdrandUsed = 1U << 3;
+inline constexpr u32 kBootInfoFlagGopAbove4G = 1U << 4;
+inline constexpr u32 kBootInfoFlagLoadOptionsCmdline = 1U << 5;
+inline constexpr u32 kBootInfoFlagGopModeSwitched = 1U << 6;
+
+// Framebuffer pixel-format summary stored in DuetosBootInfo::fb_pixel_format.
+inline constexpr u8 kBootFbPixelFormatUnknown = 0U;
+inline constexpr u8 kBootFbPixelFormatBgrx = 1U;
+inline constexpr u8 kBootFbPixelFormatRgbx = 2U;
+inline constexpr u8 kBootFbPixelFormatBitMask = 3U;
+
+// 64-bit GOP aperture & UEFI cmdline limits shared by loader and host tests.
+inline constexpr u64 kFourGiB = 0x0000000100000000ULL;
+inline constexpr u64 kGopMaxMapBytes = 512ULL * 1024ULL * 1024ULL;
+inline constexpr u64 kGopMaxCanonicalLowAddr = 0x0000800000000000ULL; // 128 TiB (PML4[0..255])
+inline constexpr u32 kGopPreferredMaxWidth = 3840U;
+inline constexpr u32 kGopPreferredMaxHeight = 2160U;
+inline constexpr u32 kMaxUefiCmdlineBytes = 512U;
 
 // ---------------------------------------------------------------
 // Magic-tagged entry descriptor embedded in `.multiboot2` by boot.S.
@@ -133,7 +150,8 @@ struct DuetosBootInfo
     u8 fb_blue_pos;
     u8 fb_blue_size;
     u8 fb_present;
-    u8 _fb_pad[4];
+    u8 fb_pixel_format; // kBootFbPixelFormat*
+    u8 _fb_pad[3];
 
     // Memory-map summary and provenance flags.
     u64 mmap_total_bytes; // Sum of usable (available) RAM bytes
@@ -217,6 +235,36 @@ constexpr bool ValidateDuetosBootInfo(const DuetosBootInfo* info)
     if (info->mb_info_phys > kDirectMapLimitBytes - info->mb_info_size)
     {
         return false;
+    }
+    if (info->fb_present != 0U)
+    {
+        if (info->fb_phys == 0ULL || info->fb_width == 0U || info->fb_height == 0U)
+        {
+            return false;
+        }
+        if (info->fb_bpp != 24U && info->fb_bpp != 32U)
+        {
+            return false;
+        }
+        const u64 bytes_per_pixel = static_cast<u64>(info->fb_bpp / 8U);
+        const u64 min_pitch = static_cast<u64>(info->fb_width) * bytes_per_pixel;
+        if (static_cast<u64>(info->fb_pitch) < min_pitch)
+        {
+            return false;
+        }
+        if (info->fb_bpp == 32U && (info->fb_pitch & 3U) != 0U)
+        {
+            return false;
+        }
+        if (static_cast<u64>(info->fb_pitch) > (~0ULL / static_cast<u64>(info->fb_height)))
+        {
+            return false;
+        }
+        const u64 fb_bytes = static_cast<u64>(info->fb_pitch) * static_cast<u64>(info->fb_height);
+        if (fb_bytes == 0ULL || fb_bytes > (~0ULL - info->fb_phys))
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -308,6 +356,318 @@ bool ProbeKaslrSlide(u64 entropy, u64 min_paddr, u64 span_bytes, u64 phys_ceilin
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------
+// Pure GOP pixel-mask, >4 GiB aperture, mode-selection, and UEFI
+// LoadOptions UTF-16LE -> ASCII helpers shared by BOOTX64.EFI and
+// host unit tests.
+// ---------------------------------------------------------------
+
+struct GopBitMaskChannel
+{
+    u8 pos;
+    u8 size;
+    bool valid;
+};
+
+/// Decode a single contiguous 32-bit EFI_PIXEL_BITMASK channel into
+/// `(pos, size)`. Rejects zero or non-contiguous bitmasks.
+constexpr GopBitMaskChannel DecodeGopChannelMask(u32 mask)
+{
+    if (mask == 0U)
+    {
+        return {0U, 0U, false};
+    }
+    u8 pos = 0U;
+    while ((mask & 1U) == 0U)
+    {
+        mask >>= 1;
+        ++pos;
+    }
+    u8 size = 0U;
+    while ((mask & 1U) != 0U)
+    {
+        mask >>= 1;
+        ++size;
+    }
+    if (mask != 0U)
+    {
+        return {0U, 0U, false}; // non-contiguous mask
+    }
+    return {pos, size, true};
+}
+
+struct GopPixelLayout
+{
+    bool valid;
+    u8 bpp;
+    u8 red_pos;
+    u8 red_size;
+    u8 green_pos;
+    u8 green_size;
+    u8 blue_pos;
+    u8 blue_size;
+    u8 format_tag; // kBootFbPixelFormat*
+};
+
+/// Classify an EFI_GRAPHICS_PIXEL_FORMAT + optional EFI_PIXEL_BITMASK into
+/// exact Multiboot2/DuetosBootInfo channel shifts, sizes, and bpp.
+/// `efi_pixel_format`: 0=RGBX, 1=BGRX, 2=BitMask, 3=BltOnly (rejected).
+constexpr GopPixelLayout ClassifyGopPixelFormat(u32 efi_pixel_format, u32 red_mask, u32 green_mask, u32 blue_mask,
+                                                u32 reserved_mask, u64 fb_size_hint = 0ULL, u64 min_32bpp_bytes = 0ULL)
+{
+    if (efi_pixel_format == 0U)
+    {
+        // PixelRedGreenBlueReserved8BitPerColor
+        return {true, 32U, 0U, 8U, 8U, 8U, 16U, 8U, kBootFbPixelFormatRgbx};
+    }
+    if (efi_pixel_format == 1U)
+    {
+        // PixelBlueGreenRedReserved8BitPerColor
+        return {true, 32U, 16U, 8U, 8U, 8U, 0U, 8U, kBootFbPixelFormatBgrx};
+    }
+    if (efi_pixel_format == 2U)
+    {
+        // PixelBitMask
+        const GopBitMaskChannel r = DecodeGopChannelMask(red_mask);
+        const GopBitMaskChannel g = DecodeGopChannelMask(green_mask);
+        const GopBitMaskChannel b = DecodeGopChannelMask(blue_mask);
+        if (!r.valid || !g.valid || !b.valid)
+        {
+            return {};
+        }
+        if ((red_mask & green_mask) != 0U || (red_mask & blue_mask) != 0U || (green_mask & blue_mask) != 0U)
+        {
+            return {};
+        }
+        const u32 all_masks = red_mask | green_mask | blue_mask | reserved_mask;
+        u8 bpp = 32U;
+        if ((all_masks & 0xFF000000U) == 0U && fb_size_hint != 0ULL && min_32bpp_bytes != 0ULL &&
+            fb_size_hint < min_32bpp_bytes)
+        {
+            bpp = 24U;
+        }
+        u8 tag = kBootFbPixelFormatBitMask;
+        if (bpp == 32U && r.pos == 16U && r.size == 8U && g.pos == 8U && g.size == 8U && b.pos == 0U && b.size == 8U)
+        {
+            tag = kBootFbPixelFormatBgrx;
+        }
+        else if (bpp == 32U && r.pos == 0U && r.size == 8U && g.pos == 8U && g.size == 8U && b.pos == 16U &&
+                 b.size == 8U)
+        {
+            tag = kBootFbPixelFormatRgbx;
+        }
+        return {true, bpp, r.pos, r.size, g.pos, g.size, b.pos, b.size, tag};
+    }
+    return {};
+}
+
+struct GopAperturePlan
+{
+    bool valid;
+    bool above_4gib;
+    bool needs_high_map;
+    u64 fb_phys;
+    u64 fb_bytes;
+    u64 map_aligned_base;
+    u64 map_aligned_end;
+    u32 page_count_2m;
+    u32 pd_span_count;
+    u32 pdpt_span_count;
+};
+
+/// Compute overflow-safe 64-bit GOP framebuffer extents and 2 MiB-aligned
+/// identity-mapping requirements (including >4 GiB 64-bit Resizable BAR /
+/// Above-4G Decoding addresses up to the 128 TiB canonical low ceiling).
+constexpr GopAperturePlan ComputeGopAperturePlan(u64 fb_phys, u32 width, u32 height, u32 pitch, u8 bpp,
+                                                 u64 reported_fb_size)
+{
+    GopAperturePlan plan{};
+    if (fb_phys == 0ULL || width == 0U || height == 0U || (bpp != 24U && bpp != 32U))
+    {
+        return plan;
+    }
+    const u64 bytes_per_pixel = static_cast<u64>(bpp / 8U);
+    const u64 min_pitch = static_cast<u64>(width) * bytes_per_pixel;
+    if (static_cast<u64>(pitch) < min_pitch)
+    {
+        return plan;
+    }
+    if (bpp == 32U && (pitch & 3U) != 0U)
+    {
+        return plan;
+    }
+    if (static_cast<u64>(pitch) > (~0ULL / static_cast<u64>(height)))
+    {
+        return plan;
+    }
+    const u64 fb_bytes = static_cast<u64>(pitch) * static_cast<u64>(height);
+    if (fb_bytes == 0ULL || fb_bytes > kGopMaxMapBytes)
+    {
+        return plan;
+    }
+    if (reported_fb_size != 0ULL && fb_bytes > reported_fb_size)
+    {
+        return plan;
+    }
+    if (fb_bytes > (~0ULL - fb_phys))
+    {
+        return plan;
+    }
+    const u64 fb_end = fb_phys + fb_bytes;
+    const u64 align_mask = kKaslrAlignment - 1ULL;
+    if (fb_end > (~0ULL - align_mask))
+    {
+        return plan;
+    }
+    const u64 aligned_end = (fb_end + align_mask) & ~align_mask;
+    const bool above_4gib = (fb_phys >= kFourGiB) || (fb_end > kFourGiB);
+    const bool needs_high_map = (fb_end > kFourGiB);
+
+    const u64 high_start = (needs_high_map && fb_phys < kFourGiB) ? kFourGiB : fb_phys;
+    const u64 aligned_base = high_start & ~align_mask;
+    if (aligned_base >= aligned_end || aligned_end > kGopMaxCanonicalLowAddr)
+    {
+        return plan;
+    }
+
+    const u64 pd_first = aligned_base >> 30;
+    const u64 pd_last = (aligned_end - 1ULL) >> 30;
+    const u64 pd_span = (pd_last - pd_first) + 1ULL;
+    const u64 pml4_first = aligned_base >> 39;
+    const u64 pml4_last = (aligned_end - 1ULL) >> 39;
+    const u64 pdpt_span = (pml4_last - pml4_first) + 1ULL;
+    if (pd_span > 2ULL || pdpt_span > 2ULL)
+    {
+        return plan;
+    }
+
+    plan.valid = true;
+    plan.above_4gib = above_4gib;
+    plan.needs_high_map = needs_high_map;
+    plan.fb_phys = fb_phys;
+    plan.fb_bytes = fb_bytes;
+    plan.map_aligned_base = aligned_base;
+    plan.map_aligned_end = aligned_end;
+    plan.page_count_2m = static_cast<u32>((aligned_end - aligned_base) / kKaslrAlignment);
+    plan.pd_span_count = static_cast<u32>(pd_span);
+    plan.pdpt_span_count = static_cast<u32>(pdpt_span);
+    return plan;
+}
+
+/// Rank a GOP `QueryMode` candidate for linear 32-bpp framebuffer selection.
+/// Returns 0 if the mode is unusable (`PixelBltOnly`, invalid mask, zero
+/// geometry, scanline overflow, or >512 MiB). Otherwise returns a monotonic
+/// score preferring: (1) <= 3840x2160 linear 32bpp, (2) >= 640x480, (3) larger
+/// pixel area (native panel), (4) BGRX > RGBX > BitMask on tie.
+constexpr u64 ScoreGopModeCandidate(u32 width, u32 height, u32 pixels_per_scanline, u32 efi_pixel_format, u32 red_mask,
+                                    u32 green_mask, u32 blue_mask, u32 reserved_mask)
+{
+    if (width == 0U || height == 0U || pixels_per_scanline < width)
+    {
+        return 0ULL;
+    }
+    const GopPixelLayout layout =
+        ClassifyGopPixelFormat(efi_pixel_format, red_mask, green_mask, blue_mask, reserved_mask);
+    if (!layout.valid || layout.bpp != 32U)
+    {
+        return 0ULL;
+    }
+    if (pixels_per_scanline > (0xFFFFFFFFU / 4U))
+    {
+        return 0ULL;
+    }
+    const u64 pitch = static_cast<u64>(pixels_per_scanline) * 4ULL;
+    if (pitch > (~0ULL / static_cast<u64>(height)))
+    {
+        return 0ULL;
+    }
+    const u64 bytes = pitch * static_cast<u64>(height);
+    if (bytes == 0ULL || bytes > kGopMaxMapBytes)
+    {
+        return 0ULL;
+    }
+
+    const u64 area = static_cast<u64>(width) * static_cast<u64>(height);
+    // Cap area contribution to 48 bits so shifting never collides with tier bits.
+    const u64 bounded_area = (area > 0x0000FFFFFFFFFFFFULL) ? 0x0000FFFFFFFFFFFFULL : area;
+    u64 score = bounded_area << 4;
+    if (width <= kGopPreferredMaxWidth && height <= kGopPreferredMaxHeight)
+    {
+        score |= (1ULL << 60);
+    }
+    if (width >= 640U && height >= 480U)
+    {
+        score |= (1ULL << 59);
+    }
+    if (layout.format_tag == kBootFbPixelFormatBgrx)
+    {
+        score |= 3ULL;
+    }
+    else if (layout.format_tag == kBootFbPixelFormatRgbx)
+    {
+        score |= 2ULL;
+    }
+    else
+    {
+        score |= 1ULL;
+    }
+    return score;
+}
+
+/// Convert UEFI `LoadedImage->LoadOptions` (UTF-16LE byte buffer) into a
+/// bounded, whitespace-trimmed, NUL-terminated ASCII command line.
+/// Returns the resulting ASCII length (0 when absent, empty, or whitespace-only).
+constexpr u32 ConvertUefiLoadOptionsToAscii(const u16* opts, u32 byte_len, char* out, u32 out_cap)
+{
+    if (out != nullptr && out_cap > 0U)
+    {
+        out[0] = '\0';
+    }
+    if (opts == nullptr || byte_len < 2U || out == nullptr || out_cap < 2U)
+    {
+        return 0U;
+    }
+
+    const u32 unit_count = byte_len / 2U;
+    u32 idx = 0U;
+    if (unit_count > 0U && opts[0] == 0xFEFFU)
+    {
+        idx = 1U; // skip UTF-16LE BOM
+    }
+
+    u32 written = 0U;
+    bool prev_space = true; // strips leading whitespace
+    for (; idx < unit_count && written + 1U < out_cap; ++idx)
+    {
+        const u16 ch = opts[idx];
+        if (ch == 0U)
+        {
+            break;
+        }
+        if (ch == 0x0020U || ch == 0x0009U || ch == 0x000DU || ch == 0x000AU)
+        {
+            if (!prev_space)
+            {
+                out[written++] = ' ';
+                prev_space = true;
+            }
+            continue;
+        }
+        if (ch >= 0x0021U && ch <= 0x007EU)
+        {
+            out[written++] = static_cast<char>(ch);
+            prev_space = false;
+        }
+    }
+
+    while (written > 0U && out[written - 1U] == ' ')
+    {
+        --written;
+    }
+    out[written] = '\0';
+    return written;
 }
 
 } // namespace duetos::boot

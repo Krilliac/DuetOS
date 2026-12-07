@@ -70,13 +70,17 @@ class NdpLockGuard
 };
 
 constinit NdpSpinLock g_ndp_lock = {};
+constinit NdpSpinLock g_slaac_lock = {};
 #else
 constinit sync::SpinLock g_ndp_lock = {};
+constinit sync::SpinLock g_slaac_lock = {};
 using NdpLockGuard = sync::SpinLockGuard;
 #endif
 
 constinit NdpCache g_global_ndp_cache = {};
 constinit NdpCache g_selftest_ndp_cache = {};
+constinit SlaacTable g_global_slaac_table = {};
+constinit SlaacTable g_selftest_slaac_table = {};
 
 void ZeroBytes(void* dst, usize n)
 {
@@ -241,6 +245,28 @@ u64 SaturatingAdd(u64 a, u64 b)
     return (sum < a) ? ~static_cast<u64>(0u) : sum;
 }
 
+u64 LifetimeSecsToDeadline(u64 now_tick, u32 secs)
+{
+    if (secs == 0xFFFFFFFFu)
+    {
+        return ~static_cast<u64>(0u);
+    }
+    const u64 delta_ticks = static_cast<u64>(secs) * kNdpTicksPerSecond;
+    return SaturatingAdd(now_tick, delta_ticks);
+}
+
+bool Prefix64Equal(const Ipv6Address& a, const Ipv6Address& b)
+{
+    for (u32 i = 0u; i < 8u; ++i)
+    {
+        if (a.octets[i] != b.octets[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsLoopbackOrV4Loopback(const Ipv6Address& a)
 {
     return Ipv6AddressIsLoopback(a) || (Ipv6AddressIsV4Mapped(a) && Ipv6AddressExtractV4Mapped(a).octets[0] == 127u);
@@ -263,6 +289,8 @@ WireDemuxStatus MapNdpStatusToWire(NdpParseStatus st)
     case NdpParseStatus::InvalidFlags:
     case NdpParseStatus::MalformedOption:
     case NdpParseStatus::InvalidOptionRule:
+    case NdpParseStatus::InvalidSource:
+    case NdpParseStatus::InvalidLifetime:
         return WireDemuxStatus::BadNdp;
     }
     return WireDemuxStatus::BadNdp;
@@ -288,6 +316,33 @@ Ipv6Address DeriveLinkLocalFromMac(const MacAddress& mac)
     ip.octets[14] = mac.octets[4];
     ip.octets[15] = mac.octets[5];
     return ip;
+}
+
+Ipv6Address DeriveSlaacAddress(const Ipv6Address& prefix64, const MacAddress& mac)
+{
+    Ipv6Address ip{};
+    for (u32 i = 0u; i < 8u; ++i)
+    {
+        ip.octets[i] = prefix64.octets[i];
+    }
+    ip.octets[8] = static_cast<u8>(mac.octets[0] ^ 0x02u);
+    ip.octets[9] = mac.octets[1];
+    ip.octets[10] = mac.octets[2];
+    ip.octets[11] = 0xFFu;
+    ip.octets[12] = 0xFEu;
+    ip.octets[13] = mac.octets[3];
+    ip.octets[14] = mac.octets[4];
+    ip.octets[15] = mac.octets[5];
+    return ip;
+}
+
+Ipv6Address AllRoutersMulticastIp()
+{
+    Ipv6Address m{};
+    m.octets[0] = 0xFFu;
+    m.octets[1] = 0x02u;
+    m.octets[15] = 0x02u;
+    return m;
 }
 
 Ipv6Address DeriveSolicitedNodeMulticastIp(const Ipv6Address& target)
@@ -335,6 +390,11 @@ bool IsMulticastAddress(const Ipv6Address& ip)
 bool IsUnspecifiedAddress(const Ipv6Address& ip)
 {
     return Ipv6AddressIsZero(ip);
+}
+
+bool IsLinkLocalAddress(const Ipv6Address& ip)
+{
+    return ip.octets[0] == 0xFEu && (ip.octets[1] & 0xC0u) == 0x80u;
 }
 
 bool IsValidUnicastMac(const MacAddress& mac)
@@ -645,6 +705,715 @@ NdpParseStatus ParseNdpMessage(const Ipv6Address& src_ip, const Ipv6Address& dst
         *out_msg = msg;
     }
     return NdpParseStatus::Ok;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4861 / RFC 4862 / RFC 8106 Router Discovery (RS / RA / PIO / MTU / RDNSS)
+// & Bounded Per-Interface SLAAC Global Address Table
+// ---------------------------------------------------------------------------
+
+bool BuildRouterSolicitationIcmp(const Ipv6Address& src_ip, const Ipv6Address& dst_ip, const MacAddress* src_mac_opt,
+                                 u8* out_buf, usize out_cap, usize* out_len)
+{
+    if (out_buf == nullptr || out_len == nullptr)
+    {
+        return false;
+    }
+    // RFC 4861 §4.1: SLLA MUST NOT be included if the IP source address is unspecified `::`.
+    if (IsUnspecifiedAddress(src_ip) && src_mac_opt != nullptr)
+    {
+        return false;
+    }
+    if (src_mac_opt != nullptr && !IsValidUnicastMac(*src_mac_opt))
+    {
+        return false;
+    }
+    const usize total_len = kNdpRsMinMessageBytes + (src_mac_opt != nullptr ? kNdpOptLlAddrBytes : 0u);
+    if (total_len > out_cap)
+    {
+        return false;
+    }
+
+    ZeroBytes(out_buf, total_len);
+    out_buf[0] = kIcmpv6RouterSolicit;
+    out_buf[1] = 0u; // code
+    // bytes [2..3] = checksum, [4..7] = reserved (zero)
+    if (src_mac_opt != nullptr)
+    {
+        out_buf[8] = kNdpOptSourceLlAddr;
+        out_buf[9] = 1u; // 8 bytes
+        CopyBytes(out_buf + 10u, src_mac_opt->octets, 6u);
+    }
+
+    const u16 ck = ComputePseudoChecksum(src_ip, dst_ip, kIpProtoIcmpv6, out_buf, total_len);
+    WriteBe16(out_buf + 2u, ck);
+    *out_len = total_len;
+    return true;
+}
+
+bool BuildRouterSolicitationFrame(const MacAddress& src_mac, const Ipv6Address& src_ip, u8* out_frame, usize out_cap,
+                                  usize* out_len)
+{
+    if (out_frame == nullptr || out_len == nullptr || !IsValidUnicastMac(src_mac))
+    {
+        return false;
+    }
+    const Ipv6Address dst_ip = AllRoutersMulticastIp();
+    const MacAddress dst_mac = DeriveMulticastMac(dst_ip);
+    const MacAddress* slla = IsUnspecifiedAddress(src_ip) ? nullptr : &src_mac;
+    const usize icmp_need = kNdpRsMinMessageBytes + (slla != nullptr ? kNdpOptLlAddrBytes : 0u);
+    const usize hdr_bytes = kEthHeaderBytes + kIpv6FixedHeaderBytes;
+    if (hdr_bytes > out_cap || icmp_need > out_cap - hdr_bytes)
+    {
+        return false;
+    }
+
+    usize icmp_len = 0u;
+    if (!BuildRouterSolicitationIcmp(src_ip, dst_ip, slla, out_frame + hdr_bytes, out_cap - hdr_bytes, &icmp_len))
+    {
+        return false;
+    }
+
+    WriteEthIpv6Prefix(out_frame, dst_mac, src_mac, src_ip, dst_ip, kIpProtoIcmpv6, static_cast<u16>(icmp_len),
+                       kNdpRequiredHopLimit);
+    *out_len = hdr_bytes + icmp_len;
+    return true;
+}
+
+bool BuildRouterAdvertisementIcmp(const Ipv6Address& src_ip, const Ipv6Address& dst_ip, const RouterAdvertisement& ra,
+                                  u8* out_buf, usize out_cap, usize* out_len)
+{
+    if (out_buf == nullptr || out_len == nullptr || !IsLinkLocalAddress(src_ip))
+    {
+        return false;
+    }
+    if (ra.prefix_count > kMaxRaPrefixes || ra.rdnss.server_count > kMaxRaRdnssServers)
+    {
+        return false;
+    }
+    if (ra.has_source_lladdr && !IsValidUnicastMac(ra.source_lladdr))
+    {
+        return false;
+    }
+    if (ra.has_mtu && ra.mtu < kIpv6MinMtu)
+    {
+        return false;
+    }
+
+    usize off = kNdpRaMinMessageBytes;
+    if (off > out_cap)
+    {
+        return false;
+    }
+    ZeroBytes(out_buf, kNdpRaMinMessageBytes);
+    out_buf[0] = kIcmpv6RouterAdvert;
+    out_buf[1] = 0u;
+    out_buf[4] = ra.cur_hop_limit;
+    out_buf[5] = static_cast<u8>(ra.flags & kNdpRaFlagMask);
+    WriteBe16(out_buf + 6u, ra.router_lifetime);
+    WriteBe32(out_buf + 8u, ra.reachable_time_ms);
+    WriteBe32(out_buf + 12u, ra.retrans_timer_ms);
+
+    if (ra.has_source_lladdr)
+    {
+        if (kNdpOptLlAddrBytes > out_cap - off)
+        {
+            return false;
+        }
+        out_buf[off] = kNdpOptSourceLlAddr;
+        out_buf[off + 1u] = 1u;
+        CopyBytes(out_buf + off + 2u, ra.source_lladdr.octets, 6u);
+        off += kNdpOptLlAddrBytes;
+    }
+
+    for (u32 i = 0u; i < ra.prefix_count; ++i)
+    {
+        const RaPrefixInfo& pio = ra.prefixes[i];
+        if (pio.prefix_len > 128u || pio.preferred_lifetime > pio.valid_lifetime)
+        {
+            return false;
+        }
+        if (kNdpOptPioBytes > out_cap - off)
+        {
+            return false;
+        }
+        ZeroBytes(out_buf + off, kNdpOptPioBytes);
+        out_buf[off] = kNdpOptPrefixInfo;
+        out_buf[off + 1u] = 4u; // 32 bytes
+        out_buf[off + 2u] = pio.prefix_len;
+        u8 pflags = 0u;
+        if (pio.on_link)
+        {
+            pflags = static_cast<u8>(pflags | kNdpPioFlagOnLink);
+        }
+        if (pio.autonomous)
+        {
+            pflags = static_cast<u8>(pflags | kNdpPioFlagAutonomous);
+        }
+        out_buf[off + 3u] = pflags;
+        WriteBe32(out_buf + off + 4u, pio.valid_lifetime);
+        WriteBe32(out_buf + off + 8u, pio.preferred_lifetime);
+        CopyBytes(out_buf + off + 16u, pio.prefix.octets, 16u);
+        off += kNdpOptPioBytes;
+    }
+
+    if (ra.has_mtu)
+    {
+        if (kNdpOptMtuBytes > out_cap - off)
+        {
+            return false;
+        }
+        ZeroBytes(out_buf + off, kNdpOptMtuBytes);
+        out_buf[off] = kNdpOptMtu;
+        out_buf[off + 1u] = 1u;
+        WriteBe32(out_buf + off + 4u, ra.mtu);
+        off += kNdpOptMtuBytes;
+    }
+
+    if (ra.rdnss.server_count > 0u)
+    {
+        const usize rdnss_bytes = 8u + static_cast<usize>(ra.rdnss.server_count) * 16u;
+        if (rdnss_bytes > out_cap - off)
+        {
+            return false;
+        }
+        ZeroBytes(out_buf + off, rdnss_bytes);
+        out_buf[off] = kNdpOptRdnss;
+        out_buf[off + 1u] = static_cast<u8>(1u + 2u * ra.rdnss.server_count);
+        WriteBe32(out_buf + off + 4u, ra.rdnss.lifetime);
+        for (u32 i = 0u; i < ra.rdnss.server_count; ++i)
+        {
+            CopyBytes(out_buf + off + 8u + static_cast<usize>(i) * 16u, ra.rdnss.servers[i].octets, 16u);
+        }
+        off += rdnss_bytes;
+    }
+
+    const u16 ck = ComputePseudoChecksum(src_ip, dst_ip, kIpProtoIcmpv6, out_buf, off);
+    WriteBe16(out_buf + 2u, ck);
+    *out_len = off;
+    return true;
+}
+
+bool BuildRouterAdvertisementFrame(const MacAddress& src_mac, const MacAddress& dst_mac, const Ipv6Address& src_ip,
+                                   const Ipv6Address& dst_ip, const RouterAdvertisement& ra, u8* out_frame,
+                                   usize out_cap, usize* out_len)
+{
+    if (out_frame == nullptr || out_len == nullptr || !IsValidUnicastMac(src_mac))
+    {
+        return false;
+    }
+    const usize hdr_bytes = kEthHeaderBytes + kIpv6FixedHeaderBytes;
+    if (hdr_bytes > out_cap)
+    {
+        return false;
+    }
+    usize icmp_len = 0u;
+    if (!BuildRouterAdvertisementIcmp(src_ip, dst_ip, ra, out_frame + hdr_bytes, out_cap - hdr_bytes, &icmp_len))
+    {
+        return false;
+    }
+    if (icmp_len > 0xFFFFu)
+    {
+        return false;
+    }
+    WriteEthIpv6Prefix(out_frame, dst_mac, src_mac, src_ip, dst_ip, kIpProtoIcmpv6, static_cast<u16>(icmp_len),
+                       kNdpRequiredHopLimit);
+    *out_len = hdr_bytes + icmp_len;
+    return true;
+}
+
+NdpParseStatus ParseRouterAdvertisement(const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u8 hop_limit,
+                                        const u8* icmp_buf, usize icmp_len, RouterAdvertisement* out_ra)
+{
+    if (out_ra != nullptr)
+    {
+        *out_ra = RouterAdvertisement{};
+    }
+    // RFC 4861 §6.1.2: IP Hop Limit MUST be 255 and IP Source MUST be link-local fe80::.
+    if (hop_limit != kNdpRequiredHopLimit)
+    {
+        return NdpParseStatus::BadHopLimit;
+    }
+    if (!IsLinkLocalAddress(src_ip))
+    {
+        return NdpParseStatus::InvalidSource;
+    }
+    if (icmp_buf == nullptr || kNdpRaMinMessageBytes > icmp_len)
+    {
+        return NdpParseStatus::Truncated;
+    }
+    if (icmp_buf[0] != kIcmpv6RouterAdvert)
+    {
+        return NdpParseStatus::UnsupportedType;
+    }
+    if (icmp_buf[1] != 0u)
+    {
+        return NdpParseStatus::BadCode;
+    }
+    if (ComputePseudoChecksum(src_ip, dst_ip, kIpProtoIcmpv6, icmp_buf, icmp_len) != 0u)
+    {
+        return NdpParseStatus::BadChecksum;
+    }
+
+    RouterAdvertisement ra{};
+    ra.router_ip = src_ip;
+    ra.cur_hop_limit = icmp_buf[4];
+    ra.flags = static_cast<u8>(icmp_buf[5] & kNdpRaFlagMask);
+    ra.router_lifetime = ReadBe16(icmp_buf + 6u);
+    ra.reachable_time_ms = ReadBe32(icmp_buf + 8u);
+    ra.retrans_timer_ms = ReadBe32(icmp_buf + 12u);
+
+    usize off = kNdpRaMinMessageBytes;
+    u32 opt_count = 0u;
+    while (off < icmp_len)
+    {
+        if (opt_count >= kMaxNdpOptions)
+        {
+            return NdpParseStatus::MalformedOption;
+        }
+        if (2u > icmp_len - off)
+        {
+            return NdpParseStatus::MalformedOption;
+        }
+        const u8 opt_type = icmp_buf[off];
+        const u8 opt_units = icmp_buf[off + 1u];
+        // RFC 4861 §6.1.2: zero-length option MUST be rejected (prevents infinite loop).
+        if (opt_units == 0u)
+        {
+            return NdpParseStatus::MalformedOption;
+        }
+        const usize opt_bytes = static_cast<usize>(opt_units) * 8u;
+        if (opt_bytes > icmp_len - off)
+        {
+            return NdpParseStatus::MalformedOption;
+        }
+
+        if (opt_type == kNdpOptSourceLlAddr)
+        {
+            if (opt_bytes != kNdpOptLlAddrBytes)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            CopyBytes(ra.source_lladdr.octets, icmp_buf + off + 2u, 6u);
+            ra.has_source_lladdr = true;
+        }
+        else if (opt_type == kNdpOptPrefixInfo)
+        {
+            // RFC 4861 §4.6.2: PIO MUST have length == 4 (32 bytes).
+            if (opt_bytes != kNdpOptPioBytes)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            const u8 prefix_len = icmp_buf[off + 2u];
+            if (prefix_len > 128u)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            const u8 pflags = icmp_buf[off + 3u];
+            const u32 valid_life = ReadBe32(icmp_buf + off + 4u);
+            const u32 pref_life = ReadBe32(icmp_buf + off + 8u);
+            if (pref_life > valid_life)
+            {
+                return NdpParseStatus::InvalidLifetime;
+            }
+            if (ra.prefix_count < kMaxRaPrefixes)
+            {
+                RaPrefixInfo& pio = ra.prefixes[ra.prefix_count++];
+                pio.prefix_len = prefix_len;
+                pio.on_link = (pflags & kNdpPioFlagOnLink) != 0u;
+                pio.autonomous = (pflags & kNdpPioFlagAutonomous) != 0u;
+                pio.valid_lifetime = valid_life;
+                pio.preferred_lifetime = pref_life;
+                CopyBytes(pio.prefix.octets, icmp_buf + off + 16u, 16u);
+            }
+        }
+        else if (opt_type == kNdpOptMtu)
+        {
+            // RFC 4861 §4.6.4: MTU option MUST have length == 1 (8 bytes) and MTU >= 1280.
+            if (opt_bytes != kNdpOptMtuBytes)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            const u32 mtu_val = ReadBe32(icmp_buf + off + 4u);
+            if (mtu_val < kIpv6MinMtu)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            ra.has_mtu = true;
+            ra.mtu = mtu_val;
+        }
+        else if (opt_type == kNdpOptRdnss)
+        {
+            // RFC 8106 §5.1: length MUST be >= 3 and odd (1 + 2 * N).
+            if (opt_units < 3u || (opt_units & 1u) == 0u || opt_bytes < kNdpOptRdnssMinBytes)
+            {
+                return NdpParseStatus::MalformedOption;
+            }
+            const u32 rdnss_life = ReadBe32(icmp_buf + off + 4u);
+            const usize opt_end = off + opt_bytes;
+            usize r_off = off + 8u;
+            ra.rdnss.lifetime = rdnss_life;
+            while (r_off < opt_end)
+            {
+                if (16u > opt_end - r_off)
+                {
+                    return NdpParseStatus::MalformedOption;
+                }
+                if (ra.rdnss.server_count < kMaxRaRdnssServers)
+                {
+                    Ipv6Address dns_ip{};
+                    CopyBytes(dns_ip.octets, icmp_buf + r_off, 16u);
+                    if (!IsUnspecifiedAddress(dns_ip) && !IsMulticastAddress(dns_ip))
+                    {
+                        ra.rdnss.servers[ra.rdnss.server_count++] = dns_ip;
+                    }
+                }
+                r_off += 16u;
+            }
+        }
+
+        off += opt_bytes;
+        ++opt_count;
+    }
+
+    if (out_ra != nullptr)
+    {
+        *out_ra = ra;
+    }
+    return NdpParseStatus::Ok;
+}
+
+void SlaacTable::Reset()
+{
+    for (u32 i = 0u; i < kMaxNetInterfaces; ++i)
+    {
+        ResetInterface(i);
+    }
+}
+
+void SlaacTable::ResetInterface(u32 iface_index)
+{
+    if (iface_index >= kMaxNetInterfaces)
+    {
+        return;
+    }
+    ifaces[iface_index] = SlaacInterfaceState{};
+}
+
+bool SlaacTable::ApplyRa(u32 iface_index, const MacAddress& iface_mac, const RouterAdvertisement& ra, u64 now_tick)
+{
+    if (iface_index >= kMaxNetInterfaces || !IsValidUnicastMac(iface_mac) || !IsLinkLocalAddress(ra.router_ip))
+    {
+        return false;
+    }
+    SlaacInterfaceState& st = ifaces[iface_index];
+    ++st.ra_accepted;
+
+    // Default router update (RFC 4861 §6.3.4).
+    if (ra.router_lifetime > 0u)
+    {
+        st.has_default_router = true;
+        st.default_router_ip = ra.router_ip;
+        st.router_lifetime_s = ra.router_lifetime;
+        st.router_until_tick = LifetimeSecsToDeadline(now_tick, ra.router_lifetime);
+        if (ra.has_source_lladdr && IsValidUnicastMac(ra.source_lladdr))
+        {
+            st.has_default_router_mac = true;
+            st.default_router_mac = ra.source_lladdr;
+        }
+    }
+    else if (st.has_default_router && Ipv6AddressEqual(st.default_router_ip, ra.router_ip))
+    {
+        st.has_default_router = false;
+        st.has_default_router_mac = false;
+        st.router_lifetime_s = 0u;
+        st.router_until_tick = 0u;
+    }
+
+    if (ra.has_mtu && ra.mtu >= kIpv6MinMtu)
+    {
+        st.link_mtu = ra.mtu;
+    }
+    if (ra.reachable_time_ms != 0u)
+    {
+        st.reachable_time_ms = ra.reachable_time_ms;
+    }
+    if (ra.retrans_timer_ms != 0u)
+    {
+        st.retrans_timer_ms = ra.retrans_timer_ms;
+    }
+    if (ra.rdnss.server_count > 0u)
+    {
+        if (ra.rdnss.lifetime == 0u)
+        {
+            st.rdnss = RaRdnssInfo{};
+        }
+        else
+        {
+            st.rdnss = ra.rdnss;
+        }
+    }
+
+    // Autonomous SLAAC address derivation from /64 PIOs (RFC 4862 §5.5.3).
+    for (u32 i = 0u; i < ra.prefix_count && i < kMaxRaPrefixes; ++i)
+    {
+        const RaPrefixInfo& pio = ra.prefixes[i];
+        if (!pio.autonomous || pio.prefix_len != 64u || pio.preferred_lifetime > pio.valid_lifetime)
+        {
+            continue;
+        }
+        if (IsLinkLocalAddress(pio.prefix) || IsMulticastAddress(pio.prefix) || IsUnspecifiedAddress(pio.prefix))
+        {
+            continue;
+        }
+
+        const Ipv6Address derived = DeriveSlaacAddress(pio.prefix, iface_mac);
+        i32 existing = -1;
+        i32 free_slot = -1;
+        for (u32 s = 0u; s < kMaxSlaacAddresses; ++s)
+        {
+            SlaacAddressEntry& e = st.addresses[s];
+            if (e.in_use && now_tick >= e.valid_until_tick)
+            {
+                e = SlaacAddressEntry{};
+            }
+            if (e.in_use && Ipv6AddressEqual(e.address, derived))
+            {
+                existing = static_cast<i32>(s);
+                break;
+            }
+            if (!e.in_use && free_slot < 0)
+            {
+                free_slot = static_cast<i32>(s);
+            }
+        }
+
+        if (pio.valid_lifetime == 0u)
+        {
+            if (existing >= 0)
+            {
+                st.addresses[static_cast<u32>(existing)] = SlaacAddressEntry{};
+            }
+            continue;
+        }
+
+        const i32 target_slot = (existing >= 0) ? existing : free_slot;
+        if (target_slot < 0)
+        {
+            continue; // Bounded at kMaxSlaacAddresses (4); do not evict active prefixes.
+        }
+
+        SlaacAddressEntry& dst = st.addresses[static_cast<u32>(target_slot)];
+        dst.in_use = true;
+        dst.address = derived;
+        dst.prefix = pio.prefix;
+        dst.prefix_len = pio.prefix_len;
+        dst.on_link = pio.on_link;
+        dst.valid_lifetime_s = pio.valid_lifetime;
+        dst.preferred_lifetime_s = pio.preferred_lifetime;
+        dst.installed_tick = now_tick;
+        dst.valid_until_tick = LifetimeSecsToDeadline(now_tick, pio.valid_lifetime);
+        dst.preferred_until_tick = LifetimeSecsToDeadline(now_tick, pio.preferred_lifetime);
+    }
+    return true;
+}
+
+NdpParseStatus SlaacTable::IngestRaPacket(u32 iface_index, const MacAddress& iface_mac, const Ipv6Address& src_ip,
+                                          const Ipv6Address& dst_ip, u8 hop_limit, const u8* icmp_buf, usize icmp_len,
+                                          u64 now_tick, RouterAdvertisement* out_ra)
+{
+    RouterAdvertisement ra{};
+    const NdpParseStatus st = ParseRouterAdvertisement(src_ip, dst_ip, hop_limit, icmp_buf, icmp_len, &ra);
+    if (st != NdpParseStatus::Ok)
+    {
+        if (iface_index < kMaxNetInterfaces)
+        {
+            ++ifaces[iface_index].ra_rejected;
+        }
+        return st;
+    }
+    if (out_ra != nullptr)
+    {
+        *out_ra = ra;
+    }
+    (void)ApplyRa(iface_index, iface_mac, ra, now_tick);
+    return NdpParseStatus::Ok;
+}
+
+bool SlaacTable::HasAddress(u32 iface_index, const Ipv6Address& ip, u64 now_tick) const
+{
+    if (iface_index >= kMaxNetInterfaces)
+    {
+        return false;
+    }
+    const SlaacInterfaceState& st = ifaces[iface_index];
+    for (u32 i = 0u; i < kMaxSlaacAddresses; ++i)
+    {
+        const SlaacAddressEntry& e = st.addresses[i];
+        if (e.in_use && now_tick < e.valid_until_tick && Ipv6AddressEqual(e.address, ip))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+u32 SlaacTable::SnapshotAddresses(u32 iface_index, u64 now_tick, SlaacAddressEntry* out_entries, u32 max_entries) const
+{
+    if (iface_index >= kMaxNetInterfaces || out_entries == nullptr || max_entries == 0u)
+    {
+        return 0u;
+    }
+    const SlaacInterfaceState& st = ifaces[iface_index];
+    u32 count = 0u;
+    for (u32 i = 0u; i < kMaxSlaacAddresses && count < max_entries; ++i)
+    {
+        const SlaacAddressEntry& e = st.addresses[i];
+        if (e.in_use && now_tick < e.valid_until_tick)
+        {
+            out_entries[count++] = e;
+        }
+    }
+    return count;
+}
+
+bool SlaacTable::SelectSourceAddress(u32 iface_index, const Ipv6Address& dst_ip, const Ipv6Address& link_local,
+                                     u64 now_tick, Ipv6Address* out_src) const
+{
+    if (out_src == nullptr)
+    {
+        return false;
+    }
+    if (IsLinkLocalAddress(dst_ip) || iface_index >= kMaxNetInterfaces)
+    {
+        *out_src = link_local;
+        return !IsUnspecifiedAddress(link_local);
+    }
+    const SlaacInterfaceState& st = ifaces[iface_index];
+    const SlaacAddressEntry* preferred_any = nullptr;
+    const SlaacAddressEntry* valid_any = nullptr;
+    for (u32 i = 0u; i < kMaxSlaacAddresses; ++i)
+    {
+        const SlaacAddressEntry& e = st.addresses[i];
+        if (!e.in_use || now_tick >= e.valid_until_tick)
+        {
+            continue;
+        }
+        if (Prefix64Equal(e.prefix, dst_ip))
+        {
+            *out_src = e.address;
+            return true;
+        }
+        if (now_tick < e.preferred_until_tick && preferred_any == nullptr)
+        {
+            preferred_any = &e;
+        }
+        if (valid_any == nullptr)
+        {
+            valid_any = &e;
+        }
+    }
+    if (preferred_any != nullptr)
+    {
+        *out_src = preferred_any->address;
+        return true;
+    }
+    if (valid_any != nullptr)
+    {
+        *out_src = valid_any->address;
+        return true;
+    }
+    *out_src = link_local;
+    return !IsUnspecifiedAddress(link_local);
+}
+
+bool SlaacTable::GetInterfaceState(u32 iface_index, SlaacInterfaceState* out_state) const
+{
+    if (iface_index >= kMaxNetInterfaces || out_state == nullptr)
+    {
+        return false;
+    }
+    *out_state = ifaces[iface_index];
+    return true;
+}
+
+u32 SlaacTable::Age(u64 now_tick)
+{
+    u32 expired = 0u;
+    for (u32 iface = 0u; iface < kMaxNetInterfaces; ++iface)
+    {
+        SlaacInterfaceState& st = ifaces[iface];
+        if (st.has_default_router && now_tick >= st.router_until_tick)
+        {
+            st.has_default_router = false;
+            st.has_default_router_mac = false;
+            st.router_lifetime_s = 0u;
+            st.router_until_tick = 0u;
+            ++expired;
+        }
+        for (u32 s = 0u; s < kMaxSlaacAddresses; ++s)
+        {
+            SlaacAddressEntry& e = st.addresses[s];
+            if (e.in_use && now_tick >= e.valid_until_tick)
+            {
+                e = SlaacAddressEntry{};
+                ++expired;
+            }
+        }
+    }
+    return expired;
+}
+
+void GlobalSlaacReset()
+{
+    NdpLockGuard guard(g_slaac_lock);
+    g_global_slaac_table.Reset();
+}
+
+void GlobalSlaacResetInterface(u32 iface_index)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    g_global_slaac_table.ResetInterface(iface_index);
+}
+
+NdpParseStatus GlobalSlaacIngestRa(u32 iface_index, const MacAddress& iface_mac, const Ipv6Address& src_ip,
+                                   const Ipv6Address& dst_ip, u8 hop_limit, const u8* icmp_buf, usize icmp_len,
+                                   u64 now_tick, RouterAdvertisement* out_ra)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.IngestRaPacket(iface_index, iface_mac, src_ip, dst_ip, hop_limit, icmp_buf, icmp_len,
+                                               now_tick, out_ra);
+}
+
+bool GlobalSlaacHasAddress(u32 iface_index, const Ipv6Address& ip, u64 now_tick)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.HasAddress(iface_index, ip, now_tick);
+}
+
+u32 GlobalSlaacSnapshotAddresses(u32 iface_index, u64 now_tick, SlaacAddressEntry* out_entries, u32 max_entries)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.SnapshotAddresses(iface_index, now_tick, out_entries, max_entries);
+}
+
+bool GlobalSlaacSelectSource(u32 iface_index, const Ipv6Address& dst_ip, const Ipv6Address& link_local, u64 now_tick,
+                             Ipv6Address* out_src)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.SelectSourceAddress(iface_index, dst_ip, link_local, now_tick, out_src);
+}
+
+bool GlobalSlaacGetInterfaceState(u32 iface_index, SlaacInterfaceState* out_state)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.GetInterfaceState(iface_index, out_state);
+}
+
+u32 GlobalSlaacAge(u64 now_tick)
+{
+    NdpLockGuard guard(g_slaac_lock);
+    return g_global_slaac_table.Age(now_tick);
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,6 +2181,32 @@ WireDemuxStatus DemuxIpv6WireFrame(u32 iface_index, const u8* frame, usize frame
             callbacks->on_ndp(callbacks->ctx, parsed, ndp);
         }
     }
+    else if (parsed.upper_proto == kIpProtoIcmpv6 && parsed.icmpv6_type == kIcmpv6RouterAdvert)
+    {
+        RouterAdvertisement ra{};
+        const NdpParseStatus ra_st = ParseRouterAdvertisement(parsed.ipv6.src, parsed.ipv6.dst, parsed.ipv6.hop_limit,
+                                                              frame + parsed.payload_offset, parsed.payload_len, &ra);
+        if (ra_st != NdpParseStatus::Ok)
+        {
+            const WireDemuxStatus mapped = MapNdpStatusToWire(ra_st);
+            parsed.status = mapped;
+            parsed.ndp_status = ra_st;
+            if (out_parsed != nullptr)
+            {
+                *out_parsed = parsed;
+            }
+            return mapped;
+        }
+        if (ndp_cache != nullptr && ra.has_source_lladdr && IsValidUnicastMac(ra.source_lladdr))
+        {
+            (void)ndp_cache->UpsertReachable(iface_index, parsed.ipv6.src, ra.source_lladdr, now_tick,
+                                             /*is_router=*/ra.router_lifetime > 0u);
+        }
+        if (callbacks != nullptr && callbacks->on_ra != nullptr)
+        {
+            callbacks->on_ra(callbacks->ctx, parsed, ra);
+        }
+    }
     return WireDemuxStatus::Ok;
 }
 
@@ -1754,6 +2549,91 @@ IPV6_WIRE_NOINLINE bool SelfTestWireDemuxAndGuards()
     return true;
 }
 
+IPV6_WIRE_NOINLINE bool SelfTestSlaacRsRa()
+{
+    const MacAddress host_mac{{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u}};
+    const MacAddress rtr_mac{{0x52u, 0x54u, 0x00u, 0xAAu, 0xBBu, 0x01u}};
+    const Ipv6Address host_ll = DeriveLinkLocalFromMac(host_mac);
+    const Ipv6Address rtr_ll = DeriveLinkLocalFromMac(rtr_mac);
+    const Ipv6Address all_nodes{{0xFFu, 0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x01u}};
+    const Ipv6Address prefix64{
+        {0x20u, 0x01u, 0x0Du, 0xB8u, 0xCAu, 0xFEu, 0x00u, 0x01u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
+    const Ipv6Address dns1{{0x20u, 0x01u, 0x48u, 0x60u, 0x48u, 0x60u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x88u, 0x88u}};
+
+    // RS frame build check.
+    u8 rs_frame[96] = {};
+    usize rs_len = 0u;
+    if (!BuildRouterSolicitationFrame(host_mac, host_ll, rs_frame, sizeof(rs_frame), &rs_len))
+    {
+        return false;
+    }
+    if (rs_len != kEthHeaderBytes + kIpv6FixedHeaderBytes + kNdpRsMinMessageBytes + kNdpOptLlAddrBytes)
+    {
+        return false;
+    }
+    ParsedIpv6WireFrame rs_parsed{};
+    if (ParseAndValidateIpv6Frame(rs_frame, rs_len, &rs_parsed) != WireDemuxStatus::Ok ||
+        rs_parsed.upper_proto != kIpProtoIcmpv6 || rs_parsed.icmpv6_type != kIcmpv6RouterSolicit)
+    {
+        return false;
+    }
+
+    // RA with SLLA + PIO + MTU + RDNSS -> SLAAC derivation.
+    RouterAdvertisement ra_in{};
+    ra_in.cur_hop_limit = 64u;
+    ra_in.flags = kNdpRaFlagOther;
+    ra_in.router_lifetime = 1800u;
+    ra_in.reachable_time_ms = 30000u;
+    ra_in.retrans_timer_ms = 1000u;
+    ra_in.has_source_lladdr = true;
+    ra_in.source_lladdr = rtr_mac;
+    ra_in.prefix_count = 1u;
+    ra_in.prefixes[0].prefix = prefix64;
+    ra_in.prefixes[0].prefix_len = 64u;
+    ra_in.prefixes[0].on_link = true;
+    ra_in.prefixes[0].autonomous = true;
+    ra_in.prefixes[0].valid_lifetime = 86400u;
+    ra_in.prefixes[0].preferred_lifetime = 14400u;
+    ra_in.has_mtu = true;
+    ra_in.mtu = 1480u;
+    ra_in.rdnss.lifetime = 3600u;
+    ra_in.rdnss.server_count = 1u;
+    ra_in.rdnss.servers[0] = dns1;
+
+    u8 ra_icmp[128] = {};
+    usize ra_len = 0u;
+    if (!BuildRouterAdvertisementIcmp(rtr_ll, all_nodes, ra_in, ra_icmp, sizeof(ra_icmp), &ra_len))
+    {
+        return false;
+    }
+    g_selftest_slaac_table.Reset();
+    RouterAdvertisement ra_out{};
+    if (g_selftest_slaac_table.IngestRaPacket(0u, host_mac, rtr_ll, all_nodes, 255u, ra_icmp, ra_len, 100u, &ra_out) !=
+        NdpParseStatus::Ok)
+    {
+        return false;
+    }
+    const Ipv6Address expected_slaac = DeriveSlaacAddress(prefix64, host_mac);
+    if (!g_selftest_slaac_table.HasAddress(0u, expected_slaac, 100u) || !ra_out.has_mtu || ra_out.mtu != 1480u ||
+        ra_out.rdnss.server_count != 1u || !Ipv6AddressEqual(ra_out.rdnss.servers[0], dns1))
+    {
+        return false;
+    }
+
+    // Invalid PIO lifetime (preferred > valid) MUST be rejected.
+    const usize pio_off = kNdpRaMinMessageBytes + kNdpOptLlAddrBytes;
+    WriteBe32(ra_icmp + pio_off + 4u, 100u); // valid = 100
+    WriteBe32(ra_icmp + pio_off + 8u, 200u); // preferred = 200 > valid
+    ra_icmp[2] = 0u;
+    ra_icmp[3] = 0u;
+    WriteBe16(ra_icmp + 2u, ComputePseudoChecksum(rtr_ll, all_nodes, kIpProtoIcmpv6, ra_icmp, ra_len));
+    if (ParseRouterAdvertisement(rtr_ll, all_nodes, 255u, ra_icmp, ra_len, nullptr) != NdpParseStatus::InvalidLifetime)
+    {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 IPV6_WIRE_NOINLINE void NetIpv6WireSelfTest()
@@ -1768,8 +2648,13 @@ IPV6_WIRE_NOINLINE void NetIpv6WireSelfTest()
         EmitSelfTestFail("wire-tcp-udp-demux");
         return;
     }
-    arch::SerialWrite(
-        "[net-ipv6-wire-selftest] PASS (ndp-ns-na+solicited-mac+cache-16+wire-tcp-udp-demux+rh0-frag-guard)\n");
+    if (!SelfTestSlaacRsRa())
+    {
+        EmitSelfTestFail("slaac-rs-ra-pio");
+        return;
+    }
+    arch::SerialWrite("[net-ipv6-wire-selftest] PASS "
+                      "(ndp-ns-na+slaac-rs-ra-pio-rdnss+solicited-mac+cache-16+wire-tcp-udp-demux+rh0-frag-guard)\n");
 }
 
 } // namespace duetos::net::ipv6

@@ -141,38 +141,39 @@ void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 comp
         u32 actual = ep.ep_max_packet;
         if (residual <= actual)
             actual -= residual;
-        // Layout-aware path supports 16-bit XY for high-DPI mice;
-        // clamp at 16 bytes (typical max-packet for an interrupt-IN
-        // HID endpoint) so reports up to that length flow through
-        // without truncation. Boot-protocol fallback caps at 8.
+        // Layout-aware path supports 16-bit XY + Wheel + AC-Pan + 5 buttons
+        // for high-DPI gaming mice; clamp at kXhciMaxHidMouseReportBytes (64)
+        // so large reports flow through without truncation. Boot-protocol
+        // fallback caps at 8.
         if (ep.mouse_layout_valid)
         {
-            if (actual > 16)
-                actual = 16;
+            if (actual > kXhciMaxHidMouseReportBytes)
+                actual = kXhciMaxHidMouseReportBytes;
             HidMouseInjectWithLayout(ep.buf_virt, actual, &ep.mouse_layout);
         }
         else
         {
-            if (actual > 8)
-                actual = 8;
+            if (actual > 8u)
+                actual = 8u;
             HidMouseInjectN(ep.buf_virt, actual);
         }
     }
     else
     {
-        u8 curr[8] = {};
-        for (u32 b = 0; b < 8; ++b)
-            curr[b] = ep.buf_virt[b];
-        HidDiffAndInject(ep.prev, curr);
-        for (u32 b = 0; b < 8; ++b)
-            ep.prev[b] = curr[b];
+        u32 actual = ep.ep_max_packet;
+        if (residual <= actual)
+            actual -= residual;
+        if (actual > kXhciMaxHidNkroReportBytes)
+            actual = kXhciMaxHidNkroReportBytes;
+        HidKeyboardReportInject(ep, ep.buf_virt, actual);
     }
 
     // Re-queue a Normal TRB + ring this endpoint's doorbell. Store
     // outstanding_phys and fence before ringing the doorbell so the
     // controller observes the TRB cycle bit and HidPollEntry matches
     // the next completion.
-    const u64 trb = HidEnqueueNormalTrb(&ep, ep.buf_phys, ep.ep_max_packet);
+    const u16 xfer_len = XhciSanitizeInterruptMaxPacket(ep.ep_max_packet);
+    const u64 trb = (xfer_len != 0u) ? HidEnqueueNormalTrb(&ep, ep.buf_phys, xfer_len) : 0u;
     ep.outstanding_phys = trb;
     if (trb != 0)
     {
@@ -324,11 +325,46 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     out.bus = h.bus;
     out.device = h.device;
     out.function = h.function;
+    out.vendor_id = h.vendor_id;
+    out.device_id = h.device_id;
     out.init_ok = false;
     out.noop_ok = false;
 
+    const XhciControllerQuirks quirks = XhciClassifyControllerQuirks(h.vendor_id, h.device_id);
+    out.quirks = quirks.flags;
+
     if (h.kind != HciKind::Xhci || h.mmio_virt == nullptr || h.mmio_size < 0x20)
         return false;
+
+    // Inspect PCI BAR0 (supporting 64-bit BARs cleanly via PciReadBar).
+    {
+        using namespace duetos::drivers::pci;
+        DeviceAddress pci_addr{};
+        pci_addr.bus = h.bus;
+        pci_addr.device = h.device;
+        pci_addr.function = h.function;
+        const Bar bar0 = PciReadBar(pci_addr, 0);
+        out.bar0_is_64bit = (!bar0.is_io && bar0.size != 0u && bar0.is_64bit);
+
+        // Safe Intel PCH companion port-routing readiness check: inspect
+        // USB2PR/USB3_PSSEN only on known Intel PCH legacy-route devices and
+        // only touch bits explicitly advertised in the routing mask.
+        if ((quirks.flags & kXhciQuirkIntelPortRouting) != 0u &&
+            XhciIsIntelLegacyPortRouteDevice(h.vendor_id, h.device_id))
+        {
+            const u32 usb2_mask = PciConfigRead32(pci_addr, kIntelRegUsb2Prm);
+            const u32 usb2_cur = PciConfigRead32(pci_addr, kIntelRegUsb2Pr);
+            u32 usb2_next = 0u;
+            if (XhciComputeIntelPortRouteUpdate(usb2_cur, usb2_mask, &usb2_next))
+                PciConfigWrite32(pci_addr, kIntelRegUsb2Pr, usb2_next);
+
+            const u32 usb3_mask = PciConfigRead32(pci_addr, kIntelRegUsb3Prm);
+            const u32 usb3_cur = PciConfigRead32(pci_addr, kIntelRegUsb3Pssen);
+            u32 usb3_next = 0u;
+            if (XhciComputeIntelPortRouteUpdate(usb3_cur, usb3_mask, &usb3_next))
+                PciConfigWrite32(pci_addr, kIntelRegUsb3Pssen, usb3_next);
+        }
+    }
 
     constexpr u64 kXhciMmioMapCap = 1ULL * 1024 * 1024;
     const u64 mapped_bytes = (h.mmio_size > kXhciMmioMapCap) ? kXhciMmioMapCap : h.mmio_size;
@@ -343,6 +379,40 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         return false;
     }
     volatile u8* op = OpBase(h, caplen);
+
+    // Read HCCPARAMS1 before touching USBCMD so we know AC64 and can run the
+    // BIOS -> OS USBLEGSUP ownership handoff before HCRST (xHCI 1.2 §4.22.1).
+    const u32 hcc1_early = ReadMmio32(mmio, kCapHccParams1);
+    if (hcc1_early == kXhciMmioGone)
+    {
+        arch::SerialWrite("[xhci] HCCPARAMS1 MMIO gone, skipping\n");
+        return false;
+    }
+    out.ac64 = XhciSupports64BitAddressing(hcc1_early);
+
+    {
+        const XhciLegSupOutcome handoff = XhciPerformBiosHandoff(
+            hcc1_early, mapped_bytes, /*max_polls=*/1000u, [mmio](u64 off) -> u32 { return ReadMmio32(mmio, off); },
+            [mmio](u64 off, u32 val) { WriteMmio32(mmio, off, val); }, []() { XhciBusyWaitMs(1u); });
+        out.legsup_result = static_cast<u8>(handoff.result);
+        if (handoff.result == XhciLegSupResult::MmioGone)
+        {
+            KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "MMIO vanished during USBLEGSUP handoff");
+            return false;
+        }
+        if (handoff.result == XhciLegSupResult::TimedOutForced)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                         "BIOS did not release USBLEGSUP in time; forced SMI disable before HCRST",
+                         static_cast<u64>(handoff.final_legsup));
+        }
+        else if (handoff.result == XhciLegSupResult::HandedOff)
+        {
+            arch::SerialWrite("[xhci] USBLEGSUP BIOS->OS handoff ok polls=");
+            arch::SerialWriteHex(handoff.polls_used);
+            arch::SerialWrite("\n");
+        }
+    }
 
     // Spec §4.2: stop the controller before reset (RUN/STOP=0 then
     // wait for HCH=1), then HCRST=1 and wait for it to clear and
@@ -369,6 +439,8 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         arch::SerialWrite("[xhci] CNR never cleared after reset\n");
         return false;
     }
+    if (quirks.reset_settle_ms != 0u)
+        XhciBusyWaitMs(quirks.reset_settle_ms);
 
     // Cache geometry the spec requires before allocating data structures.
     const u32 hcs1 = ReadMmio32(mmio, kCapHcsParams1);
@@ -380,12 +452,11 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     const u32 sp_hi = (hcs2 >> 21) & 0x1F;
     out.max_scratchpad = (sp_hi << 5) | sp_lo;
 
-    if (out.max_scratchpad != 0)
+    constexpr u32 kMaxSupportedScratchpad = static_cast<u32>(mm::kPageSize / sizeof(u64));
+    if (out.max_scratchpad > kMaxSupportedScratchpad)
     {
-        // QEMU q35 default doesn't ask for scratchpad; if a real
-        // controller does, bail v0 (proper handling needs N more
-        // pages + a pointer-array page).
-        arch::SerialWrite("[xhci] controller requests scratchpad buffers — v0 doesn't allocate, skipping\n");
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "controller scratchpad count exceeds limit",
+                     static_cast<u64>(out.max_scratchpad));
         return false;
     }
     if (out.max_slots == 0)
@@ -412,23 +483,44 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         return false;
     }
 
-    // Allocate DCBAA, command ring, event ring, ERST.
+    // Allocate DCBAA, command ring, event ring, ERST (enforcing AC64).
     mm::PhysAddr dcbaa_phys = 0;
     void* dcbaa_virt = nullptr;
-    if (!AllocZeroPage(&dcbaa_phys, &dcbaa_virt))
+    if (!AllocZeroPage(&dcbaa_phys, &dcbaa_virt) || !XhciPhysAddressAllowed(dcbaa_phys, out.ac64))
         return false;
     mm::PhysAddr cmd_phys = 0;
     void* cmd_virt = nullptr;
-    if (!AllocZeroPage(&cmd_phys, &cmd_virt))
+    if (!AllocZeroPage(&cmd_phys, &cmd_virt) || !XhciPhysAddressAllowed(cmd_phys, out.ac64))
         return false;
     mm::PhysAddr evt_phys = 0;
     void* evt_virt = nullptr;
-    if (!AllocZeroPage(&evt_phys, &evt_virt))
+    if (!AllocZeroPage(&evt_phys, &evt_virt) || !XhciPhysAddressAllowed(evt_phys, out.ac64))
         return false;
     mm::PhysAddr erst_phys = 0;
     void* erst_virt = nullptr;
-    if (!AllocZeroPage(&erst_phys, &erst_virt))
+    if (!AllocZeroPage(&erst_phys, &erst_virt) || !XhciPhysAddressAllowed(erst_phys, out.ac64))
         return false;
+
+    // Allocate xHCI scratchpad buffers when requested by real hardware
+    // (xHCI 1.2 §4.20): DCBAA[0] points to the array of scratchpad page
+    // physical addresses.
+    if (out.max_scratchpad != 0u)
+    {
+        mm::PhysAddr sp_arr_phys = 0;
+        void* sp_arr_virt = nullptr;
+        if (!AllocZeroPage(&sp_arr_phys, &sp_arr_virt) || !XhciPhysAddressAllowed(sp_arr_phys, out.ac64))
+            return false;
+        auto* sp_arr = static_cast<u64*>(sp_arr_virt);
+        for (u32 sp = 0u; sp < out.max_scratchpad; ++sp)
+        {
+            mm::PhysAddr buf_p = 0;
+            void* buf_v = nullptr;
+            if (!AllocZeroPage(&buf_p, &buf_v) || !XhciPhysAddressAllowed(buf_p, out.ac64))
+                return false;
+            sp_arr[sp] = buf_p;
+        }
+        static_cast<u64*>(dcbaa_virt)[0] = sp_arr_phys;
+    }
 
     out.dcbaa_phys = dcbaa_phys;
     out.cmd_ring_phys = cmd_phys;
@@ -513,6 +605,8 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     rt.dcbaa = static_cast<u64*>(dcbaa_virt);
     rt.ctx_bytes = (hcc1 & kHccParams1Csz) ? 64 : 32;
     rt.max_slots = out.max_slots;
+    rt.ac64 = out.ac64;
+    rt.quirks = out.quirks;
     rt.info = &out;
     out.context_bytes = rt.ctx_bytes;
 
@@ -550,13 +644,31 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     if (!out.noop_ok)
         return true;
 
-    // Walk PORTSC for every port. Per-port PORTSC starts at
-    // opbase + 0x400 + (port_idx * 0x10). For each port that
-    // shows CCS=1: kick PR=1 if not already enabled, wait for
-    // PED=1, then issue Enable Slot Command.
+    // Assert PORTSC.PP (Port Power, bit 9) on any cold bare-metal ports and
+    // wait once for VBUS stabilization before scanning or resetting ports.
     out.ports_connected = 0;
     out.slots_enabled = 0;
     const u8 ports_to_scan = (out.max_ports < kMaxXhciPortsPerController) ? out.max_ports : kMaxXhciPortsPerController;
+    bool powered_any_port = false;
+    for (u8 i = 0; i < ports_to_scan; ++i)
+    {
+        const u64 portsc_off = 0x400 + u64(i) * 0x10;
+        if (static_cast<u64>(caplen) + portsc_off + sizeof(u32) > mapped_bytes)
+            break;
+        const u32 ps = ReadMmio32(op, portsc_off);
+        if (ps != kXhciMmioGone && !XhciPortIsPowered(ps))
+        {
+            WriteMmio32(op, portsc_off, XhciPortScAssertPowerValue(ps));
+            powered_any_port = true;
+        }
+    }
+    if (powered_any_port)
+        XhciBusyWaitMs(quirks.port_power_settle_ms);
+
+    // Walk PORTSC for every port. Per-port PORTSC starts at
+    // opbase + 0x400 + (port_idx * 0x10). For each connected port (or
+    // SuperSpeed port stuck in Inactive/Compliance), reset with WPR fallback,
+    // wait for PED=1, then issue Enable Slot Command.
     for (u8 i = 0; i < ports_to_scan; ++i)
     {
         const u64 portsc_off = 0x400 + u64(i) * 0x10;
@@ -571,35 +683,27 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         rec.port_num = u8(i + 1);
         rec.connected = (portsc & kPortScCcs) != 0;
         rec.portsc_at_scan = portsc;
-        rec.speed = (portsc >> 10) & 0xF;
-        if (!rec.connected)
+        rec.speed = XhciPortSpeed(portsc);
+        const bool initially_connected = rec.connected;
+        const bool needs_recovery = XhciPortNeedsWarmReset(portsc, /*normal_reset_failed=*/false);
+        if (!initially_connected && !needs_recovery)
             continue;
-        ++out.ports_connected;
+        if (initially_connected)
+            ++out.ports_connected;
 
-        // Reset only if PED is not already set. USB 3 ports usually
-        // self-train and arrive with PED=1; USB 2 ports require PR=1.
-        if ((portsc & kPortScPed) == 0)
+        bool used_wpr = false;
+        rec.reset_ok = ResetRootPortWithWarmFallback(rt, portsc_off, &portsc, &used_wpr);
+        rec.portsc_at_scan = portsc;
+        rec.connected = (portsc != kXhciMmioGone) && ((portsc & kPortScCcs) != 0u);
+        rec.speed = (portsc != kXhciMmioGone) ? XhciPortSpeed(portsc) : 0u;
+        if (used_wpr && rec.reset_ok)
         {
-            const u32 wr = (portsc & ~kPortScRw1cMask) | kPortScPr;
-            WriteMmio32(op, portsc_off, wr);
-            // Wait for PR to clear (reset done) and PED to set.
-            for (u64 j = 0; j < 1'000'000; ++j)
-            {
-                const u32 cur = ReadMmio32(op, portsc_off);
-                if (cur == kXhciMmioGone)
-                {
-                    portsc = cur;
-                    break;
-                }
-                if ((cur & kPortScPr) == 0 && (cur & kPortScPed) != 0)
-                {
-                    portsc = cur;
-                    break;
-                }
-                asm volatile("pause" : : : "memory");
-            }
+            arch::SerialWrite("[xhci]   port ");
+            arch::SerialWriteHex(rec.port_num);
+            arch::SerialWrite(" recovered via USB3 Warm Port Reset (WPR)\n");
         }
-        rec.reset_ok = (ReadMmio32(op, portsc_off) & kPortScPed) != 0;
+        if (!initially_connected && rec.connected)
+            ++out.ports_connected;
         if (!rec.reset_ok)
         {
             arch::SerialWrite("[xhci]   port ");
@@ -693,6 +797,28 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         if (FetchAndParseConfig(rt, rec))
         {
             ++out.configs_parsed;
+        }
+        if (rec.msc_present)
+        {
+            ++out.msc_devices_found;
+            arch::SerialWrite("[xhci]   USB-MSC-BBB ready port=");
+            arch::SerialWriteHex(rec.port_num);
+            arch::SerialWrite(" slot=");
+            arch::SerialWriteHex(rec.slot_id);
+            arch::SerialWrite(" in=");
+            arch::SerialWriteHex(rec.msc_bulk_in_ep);
+            arch::SerialWrite(" out=");
+            arch::SerialWriteHex(rec.msc_bulk_out_ep);
+            arch::SerialWrite("\n");
+        }
+        // Bounded USB Hub cascade (depth 1..2): on real AM5/Intel boards,
+        // keyboards, mice, and USB sticks routinely sit behind internal or
+        // external USB 2.0/3.0 hubs.
+        if (rec.device_class == kIfaceClassHub)
+        {
+            ++out.hubs_enumerated;
+            EnumerateHubDownstream(rt, out, rec, DeviceForSlot(rec.slot_id), /*depth=*/0u);
+            continue;
         }
         // Bring up EVERY claimed HID interface on this port, not just
         // the first. A composite gaming keyboard enumerates its

@@ -5,14 +5,16 @@
 #include "util/types.h"
 
 /*
- * DuetOS — AMD GFX9 CP microcode upload (the gate that makes the CP
- * able to execute PM4). The amd_gpu CP ring is programmed but inert
- * until PFP/CE/ME microcode is loaded; a partial image set remains
- * halted rather than being released into the ring.
+ * DuetOS — AMD GFX9/GFX10 CP microcode upload (and GFX11/GFX12
+ * PSP-mediation generation gate). The amd_gpu CP ring is programmed
+ * but inert until PFP/CE/ME microcode is loaded; a partial image set
+ * remains halted rather than being released into the ring.
  *
  * GFX9 / GFX10 / GFX10.3 ship UNSIGNED microcode that the host streams
- * directly through the mmCP_*_UCODE_DATA register pairs — no PSP. (GFX11+
- * microcode is signed and needs PSP-mediated upload — a separate slice.)
+ * directly through the mmCP_*_UCODE_DATA register pairs — no PSP.
+ * GFX11 (RDNA 3) and GFX12 (RDNA 4 / RX 9060 XT) ship signed RS64
+ * microcode and MUST take the PSP-mediated firmware path — this gate
+ * guarantees direct host MMIO upload is NEVER attempted on GFX11/GFX12.
  *
  * Register byte offsets are BAR5 = (GC_seg_base + dword_offset) * 4
  * (SOC15; Vega10 seg0=0x2000, seg1=0xA000), verified against
@@ -46,15 +48,17 @@ inline constexpr u32 kAmdCpHaltAll = kAmdCeHalt | kAmdPfpHalt | kAmdMeHalt; // 0
 inline constexpr u32 kAmdRlcEnableF32 = 1u << 0;                            // RLC_CNTL.RLC_ENABLE_F32
 
 // Generation-specific CP firmware policy. GFX9/GFX10.x expose the
-// unsigned images that this driver can stream directly. GFX11 images
-// are signed and require a PSP-mediated path that is not implemented
-// yet. Unknown families stay explicitly unsupported rather than being
-// treated as PSP-capable by accident.
+// unsigned images that this driver can stream directly. GFX11 (RDNA 3)
+// and GFX12 (RDNA 4 / RX 9060 XT) images are signed and require
+// PSP-mediated loading (never direct host MMIO upload). Unknown
+// families stay explicitly unsupported rather than being treated as
+// direct-upload or PSP-capable by accident.
 enum class AmdCpFirmwarePath : u8
 {
-    kDirectHostUpload,
-    kPspRequired,
-    kUnsupported,
+    kDirectHostUpload = 0,
+    kPspMediated = 1,
+    kPspRequired = kPspMediated, // backwards-compatible alias
+    kUnsupported = 2,
 };
 
 /// Classify the CP firmware path without touching hardware or parsing
@@ -73,8 +77,8 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path);
 // is missing. The caller generation-gates this path to GFX9/GFX10.
 ::duetos::core::Result<void> AmdCpLoadMicrocode(void* bar5);
 
-// Pure boot self-test of the halt-mask constants. Device-independent;
-// PASSes under QEMU. Emits `[gpu/amd/ucode] selftest PASS`.
+// Pure boot self-test of the halt-mask constants and generation gate.
+// Device-independent; PASSes under QEMU. Emits `[gpu/amd/ucode] selftest PASS`.
 void AmdCpUcodeSelfTest();
 
 } // namespace duetos::drivers::gpu::amd

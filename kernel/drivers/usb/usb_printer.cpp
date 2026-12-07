@@ -602,4 +602,234 @@ void SessionSoftReset(UsbPrinterSession* session)
     session->port_status = DecodePortStatus(static_cast<u8>(kPortStatusSelected | kPortStatusNotError));
 }
 
+// ---------------------------------------------------------------------------
+// Wave 23: Decoupled Bulk-Out/In & IEEE 1284 Status Polling Framing Hooks
+// ---------------------------------------------------------------------------
+
+UsbPrinterControlSetup BuildGetDeviceIdSetup(u8 config_index, u8 interface_num, u8 alt_setting, u16 max_len)
+{
+    UsbPrinterControlSetup s{};
+    s.bm_request_type = kReqTypeClassInterfaceIn;
+    s.b_request = kReqGetDeviceId;
+    s.w_value = static_cast<u16>(config_index);
+    s.w_index = static_cast<u16>((static_cast<u16>(interface_num) << 8u) | static_cast<u16>(alt_setting));
+    s.w_length = max_len;
+    return s;
+}
+
+UsbPrinterControlSetup BuildGetPortStatusSetup(u8 interface_num)
+{
+    UsbPrinterControlSetup s{};
+    s.bm_request_type = kReqTypeClassInterfaceIn;
+    s.b_request = kReqGetPortStatus;
+    s.w_value = 0u;
+    s.w_index = static_cast<u16>(interface_num);
+    s.w_length = 1u;
+    return s;
+}
+
+UsbPrinterControlSetup BuildSoftResetSetup(u8 interface_num)
+{
+    UsbPrinterControlSetup s{};
+    s.bm_request_type = kReqTypeClassInterfaceOut;
+    s.b_request = kReqSoftReset;
+    s.w_value = 0u;
+    s.w_index = static_cast<u16>(interface_num);
+    s.w_length = 0u;
+    return s;
+}
+
+void PipeHostInit(UsbPrinterPipeHost* host, UsbPrinterSession* session, const UsbPrinterTransportOps& ops)
+{
+    if (host == nullptr)
+    {
+        return;
+    }
+    ZeroBytes(host, sizeof(*host));
+    host->session = session;
+    host->ops = ops;
+}
+
+bool PipeHostFetchDeviceId(UsbPrinterPipeHost* host, u8* scratch, usize scratch_cap)
+{
+    if (host == nullptr || host->session == nullptr || !host->session->attached || host->ops.control_in == nullptr ||
+        scratch == nullptr || scratch_cap < 4u)
+    {
+        if (host != nullptr)
+        {
+            ++host->device_id_fetches_err;
+        }
+        return false;
+    }
+
+    const u16 max_len =
+        (scratch_cap > kMaxDeviceIdWireBytes) ? static_cast<u16>(kMaxDeviceIdWireBytes) : static_cast<u16>(scratch_cap);
+    const UsbPrinterControlSetup setup =
+        BuildGetDeviceIdSetup(0u, host->session->desc.interface_num, host->session->desc.alt_setting, max_len);
+
+    usize got = 0u;
+    if (!host->ops.control_in(host->ops.ctx, host->session->slot_id, setup, scratch, scratch_cap, &got) ||
+        got > scratch_cap)
+    {
+        ++host->device_id_fetches_err;
+        return false;
+    }
+
+    Ieee1284DeviceId parsed{};
+    if (!ParseIeee1284DeviceId(scratch, got, &parsed))
+    {
+        ++host->device_id_fetches_err;
+        return false;
+    }
+
+    host->session->device_id = parsed;
+    ++host->device_id_fetches_ok;
+    return true;
+}
+
+bool PipeHostPollPortStatus(UsbPrinterPipeHost* host)
+{
+    if (host == nullptr || host->session == nullptr || !host->session->attached || host->ops.control_in == nullptr)
+    {
+        if (host != nullptr)
+        {
+            ++host->status_polls_err;
+        }
+        return false;
+    }
+
+    const UsbPrinterControlSetup setup = BuildGetPortStatusSetup(host->session->desc.interface_num);
+    u8 status_byte = 0u;
+    usize got = 0u;
+    if (!host->ops.control_in(host->ops.ctx, host->session->slot_id, setup, &status_byte, 1u, &got) || got < 1u)
+    {
+        ++host->status_polls_err;
+        return false;
+    }
+
+    if (!SessionUpdatePortStatus(host->session, status_byte))
+    {
+        ++host->status_polls_err;
+        return false;
+    }
+    ++host->status_polls_ok;
+    return true;
+}
+
+PrintDequeueResult PipeHostPumpBulkOut(UsbPrinterPipeHost* host, u32 max_chunks, u32* out_sent)
+{
+    if (out_sent != nullptr)
+    {
+        *out_sent = 0u;
+    }
+    if (host == nullptr || host->session == nullptr || !host->session->attached || host->ops.bulk_out == nullptr)
+    {
+        return PrintDequeueResult::Detached;
+    }
+    if (!host->session->port_status.IsReady())
+    {
+        return PrintDequeueResult::PrinterNotReady;
+    }
+    if (host->session->queue_count == 0u || max_chunks == 0u)
+    {
+        return PrintDequeueResult::Empty;
+    }
+
+    u32 sent = 0u;
+    for (u32 i = 0u; i < max_chunks; ++i)
+    {
+        if (!host->session->port_status.IsReady())
+        {
+            if (out_sent != nullptr)
+            {
+                *out_sent = sent;
+            }
+            return (sent > 0u) ? PrintDequeueResult::Ok : PrintDequeueResult::PrinterNotReady;
+        }
+        if (host->session->queue_count == 0u)
+        {
+            break;
+        }
+
+        const UsbPrintChunk& head = host->session->queue[host->session->queue_head];
+        usize transferred = 0u;
+        const bool ok = host->ops.bulk_out(host->ops.ctx, host->session->slot_id, host->session->desc.ep_bulk_out,
+                                           head.data, static_cast<usize>(head.length), &transferred);
+        if (!ok || transferred != static_cast<usize>(head.length))
+        {
+            ++host->bulk_out_err;
+            if (out_sent != nullptr)
+            {
+                *out_sent = sent;
+            }
+            return (sent > 0u) ? PrintDequeueResult::Ok : PrintDequeueResult::PrinterNotReady;
+        }
+
+        const PrintDequeueResult dq = SessionDequeueChunk(host->session, nullptr);
+        if (dq != PrintDequeueResult::Ok)
+        {
+            if (out_sent != nullptr)
+            {
+                *out_sent = sent;
+            }
+            return dq;
+        }
+        ++host->bulk_out_ok;
+        ++sent;
+    }
+
+    if (out_sent != nullptr)
+    {
+        *out_sent = sent;
+    }
+    return (sent > 0u) ? PrintDequeueResult::Ok : PrintDequeueResult::Empty;
+}
+
+bool PipeHostPollBackchannel(UsbPrinterPipeHost* host, u8* scratch, usize scratch_cap)
+{
+    if (host == nullptr || host->session == nullptr || !host->session->attached ||
+        !host->session->desc.IsBidirectional() || host->ops.bulk_in == nullptr || scratch == nullptr ||
+        scratch_cap == 0u)
+    {
+        if (host != nullptr)
+        {
+            ++host->bulk_in_err;
+        }
+        return false;
+    }
+
+    usize got = 0u;
+    if (!host->ops.bulk_in(host->ops.ctx, host->session->slot_id, host->session->desc.ep_bulk_in, scratch, scratch_cap,
+                           &got) ||
+        got == 0u || got > scratch_cap)
+    {
+        ++host->bulk_in_err;
+        return false;
+    }
+
+    if (!SessionIngestBackchannel(host->session, scratch, got))
+    {
+        ++host->bulk_in_err;
+        return false;
+    }
+    ++host->bulk_in_ok;
+    return true;
+}
+
+bool PipeHostSoftReset(UsbPrinterPipeHost* host)
+{
+    if (host == nullptr || host->session == nullptr || !host->session->attached || host->ops.control_out == nullptr)
+    {
+        return false;
+    }
+    const UsbPrinterControlSetup setup = BuildSoftResetSetup(host->session->desc.interface_num);
+    if (!host->ops.control_out(host->ops.ctx, host->session->slot_id, setup))
+    {
+        return false;
+    }
+    SessionSoftReset(host->session);
+    ++host->soft_resets_sent;
+    return true;
+}
+
 } // namespace duetos::drivers::usb::printer

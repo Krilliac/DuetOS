@@ -1,10 +1,12 @@
 #include "arch/x86_64/acpi_wakeup.h"
 
 #include "acpi/acpi.h"
+#include "acpi/acpi_fadt_resolve.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
+#include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 
@@ -73,15 +75,22 @@ bool AcpiWakeArm()
     const u64 start = reinterpret_cast<u64>(acpi_wake_tramp_start);
     const u64 end = reinterpret_cast<u64>(acpi_wake_tramp_end);
     const u64 len = end >= start ? end - start : 0;
-    if (len == 0 || len > kTrampolineMaxLen)
+    if (!AcpiWakePhysPageValid(kAcpiWakePhys, len))
     {
-        KLOG_WARN_V("arch/acpi-wake", "wake trampoline image does not fit its page — S3 unavailable", len);
+        KLOG_WARN_2V("arch/acpi-wake", "wake trampoline page/size invalid — S3 unavailable", "phys", kAcpiWakePhys,
+                     "len", len);
         return false;
     }
 
     // Physical 0x9000 sits inside the low 1 MiB the frame allocator
     // keeps permanently reserved (same guarantee the AP trampoline at
     // 0x8000 relies on), so this write cannot land on someone's page.
+    // Defensively confirm it is also never registered as a kernel PT frame.
+    if (mm::FrameAllocatorIsRegisteredKernelPt(kAcpiWakePhys))
+    {
+        KLOG_WARN_V("arch/acpi-wake", "wake page unexpectedly registered as kernel PT — S3 unavailable", kAcpiWakePhys);
+        return false;
+    }
     auto* dst = static_cast<u8*>(mm::PhysToVirt(kAcpiWakePhys));
     if (dst == nullptr)
     {
@@ -118,6 +127,26 @@ bool AcpiWakeArm()
         KLOG_WARN("arch/acpi-wake", "FACS waking vector unavailable — S3 unavailable");
         return false;
     }
+
+    // UEFI / OVMF real-silicon FACS hardening (ACPI 6.5 §5.2.10):
+    // Explicitly enforce that 64-bit X_FIRMWARE_WAKING_VECTOR (offset 24)
+    // and OSPM 64BIT_WAKE_F (offset 36, bit 0) are cleared even on version-0
+    // 64-byte FACS tables, and confirm via volatile read-back that both the
+    // 32-bit real-mode vector 0x9000 and the cleared 64-bit vector stuck.
+    const u64 facs_phys = acpi::FacsAddress();
+    if (facs_phys == 0ULL || !acpi::AcpiPhysRangeValid(facs_phys, kFacsMinLength))
+    {
+        KLOG_WARN("arch/acpi-wake", "FACS physical address invalid during UEFI wake hardening — S3 unavailable");
+        return false;
+    }
+    auto* facs = const_cast<u8*>(static_cast<const u8*>(acpi::AcpiMapTable(facs_phys, kFacsMinLength)));
+    const FacsWakeArmResult arm = FacsApplyRealModeWakingVector(facs, kFacsMinLength, static_cast<u32>(kAcpiWakePhys));
+    if (arm.status != FacsWakePolicyStatus::Ok)
+    {
+        KLOG_WARN_V("arch/acpi-wake", "FACS UEFI waking-vector policy verification failed",
+                    static_cast<u64>(arm.status));
+        return false;
+    }
     return true;
 }
 
@@ -132,13 +161,29 @@ void AcpiWakeSelfTest()
         PanicWithValue("arch/acpi-wake", "wake trampoline blob is not exactly one page", len);
 
     // The waking vector is handed to firmware as a real-mode CS:IP, so
-    // the landing address must be below 1 MiB and paragraph-aligned.
-    if (kAcpiWakePhys >= 0x100000 || (kAcpiWakePhys & 0xF) != 0)
-        PanicWithValue("arch/acpi-wake", "wake page is not a valid real-mode vector", kAcpiWakePhys);
+    // the landing address must be below 1 MiB, page-aligned, and past 0x8000.
+    if (!AcpiWakePhysPageValid(kAcpiWakePhys, len))
+        PanicWithValue("arch/acpi-wake", "wake page is not a valid low-1MiB real-mode vector", kAcpiWakePhys);
 
-    // The blob must not overlap the AP trampoline's page at 0x8000.
-    if (kAcpiWakePhys < 0x9000)
-        PanicWithValue("arch/acpi-wake", "wake page overlaps the AP trampoline", kAcpiWakePhys);
+    // Exercise the UEFI FACS real-mode waking-vector policy on a synthetic
+    // 64-byte FACS containing a stale 64-bit X_FIRMWARE_WAKING_VECTOR and
+    // OSPM 64BIT_WAKE_F; both must be cleared while 0x9000 sticks.
+    u8 synth_facs[kFacsMinLength]{};
+    synth_facs[0] = static_cast<u8>('F');
+    synth_facs[1] = static_cast<u8>('A');
+    synth_facs[2] = static_cast<u8>('C');
+    synth_facs[3] = static_cast<u8>('S');
+    detail::FacsWriteVolatileLe32(synth_facs + kFacsOffLength, kFacsMinLength);
+    detail::FacsWriteVolatileLe64(synth_facs + kFacsOffXFirmwareWakingVector, 0x00000001CAFE0000ULL);
+    detail::FacsWriteVolatileLe32(synth_facs + kFacsOffOspmFlags, kFacsOspmFlag64BitWake);
+    const FacsWakeArmResult synth_res =
+        FacsApplyRealModeWakingVector(synth_facs, sizeof(synth_facs), static_cast<u32>(kAcpiWakePhys));
+    if (synth_res.status != FacsWakePolicyStatus::Ok || synth_res.written_vector32 != static_cast<u32>(kAcpiWakePhys) ||
+        synth_res.written_x_vector64 != 0ULL || !synth_res.cleared_x_vector || !synth_res.cleared_64bit_ospm_flag)
+    {
+        PanicWithValue("arch/acpi-wake", "FACS UEFI waking-vector policy selftest failed",
+                       static_cast<u64>(synth_res.status));
+    }
 
     // Re-derive the GDT-pointer offset from the blob itself: the
     // 6-byte GDTR image at OFF_GDT_PTR must carry limit 0x27 and base

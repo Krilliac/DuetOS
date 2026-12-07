@@ -160,13 +160,13 @@ constexpr u8 kDuplicateInterfaceNumber[] = {
 };
 // clang-format on
 
-// Five HID interfaces (numbers 0..4), each with its own interrupt-IN
-// endpoint. One more than kMaxHidInterfacesPerPort, so the last must
-// land in hid_ifaces_dropped rather than overrun the array.
-// wTotalLength = 9 + 5 * 25 = 134 = 0x86.
+// Interfaces past kMaxHidInterfacesPerPort (now 8): nine HID interfaces (0..8),
+// each with its own interrupt-IN endpoint, so the 9th must land in
+// hid_ifaces_dropped rather than overrun the array.
+// wTotalLength = 9 + 9 * 25 = 234 = 0xEA.
 // clang-format off
-constexpr u8 kFiveHidInterfaces[] = {
-    0x09, kConfig, 0x86, 0x00, 0x05, 0x01, 0x00, 0xA0, 0x32,
+constexpr u8 kNineHidInterfaces[] = {
+    0x09, kConfig, 0xEA, 0x00, 0x09, 0x01, 0x00, 0xA0, 0x32,
     0x09, kInterface, 0x00, 0x00, 0x01, kClassHid, kSubclassBoot, kProtoKeyboard, 0x00,
     0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x41, 0x00,
     0x07, kEndpoint, 0x81, kInterruptEp, 0x08, 0x00, 0x0A,
@@ -179,10 +179,22 @@ constexpr u8 kFiveHidInterfaces[] = {
     0x09, kInterface, 0x03, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
     0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x44, 0x00,
     0x07, kEndpoint, 0x84, kInterruptEp, 0x08, 0x00, 0x0A,
-    // fifth interface — one past kMaxHidInterfacesPerPort
     0x09, kInterface, 0x04, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
     0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x45, 0x00,
     0x07, kEndpoint, 0x85, kInterruptEp, 0x08, 0x00, 0x0A,
+    0x09, kInterface, 0x05, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
+    0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x46, 0x00,
+    0x07, kEndpoint, 0x86, kInterruptEp, 0x08, 0x00, 0x0A,
+    0x09, kInterface, 0x06, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
+    0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x47, 0x00,
+    0x07, kEndpoint, 0x87, kInterruptEp, 0x08, 0x00, 0x0A,
+    0x09, kInterface, 0x07, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
+    0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x48, 0x00,
+    0x07, kEndpoint, 0x88, kInterruptEp, 0x08, 0x00, 0x0A,
+    // ninth interface — one past kMaxHidInterfacesPerPort
+    0x09, kInterface, 0x08, 0x00, 0x01, kClassHid, 0x00, 0x00, 0x00,
+    0x09, kHid, 0x11, 0x01, 0x00, 0x01, kReport, 0x49, 0x00,
+    0x07, kEndpoint, 0x89, kInterruptEp, 0x08, 0x00, 0x0A,
 };
 // clang-format on
 
@@ -280,10 +292,10 @@ void duplicate_interface_number_is_claimed_once()
 void interfaces_past_cap_are_counted_not_overrun()
 {
     PortRecord port{};
-    EXPECT_TRUE(ParseConfigForHidBoot(kFiveHidInterfaces, sizeof(kFiveHidInterfaces), port));
+    EXPECT_TRUE(ParseConfigForHidBoot(kNineHidInterfaces, sizeof(kNineHidInterfaces), port));
     EXPECT_EQ(u32(port.hid_iface_count), u32(kMaxHidInterfacesPerPort));
     EXPECT_EQ(u32(port.hid_ifaces_dropped), 1u);
-    // The four that fit are the first four in descriptor order.
+    // The eight that fit are the first eight in descriptor order.
     for (u8 i = 0; i < u8(kMaxHidInterfacesPerPort); ++i)
     {
         EXPECT_EQ(u32(port.hid_ifaces[i].interface_num), u32(i));

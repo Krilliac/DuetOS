@@ -291,7 +291,9 @@ set +e
     /export:NtOpenIoCompletion \
     /export:NtSetIoCompletion \
     /export:NtRemoveIoCompletion \
+    /export:ZwRemoveIoCompletion=NtRemoveIoCompletion \
     /export:NtRemoveIoCompletionEx \
+    /export:ZwRemoveIoCompletionEx=NtRemoveIoCompletionEx \
     /export:NtCreateTransaction \
     /export:NtCommitTransaction \
     /export:NtRollbackTransaction \

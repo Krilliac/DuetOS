@@ -786,4 +786,260 @@ bool FrameTrackerIngest(UvcFrameTracker* tracker, const UvcPayloadHeader& hdr)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 23: UVC Isochronous Microframe Payload Reassembler
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+void ResetIsoStaging(UvcIsoReassembler* r)
+{
+    r->staging_active = false;
+    r->staging_errored = false;
+    r->staging_oversized = false;
+    ZeroBytes(&r->staging_meta, sizeof(r->staging_meta));
+}
+
+bool FinalizeIsoStaging(UvcIsoReassembler* r, bool* out_errored, bool* out_overflow)
+{
+    if (out_errored != nullptr)
+    {
+        *out_errored = false;
+    }
+    if (out_overflow != nullptr)
+    {
+        *out_overflow = false;
+    }
+    if (!r->staging_active)
+    {
+        return false;
+    }
+
+    bool committed = false;
+    if (r->staging_errored)
+    {
+        ++r->frames_dropped_err;
+        if (out_errored != nullptr)
+        {
+            *out_errored = true;
+        }
+    }
+    else if (r->staging_oversized)
+    {
+        ++r->frames_dropped_overflow;
+        if (out_overflow != nullptr)
+        {
+            *out_overflow = true;
+        }
+    }
+    else if (r->staging_meta.byte_length > 0u)
+    {
+        r->staging_meta.frame_seq = r->next_frame_seq++;
+        ++r->frames_committed;
+        if (r->commit_fn != nullptr)
+        {
+            r->commit_fn(r->commit_ctx, r->staging_buf, r->staging_meta.byte_length, r->staging_meta);
+        }
+        committed = true;
+    }
+
+    ResetIsoStaging(r);
+    return committed;
+}
+
+} // namespace
+
+void IsoReassemblerInit(UvcIsoReassembler* r, u8* staging_buf, usize staging_cap, UvcFrameCommitFn commit_fn,
+                        void* commit_ctx)
+{
+    if (r == nullptr)
+    {
+        return;
+    }
+    ZeroBytes(r, sizeof(*r));
+    r->staging_buf = staging_buf;
+    r->staging_cap = (staging_buf != nullptr) ? staging_cap : 0u;
+    r->commit_fn = commit_fn;
+    r->commit_ctx = commit_ctx;
+    FrameTrackerReset(&r->tracker);
+}
+
+void IsoReassemblerReset(UvcIsoReassembler* r)
+{
+    if (r == nullptr)
+    {
+        return;
+    }
+    u8* saved_buf = r->staging_buf;
+    const usize saved_cap = r->staging_cap;
+    UvcFrameCommitFn saved_cb = r->commit_fn;
+    void* saved_ctx = r->commit_ctx;
+    const UvcIsoTransportOps saved_ops = r->transport_ops;
+    const u8 saved_ep = r->iso_ep_addr;
+
+    ZeroBytes(r, sizeof(*r));
+    r->staging_buf = saved_buf;
+    r->staging_cap = saved_cap;
+    r->commit_fn = saved_cb;
+    r->commit_ctx = saved_ctx;
+    r->transport_ops = saved_ops;
+    r->iso_ep_addr = saved_ep;
+    FrameTrackerReset(&r->tracker);
+}
+
+void IsoReassemblerSetTransport(UvcIsoReassembler* r, u8 iso_ep_addr, const UvcIsoTransportOps& ops)
+{
+    if (r == nullptr)
+    {
+        return;
+    }
+    r->iso_ep_addr = iso_ep_addr;
+    r->transport_ops = ops;
+}
+
+UvcIsoIngestResult IsoReassemblerIngestMicroframe(UvcIsoReassembler* r, const u8* pkt, usize pkt_len)
+{
+    if (r == nullptr)
+    {
+        return UvcIsoIngestResult::Malformed;
+    }
+    if (pkt_len == 0u)
+    {
+        ++r->zero_length_microframes;
+        return UvcIsoIngestResult::ZeroLength;
+    }
+    if (pkt == nullptr)
+    {
+        ++r->microframes_malformed;
+        return UvcIsoIngestResult::Malformed;
+    }
+
+    UvcPayloadHeader hdr{};
+    if (!ParsePayloadHeader(pkt, pkt_len, &hdr))
+    {
+        ++r->microframes_malformed;
+        return UvcIsoIngestResult::Malformed;
+    }
+
+    ++r->microframes_ingested;
+    const bool had_tracker_init = r->tracker.initialized;
+    const bool prev_fid = r->tracker.current_fid;
+    (void)FrameTrackerIngest(&r->tracker, hdr);
+
+    bool committed_on_fid = false;
+    if (had_tracker_init && hdr.fid != prev_fid && r->staging_active)
+    {
+        committed_on_fid = FinalizeIsoStaging(r, nullptr, nullptr);
+    }
+
+    if (!r->staging_active)
+    {
+        r->staging_active = true;
+        r->staging_errored = false;
+        r->staging_oversized = false;
+        ZeroBytes(&r->staging_meta, sizeof(r->staging_meta));
+        r->staging_meta.fid = hdr.fid;
+        r->staging_meta.has_pts = hdr.has_pts;
+        r->staging_meta.has_scr = hdr.has_scr;
+        r->staging_meta.still_image = hdr.still_image;
+        r->staging_meta.pts = hdr.pts;
+        r->staging_meta.scr_stc = hdr.scr_stc;
+        r->staging_meta.scr_sof = hdr.scr_sof;
+    }
+    else
+    {
+        if (!r->staging_meta.has_pts && hdr.has_pts)
+        {
+            r->staging_meta.has_pts = true;
+            r->staging_meta.pts = hdr.pts;
+        }
+        if (!r->staging_meta.has_scr && hdr.has_scr)
+        {
+            r->staging_meta.has_scr = true;
+            r->staging_meta.scr_stc = hdr.scr_stc;
+            r->staging_meta.scr_sof = hdr.scr_sof;
+        }
+        if (hdr.still_image)
+        {
+            r->staging_meta.still_image = true;
+        }
+    }
+
+    if (hdr.error)
+    {
+        r->staging_errored = true;
+        if (hdr.eof)
+        {
+            (void)FinalizeIsoStaging(r, nullptr, nullptr);
+        }
+        return UvcIsoIngestResult::ErrorDropped;
+    }
+
+    if (!r->staging_errored && !r->staging_oversized && hdr.payload_length > 0u)
+    {
+        const usize cur_len = static_cast<usize>(r->staging_meta.byte_length);
+        if (r->staging_buf == nullptr || hdr.payload_length > r->staging_cap ||
+            cur_len > (r->staging_cap - hdr.payload_length))
+        {
+            r->staging_oversized = true;
+            if (hdr.eof)
+            {
+                (void)FinalizeIsoStaging(r, nullptr, nullptr);
+            }
+            return UvcIsoIngestResult::OverflowDropped;
+        }
+        CopyBytes(r->staging_buf + cur_len, pkt + hdr.payload_offset, hdr.payload_length);
+        r->staging_meta.byte_length = static_cast<u32>(cur_len + hdr.payload_length);
+    }
+
+    if (hdr.eof)
+    {
+        bool was_err = false;
+        bool was_ovf = false;
+        const bool committed_eof = FinalizeIsoStaging(r, &was_err, &was_ovf);
+        if (was_err)
+        {
+            return UvcIsoIngestResult::ErrorDropped;
+        }
+        if (was_ovf)
+        {
+            return UvcIsoIngestResult::OverflowDropped;
+        }
+        if (committed_eof || committed_on_fid)
+        {
+            return UvcIsoIngestResult::FrameCommitted;
+        }
+        return UvcIsoIngestResult::Ok;
+    }
+
+    return committed_on_fid ? UvcIsoIngestResult::FrameCommitted : UvcIsoIngestResult::Ok;
+}
+
+u32 IsoReassemblerPollTransport(UvcIsoReassembler* r, u8* scratch_pkt, usize scratch_cap, u32 max_microframes)
+{
+    if (r == nullptr || r->transport_ops.poll_microframe == nullptr || scratch_pkt == nullptr || scratch_cap == 0u ||
+        max_microframes == 0u)
+    {
+        return 0u;
+    }
+    u32 pulled = 0u;
+    for (u32 i = 0u; i < max_microframes; ++i)
+    {
+        usize got_len = 0u;
+        if (!r->transport_ops.poll_microframe(r->transport_ops.ctx, r->iso_ep_addr, scratch_pkt, scratch_cap, &got_len))
+        {
+            break;
+        }
+        if (got_len > scratch_cap)
+        {
+            ++r->microframes_malformed;
+            break;
+        }
+        (void)IsoReassemblerIngestMicroframe(r, scratch_pkt, got_len);
+        ++pulled;
+    }
+    return pulled;
+}
+
 } // namespace duetos::drivers::usb::uvc

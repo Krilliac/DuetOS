@@ -223,8 +223,8 @@ named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 239 | `userland/libs/kernel32_32/` |
-| `kernel32` | 623 | `userland/libs/kernel32/` |
+| `kernel32_32` | 242 | `userland/libs/kernel32_32/` |
+| `kernel32` | 625 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
@@ -233,7 +233,7 @@ named export is real. Page-level limits:
 | `msvcrt_32` | 150 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 210 | `userland/libs/msvcrt/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
-| `ntdll` | 620 | `userland/libs/ntdll/` |
+| `ntdll` | 621 | `userland/libs/ntdll/` |
 | `ole32_32` | 24 | `userland/libs/ole32_32/` |
 | `ole32` | 52 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |

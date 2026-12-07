@@ -429,6 +429,10 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
   path — the SMN register carries neither, and per-CCD sensors sit at
   family-dependent addresses. Both report unsupported/unknown, never 0.
 
+## Wave 23 Thermal/RAPL, Backlight & S3 Breadth
+
+- Extended 2016–2026 CPU thermal/MSR telemetry (`kernel/arch/x86_64/thermal.{h,cpp}`), ACPI power/wakeup (`acpi_power.{h,cpp}`, `acpi_wakeup.{h,cpp}`), panel backlight (`backlight.{h,cpp}`), and IOMMU-aware S3 suspend/resume hardening (`suspend.{h,cpp}`; verified via host tests `test_hda_thermal_wave23` and `test_iommu_hw_wave23`; physical bare-metal S3 remains unverified).
+
 ## Related Pages
 
 - [ACPI](../kernel/ACPI.md) — the parsing layer this driver consumes

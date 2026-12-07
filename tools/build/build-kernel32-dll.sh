@@ -272,6 +272,7 @@ set +e
     /export:CreateIoCompletionPort \
     /export:PostQueuedCompletionStatus \
     /export:GetQueuedCompletionStatus \
+    /export:GetQueuedCompletionStatusEx \
     /export:CreateTimerQueue \
     /export:DeleteTimerQueue \
     /export:CreateWaitableTimerW \

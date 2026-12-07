@@ -22,11 +22,12 @@ namespace
 
 constexpr u32 kMaxAmdViIommus = 8u; // matches ivrs::kIvrsMaxIvhds
 constexpr u64 kCompletionMagic = 0x5649434F4D504C31ULL;
+constexpr u32 kDteBytes = 32u;
+constexpr u32 kTableEntries = 512u;
+constexpr u64 kVa48Limit = 1ULL << 48;
 #if !defined(DUETOS_HOST_TEST)
 constexpr u32 kDevTableFullPages = 512u;    // 2 MiB = 65536 DTEs (full 16-bit PCI DeviceID space)
 constexpr u32 kDevTableFallbackPages = 16u; // 64 KiB = 2048 DTEs (buses 0..7)
-constexpr u32 kDteBytes = 32u;
-constexpr u32 kPdptEntries = 512u;
 #endif
 
 constinit AmdViIommuInfo g_iommus[kMaxAmdViIommus]{};
@@ -35,6 +36,11 @@ constinit bool g_initialized = false;
 
 constinit AmdViPagingState g_paging{};
 constinit bool g_paging_initialized = false;
+
+#if !defined(DUETOS_HOST_TEST)
+constinit AmdViDeviceDomain g_domains[kAmdViMaxIsolatedDomains]{};
+constinit sync::SpinLock g_domain_lock{};
+#endif
 
 constinit u64 g_events_drained_total = 0ULL;
 constinit u64 g_event_overflows_total = 0ULL;
@@ -113,6 +119,129 @@ bool SpinUntilReg64(void* mmio, u32 offset, u64 mask, u64 expected, u32 iter_cap
     return false;
 }
 
+inline bool OpsValid(const PageTableMemOps& ops)
+{
+    return ops.alloc_frame != nullptr && ops.phys_to_virt != nullptr;
+}
+
+inline bool PhysOpsValid(const PageTableMemOps& ops)
+{
+    return ops.phys_to_virt != nullptr;
+}
+
+void ZeroPageOps(const PageTableMemOps& ops, u64 phys)
+{
+    auto* p = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, phys));
+    for (u32 i = 0u; i < kTableEntries; ++i)
+        p[i] = 0ULL;
+}
+
+::duetos::core::Result<u64> EnsureChildTableAmd(const PageTableMemOps& ops, volatile u64* parent, u32 idx,
+                                                u8 child_next_level)
+{
+    using namespace amdvi;
+    const u64 entry = parent[idx];
+    if (PteIsPresent(entry))
+    {
+        if (PteNextLevel(entry) != child_next_level)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        return entry & kPhysAddrMask;
+    }
+
+    const u64 child_phys = ops.alloc_frame(ops.ctx);
+    if (child_phys == 0ULL || (child_phys & 0xFFFULL) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    ZeroPageOps(ops, child_phys);
+    parent[idx] = MakeIoDirEntry(child_phys, child_next_level, /*ir=*/true, /*iw=*/true, /*fc=*/false);
+    return child_phys;
+}
+
+::duetos::core::Result<void> MapLeafPageAmd(const PageTableMemOps& ops, u64 pml4_phys, u64 iova, u64 phys,
+                                            u64 page_size, bool ir, bool iw)
+{
+    using namespace amdvi;
+    if (!OpsValid(ops) || pml4_phys == 0ULL || iova >= kVa48Limit || phys >= kIommuMaxPhys52)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!ir && !iw)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 pml4_idx = static_cast<u32>((iova >> 39u) & 0x1FFULL);
+    auto* pml4 = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pml4_phys));
+    auto pdpt_r = EnsureChildTableAmd(ops, pml4, pml4_idx, kPteNextLevelPdpt);
+    if (!pdpt_r.has_value())
+        return ::duetos::core::Err{pdpt_r.error()};
+    const u64 pdpt_phys = pdpt_r.value();
+
+    const u32 pdpt_idx = static_cast<u32>((iova >> 30u) & 0x1FFULL);
+    auto* pdpt = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
+    if (page_size == kGiB)
+    {
+        pdpt[pdpt_idx] = MakeIoLeafPdpte1G(phys, ir, iw, /*fc=*/false);
+        return {};
+    }
+
+    auto pd_r = EnsureChildTableAmd(ops, pdpt, pdpt_idx, kPteNextLevelPd);
+    if (!pd_r.has_value())
+        return ::duetos::core::Err{pd_r.error()};
+    const u64 pd_phys = pd_r.value();
+
+    const u32 pd_idx = static_cast<u32>((iova >> 21u) & 0x1FFULL);
+    auto* pd = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pd_phys));
+    if (page_size == kMiB2)
+    {
+        pd[pd_idx] = MakeIoLeafPde2M(phys, ir, iw, /*fc=*/false);
+        return {};
+    }
+
+    if (page_size != kPageBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    auto pt_r = EnsureChildTableAmd(ops, pd, pd_idx, kPteNextLevelPt);
+    if (!pt_r.has_value())
+        return ::duetos::core::Err{pt_r.error()};
+    const u64 pt_phys = pt_r.value();
+
+    const u32 pt_idx = static_cast<u32>((iova >> 12u) & 0x1FFULL);
+    auto* pt = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pt_phys));
+    pt[pt_idx] = MakeIoLeafPte4K(phys, ir, iw, /*fc=*/false);
+    return {};
+}
+
+bool UnmapPage4KAmd(const PageTableMemOps& ops, u64 pml4_phys, u64 iova)
+{
+    using namespace amdvi;
+    if (!PhysOpsValid(ops) || pml4_phys == 0ULL || iova >= kVa48Limit)
+        return false;
+
+    const u32 pml4_idx = static_cast<u32>((iova >> 39u) & 0x1FFULL);
+    const auto* pml4 = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pml4_phys));
+    const u64 pml4e = pml4[pml4_idx];
+    if (!PteIsPresent(pml4e) || PteNextLevel(pml4e) != kPteNextLevelPdpt)
+        return false;
+
+    const u64 pdpt_phys = pml4e & kPhysAddrMask;
+    const u32 pdpt_idx = static_cast<u32>((iova >> 30u) & 0x1FFULL);
+    const auto* pdpt = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
+    const u64 pdpte = pdpt[pdpt_idx];
+    if (!PteIsPresent(pdpte) || PteNextLevel(pdpte) != kPteNextLevelPd)
+        return false;
+
+    const u64 pd_phys = pdpte & kPhysAddrMask;
+    const u32 pd_idx = static_cast<u32>((iova >> 21u) & 0x1FFULL);
+    const auto* pd = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pd_phys));
+    const u64 pde = pd[pd_idx];
+    if (!PteIsPresent(pde) || PteNextLevel(pde) != kPteNextLevelPt)
+        return false;
+
+    const u64 pt_phys = pde & kPhysAddrMask;
+    const u32 pt_idx = static_cast<u32>((iova >> 12u) & 0x1FFULL);
+    auto* pt = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pt_phys));
+    const bool was_present = PteIsPresent(pt[pt_idx]);
+    pt[pt_idx] = 0ULL;
+    return was_present;
+}
+
 #if !defined(DUETOS_HOST_TEST)
 void SerialWriteHex64(u64 v)
 {
@@ -154,6 +283,193 @@ void ZeroFrameBytes(u64 phys, u64 bytes)
     const u64 qwords = bytes / sizeof(u64);
     for (u64 i = 0; i < qwords; ++i)
         p[i] = 0ULL;
+}
+
+u64 KernelAllocFrameAmd(void*)
+{
+    auto r = mm::AllocateFrame();
+    if (!r)
+        return 0ULL;
+    return r.value();
+}
+
+void KernelFreeFrameAmd(void*, u64 phys)
+{
+    if (phys != 0ULL)
+        mm::FreeFrame(phys);
+}
+
+void* KernelPhysToVirtAmd(void*, u64 phys)
+{
+    return mm::PhysToVirt(phys);
+}
+
+PageTableMemOps KernelMemOpsAmd()
+{
+    PageTableMemOps ops{};
+    ops.alloc_frame = &KernelAllocFrameAmd;
+    ops.free_frame = &KernelFreeFrameAmd;
+    ops.phys_to_virt = &KernelPhysToVirtAmd;
+    ops.ctx = nullptr;
+    return ops;
+}
+
+PageTableMemOps KernelPhysOnlyOpsAmd()
+{
+    PageTableMemOps ops{};
+    ops.alloc_frame = nullptr;
+    ops.free_frame = nullptr;
+    ops.phys_to_virt = &KernelPhysToVirtAmd;
+    ops.ctx = nullptr;
+    return ops;
+}
+
+// Bounded pre-allocated frame pool so mm::AllocateFrame() / mm::FreeFrame()
+// NEVER execute while holding g_domain_lock.
+struct PreallocFramePoolAmd
+{
+    static constexpr u32 kCapacity = 64u;
+    u64 frames[kCapacity]{};
+    u32 count = 0u;
+    u32 used = 0u;
+
+    bool Reserve(u32 needed)
+    {
+        if (needed > kCapacity)
+            return false;
+        while (count < needed)
+        {
+            auto r = mm::AllocateFrame();
+            if (!r)
+            {
+                ReleaseUnused();
+                return false;
+            }
+            frames[count++] = r.value();
+        }
+        return true;
+    }
+
+    void ReleaseUnused()
+    {
+        while (count > used)
+        {
+            --count;
+            if (frames[count] != 0ULL)
+            {
+                mm::FreeFrame(frames[count]);
+                frames[count] = 0ULL;
+            }
+        }
+    }
+
+    static u64 PopFrame(void* ctx)
+    {
+        auto* self = static_cast<PreallocFramePoolAmd*>(ctx);
+        if (self == nullptr || self->used >= self->count)
+            return 0ULL;
+        return self->frames[self->used++];
+    }
+
+    static void NoopFree(void*, u64) {}
+
+    PageTableMemOps Ops()
+    {
+        PageTableMemOps ops{};
+        ops.alloc_frame = &PreallocFramePoolAmd::PopFrame;
+        ops.free_frame = &PreallocFramePoolAmd::NoopFree;
+        ops.phys_to_virt = &KernelPhysToVirtAmd;
+        ops.ctx = this;
+        return ops;
+    }
+};
+
+u32 ComputeMapFramesNeededAmd(u64 iova, u32 page_count)
+{
+    using namespace amdvi;
+    if (page_count == 0u || (iova & 0xFFFULL) != 0ULL)
+        return 0u;
+    const u64 bytes = static_cast<u64>(page_count) * kPageBytes;
+    if (iova > kVa48Limit || bytes > (kVa48Limit - iova))
+        return 0u;
+    const u64 last = iova + bytes - kPageBytes;
+    const u64 pt_n = ((last >> 21u) - (iova >> 21u)) + 1ULL;
+    const u64 pd_n = ((last >> 30u) - (iova >> 30u)) + 1ULL;
+    const u64 pdpt_n = ((last >> 39u) - (iova >> 39u)) + 1ULL;
+    const u64 total = pt_n + pd_n + pdpt_n;
+    return (total > PreallocFramePoolAmd::kCapacity) ? (PreallocFramePoolAmd::kCapacity + 1u) : static_cast<u32>(total);
+}
+
+u32 ComputeUnityFramesNeededAmd(const UnityRange* regions, u32 count)
+{
+    using namespace amdvi;
+    u64 total = 0ULL;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if (regions[i].phys_end <= regions[i].phys_start || regions[i].phys_end > kVa48Limit)
+            continue;
+        const u64 s = regions[i].phys_start;
+        const u64 last = regions[i].phys_end - kPageBytes;
+        const u64 pdpt_n = ((last >> 39u) - (s >> 39u)) + 1ULL;
+        const u64 gib_spans = ((last >> 30u) - (s >> 30u)) + 1ULL;
+        const u64 pd_n = (gib_spans > 2ULL) ? 2ULL : gib_spans;
+        const u64 mib2_spans = ((last >> 21u) - (s >> 21u)) + 1ULL;
+        const u64 pt_n = (mib2_spans > 2ULL) ? 2ULL : mib2_spans;
+        total += pdpt_n + pd_n + pt_n;
+        if (total > PreallocFramePoolAmd::kCapacity)
+            return PreallocFramePoolAmd::kCapacity + 1u;
+    }
+    return static_cast<u32>(total);
+}
+
+u32 CollectKernelAmdUnityRegions(UnityRange* out, u32 capacity, u32* valid_ivmds_out)
+{
+    using namespace amdvi;
+    u32 count = 0u;
+    u32 valid_ivmds = 0u;
+    const u32 ivmd_n = IvrsIvmdCount();
+    for (u32 i = 0u; i < ivmd_n; ++i)
+    {
+        const auto* ivmd = IvrsIvmd(i);
+        if (ivmd == nullptr)
+            continue;
+        const AmdViIvmdRange range = BuildIvmdIdentityRange(ivmd->block_type, ivmd->flags, ivmd->device_id_start,
+                                                            ivmd->aux_data, ivmd->start_address, ivmd->memory_length);
+        if (!range.valid)
+            continue;
+        ++valid_ivmds;
+        if (count < capacity && !range.exclusion)
+        {
+            UnityRange u{};
+            u.phys_start = range.phys_start;
+            u.phys_end = range.phys_end;
+            u.segment = kUnitySegmentAll;
+            u.devid_start = range.devid_start;
+            u.devid_end = range.devid_end;
+            u.read = range.ir || range.unity;
+            u.write = range.iw || range.unity;
+            u.global = (range.block_type == ivrs::kIvrsTypeIvmdAll);
+            out[count++] = u;
+        }
+    }
+    if (valid_ivmds_out != nullptr)
+        *valid_ivmds_out = valid_ivmds;
+
+    if (count < capacity)
+        count += IommuCopyCriticalUnityRanges(out + count, capacity - count);
+    return count;
+}
+
+void FlushAllAmdViIommus(u16 devid, u16 domain_id, u64 iova, bool inv_devtab, bool all_pages)
+{
+    if (!AmdViAvailable())
+        return;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!g_iommus[i].enabled)
+            continue;
+        (void)AmdViCompletePaging(g_iommus[i], devid, domain_id, iova, inv_devtab, all_pages, /*wait_hw_ready=*/true);
+    }
 }
 
 void LogIommuSummary(u32 idx, const AmdViIommuInfo& info)
@@ -278,6 +594,144 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx)
     return &g_iommus[idx];
 }
 
+amdvi::AmdViDteConfig AmdViBuildDefaultDteConfig(IommuPolicyMode policy, u64 pml4_phys, bool allow_hw_passthrough)
+{
+    using namespace amdvi;
+    AmdViDteConfig cfg{};
+    cfg.valid = true;
+    cfg.tv = true;
+    cfg.domain_id = kAmdViDefaultDomainId;
+    cfg.ir = true;
+    cfg.iw = true;
+    cfg.sys_mgt = 1u; // forward system management messages cleanly
+    cfg.init_pass = true;
+    cfg.ext_int_pass = true;
+    cfg.nmi_pass = true;
+    SetLintPass(cfg, true);
+
+    if (policy == IommuPolicyMode::Passthrough && allow_hw_passthrough)
+    {
+        // AMD IOMMU Spec §2.2.2 Table 7: V=1, TV=1, Mode=0 disables host PT
+        // translation per-device (direct passthrough) while keeping IR/IW valid.
+        cfg.mode = kDteModeDisabled;
+        cfg.page_table_root = 0ULL;
+    }
+    else
+    {
+        cfg.mode = kDteMode4Level;
+        cfg.page_table_root = pml4_phys;
+    }
+    return cfg;
+}
+
+::duetos::core::Result<void> AmdViMapIdentityRangeWithOps(const PageTableMemOps& ops, u64 pml4_phys, u64 phys_start,
+                                                          u64 phys_end, bool ir, bool iw)
+{
+    using namespace amdvi;
+    if (!OpsValid(ops) || pml4_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (phys_end <= phys_start || (phys_start & 0xFFFULL) != 0ULL || (phys_end & 0xFFFULL) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (phys_end > kVa48Limit || phys_end > kIommuMaxPhys52)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u64 cur = phys_start;
+    while (cur < phys_end)
+    {
+        const u64 rem = phys_end - cur;
+        u64 step = kPageBytes;
+        if ((cur & (kGiB - 1ULL)) == 0ULL && rem >= kGiB)
+            step = kGiB;
+        else if ((cur & (kMiB2 - 1ULL)) == 0ULL && rem >= kMiB2)
+            step = kMiB2;
+
+        auto r = MapLeafPageAmd(ops, pml4_phys, cur, cur, step, ir, iw);
+        if (!r.has_value())
+            return r;
+        cur += step;
+    }
+    return {};
+}
+
+::duetos::core::Result<AmdViPagingState> AmdViPagingBuildWithOps(const PageTableMemOps& ops, amdvi::AmdViDte* dte_virt,
+                                                                 u64 dte_phys, u32 dte_bytes,
+                                                                 const AmdViPagingBuildConfig& cfg)
+{
+    using namespace amdvi;
+    if (!OpsValid(ops) || dte_virt == nullptr || dte_phys == 0ULL || (dte_phys & 0xFFFULL) != 0ULL ||
+        dte_bytes < kPageBytes || (dte_bytes % kDteBytes) != 0u)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    const u64 pml4_phys = ops.alloc_frame(ops.ctx);
+    if (pml4_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    const u64 pdpt_phys = ops.alloc_frame(ops.ctx);
+    if (pdpt_phys == 0ULL)
+    {
+        if (ops.free_frame != nullptr)
+            ops.free_frame(ops.ctx, pml4_phys);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    }
+
+    ZeroPageOps(ops, pml4_phys);
+    ZeroPageOps(ops, pdpt_phys);
+
+    // Populate PDPT[0..511] with 512 x 1 GiB identity leaves covering [0, 512 GiB).
+    auto* pdpt = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
+    for (u32 i = 0u; i < kTableEntries; ++i)
+        pdpt[i] = MakeIoLeafPdpte1G(static_cast<u64>(i) * kGiB, /*ir=*/true, /*iw=*/true, /*fc=*/false);
+
+    // Link PML4[0] -> PDPT.
+    auto* pml4 = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pml4_phys));
+    pml4[0] = MakeIoDirEntry(pdpt_phys, kPteNextLevelPdpt, /*ir=*/true, /*iw=*/true, /*fc=*/false);
+
+    // Merge IVMD + critical unity regions and map any aperture extending > 512 GiB.
+    UnityRange merged[kMaxMergeUnityInputs]{};
+    const u32 merged_count =
+        (cfg.unity_regions != nullptr && cfg.unity_region_count > 0u)
+            ? MergeUnityRegions(cfg.unity_regions, cfg.unity_region_count, merged, kMaxMergeUnityInputs)
+            : 0u;
+
+    u32 high_mapped = 0u;
+    for (u32 i = 0u; i < merged_count; ++i)
+    {
+        if (merged[i].phys_end <= kIdentityWindow512GiB)
+            continue;
+        const u64 hi_start =
+            (merged[i].phys_start > kIdentityWindow512GiB) ? merged[i].phys_start : kIdentityWindow512GiB;
+        const u64 hi_end = (merged[i].phys_end < kVa48Limit) ? merged[i].phys_end : kVa48Limit;
+        if (hi_end <= hi_start)
+            continue;
+        auto map_r = AmdViMapIdentityRangeWithOps(ops, pml4_phys, hi_start, hi_end, merged[i].read, merged[i].write);
+        if (!map_r.has_value())
+            return ::duetos::core::Err{map_r.error()};
+        ++high_mapped;
+    }
+
+    const AmdViDteConfig dte_cfg = AmdViBuildDefaultDteConfig(cfg.policy, pml4_phys, cfg.allow_hw_passthrough);
+    const AmdViDte template_dte = EncodeDte(dte_cfg);
+    const u32 dte_entries = dte_bytes / kDteBytes;
+    for (u32 i = 0u; i < dte_entries; ++i)
+        dte_virt[i] = template_dte;
+
+    AmdViPagingState st{};
+    st.dev_table_phys = dte_phys;
+    st.dev_table_bytes = dte_bytes;
+    st.dev_table_entries = dte_entries;
+    st.pml4_phys = pml4_phys;
+    st.pdpt_phys = pdpt_phys;
+    st.pt_levels = 4u;
+    st.ivmd_region_count = merged_count;
+    st.passthrough_hw = (cfg.policy == IommuPolicyMode::Passthrough) && cfg.allow_hw_passthrough;
+    st.passthrough_fallback_identity = (cfg.policy == IommuPolicyMode::Passthrough) && !cfg.allow_hw_passthrough;
+    st.unity_region_count = merged_count;
+    st.high_unity_region_count = high_mapped;
+    return st;
+}
+
 ::duetos::core::Result<AmdViPagingState> AmdViPagingInit()
 {
 #if !defined(DUETOS_HOST_TEST)
@@ -286,9 +740,6 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx)
     if (g_paging_initialized)
         return g_paging;
 
-    // 1. Allocate the shared Device Table: prefer full 2 MiB (65536 DTEs) so
-    //    every 16-bit PCI DeviceID has a valid entry; fall back to 64 KiB
-    //    (buses 0..7) on memory-constrained boots.
     u32 dte_pages = kDevTableFullPages;
     auto dte_phys_r = mm::AllocateContiguousFrames(dte_pages);
     if (!dte_phys_r)
@@ -300,106 +751,42 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx)
     }
     const mm::PhysAddr dte_phys = dte_phys_r.value();
     const u32 dte_bytes = dte_pages * static_cast<u32>(kPageBytes);
-    const u32 dte_entries = dte_bytes / kDteBytes;
-
-    // 2. Allocate 4-level I/O PML4 + 3-level PDPT (512 x 1 GiB identity leaves).
-    auto pml4_phys_r = mm::AllocateFrame();
-    if (!pml4_phys_r)
-    {
-        mm::FreeContiguousFrames(dte_phys, dte_pages);
-        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
-    }
-    const mm::PhysAddr pml4_phys = pml4_phys_r.value();
-
-    auto pdpt_phys_r = mm::AllocateFrame();
-    if (!pdpt_phys_r)
-    {
-        mm::FreeFrame(pml4_phys);
-        mm::FreeContiguousFrames(dte_phys, dte_pages);
-        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
-    }
-    const mm::PhysAddr pdpt_phys = pdpt_phys_r.value();
-
     ZeroFrameBytes(dte_phys, dte_bytes);
-    ZeroFrameBytes(pml4_phys, kPageBytes);
-    ZeroFrameBytes(pdpt_phys, kPageBytes);
 
-    // 3. Populate PDPT with 512 x 1 GiB identity leaves covering [0, 512 GiB).
-    auto* pdpt = static_cast<volatile u64*>(mm::PhysToVirt(pdpt_phys));
-    for (u32 i = 0; i < kPdptEntries; ++i)
-    {
-        pdpt[i] = MakeIoLeafPdpte1G(static_cast<u64>(i) * kGiB, /*ir=*/true, /*iw=*/true, /*fc=*/false);
-    }
-
-    // 4. Populate PML4[0] -> PDPT (NextLevel = 3).
-    auto* pml4 = static_cast<volatile u64*>(mm::PhysToVirt(pml4_phys));
-    pml4[0] = MakeIoDirEntry(pdpt_phys, kPteNextLevelPdpt, /*ir=*/true, /*iw=*/true, /*fc=*/false);
-
-    // 5. Populate every Device Table Entry with 4-level identity translation
-    //    in shared Domain 1 (Domain 0 is often reserved on some AMD BIOSes).
-    AmdViDteConfig dte_cfg{};
-    dte_cfg.valid = true;
-    dte_cfg.tv = true;
-    dte_cfg.mode = kDteMode4Level;
-    dte_cfg.page_table_root = pml4_phys;
-    dte_cfg.domain_id = 1u;
-    dte_cfg.ir = true;
-    dte_cfg.iw = true;
-    dte_cfg.sys_mgt = 1u; // forward system management messages cleanly
-    dte_cfg.init_pass = true;
-    dte_cfg.ext_int_pass = true;
-    dte_cfg.nmi_pass = true;
-    SetLintPass(dte_cfg, true);
-
-    const AmdViDte template_dte = EncodeDte(dte_cfg);
-    auto* dte_table = static_cast<volatile u64*>(mm::PhysToVirt(dte_phys));
-    for (u32 i = 0; i < dte_entries; ++i)
-    {
-        dte_table[i * 4u + 0u] = template_dte.qword[0];
-        dte_table[i * 4u + 1u] = template_dte.qword[1];
-        dte_table[i * 4u + 2u] = template_dte.qword[2];
-        dte_table[i * 4u + 3u] = template_dte.qword[3];
-    }
-
-    // 6. Validate IVRS IVMD identity regions against our 512 GiB identity map.
+    UnityRange raw_unity[kMaxMergeUnityInputs]{};
     u32 valid_ivmds = 0u;
-    constexpr u64 kIdentityLimit = 512ULL * kGiB;
-    const u32 ivmd_n = IvrsIvmdCount();
-    for (u32 i = 0; i < ivmd_n; ++i)
+    const u32 raw_unity_count = CollectKernelAmdUnityRegions(raw_unity, kMaxMergeUnityInputs, &valid_ivmds);
+
+    AmdViPagingBuildConfig cfg{};
+    cfg.policy = IommuGetPolicyMode();
+    cfg.allow_hw_passthrough = true;
+    cfg.unity_regions = raw_unity;
+    cfg.unity_region_count = raw_unity_count;
+
+    auto* dte_virt = static_cast<AmdViDte*>(mm::PhysToVirt(dte_phys));
+    auto built = AmdViPagingBuildWithOps(KernelMemOpsAmd(), dte_virt, dte_phys, dte_bytes, cfg);
+    if (!built.has_value())
     {
-        const auto* ivmd = IvrsIvmd(i);
-        if (ivmd == nullptr)
-            continue;
-        const AmdViIvmdRange range = BuildIvmdIdentityRange(ivmd->block_type, ivmd->flags, ivmd->device_id_start,
-                                                            ivmd->aux_data, ivmd->start_address, ivmd->memory_length);
-        if (!range.valid)
-            continue;
-        ++valid_ivmds;
-        if (range.phys_end > kIdentityLimit)
-        {
-            arch::SerialWrite("[amdvi] WARNING: IVMD region exceeds 512 GiB identity window end=");
-            SerialWriteHex64(range.phys_end);
-            arch::SerialWrite("\n");
-        }
+        mm::FreeContiguousFrames(dte_phys, dte_pages);
+        return built;
     }
 
-    g_paging.dev_table_phys = dte_phys;
-    g_paging.dev_table_bytes = dte_bytes;
-    g_paging.dev_table_entries = dte_entries;
-    g_paging.pml4_phys = pml4_phys;
-    g_paging.pdpt_phys = pdpt_phys;
-    g_paging.pt_levels = 4u;
+    g_paging = built.value();
     g_paging.ivmd_region_count = valid_ivmds;
     g_paging_initialized = true;
 
     arch::SerialWrite("[amdvi] paging ready devtab=");
-    SerialWriteHex64(dte_phys);
+    SerialWriteHex64(g_paging.dev_table_phys);
     arch::SerialWrite(" entries=");
-    SerialWriteDec(dte_entries);
+    SerialWriteDec(g_paging.dev_table_entries);
     arch::SerialWrite(" pml4=");
-    SerialWriteHex64(pml4_phys);
+    SerialWriteHex64(g_paging.pml4_phys);
     arch::SerialWrite(" ivmds=");
     SerialWriteDec(valid_ivmds);
+    arch::SerialWrite(" high_unity=");
+    SerialWriteDec(g_paging.high_unity_region_count);
+    if (g_paging.passthrough_hw)
+        arch::SerialWrite(" mode=passthrough");
     arch::SerialWrite("\n");
 
     return g_paging;
@@ -425,10 +812,7 @@ bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd)
     const u32 tail = info.cmd_tail_offset & static_cast<u32>(kRingPtrMask);
     const u32 next_tail = RingAdvanceOffset(tail, kRing4KBytes);
     if (next_tail == head)
-    {
-        // Command ring is full (head == next_tail).
         return false;
-    }
 
     const u32 slot = tail / kRingEntryBytes;
     if (slot >= kRing4KEntries)
@@ -461,7 +845,6 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
 
     u32 drained = 0u;
     const auto* ring = static_cast<const volatile u64*>(info.event_log_virt);
-    // Bound loop to kRing4KEntries so a hostile/corrupt tail register cannot spin forever.
     while (head != tail && drained < kRing4KEntries)
     {
         const u32 slot = head / kRingEntryBytes;
@@ -508,19 +891,110 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
     return drained;
 }
 
-::duetos::core::Result<void> AmdViProgramOneMmio(AmdViIommuInfo& info, const AmdViPagingState& paging,
-                                                 bool wait_hw_ready)
+::duetos::core::Result<void> AmdViDisableOnMmio(AmdViIommuInfo& info, bool wait_hw_ready)
 {
     using namespace amdvi;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u64 ctrl = ReadReg64(mmio, kRegControl);
+    ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlPprLogEn | kCtrlPprEn);
+    WriteReg64(mmio, kRegControl, ctrl);
+
+    if (wait_hw_ready)
+    {
+        if (!SpinUntilReg64(mmio, kRegStatus, kStatusCmdBufRun | kStatusEventLogRun, 0ULL))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
+    info.control_raw = ctrl;
+    info.enabled = false;
+    return {};
+}
+
+::duetos::core::Result<void> AmdViCompletePaging(AmdViIommuInfo& info, u16 devid, u16 domain_id, u64 iova,
+                                                 bool invalidate_devtab, bool all_pages, bool wait_hw_ready)
+{
+    using namespace amdvi;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr || info.cmd_buf_virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    if (invalidate_devtab)
+    {
+        if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(devid)))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+
+    const u64 inv_addr = all_pages ? kCmdInvPagesAllAddr : (iova & ~0xFFFULL);
+    if (!AmdViEnqueueCommand(info, MakeCmdInvalidateIommuPages(domain_id, inv_addr, all_pages, /*pde_bit=*/true)))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
+    if (use_store)
+        *info.completion_virt = 0ULL;
+
+    const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
+                                                  /*interrupt=*/true, /*flush_queue=*/true);
+    if (!AmdViEnqueueCommand(info, cw))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    if (wait_hw_ready)
+    {
+        bool completed = false;
+        for (u32 i = 0u; i < 100000u; ++i)
+        {
+            const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
+            const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
+            if (store_done || int_done)
+            {
+                completed = true;
+                break;
+            }
+        }
+        if (!completed)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+        WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+    }
+
+    return {};
+}
+
+::duetos::core::Result<void> AmdViProgramOneMmio(AmdViIommuInfo& info, const AmdViPagingState& paging,
+                                                 bool wait_hw_ready, bool* disabled_preenabled_out)
+{
+    using namespace amdvi;
+    if (disabled_preenabled_out != nullptr)
+        *disabled_preenabled_out = false;
+
     void* mmio = info.register_mmio;
     if (mmio == nullptr || info.cmd_buf_virt == nullptr || info.event_log_virt == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    // Idempotent: if translation is already enabled, leave it intact.
-    if ((ReadReg64(mmio, kRegControl) & kCtrlIommuEn) != 0ULL)
+    const u64 desired_devtab = EncodeDeviceTableBase(paging.dev_table_phys, paging.dev_table_bytes);
+    const u64 desired_cmdbuf = EncodeRingBase(info.cmd_buf_phys, kRingLen256);
+    const u64 desired_evlog = EncodeRingBase(info.event_log_phys, kRingLen256);
+
+    const u64 cur_ctrl = ReadReg64(mmio, kRegControl);
+    if ((cur_ctrl & kCtrlIommuEn) != 0ULL)
     {
-        info.enabled = true;
-        return {};
+        if (ReadReg64(mmio, kRegDeviceTableBase) == desired_devtab &&
+            ReadReg64(mmio, kRegCommandBufferBase) == desired_cmdbuf &&
+            ReadReg64(mmio, kRegEventLogBase) == desired_evlog)
+        {
+            // Already enabled with OUR Device Table and rings — idempotent.
+            info.enabled = true;
+            return {};
+        }
+
+        // BIOS/UEFI pre-enabled the IOMMU with a foreign Device Table or rings.
+        // Halt translation, Command Buffer, and Event Log cleanly before reprogramming.
+        auto dis_r = AmdViDisableOnMmio(info, wait_hw_ready);
+        if (!dis_r.has_value())
+            return dis_r;
+        if (disabled_preenabled_out != nullptr)
+            *disabled_preenabled_out = true;
     }
 
     // 1. Ensure translation, command buffer, and event log are halted before reprogramming bases.
@@ -529,9 +1003,9 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
     WriteReg64(mmio, kRegControl, ctrl);
 
     // 2. Program Device Table, Command Buffer, and Event Log base registers.
-    WriteReg64(mmio, kRegDeviceTableBase, EncodeDeviceTableBase(paging.dev_table_phys, paging.dev_table_bytes));
-    WriteReg64(mmio, kRegCommandBufferBase, EncodeRingBase(info.cmd_buf_phys, kRingLen256));
-    WriteReg64(mmio, kRegEventLogBase, EncodeRingBase(info.event_log_phys, kRingLen256));
+    WriteReg64(mmio, kRegDeviceTableBase, desired_devtab);
+    WriteReg64(mmio, kRegCommandBufferBase, desired_cmdbuf);
+    WriteReg64(mmio, kRegEventLogBase, desired_evlog);
 
     // 3. Reset ring head/tail pointers and clear sticky status bits.
     info.cmd_tail_offset = 0u;
@@ -559,43 +1033,37 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
     {
         if (!AmdViEnqueueCommand(info, MakeCmdInvalidateIommuAll()))
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
+        if (use_store)
+            *info.completion_virt = 0ULL;
+        const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
+                                                      /*interrupt=*/true, /*flush_queue=*/true);
+        if (!AmdViEnqueueCommand(info, cw))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        if (wait_hw_ready)
+        {
+            bool completed = false;
+            for (u32 i = 0u; i < 100000u; ++i)
+            {
+                const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
+                const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
+                if (store_done || int_done)
+                {
+                    completed = true;
+                    break;
+                }
+            }
+            if (!completed)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+            WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+        }
     }
     else
     {
-        // Legacy pre-IASup IOMMUs lack INVALIDATE_IOMMU_ALL; invalidate slot 0
-        // + all pages here. Known limitation: real pre-IASup multi-device bringup
-        // must iterate all populated DevTab BDFs with CompletionWait pacing.
-        if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(0u)))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-        if (!AmdViEnqueueCommand(info, MakeCmdInvalidateIommuPages(1u, kCmdInvPagesAllAddr, true, true)))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    }
-
-    const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
-    if (use_store)
-        *info.completion_virt = 0ULL;
-
-    const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
-                                                  /*interrupt=*/true, /*flush_queue=*/true);
-    if (!AmdViEnqueueCommand(info, cw))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-
-    if (wait_hw_ready)
-    {
-        bool completed = false;
-        for (u32 i = 0; i < 100000u; ++i)
-        {
-            const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
-            const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
-            if (store_done || int_done)
-            {
-                completed = true;
-                break;
-            }
-        }
-        if (!completed)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
-        WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+        auto flush_r = AmdViCompletePaging(info, 0u, kAmdViDefaultDomainId, 0ULL, /*invalidate_devtab=*/true,
+                                           /*all_pages=*/true, wait_hw_ready);
+        if (!flush_r.has_value())
+            return flush_r;
     }
 
     // 6. Enable IOMMU translation (Control.IommuEn = 1).
@@ -665,13 +1133,20 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
             info.completion_virt = static_cast<volatile u64*>(mm::PhysToVirt(cw_r.value()));
         }
 
-        auto r = AmdViProgramOneMmio(info, paging, /*wait_hw_ready=*/true);
+        bool disabled_preenabled = false;
+        auto r = AmdViProgramOneMmio(info, paging, /*wait_hw_ready=*/true, &disabled_preenabled);
         if (!r.has_value())
         {
             arch::SerialWrite("[amdvi] iommu[");
             SerialWriteDec(i);
             arch::SerialWrite("] program FAILED — leaving translation off\n");
             return r;
+        }
+        if (disabled_preenabled)
+        {
+            arch::SerialWrite("[amdvi] iommu[base=");
+            SerialWriteHex64(info.register_base_phys);
+            arch::SerialWrite("] disabled BIOS pre-enabled translation before re-init\n");
         }
     }
     return {};
@@ -786,13 +1261,502 @@ AmdViEventStats AmdViEventStatsSnapshot()
     return phys_base + (iova & (kGiB - 1ULL));
 }
 
+::duetos::core::Result<u64> AmdViWalkWithOps(const PageTableMemOps& ops, const amdvi::AmdViDte* dte_table,
+                                             u32 dte_entries, u16 devid, u64 iova, bool require_write)
+{
+    using namespace amdvi;
+    if (!PhysOpsValid(ops) || dte_table == nullptr || devid >= dte_entries)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    const AmdViDteConfig dte = DecodeDte(dte_table[devid]);
+    if (!dte.valid)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if (!dte.ir || (require_write && !dte.iw))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+    if (!dte.tv)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if (dte.mode == kDteModeDisabled)
+        return iova;
+
+    u64 pdpt_phys = 0ULL;
+    if (dte.mode == kDteMode4Level)
+    {
+        if (iova >= kVa48Limit)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (dte.page_table_root == 0ULL)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        const auto* pml4 = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, dte.page_table_root));
+        const u64 pml4e = pml4[static_cast<u32>((iova >> 39u) & 0x1FFULL)];
+        if (!PteIsPresent(pml4e))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        if ((pml4e & kPteIr) == 0ULL || (require_write && (pml4e & kPteIw) == 0ULL))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        if (PteNextLevel(pml4e) != kPteNextLevelPdpt)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        pdpt_phys = pml4e & kPhysAddrMask;
+    }
+    else if (dte.mode == kDteMode3Level)
+    {
+        if ((iova >> 39u) != 0ULL)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (dte.page_table_root == 0ULL)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        pdpt_phys = dte.page_table_root;
+    }
+    else
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+
+    // Level 3: PDPT (1 GiB leaf or pointer to PD).
+    const auto* pdpt = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
+    const u64 pdpte = pdpt[static_cast<u32>((iova >> 30u) & 0x1FFULL)];
+    if (!PteIsPresent(pdpte))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if ((pdpte & kPteIr) == 0ULL || (require_write && (pdpte & kPteIw) == 0ULL))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+    if (PteIsLargeLeaf(pdpte))
+    {
+        const u64 page_size = PteLeafPageSizeBytes(pdpte);
+        if (page_size != kGiB)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        return PteLeafPhysBase(pdpte) + (iova & (kGiB - 1ULL));
+    }
+    if (PteNextLevel(pdpte) != kPteNextLevelPd)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    // Level 2: PD (2 MiB leaf or pointer to PT).
+    const u64 pd_phys = pdpte & kPhysAddrMask;
+    const auto* pd = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pd_phys));
+    const u64 pde = pd[static_cast<u32>((iova >> 21u) & 0x1FFULL)];
+    if (!PteIsPresent(pde))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if ((pde & kPteIr) == 0ULL || (require_write && (pde & kPteIw) == 0ULL))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+    if (PteIsLargeLeaf(pde))
+    {
+        const u64 page_size = PteLeafPageSizeBytes(pde);
+        if (page_size != kMiB2)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        return PteLeafPhysBase(pde) + (iova & (kMiB2 - 1ULL));
+    }
+    if (PteNextLevel(pde) != kPteNextLevelPt)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    // Level 1: PT (4 KiB leaf).
+    const u64 pt_phys = pde & kPhysAddrMask;
+    const auto* pt = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pt_phys));
+    const u64 pte = pt[static_cast<u32>((iova >> 12u) & 0x1FFULL)];
+    if (!PteIsPresent(pte))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if ((pte & kPteIr) == 0ULL || (require_write && (pte & kPteIw) == 0ULL))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+    if (PteNextLevel(pte) != kPteNextLevelLeaf4K)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    return (pte & kPhysAddrMask) + (iova & (kPageBytes - 1ULL));
+}
+
+::duetos::core::Result<u16> AmdViAssignDeviceDomainWithOps(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table,
+                                                           u32 dte_entries, AmdViDeviceDomain* domains, u32 max_domains,
+                                                           u16 pci_segment, u16 devid, const UnityRange* all_unity,
+                                                           u32 all_unity_count)
+{
+    using namespace amdvi;
+    if (!OpsValid(ops) || dte_table == nullptr || devid >= dte_entries || domains == nullptr || max_domains == 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u32 free_slot = max_domains;
+    for (u32 i = 0u; i < max_domains; ++i)
+    {
+        if (domains[i].active)
+        {
+            if (domains[i].pci_segment == pci_segment && domains[i].devid == devid)
+                return domains[i].domain_id;
+        }
+        else if (free_slot == max_domains)
+        {
+            free_slot = i;
+        }
+    }
+    if (free_slot == max_domains)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    UnityRange dev_unity[kAmdViMaxDeviceUnityRegions]{};
+    const u32 dev_unity_count = (all_unity != nullptr && all_unity_count > 0u)
+                                    ? FilterAndMergeUnityRegionsForDevice(all_unity, all_unity_count, pci_segment,
+                                                                          devid, dev_unity, kAmdViMaxDeviceUnityRegions)
+                                    : 0u;
+
+    for (u32 i = 0u; i < dev_unity_count; ++i)
+    {
+        if (dev_unity[i].phys_end > kVa48Limit)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+
+    const u64 iso_pml4_phys = ops.alloc_frame(ops.ctx);
+    if (iso_pml4_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    ZeroPageOps(ops, iso_pml4_phys);
+
+    // Pre-map all matching IVMD + critical unity regions BEFORE switching DTE.
+    for (u32 i = 0u; i < dev_unity_count; ++i)
+    {
+        auto map_r = AmdViMapIdentityRangeWithOps(ops, iso_pml4_phys, dev_unity[i].phys_start, dev_unity[i].phys_end,
+                                                  dev_unity[i].read, dev_unity[i].write);
+        if (!map_r.has_value())
+            return ::duetos::core::Err{map_r.error()};
+    }
+
+    const u16 dom_id = static_cast<u16>(kAmdViFirstIsolatedDomainId + free_slot);
+    AmdViDteConfig dte_cfg = AmdViBuildDefaultDteConfig(IommuPolicyMode::Strict, iso_pml4_phys, false);
+    dte_cfg.domain_id = dom_id;
+    dte_table[devid] = EncodeDte(dte_cfg);
+
+    AmdViDeviceDomain& slot = domains[free_slot];
+    slot = AmdViDeviceDomain{};
+    slot.active = true;
+    slot.pci_segment = pci_segment;
+    slot.devid = devid;
+    slot.domain_id = dom_id;
+    slot.pml4_phys = iso_pml4_phys;
+    slot.unity_count = dev_unity_count;
+    for (u32 i = 0u; i < dev_unity_count; ++i)
+        slot.unity_regions[i] = dev_unity[i];
+    slot.mapped_page_count = 0u;
+
+    return dom_id;
+}
+
+::duetos::core::Result<void> AmdViMapDevicePagesWithOps(const PageTableMemOps& ops, AmdViDeviceDomain& domain, u64 iova,
+                                                        u64 phys, u32 page_count, bool ir, bool iw)
+{
+    using namespace amdvi;
+    if (!OpsValid(ops) || !domain.active || domain.pml4_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (page_count == 0u || (iova & 0xFFFULL) != 0ULL || (phys & 0xFFFULL) != 0ULL || (!ir && !iw))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u64 bytes = static_cast<u64>(page_count) * kPageBytes;
+    if (iova > kVa48Limit || bytes > (kVa48Limit - iova) || phys > kIommuMaxPhys52 || bytes > (kIommuMaxPhys52 - phys))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    // Preserve IVMD / critical unity regions: fail closed on overlap.
+    if (UnityRegionsOverlapSpan(domain.unity_regions, domain.unity_count, iova, iova + bytes))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+
+    for (u32 i = 0u; i < page_count; ++i)
+    {
+        const u64 off = static_cast<u64>(i) * kPageBytes;
+        auto r = MapLeafPageAmd(ops, domain.pml4_phys, iova + off, phys + off, kPageBytes, ir, iw);
+        if (!r.has_value())
+        {
+            // Roll back all pages mapped earlier in this call so a partial map never leaks.
+            for (u32 k = 0u; k < i; ++k)
+            {
+                const u64 rollback_off = static_cast<u64>(k) * kPageBytes;
+                (void)UnmapPage4KAmd(ops, domain.pml4_phys, iova + rollback_off);
+            }
+            return r;
+        }
+    }
+    domain.mapped_page_count += page_count;
+    return {};
+}
+
+::duetos::core::Result<void> AmdViUnmapDevicePagesWithOps(const PageTableMemOps& ops, AmdViDeviceDomain& domain,
+                                                          u64 iova, u32 page_count)
+{
+    using namespace amdvi;
+    if (!PhysOpsValid(ops) || !domain.active || domain.pml4_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (page_count == 0u || (iova & 0xFFFULL) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u64 bytes = static_cast<u64>(page_count) * kPageBytes;
+    if (iova > kVa48Limit || bytes > (kVa48Limit - iova))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    // Fail closed before mutating any PTE if the unmap span touches a unity-protected region.
+    if (UnityRegionsOverlapSpan(domain.unity_regions, domain.unity_count, iova, iova + bytes))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+
+    u32 unmapped = 0u;
+    for (u32 i = 0u; i < page_count; ++i)
+    {
+        const u64 off = static_cast<u64>(i) * kPageBytes;
+        if (UnmapPage4KAmd(ops, domain.pml4_phys, iova + off))
+            ++unmapped;
+    }
+    if (domain.mapped_page_count >= unmapped)
+        domain.mapped_page_count -= unmapped;
+    else
+        domain.mapped_page_count = 0u;
+    return {};
+}
+
+::duetos::core::Result<u16> AmdViAssignDeviceDomain(u16 devid, u16 pci_segment)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_paging_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    UnityRange raw_unity[kMaxMergeUnityInputs]{};
+    const u32 raw_unity_count = CollectKernelAmdUnityRegions(raw_unity, kMaxMergeUnityInputs, nullptr);
+
+    UnityRange dev_unity[kAmdViMaxDeviceUnityRegions]{};
+    const u32 dev_unity_count = FilterAndMergeUnityRegionsForDevice(raw_unity, raw_unity_count, pci_segment, devid,
+                                                                    dev_unity, kAmdViMaxDeviceUnityRegions);
+
+    // Pre-allocate isolated PML4 + unity intermediate frames OUTSIDE g_domain_lock.
+    const u32 unity_frames = ComputeUnityFramesNeededAmd(dev_unity, dev_unity_count);
+    const u32 needed = (unity_frames > PreallocFramePoolAmd::kCapacity - 1u) ? (PreallocFramePoolAmd::kCapacity + 1u)
+                                                                             : (1u + unity_frames);
+    PreallocFramePoolAmd pool{};
+    if (!pool.Reserve(needed))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    ::duetos::core::Result<u16> assign_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    {
+        sync::SpinLockGuard guard(g_domain_lock);
+        auto* dte_virt = static_cast<amdvi::AmdViDte*>(mm::PhysToVirt(g_paging.dev_table_phys));
+        assign_r =
+            AmdViAssignDeviceDomainWithOps(pool.Ops(), dte_virt, g_paging.dev_table_entries, g_domains,
+                                           kAmdViMaxIsolatedDomains, pci_segment, devid, raw_unity, raw_unity_count);
+    }
+
+    pool.ReleaseUnused();
+    if (!assign_r.has_value())
+        return assign_r;
+
+    FlushAllAmdViIommus(devid, assign_r.value(), 0ULL, /*inv_devtab=*/true, /*all_pages=*/true);
+    return assign_r.value();
+#else
+    (void)devid;
+    (void)pci_segment;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+::duetos::core::Result<void> AmdViMapDevicePages(u16 devid, u64 iova, u64 phys, u32 page_count, bool ir, bool iw)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_paging_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    const u32 needed = ComputeMapFramesNeededAmd(iova, page_count);
+    PreallocFramePoolAmd pool{};
+    if (needed > 0u && !pool.Reserve(needed))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    u16 dom_id = 0u;
+    bool attempted = false;
+    ::duetos::core::Result<void> map_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    {
+        sync::SpinLockGuard guard(g_domain_lock);
+        AmdViDeviceDomain* target = nullptr;
+        for (u32 i = 0u; i < kAmdViMaxIsolatedDomains; ++i)
+        {
+            if (g_domains[i].active && g_domains[i].devid == devid)
+            {
+                target = &g_domains[i];
+                break;
+            }
+        }
+        if (target != nullptr)
+        {
+            dom_id = target->domain_id;
+            attempted = true;
+            map_r = AmdViMapDevicePagesWithOps(pool.Ops(), *target, iova, phys, page_count, ir, iw);
+        }
+    }
+
+    pool.ReleaseUnused();
+    // Flush IOTLB on both success and mid-loop rolled-back failure so no stale entries persist.
+    if (attempted && dom_id != 0u)
+    {
+        FlushAllAmdViIommus(devid, dom_id, iova, /*inv_devtab=*/false,
+                            /*all_pages=*/(!map_r.has_value() || page_count > 1u));
+    }
+    return map_r;
+#else
+    (void)devid;
+    (void)iova;
+    (void)phys;
+    (void)page_count;
+    (void)ir;
+    (void)iw;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+::duetos::core::Result<void> AmdViUnmapDevicePages(u16 devid, u64 iova, u32 page_count)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_paging_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    u16 dom_id = 0u;
+    ::duetos::core::Result<void> unmap_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    {
+        sync::SpinLockGuard guard(g_domain_lock);
+        AmdViDeviceDomain* target = nullptr;
+        for (u32 i = 0u; i < kAmdViMaxIsolatedDomains; ++i)
+        {
+            if (g_domains[i].active && g_domains[i].devid == devid)
+            {
+                target = &g_domains[i];
+                break;
+            }
+        }
+        if (target != nullptr)
+        {
+            unmap_r = AmdViUnmapDevicePagesWithOps(KernelPhysOnlyOpsAmd(), *target, iova, page_count);
+            if (unmap_r.has_value())
+                dom_id = target->domain_id;
+        }
+    }
+
+    if (!unmap_r.has_value())
+        return unmap_r;
+    FlushAllAmdViIommus(devid, dom_id, iova, /*inv_devtab=*/false, /*all_pages=*/(page_count > 1u));
+    return {};
+#else
+    (void)devid;
+    (void)iova;
+    (void)page_count;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+const AmdViDeviceDomain* AmdViLookupDeviceDomain(u16 devid)
+{
+#if !defined(DUETOS_HOST_TEST)
+    sync::SpinLockGuard guard(g_domain_lock);
+    for (u32 i = 0u; i < kAmdViMaxIsolatedDomains; ++i)
+    {
+        if (g_domains[i].active && g_domains[i].devid == devid)
+            return &g_domains[i];
+    }
+#else
+    (void)devid;
+#endif
+    return nullptr;
+}
+
+u32 EncodeAmdViIrte4B(const AmdViIrteConfig& cfg)
+{
+    // AMD IOMMU Spec §2.2.5.1 Table 20 (32-bit legacy IRTE; GuestMode=0).
+    u32 raw = 0u;
+    if (cfg.remap_en)
+        raw |= (1u << 0u);
+    if (cfg.sup_iopf)
+        raw |= (1u << 1u);
+    raw |= (static_cast<u32>(static_cast<u8>(cfg.int_type) & 0x7u) << 2u);
+    if (cfg.rq_eoi)
+        raw |= (1u << 5u);
+    if (cfg.logical_dest)
+        raw |= (1u << 6u);
+    // Bit 7 (GuestMode) is reserved 0 in 4-byte legacy format.
+    raw |= ((cfg.dest_apic_id & 0xFFu) << 8u);
+    raw |= (static_cast<u32>(cfg.vector) << 16u);
+    return raw;
+}
+
+AmdViIrteConfig DecodeAmdViIrte4B(u32 raw)
+{
+    AmdViIrteConfig cfg{};
+    cfg.remap_en = (raw & (1u << 0u)) != 0u;
+    cfg.sup_iopf = (raw & (1u << 1u)) != 0u;
+    cfg.int_type = static_cast<AmdViIntType>((raw >> 2u) & 0x7u);
+    cfg.rq_eoi = (raw & (1u << 5u)) != 0u;
+    cfg.logical_dest = (raw & (1u << 6u)) != 0u;
+    cfg.guest_mode = (raw & (1u << 7u)) != 0u;
+    cfg.dest_apic_id = (raw >> 8u) & 0xFFu;
+    cfg.vector = static_cast<u8>((raw >> 16u) & 0xFFu);
+    return cfg;
+}
+
+AmdViIrte16B EncodeAmdViIrte16B(const AmdViIrteConfig& cfg)
+{
+    // AMD IOMMU Spec §2.2.5.2 Table 21 (128-bit GA / x2APIC IRTE, GuestMode=0):
+    //   qword[0]: [0]=RemapEn, [1]=SupIOPF, [4:2]=IntType, [5]=RQEOI, [6]=DM,
+    //             [7]=GuestMode, [31:8]=Destination[23:0]
+    //   qword[1]: [7:0]=Vector, [63:56]=Destination[31:24]
+    AmdViIrte16B irte{};
+    u64 q0 = 0ULL;
+    if (cfg.remap_en)
+        q0 |= (1ULL << 0u);
+    if (cfg.sup_iopf)
+        q0 |= (1ULL << 1u);
+    q0 |= (static_cast<u64>(static_cast<u8>(cfg.int_type) & 0x7u) << 2u);
+    if (cfg.rq_eoi)
+        q0 |= (1ULL << 5u);
+    if (cfg.logical_dest)
+        q0 |= (1ULL << 6u);
+    if (cfg.guest_mode)
+        q0 |= (1ULL << 7u);
+    q0 |= ((static_cast<u64>(cfg.dest_apic_id) & 0x00FFFFFFULL) << 8u);
+
+    u64 q1 = static_cast<u64>(cfg.vector);
+    q1 |= ((static_cast<u64>(cfg.dest_apic_id >> 24u) & 0xFFULL) << 56u);
+
+    irte.qword[0] = q0;
+    irte.qword[1] = q1;
+    return irte;
+}
+
+AmdViIrteConfig DecodeAmdViIrte16B(const AmdViIrte16B& irte)
+{
+    AmdViIrteConfig cfg{};
+    const u64 q0 = irte.qword[0];
+    const u64 q1 = irte.qword[1];
+    cfg.remap_en = (q0 & (1ULL << 0u)) != 0ULL;
+    cfg.sup_iopf = (q0 & (1ULL << 1u)) != 0ULL;
+    cfg.int_type = static_cast<AmdViIntType>((q0 >> 2u) & 0x7ULL);
+    cfg.rq_eoi = (q0 & (1ULL << 5u)) != 0ULL;
+    cfg.logical_dest = (q0 & (1ULL << 6u)) != 0ULL;
+    cfg.guest_mode = (q0 & (1ULL << 7u)) != 0ULL;
+    const u32 dest_lo24 = static_cast<u32>((q0 >> 8u) & 0x00FFFFFFULL);
+    const u32 dest_hi8 = static_cast<u32>((q1 >> 56u) & 0xFFULL);
+    cfg.dest_apic_id = dest_lo24 | (dest_hi8 << 24u);
+    cfg.vector = static_cast<u8>(q1 & 0xFFULL);
+    return cfg;
+}
+
+bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, bool require_16b_ga)
+{
+    if (info.register_base_phys == 0ULL && info.register_mmio == nullptr)
+        return false;
+    if (require_16b_ga && !info.ga_sup)
+        return false;
+    if (require_x2apic && (!info.xt_sup || !info.ga_sup))
+        return false;
+    return true;
+}
+
+bool AmdViMatchSpecialDeviceId(const IvrsSpecialDevice* devices, u32 count, IvrsSpecialDeviceVariety variety, u8 handle,
+                               u16* out_source_devid)
+{
+    if (devices == nullptr || count == 0u || variety == IvrsSpecialDeviceVariety::Unknown)
+        return false;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if (devices[i].variety == variety && devices[i].handle == handle)
+        {
+            if (out_source_devid != nullptr)
+                *out_source_devid = devices[i].source_device_id;
+            return true;
+        }
+    }
+    return false;
+}
+
 void AmdViSelfTest()
 {
 #if !defined(DUETOS_HOST_TEST)
     using namespace amdvi;
 
-    // Static synthetic fixtures so the boot stack stays tiny and zero live
-    // hardware state is touched.
     alignas(16) static u8 fake_mmio[kMmioWindowBytes];
     static AmdViCommandRing4K fake_cmd_ring;
     static AmdViEventRing4K fake_ev_ring;
@@ -956,6 +1920,16 @@ void AmdViSelfTest()
     KASSERT(polled == 1u && snap.events_drained == saved_drained + 1ULL &&
                 snap.last_event.code == AmdViEventCode::IllegalDevTableEntry && snap.last_event.device_id == 0x0020u,
             "drivers/iommu/amdvi", "AmdViPollEvents stats mismatch");
+
+    // 6. Quick 4B/16B IRTE round-trip sanity check.
+    AmdViIrteConfig ir_cfg{};
+    ir_cfg.remap_en = true;
+    ir_cfg.rq_eoi = true;
+    ir_cfg.dest_apic_id = 0x12345678u;
+    ir_cfg.vector = 0x54u;
+    const AmdViIrteConfig dec16 = DecodeAmdViIrte16B(EncodeAmdViIrte16B(ir_cfg));
+    KASSERT(dec16.remap_en && dec16.rq_eoi && dec16.dest_apic_id == 0x12345678u && dec16.vector == 0x54u,
+            "drivers/iommu/amdvi", "16B IRTE round-trip mismatch");
 
     arch::SerialWrite("[amdvi-selftest] PASS\n");
 #endif

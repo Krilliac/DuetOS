@@ -379,6 +379,11 @@ Primary sources: [Vulkan WSI spec](https://registry.khronos.org/vulkan/specs/1.3
 [Khronos timeline-semaphore blog](https://www.khronos.org/blog/vulkan-timeline-semaphores),
 [Vulkan Tutorial frames-in-flight](https://vulkan-tutorial.com/Drawing_a_triangle/Drawing/Rendering_and_presentation).
 
+## Wave 23 GFX11/GFX12 Fail-Closed Gate & Intel Gen9–Xe2 / NVIDIA Depth
+
+- **AMD GFX11/GFX12 Safety Gate (`amd_gpu.{h,cpp}`, `amd_ip_discovery.h`):** `amd::Bringup` strictly permits legacy `mmCP_RB0_*` ring writes only on `Gfx9`/`Gfx10`/`Gfx10_3` when `SafeMode` is off; `Gfx11` (RDNA 3), `Gfx12` (RDNA 4 incl. RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `hw-safe=1`/`nomodeset` return `ErrorCode::Unsupported` with zero MMIO writes and zero DMA allocations. `ProbeIpDiscovery` reads the VRAM-tail discovery blob through a temporary single 4 KiB window so >4 GiB VRAM BARs stay safe.
+- **Intel & NVIDIA Breadth:** Extended Gen9–Xe2 / Meteor/Arrow/Lunar Lake forcewake/GGTT/display helpers (`intel_*`), NVIDIA MMIO/GSP bounds hardening, and read-only `gpu_telemetry.{h,cpp}` (`test_gpu_safety_wave23`, `test_gpu_fw_telemetry_wave23`, `test_intel_igpu_power_wave23`; bare-metal silicon remains unverified).
+
 ## Related pages
 
 - [Vulkan ICD](../subsystems/Vulkan-ICD.md) — live state of the

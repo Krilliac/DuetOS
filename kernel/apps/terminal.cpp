@@ -143,6 +143,23 @@ struct SessionState
     u16 pty_last_rows;
     u16 pty_last_xpixel;
     u16 pty_last_ypixel;
+
+    // Direct usershell PTY slave attachment (Wave 23).
+    bool usershell_attached;
+    bool usershell_eof_detached;
+    bool usershell_owns_slave;
+    bool usershell_has_saved_termios;
+    bool usershell_pty_echo;
+    bool usershell_local_echo;
+    bool usershell_resize_pending;
+    u32 usershell_pts_id;
+    u32 usershell_pid;
+    u32 usershell_resize_gen;
+    duetos::drivers::tty::DevPtsHandle usershell_slave;
+    duetos::drivers::tty::PtyTermios usershell_saved_termios;
+    duetos::drivers::tty::DevPtsWinsize usershell_winsize;
+    TerminalResizeNotifyFn usershell_resize_cb;
+    void* usershell_resize_ctx;
 };
 
 constinit WindowHandle g_term_window = kWindowInvalid;
@@ -859,8 +876,107 @@ void ResetSessionState(SessionState& s)
 #endif
 }
 
+void ResetUsershellState(SessionState& s)
+{
+    s.usershell_attached = false;
+    s.usershell_eof_detached = false;
+    s.usershell_owns_slave = false;
+    s.usershell_has_saved_termios = false;
+    s.usershell_pty_echo = false;
+    s.usershell_local_echo = true;
+    s.usershell_resize_pending = false;
+    s.usershell_pts_id = duetos::drivers::tty::kInvalidPtyId;
+    s.usershell_pid = 0u;
+    s.usershell_resize_gen = 0u;
+    s.usershell_slave = duetos::drivers::tty::kInvalidDevPtsHandle;
+    s.usershell_saved_termios = duetos::drivers::tty::PtyTermios{};
+    s.usershell_winsize = duetos::drivers::tty::DevPtsWinsize{};
+    s.usershell_resize_cb = nullptr;
+    s.usershell_resize_ctx = nullptr;
+}
+
+void OnUsershellPtyWinch(duetos::drivers::tty::PtyId id, const duetos::drivers::tty::PtyWinsize& ws, void* user_ctx)
+{
+    auto* s = static_cast<SessionState*>(user_ctx);
+    if (s == nullptr || !s->in_use || !s->usershell_attached || s->usershell_pts_id != id)
+    {
+        return;
+    }
+    s->usershell_winsize.ws_row = ws.rows;
+    s->usershell_winsize.ws_col = ws.cols;
+    s->usershell_winsize.ws_xpixel = ws.xpixel;
+    s->usershell_winsize.ws_ypixel = ws.ypixel;
+    ++s->usershell_resize_gen;
+    s->usershell_resize_pending = true;
+    if (s->usershell_resize_cb != nullptr)
+    {
+        s->usershell_resize_cb(s->session_id, s->usershell_winsize, s->usershell_resize_ctx);
+    }
+}
+
+bool DetachUsershellSlaveLocked(SessionState& s, bool restore_termios)
+{
+    if (!s.usershell_attached && !s.usershell_slave.IsValid())
+    {
+        return false;
+    }
+    const u32 pts_id = s.usershell_pts_id;
+    const duetos::drivers::tty::DevPtsHandle slave_h = s.usershell_slave;
+    const bool owns_slave = s.usershell_owns_slave;
+    const bool has_saved = s.usershell_has_saved_termios;
+    duetos::drivers::tty::PtyTermios saved_termios = s.usershell_saved_termios;
+    const duetos::drivers::tty::DevPtsHandle master_h = s.pty_master;
+
+    s.usershell_attached = false;
+    s.usershell_owns_slave = false;
+    s.usershell_has_saved_termios = false;
+    s.usershell_pty_echo = false;
+    s.usershell_local_echo = true;
+    s.usershell_resize_pending = false;
+    s.usershell_pts_id = duetos::drivers::tty::kInvalidPtyId;
+    s.usershell_pid = 0u;
+    s.usershell_slave = duetos::drivers::tty::kInvalidDevPtsHandle;
+    s.usershell_resize_cb = nullptr;
+    s.usershell_resize_ctx = nullptr;
+
+    if (pts_id != duetos::drivers::tty::kInvalidPtyId)
+    {
+        (void)duetos::drivers::tty::PtyRegisterWinchCallback(pts_id, nullptr, nullptr);
+    }
+    if (restore_termios && has_saved && master_h.IsValid())
+    {
+        (void)duetos::drivers::tty::DevPtsIoctl(master_h, duetos::drivers::tty::kIoctlTcsets, &saved_termios,
+                                                sizeof(saved_termios));
+    }
+    if (owns_slave && slave_h.IsValid())
+    {
+        (void)duetos::drivers::tty::DevPtsCloseHandle(slave_h);
+    }
+    return true;
+}
+
+void FillUsershellAttachmentSnapshot(const SessionState& s, TerminalUsershellAttachment* out)
+{
+    if (out == nullptr)
+    {
+        return;
+    }
+    out->attached = s.usershell_attached;
+    out->eof_detached = s.usershell_eof_detached;
+    out->pty_echo_enabled = s.usershell_pty_echo;
+    out->shell_local_echo = s.usershell_local_echo;
+    out->pts_id = s.usershell_pts_id;
+    out->shell_pid = s.usershell_pid;
+    out->slave_handle = s.usershell_slave;
+    out->winsize = s.usershell_winsize;
+    out->resize_generation = s.usershell_resize_gen;
+    out->resize_pending = s.usershell_resize_pending;
+}
+
 void ClearPtyBinding(SessionState& s, bool close_if_owned)
 {
+    (void)DetachUsershellSlaveLocked(s, /*restore_termios=*/false);
+    ResetUsershellState(s);
     const duetos::drivers::tty::DevPtsHandle h = s.pty_master;
     const bool owned = s.pty_owned;
     s.pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
@@ -929,6 +1045,10 @@ void RefreshTerminalHeader(u32 locale_session_id = g_term_locale_session_id)
     if (s.pty_master.IsValid())
     {
         ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [PTY]");
+        if (s.usershell_attached)
+        {
+            ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [SH]");
+        }
     }
     if (s.scroll_offset > 0)
     {
@@ -1240,6 +1360,7 @@ void TerminalInit(WindowHandle handle)
         g_sessions[i].pty_last_rows = 0u;
         g_sessions[i].pty_last_xpixel = 0u;
         g_sessions[i].pty_last_ypixel = 0u;
+        ResetUsershellState(g_sessions[i]);
     }
     g_active_slot = 0u;
 
@@ -1576,6 +1697,7 @@ void TerminalSelfTest()
     g_sessions[0].session_id = duetos::drivers::video::kConsoleSessionDefault;
     g_sessions[0].pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
     g_sessions[0].pty_owned = false;
+    ResetUsershellState(g_sessions[0]);
     g_sessions[0].cols = 16;
     g_sessions[0].rows = 4;
     g_sessions[0].cur_visible = false;
@@ -2118,6 +2240,7 @@ duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name)
     s.pty_last_rows = 0u;
     s.pty_last_xpixel = 0u;
     s.pty_last_ypixel = 0u;
+    ResetUsershellState(s);
     s.cols = (cur.cols > 0u) ? cur.cols : duetos::drivers::video::kConsoleCols;
     s.rows = (cur.rows > 0u) ? cur.rows : kMaxRows;
     s.cur_visible = true;
@@ -2419,7 +2542,20 @@ duetos::u32 TerminalPumpPtySession(duetos::drivers::video::ConsoleSessionId sid)
     for (u32 iter = 0u; iter < 16u; ++iter)
     {
         const i64 n = duetos::drivers::tty::DevPtsRead(s.pty_master, chunk, sizeof(chunk));
-        if (n <= 0)
+        if (n == 0 || n == duetos::drivers::tty::kDevPtsErrIo || n == duetos::drivers::tty::kDevPtsErrBadf)
+        {
+            if (s.usershell_attached)
+            {
+                s.usershell_eof_detached = true;
+                (void)DetachUsershellSlaveLocked(s, /*restore_termios=*/false);
+                if (slot == g_active_slot)
+                {
+                    RefreshTerminalHeader();
+                }
+            }
+            break;
+        }
+        if (n < 0)
         {
             break;
         }
@@ -2445,6 +2581,250 @@ duetos::u32 TerminalPumpPtySessions()
         }
     }
     return total;
+}
+
+bool TerminalAttachUsershellSlave(duetos::drivers::video::ConsoleSessionId sid, duetos::u32 shell_pid,
+                                  TerminalEchoMode echo_mode, TerminalUsershellAttachment* out_attachment,
+                                  duetos::drivers::tty::DevPtsHandle existing_slave, bool owns_slave)
+{
+    using namespace duetos::drivers::tty;
+    if (out_attachment != nullptr)
+    {
+        *out_attachment = TerminalUsershellAttachment{};
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    SessionState& s = g_sessions[slot];
+    if (!s.pty_master.IsValid() || s.usershell_attached)
+    {
+        return false;
+    }
+
+    DevPtsHandleInfo master_info{};
+    if (!DevPtsGetHandleInfo(s.pty_master, &master_info) || master_info.kind != DevPtsHandleKind::Master ||
+        master_info.hangup || master_info.pty_id == kInvalidPtyId)
+    {
+        return false;
+    }
+
+    DevPtsHandle slave_h = kInvalidDevPtsHandle;
+    bool opened_here = false;
+    if (existing_slave.IsValid())
+    {
+        DevPtsHandleInfo slave_info{};
+        if (!DevPtsGetHandleInfo(existing_slave, &slave_info) || slave_info.kind != DevPtsHandleKind::Slave ||
+            slave_info.hangup || slave_info.pty_id != master_info.pty_id)
+        {
+            return false;
+        }
+        slave_h = existing_slave;
+    }
+    else
+    {
+        if (DevPtsIsLocked(master_info.pty_id))
+        {
+            u32 unlock_val = 0u;
+            if (DevPtsIoctl(s.pty_master, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)) != kDevPtsOk)
+            {
+                return false;
+            }
+        }
+        if (DevPtsOpenPts(master_info.pty_id, shell_pid, &slave_h, /*privileged=*/true) != kDevPtsOk ||
+            !slave_h.IsValid())
+        {
+            return false;
+        }
+        opened_here = true;
+    }
+
+    PtyTermios orig_termios{};
+    const bool got_orig = (DevPtsIoctl(slave_h, kIoctlTcgets, &orig_termios, sizeof(orig_termios)) == kDevPtsOk);
+    PtyTermios coordinated = orig_termios;
+    bool pty_echo_enabled = false;
+    bool shell_local_echo = true;
+    if (echo_mode == TerminalEchoMode::ShellLocalEcho)
+    {
+        coordinated.iflag = kPtyIcrnl;
+        coordinated.oflag = kPtyOnlcr;
+        coordinated.lflag &= ~(kPtyIcanon | kPtyEcho | kPtyEchoe | kPtyEchok | kPtyIsig);
+        pty_echo_enabled = false;
+        shell_local_echo = true;
+    }
+    else
+    {
+        coordinated.iflag = kPtyIcrnl;
+        coordinated.oflag = kPtyOnlcr;
+        coordinated.lflag |= (kPtyIcanon | kPtyEcho | kPtyEchoe | kPtyIsig);
+        pty_echo_enabled = true;
+        shell_local_echo = false;
+    }
+
+    if (DevPtsIoctl(slave_h, kIoctlTcsets, &coordinated, sizeof(coordinated)) != kDevPtsOk)
+    {
+        if (opened_here)
+        {
+            (void)DevPtsCloseHandle(slave_h);
+        }
+        return false;
+    }
+
+    DevPtsWinsize ws{};
+    if (DevPtsIoctl(slave_h, kIoctlTiocgwinsz, &ws, sizeof(ws)) != kDevPtsOk)
+    {
+        if (got_orig)
+        {
+            (void)DevPtsIoctl(slave_h, kIoctlTcsets, &orig_termios, sizeof(orig_termios));
+        }
+        if (opened_here)
+        {
+            (void)DevPtsCloseHandle(slave_h);
+        }
+        return false;
+    }
+
+    if (!PtyRegisterWinchCallback(master_info.pty_id, &OnUsershellPtyWinch, &s))
+    {
+        if (got_orig)
+        {
+            (void)DevPtsIoctl(slave_h, kIoctlTcsets, &orig_termios, sizeof(orig_termios));
+        }
+        if (opened_here)
+        {
+            (void)DevPtsCloseHandle(slave_h);
+        }
+        return false;
+    }
+
+    s.usershell_attached = true;
+    s.usershell_eof_detached = false;
+    s.usershell_owns_slave = opened_here ? true : owns_slave;
+    s.usershell_has_saved_termios = got_orig;
+    s.usershell_saved_termios = orig_termios;
+    s.usershell_pty_echo = pty_echo_enabled;
+    s.usershell_local_echo = shell_local_echo;
+    s.usershell_resize_pending = false;
+    s.usershell_pts_id = master_info.pty_id;
+    s.usershell_pid = shell_pid;
+    s.usershell_resize_gen = 0u;
+    s.usershell_slave = slave_h;
+    s.usershell_winsize = ws;
+    s.usershell_resize_cb = nullptr;
+    s.usershell_resize_ctx = nullptr;
+
+    FillUsershellAttachmentSnapshot(s, out_attachment);
+    if (slot == g_active_slot)
+    {
+        RefreshTerminalHeader();
+    }
+    return true;
+}
+
+bool TerminalSetUsershellResizeCallback(duetos::drivers::video::ConsoleSessionId sid, TerminalResizeNotifyFn cb,
+                                        void* user_ctx)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions || !g_sessions[slot].usershell_attached)
+    {
+        return false;
+    }
+    g_sessions[slot].usershell_resize_cb = cb;
+    g_sessions[slot].usershell_resize_ctx = (cb != nullptr) ? user_ctx : nullptr;
+    return true;
+}
+
+bool TerminalGetUsershellWinsize(duetos::drivers::video::ConsoleSessionId sid,
+                                 duetos::drivers::tty::DevPtsWinsize* out_ws, duetos::u32* out_resize_gen)
+{
+    if (out_ws == nullptr)
+    {
+        return false;
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions || !g_sessions[slot].usershell_attached ||
+        !g_sessions[slot].usershell_slave.IsValid())
+    {
+        return false;
+    }
+    SessionState& s = g_sessions[slot];
+    duetos::drivers::tty::DevPtsWinsize ws{};
+    if (duetos::drivers::tty::DevPtsIoctl(s.usershell_slave, duetos::drivers::tty::kIoctlTiocgwinsz, &ws, sizeof(ws)) !=
+        duetos::drivers::tty::kDevPtsOk)
+    {
+        return false;
+    }
+    s.usershell_winsize = ws;
+    *out_ws = ws;
+    if (out_resize_gen != nullptr)
+    {
+        *out_resize_gen = s.usershell_resize_gen;
+    }
+    return true;
+}
+
+bool TerminalConsumeUsershellResize(duetos::drivers::video::ConsoleSessionId sid,
+                                    duetos::drivers::tty::DevPtsWinsize* out_ws)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions || !g_sessions[slot].usershell_attached ||
+        !g_sessions[slot].usershell_resize_pending)
+    {
+        return false;
+    }
+    SessionState& s = g_sessions[slot];
+    s.usershell_resize_pending = false;
+    if (out_ws != nullptr)
+    {
+        duetos::drivers::tty::DevPtsWinsize live{};
+        if (s.usershell_slave.IsValid() &&
+            duetos::drivers::tty::DevPtsIoctl(s.usershell_slave, duetos::drivers::tty::kIoctlTiocgwinsz, &live,
+                                              sizeof(live)) == duetos::drivers::tty::kDevPtsOk)
+        {
+            s.usershell_winsize = live;
+        }
+        *out_ws = s.usershell_winsize;
+    }
+    return true;
+}
+
+bool TerminalGetUsershellAttachment(duetos::drivers::video::ConsoleSessionId sid,
+                                    TerminalUsershellAttachment* out_attachment)
+{
+    if (out_attachment == nullptr)
+    {
+        return false;
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        *out_attachment = TerminalUsershellAttachment{};
+        return false;
+    }
+    FillUsershellAttachmentSnapshot(g_sessions[slot], out_attachment);
+    return true;
+}
+
+bool TerminalDetachUsershellSlave(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    SessionState& s = g_sessions[slot];
+    if (!s.usershell_attached && !s.usershell_slave.IsValid())
+    {
+        return false;
+    }
+    s.usershell_eof_detached = false;
+    const bool detached = DetachUsershellSlaveLocked(s, /*restore_termios=*/true);
+    if (detached && slot == g_active_slot)
+    {
+        RefreshTerminalHeader();
+    }
+    return detached;
 }
 
 const char* TerminalHeaderText()

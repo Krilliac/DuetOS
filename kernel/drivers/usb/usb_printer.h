@@ -191,4 +191,79 @@ u32 SessionCancelJob(UsbPrinterSession* session, u32 job_id);
 /// queue and clears the transient error latch in `port_status`.
 void SessionSoftReset(UsbPrinterSession* session);
 
+// ---------------------------------------------------------------------------
+// Wave 23: Decoupled Bulk-Out/In & IEEE 1284 Status Polling Framing Hooks
+// ---------------------------------------------------------------------------
+
+// Class-specific USB request-type bytes (USB Printer Class 1.1 §4.2).
+inline constexpr u8 kReqTypeClassInterfaceIn = 0xA1u;
+inline constexpr u8 kReqTypeClassInterfaceOut = 0x21u;
+
+/// Wire parameters for a USB Printer class-specific EP0 control setup packet.
+struct UsbPrinterControlSetup
+{
+    u8 bm_request_type;
+    u8 b_request;
+    u16 w_value;
+    u16 w_index;
+    u16 w_length;
+};
+
+/// Decoupled USB transport callbacks (zero `xhci*` header coupling).
+struct UsbPrinterTransportOps
+{
+    void* ctx;
+    bool (*control_in)(void* ctx, u8 slot_id, const UsbPrinterControlSetup& setup, u8* out_buf, usize out_cap,
+                       usize* actual_len);
+    bool (*control_out)(void* ctx, u8 slot_id, const UsbPrinterControlSetup& setup);
+    bool (*bulk_out)(void* ctx, u8 slot_id, u8 ep_addr, const u8* data, usize len, usize* transferred);
+    bool (*bulk_in)(void* ctx, u8 slot_id, u8 ep_addr, u8* out_buf, usize out_cap, usize* received);
+};
+
+/// Framing host binding a `UsbPrinterSession` to registered USB transport hooks.
+struct UsbPrinterPipeHost
+{
+    UsbPrinterSession* session;
+    UsbPrinterTransportOps ops;
+    u32 device_id_fetches_ok;
+    u32 device_id_fetches_err;
+    u32 status_polls_ok;
+    u32 status_polls_err;
+    u32 bulk_out_ok;
+    u32 bulk_out_err;
+    u32 bulk_in_ok;
+    u32 bulk_in_err;
+    u32 soft_resets_sent;
+};
+
+/// Build an IEEE 1284 `GET_DEVICE_ID` setup packet (USB Printer Class 1.1 §4.2.1).
+UsbPrinterControlSetup BuildGetDeviceIdSetup(u8 config_index, u8 interface_num, u8 alt_setting, u16 max_len);
+
+/// Build a `GET_PORT_STATUS` setup packet (USB Printer Class 1.1 §4.2.2).
+UsbPrinterControlSetup BuildGetPortStatusSetup(u8 interface_num);
+
+/// Build a `SOFT_RESET` setup packet (USB Printer Class 1.1 §4.2.3).
+UsbPrinterControlSetup BuildSoftResetSetup(u8 interface_num);
+
+/// Bind `host` to `session` and decoupled USB transport callbacks `ops`.
+void PipeHostInit(UsbPrinterPipeHost* host, UsbPrinterSession* session, const UsbPrinterTransportOps& ops);
+
+/// Issue `GET_DEVICE_ID` over `ops.control_in`, parse the IEEE 1284 Device ID,
+/// and store the decoded identity in `host->session->device_id`.
+bool PipeHostFetchDeviceId(UsbPrinterPipeHost* host, u8* scratch, usize scratch_cap);
+
+/// Issue `GET_PORT_STATUS` over `ops.control_in` and update `session->port_status`.
+bool PipeHostPollPortStatus(UsbPrinterPipeHost* host);
+
+/// Pump up to `max_chunks` queued print chunks over `ops.bulk_out`. Retains the
+/// head chunk intact on transport backpressure/failure without data loss.
+PrintDequeueResult PipeHostPumpBulkOut(UsbPrinterPipeHost* host, u32 max_chunks, u32* out_sent = nullptr);
+
+/// Poll one Bulk IN back-channel status frame on a bidirectional printer via
+/// `ops.bulk_in` and feed it to `SessionIngestBackchannel`.
+bool PipeHostPollBackchannel(UsbPrinterPipeHost* host, u8* scratch, usize scratch_cap);
+
+/// Send `SOFT_RESET` over `ops.control_out` and reset the session queue/status.
+bool PipeHostSoftReset(UsbPrinterPipeHost* host);
+
 } // namespace duetos::drivers::usb::printer

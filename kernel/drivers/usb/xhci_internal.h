@@ -20,6 +20,7 @@
 #endif
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/usb/xhci_quirks.h"
 
 namespace duetos::drivers::usb::xhci::internal
 {
@@ -35,11 +36,22 @@ class XhciSpinLockGuard
   public:
     explicit XhciSpinLockGuard(XhciSpinLock& lock) : m_lock(lock)
     {
+#if defined(_MSC_VER) && !defined(__clang__)
+        m_lock.locked = 1u;
+#else
         while (__atomic_exchange_n(&m_lock.locked, 1u, __ATOMIC_ACQUIRE) != 0u)
         {
         }
+#endif
     }
-    ~XhciSpinLockGuard() { __atomic_store_n(&m_lock.locked, 0u, __ATOMIC_RELEASE); }
+    ~XhciSpinLockGuard()
+    {
+#if defined(_MSC_VER) && !defined(__clang__)
+        m_lock.locked = 0u;
+#else
+        __atomic_store_n(&m_lock.locked, 0u, __ATOMIC_RELEASE);
+#endif
+    }
 
     XhciSpinLockGuard(const XhciSpinLockGuard&) = delete;
     XhciSpinLockGuard& operator=(const XhciSpinLockGuard&) = delete;
@@ -94,7 +106,8 @@ inline constexpr u32 kStsHcHalted = 1u << 0;
 inline constexpr u32 kStsCnr = 1u << 11;
 
 // HCCPARAMS1 bits.
-inline constexpr u32 kHccParams1Csz = 1u << 2; // context size: 0=32 B, 1=64 B
+inline constexpr u32 kHccParams1Ac64 = 1u << 0; // 64-bit addressing capability
+inline constexpr u32 kHccParams1Csz = 1u << 2;  // context size: 0=32 B, 1=64 B
 
 // TRB types (control field bits 15:10). xHCI 1.2 §6.4.
 [[maybe_unused]] inline constexpr u32 kTrbTypeNormal = 1;
@@ -142,11 +155,17 @@ inline constexpr u8 kIfaceClassHid = 0x03;
 inline constexpr u8 kIfaceSubclassBoot = 0x01;
 inline constexpr u8 kIfaceProtocolKeyboard = 0x01;
 inline constexpr u8 kIfaceProtocolMouse = 0x02;
+// Mass Storage Class (Bulk-Only Transport) & USB Hub class codes.
+inline constexpr u8 kIfaceClassMsc = 0x08;
+inline constexpr u8 kIfaceSubclassScsi = 0x06;
+inline constexpr u8 kIfaceProtocolBbb = 0x50;
+inline constexpr u8 kIfaceClassHub = 0x09;
 
 // Endpoint descriptor bmAttributes bits 0..1 = transfer type
 // (0=control, 1=iso, 2=bulk, 3=interrupt). bEndpointAddress bit 7
 // is direction (1=IN, 0=OUT).
 inline constexpr u8 kEpAttrTypeMask = 0x03;
+inline constexpr u8 kEpAttrTypeBulk = 0x02;
 inline constexpr u8 kEpAttrTypeInterrupt = 0x03;
 inline constexpr u8 kEpAddrDirIn = 0x80;
 
@@ -154,7 +173,11 @@ inline constexpr u8 kEpAddrDirIn = 0x80;
 inline constexpr u32 kPortScCcs = 1u << 0;  // current-connect status (RO)
 inline constexpr u32 kPortScPed = 1u << 1;  // port enabled/disabled (RW1C)
 inline constexpr u32 kPortScPr = 1u << 4;   // port reset (RW1S)
+inline constexpr u32 kPortScPp = 1u << 9;   // port power (RWS)
 inline constexpr u32 kPortScCsc = 1u << 17; // connect status change (RW1C)
+inline constexpr u32 kPortScWrc = 1u << 19; // warm port reset change (RW1C)
+inline constexpr u32 kPortScPrc = 1u << 21; // port reset change (RW1C)
+inline constexpr u32 kPortScWpr = 1u << 31; // warm port reset (RW1S, USB3)
 
 // PORTSC RW1C bits (PED + the 7 change bits at 17..23).
 inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);
@@ -204,6 +227,10 @@ void HidMouseInjectN(const u8* report, u32 len);
 // pull `hid_descriptor.h` for every xhci TU.
 void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout);
 void HidDiffAndInject(const u8 prev[8], const u8 curr[8]);
+// Full keyboard report router: handles 8-byte boot reports, 9-byte
+// Report-ID-prefixed boot reports, and NKRO bitmap reports (>6 keys).
+struct HidEndpoint;
+void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len);
 
 // MMIO accessors. xHCI registers are word- or qword-sized and
 // require strict-aliased volatile access so the compiler doesn't
@@ -281,6 +308,8 @@ struct Runtime
     u64* dcbaa;    // kernel-virtual pointer to the DCBAA page
     u32 ctx_bytes; // 32 or 64, from HCCPARAMS1.CSZ
     u8 max_slots;  // for bounds
+    bool ac64;     // HCCPARAMS1.AC64
+    u32 quirks;    // kXhciQuirk* bitmask
     bool gone;     // latched true on surprise-removal / fatal USBSTS error
     ControllerInfo* info;
     XhciSpinLock cmd_lock; // serialises command ring enqueues + DB[0]
@@ -288,10 +317,9 @@ struct Runtime
     XhciSpinLock db_lock;  // serialises doorbell register writes across endpoints
 };
 
-// Per-device state allocated at Address Device time. Tuned to cover
-// the kMaxXhciPortsPerController * kMaxControllers product so a real
-// box with every port populated still fits.
-inline constexpr u32 kMaxDevicesTotal = 32;
+// Per-device state allocated at Address Device time. Sized to cover
+// root ports plus depth-1..2 hub-cascaded downstream devices.
+inline constexpr u32 kMaxDevicesTotal = 48;
 
 // Where a gamepad's rumble / output reports go. Filled at bring-up and
 // handed to drivers/input as the opaque sink context.
@@ -327,8 +355,14 @@ struct HidEndpoint
     u32 ring_idx;
     u32 ring_cycle;
     mm::PhysAddr buf_phys;
-    u8* buf_virt;         // report buffer (8 bytes keyboard, 3+ bytes mouse)
-    u8 prev[8];           // keyboard: previous report (mouse is stateless on keys)
+    u8* buf_virt;     // report buffer (8 bytes keyboard, 3+ bytes mouse)
+    u8 prev[8];       // keyboard: previous boot report (mouse is stateless on keys)
+    bool is_nkro_kbd; // keyboard uses Report Protocol / NKRO bitmap decoding
+    bool kbd_has_report_id;
+    u8 kbd_report_id;
+    u8 prev_nkro_mod;
+    u8 prev_nkro_count;
+    u8 prev_nkro_usages[kXhciMaxNkroSimultaneousKeys];
     u64 outstanding_phys; // TRB phys addr we're waiting on, or 0
     u32 gamepad_slot;     // drivers/input slot index, valid iff is_gamepad
     bool mouse_layout_valid;
@@ -444,10 +478,18 @@ struct DeviceState
     mm::PhysAddr int_out_buf_phys;
     u8* int_out_buf_virt;
 
-    // Class/subclass for device-by-class lookup (populated during
-    // descriptor parse).
+    // Class/subclass/protocol for device-by-class lookup + hub topology
+    // and MSC Bulk-Only readiness (all inside the ResetDeviceState zero prefix).
+    XhciSlotTopology topology;
     u8 dev_class;
     u8 dev_subclass;
+    u8 dev_protocol;
+    bool msc_ready;
+    u8 msc_iface_num;
+    u8 msc_bulk_in_ep;
+    u16 msc_bulk_in_mps;
+    u8 msc_bulk_out_ep;
+    u16 msc_bulk_out_mps;
     bool gone; // latched true on device/controller unplug
     // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
     // ResetDeviceState so teardown drains in-flight users and preserves
@@ -554,6 +596,9 @@ bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* t
 // tree. Populates `port` fields iff a HID boot device is found.
 // Returns true on found.
 bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port);
+bool ParseConfigForMscBulk(const u8* buf, u32 len, PortRecord& port);
+bool ParseConfigForHubInterruptIn(const u8* buf, u32 len, u8* out_config_val, u8* out_ep_addr, u16* out_mps,
+                                  u8* out_interval);
 void XhciDescriptorSelfTest();
 
 // =====================================================================
@@ -615,12 +660,20 @@ DeviceState* DeviceForSlot(u8 slot_id);
 // Latch a controller offline on surprise-removal / fatal USBSTS (idempotent).
 inline bool XhciIsControllerGone(const Runtime& rt)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return rt.gone;
+#else
     return __atomic_load_n(&rt.gone, __ATOMIC_ACQUIRE);
+#endif
 }
 
 inline bool XhciIsDeviceGone(const DeviceState& dev)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return dev.gone;
+#else
     return __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE);
+#endif
 }
 
 void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where);
@@ -659,11 +712,30 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone);
 // g_device_count if we landed beyond the current high-water mark.
 DeviceState* AllocDeviceSlot();
 
-// Issue Enable Slot + Address Device for a freshly reset port.
-// Allocates the device's slot, EP0 ring, input + device contexts,
-// fetches the BOS speed-derived MPS0, populates dev->slot_id +
-// dev->speed.
+// Bounded millisecond delay helper using time::MonotonicNs() when active
+// with a bounded pause-loop fallback before the clocksource is up.
+void XhciBusyWaitMs(u32 ms);
+
+// Patch an already-built Address Device or Configure Endpoint Input Context's
+// Slot Context (index 1) with full hub/downstream Route String, MTT, Hub,
+// Number of Ports, TT Parent Hub Slot ID, Parent Port Number, and TTT fields.
+void PatchInputSlotContextTopology(void* input_ctx_virt, u32 ctx_bytes, const XhciSlotTopology& topo, u8 speed,
+                                   u8 ctx_entries);
+
+// Issue Address Device for a root-attached or hub-downstream device using
+// explicit xHCI slot topology metadata.
+bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopology& topo);
+
+// Issue Enable Slot + Address Device for a freshly reset root port.
 bool AddressDevice(Runtime& rt, PortRecord& port);
+
+// Ensure root port power (PP), attempt standard Port Reset (PR), and fall
+// back to USB3 Warm Port Reset (WPR, wait WRC) if a SuperSpeed port remains
+// wedged in RxDetect / Inactive / Compliance.
+bool ResetRootPortWithWarmFallback(Runtime& rt, u64 portsc_off, u32* out_portsc, bool* out_used_wpr);
+
+// Bounded depth-1..2 USB Hub bring-up and downstream port enumeration.
+void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_port, DeviceState* hub_dev, u8 depth);
 
 // GET_DESCRIPTOR(Device) on EP0; populates port->dev_class / etc.
 bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port);

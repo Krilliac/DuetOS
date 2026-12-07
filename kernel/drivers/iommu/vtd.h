@@ -4,16 +4,12 @@
 #include "util/types.h"
 
 /*
- * DuetOS — Intel VT-d IOMMU register access + capability decode.
+ * DuetOS — Intel VT-d IOMMU register access, capability decode, safe enable/re-init,
+ * context/IOTLB invalidation, fault-IRQ handling, and Interrupt Remapping builders.
  *
  * Reads each DRHD's MMIO register window (mapped via mm::MapMmio)
  * and decodes the Version / Capability / Extended Capability
- * registers into a typed VtdIommuInfo so later slices can program
- * the IOMMU without re-decoding every time.
- *
- * Slice 27b — READ-ONLY. No control bits written. No translation
- * enabled. No page-table allocation. The output is data the next
- * slice (27c, page-table + enable) will consume.
+ * registers into a typed VtdIommuInfo.
  *
  * Context: kernel. VtdInit runs once after DmarInit() — needs the
  * DRHD list to know which register windows to map.
@@ -21,6 +17,25 @@
 
 namespace duetos::drivers::iommu
 {
+
+// Additional VT-d register offsets & invalidation bitfields (Intel VT-d §10.4).
+inline constexpr u32 kVtdRegIrta = 0x0B8u; // 64-bit Interrupt Remapping Table Address
+inline constexpr u64 kVtdIrtaEime = 1ULL << 11;
+inline constexpr u64 kVtdIrtaSizeMask = 0xFULL;
+inline constexpr u64 kVtdIrtaPhysMask = 0x000FFFFFFFFFF000ULL;
+
+inline constexpr u64 kVtdCcmdCirgDomain = 2ULL << 61;
+inline constexpr u64 kVtdCcmdDidMask = 0xFFFFULL;
+
+inline constexpr u64 kVtdIotlbIirgDomain = 2ULL << 60;
+inline constexpr u64 kVtdIotlbIirgPage = 3ULL << 60;
+inline constexpr u64 kVtdIotlbDidShift = 32u;
+inline constexpr u64 kVtdIotlbDw = 1ULL << 48; // Drain Writes
+inline constexpr u64 kVtdIotlbDr = 1ULL << 49; // Drain Reads
+
+// DMAR header flag mirrors (kept header-local so vtd.h stays standalone in host tests).
+inline constexpr u8 kVtdDmarFlagIntrRemap = 1u << 0;
+inline constexpr u8 kVtdDmarFlagX2ApicOptOut = 1u << 1;
 
 struct VtdIommuInfo
 {
@@ -39,7 +54,7 @@ struct VtdIommuInfo
     u64 ecap_raw;
 
     // Decoded from CAP.
-    u8 sagaw_mask;           // 5-bit SAGAW field — bit i ↔ AGAW value (30/39/48/57/64)
+    u8 sagaw_mask;           // 5-bit SAGAW field — bit i <-> AGAW value (30/39/48/57/64)
     u8 max_gaw_minus_1;      // MGAW field (physical address width - 1)
     u8 num_fault_records;    // NFR + 1
     u32 fault_record_offset; // FRO * 16
@@ -61,6 +76,47 @@ struct VtdIommuInfo
     u32 iotlb_register_offset; // IRO * 16
 };
 
+/// Intel VT-d 128-bit Interrupt Remapping Table Entry (IRTE, §9.10.1 Remapped Mode).
+struct alignas(16) VtdIrte
+{
+    u64 lo = 0;
+    u64 hi = 0;
+};
+static_assert(sizeof(VtdIrte) == 16, "VT-d IRTE must be exactly 128 bits (16 bytes)");
+
+enum class VtdIrteDeliveryMode : u8
+{
+    Fixed = 0u,
+    LowestPriority = 1u,
+    Smi = 2u,
+    Nmi = 4u,
+    Init = 5u,
+    ExtInt = 7u,
+};
+
+enum class VtdIrteSvt : u8
+{
+    None = 0u,     // No source-ID verification
+    ExactSid = 1u, // Verify SID using SQ mask
+    BusRange = 2u, // Verify bus within [SID[15:8], SID[7:0]]
+};
+
+struct VtdIrteConfig
+{
+    bool present = true;
+    bool fpd = false;
+    bool logical_dest = false;  // DM: 0=physical, 1=logical
+    bool redir_hint = false;    // RH
+    bool level_trigger = false; // TM: 0=edge, 1=level
+    VtdIrteDeliveryMode delivery_mode = VtdIrteDeliveryMode::Fixed;
+    u8 vector = 0;
+    u32 dest_apic_id = 0; // 8-bit xAPIC ID when !x2apic; 32-bit x2APIC ID when x2apic
+    bool x2apic = false;
+    u16 source_id = 0; // PCI BDF or IOAPIC/HPET Source ID
+    u8 sq = 0;         // 2-bit Source-ID Qualifier
+    VtdIrteSvt svt = VtdIrteSvt::ExactSid;
+};
+
 /// Map each DRHD's MMIO window and decode its capability
 /// registers. Idempotent. No-op if DmarPresent() is false.
 ///
@@ -79,33 +135,66 @@ u32 VtdIommuCount();
 /// VtdAvailable() is false.
 const VtdIommuInfo* VtdGetIommu(u32 index);
 
+/// Aggregate capability helpers across all discovered VT-d units.
+bool VtdAllIommusSupportPassthrough();
+u8 VtdCommonSagawMask();
+bool VtdAllIommusSupport1G();
+bool VtdAllIommusSupport2M();
+
 /// Boot-time self-test. Synthesises a 4 KiB register window in
 /// stack memory + decodes it through the same path VtdInit uses
 /// + asserts every field round-trips. Saves/restores live cached
 /// state so re-runs are idempotent. Emits `[vtd-selftest] PASS`.
 void VtdSelfTest();
 
-/// True iff the kernel was built with DUETOS_IOMMU_ENABLE=1. The
-/// flag is OFF by default — a regression in the enable path would
-/// otherwise brick all device DMA at boot. Operators turn it on
-/// per-build via `cmake -DDUETOS_IOMMU_ENABLE=ON`.
+/// True iff the kernel was built with DUETOS_IOMMU_ENABLE=1.
 bool VtdEnableRequested();
 
-/// Program every discovered IOMMU with the identity-passthrough
-/// page tables built by VtdPagingInit, invalidate context cache +
-/// IOTLB, then flip GCMD.TE to turn translation on. Idempotent:
-/// IOMMUs already showing GSTS.TES are skipped.
-///
-/// Returns:
-///   - InvalidArgument if VtdAvailable() is false (no IOMMU found)
-///   - BadState if VtdPagingInit hasn't run
-///   - Timeout if GSTS.RTPS or GSTS.TES doesn't flip within the
-///     hardware-recommended bound (1ms / ~10000 reads)
-///   - Ok otherwise. Every IOMMU's TES bit is now set.
-///
-/// Caller is responsible for gating on VtdEnableRequested() —
-/// VtdProgramAndEnable does NOT consult the build flag itself.
+/// Disable translation cleanly on a single VT-d MMIO window (performing RWBF
+/// flush when CAP.RWBF=1 and clearing GCMD.TE until GSTS.TES clears).
+::duetos::core::Result<void> VtdDisableTranslationOnMmio(const VtdIommuInfo& info, bool wait_hw_ready = true);
+
+/// Program one VT-d MMIO window with `root_table_phys`, invalidate context
+/// cache + IOTLB, flip GCMD.TE, and arm the primary fault IRQ.
+/// Safely handles BIOS-pre-enabled boards: if GSTS.TES is already set with a
+/// DIFFERENT root table, cleanly disables translation before reprogramming.
+/// If GSTS.TES is already set with the SAME root table, arms fault IRQ and
+/// returns Ok idempotently.
+::duetos::core::Result<void> VtdProgramOneMmio(const VtdIommuInfo& info, u64 root_table_phys, u32 bsp_apic_id,
+                                               u8 fault_vector, bool wait_hw_ready = true,
+                                               bool* disabled_preenabled_out = nullptr);
+
+/// Issue a global or domain-selective Context Cache invalidation on one MMIO window.
+::duetos::core::Result<void> VtdInvalidateContextCacheOnMmio(const VtdIommuInfo& info, u16 domain_id, bool global,
+                                                             bool wait_hw_ready = true);
+
+/// Issue a global, domain-selective, or page-selective IOTLB invalidation on one MMIO window.
+::duetos::core::Result<void> VtdInvalidateIotlbOnMmio(const VtdIommuInfo& info, u16 domain_id, u64 iova,
+                                                      u8 addr_mask_order, bool global, bool wait_hw_ready = true);
+
+/// Flush IOTLB (and optionally context cache) for `domain_id` across every
+/// discovered VT-d IOMMU whose translation is currently active.
+void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context);
+
+/// Program every discovered IOMMU with the page tables built by VtdPagingInit,
+/// safely disabling any BIOS-pre-enabled translation first, invalidate context
+/// cache + IOTLB, then flip GCMD.TE to turn translation on.
 ::duetos::core::Result<void> VtdProgramAndEnable();
+
+/// Pure VT-d Interrupt Remapping Table Entry (IRTE) encoder & decoder (§9.10.1).
+[[nodiscard]] VtdIrte EncodeVtdIrte(const VtdIrteConfig& cfg);
+[[nodiscard]] VtdIrteConfig DecodeVtdIrte(const VtdIrte& irte, bool x2apic);
+
+/// Pure builder for the 64-bit `IRTA_REG` (offset 0x0B8, §10.4.29).
+/// Validates 4 KiB alignment, 52-bit physical bound, and power-of-two
+/// `num_entries` in `[2, 65536]`.
+[[nodiscard]] ::duetos::core::Result<u64> VtdComputeIrtaReg(u64 table_phys, u32 num_entries, bool enable_x2apic_eime);
+
+/// Validate whether a VT-d unit + DMAR header flags satisfy Interrupt Remapping
+/// requirements (`ECAP.IR`, `ECAP.QI`, DMAR `INTR_REMAP`, and optionally `ECAP.EIM`
+/// + no `X2APIC_OPT_OUT` for x2APIC mode).
+[[nodiscard]] bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags = kVtdDmarFlagIntrRemap,
+                                          bool require_x2apic = false);
 
 /// Default IDT vector for VT-d primary DMA fault interrupts.
 /// Resides in the dispatched MSI-X band [48, 239] (see `traps.cpp`), clear of
@@ -113,8 +202,7 @@ bool VtdEnableRequested();
 inline constexpr u8 kVtdFaultIrqVector = 0x58;
 
 /// A decoded VT-d primary fault record (FRCD): which device (SID) tried
-/// to touch which address, and why (reason). Translation confines a bad
-/// DMA; this is how the fault is *reported* rather than silently dropped.
+/// to touch which address, and why (reason).
 struct VtdFaultRecord
 {
     bool valid; // F bit — the record holds a real fault
@@ -148,30 +236,29 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector);
 u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, bool* overflow_out, bool log_serial);
 
 /// Register `VtdHandleFaultIrq` on IDT `vector` via `arch::IrqInstall`.
-/// Idempotent; automatically called by `VtdProgramAndEnable` before unmasking
-/// `FECTL.IM`. Also callable from Coordinator boot/trap wiring if desired.
 void VtdInstallFaultIrqHandler(u8 vector = kVtdFaultIrqVector);
 
-/// VT-d primary DMA fault interrupt handler. Callable from the IDT vector
-/// dispatcher (`traps.cpp`). Allocation-free and lock-free: clears FRCD.F and
-/// sticky FSTS bits via RW1C and updates atomic fault telemetry counters.
+/// VT-d primary DMA fault interrupt handler. Allocation-free and lock-free.
 void VtdHandleFaultIrq();
 
 /// Read a consistent diagnostic snapshot of VT-d fault-IRQ counters.
 VtdFaultStats VtdFaultStatsSnapshot();
 
 /// Read every IOMMU's fault status + fault-record buffer, log any
-/// pending DMA fault, and clear it. Called once after enable; can also
-/// be polled. No-op when VT-d is not available.
+/// pending DMA fault, and clear it.
 void VtdFaultPoll();
 
-/// Pure-math self-test of the FRCD decode. Panics on mismatch; emits
-/// "[vtd-fault-selftest] PASS".
+/// Pure-math self-test of the FRCD decode. Emits "[vtd-fault-selftest] PASS".
 void VtdFaultSelfTest();
 
 /// Self-test for VT-d FECTL/FEADDR/FEDATA programming, sticky FSTS clear,
 /// and IRQ-safe fault drain against a synthetic 4 KiB MMIO window. Emits
 /// "[vtd-fault-irq-selftest] PASS".
 void VtdFaultIrqSelfTest();
+
+#if defined(DUETOS_HOST_TEST)
+void VtdResetForHostTest();
+bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info);
+#endif
 
 } // namespace duetos::drivers::iommu

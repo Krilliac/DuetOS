@@ -242,6 +242,8 @@ struct [[gnu::packed]] Fadt
     // are unused today and intentionally omitted.
 };
 
+// FADT flags bit 8 — TMR_VAL_EXT (1 = 32-bit PM timer, 0 = 24-bit).
+constexpr u32 kFadtFlagTmrValExt = 1U << 8;
 // FADT flags bit 10 — RESET_REG_SUP. When set, the RESET_REG +
 // RESET_VALUE fields are meaningful. ACPI spec 4.1.3.
 constexpr u32 kFadtFlagResetRegSup = 1U << 10;
@@ -268,10 +270,8 @@ constexpr u32 kHpetBlockIdCountSize64 = 1U << 13;
 
 // MCFG — PCI Express Memory-Mapped Configuration Space. Header is
 // followed by `reserved:u64` and then N Configuration Space Base
-// Address Allocation Structures, 16 bytes each. We only parse the
-// first entry (segment group 0) — multi-segment hardware is vendor-
-// specific and no x86_64 platform we target ships it.
-struct [[gnu::packed]] McfgEntry
+// Address Allocation Structures, 16 bytes each.
+struct [[gnu::packed]] McfgWireEntry
 {
     u64 base_address;
     u16 segment_group;
@@ -279,13 +279,13 @@ struct [[gnu::packed]] McfgEntry
     u8 end_bus;
     u32 reserved;
 };
-static_assert(sizeof(McfgEntry) == 16, "MCFG entry is 16 bytes");
+static_assert(sizeof(McfgWireEntry) == 16, "MCFG entry is 16 bytes");
 
 struct [[gnu::packed]] McfgTable
 {
     SdtHeader header;
     u64 reserved;
-    // McfgEntry entries follow; count = (length - sizeof(McfgTable)) / 16.
+    // McfgWireEntry entries follow; count = (length - sizeof(McfgTable)) / 16.
 };
 
 // ---------------------------------------------------------------------------
@@ -341,6 +341,8 @@ constinit u8 g_gpe1_blk_len = 0;
 constinit u8 g_gpe1_base = 0;
 constinit u32 g_smi_cmd = 0;
 constinit u8 g_acpi_enable = 0;
+constinit u32 g_pm_tmr_blk = 0;
+constinit bool g_pm_tmr_32bit = false;
 
 // HPET-derived cache. All zero if no HPET table was present — the
 // HPET driver treats that as "no HPET, fall back to PIT/LAPIC."
@@ -348,8 +350,11 @@ constinit u64 g_hpet_address = 0;
 constinit u8 g_hpet_timer_count = 0;
 constinit u8 g_hpet_counter_width = 0;
 
-// MCFG-derived cache. Segment group 0 only. All zero if no MCFG
-// table was present — PCI drivers fall back to legacy port IO.
+// MCFG-derived cache. Multi-segment entries live in `g_mcfg_entries`;
+// segment group 0 is mirrored in `g_mcfg_address/start/end` for legacy
+// single-segment callers.
+constinit McfgRecord g_mcfg_entries[kMaxMcfgEntries]{};
+constinit u32 g_mcfg_entry_count = 0;
 constinit u64 g_mcfg_address = 0;
 constinit u8 g_mcfg_start_bus = 0;
 constinit u8 g_mcfg_end_bus = 0;
@@ -978,6 +983,11 @@ void ParseFadt(const Fadt& fadt)
     g_gpe1_base = fadt.gpe1_base;
     g_smi_cmd = fadt.smi_cmd;
     g_acpi_enable = fadt.acpi_enable;
+    if (fadt.pm_tmr_blk != 0 && fadt.pm_tmr_len >= 4)
+    {
+        g_pm_tmr_blk = fadt.pm_tmr_blk;
+        g_pm_tmr_32bit = (fadt.flags & kFadtFlagTmrValExt) != 0;
+    }
     // Map the DSDT header safely via AcpiTryMapPhys (handles both
     // <1 GiB direct map and >=1 GiB / >4 GiB MMIO mapping) and fail
     // closed if the address is unmappable or has an invalid length.
@@ -1099,27 +1109,28 @@ void ParseMcfg(const McfgTable& mcfg)
     // header.length is smaller than sizeof(McfgTable). The subtraction
     // below would then wrap to a huge u64 and the loop reads OOB. Pin
     // the underflow before it can wrap.
-    if (mcfg.header.length < sizeof(McfgTable) + sizeof(McfgEntry))
+    if (mcfg.header.length < sizeof(McfgTable) + sizeof(McfgWireEntry))
     {
         KLOG_WARN_V("acpi", "MCFG truncated; header.length", mcfg.header.length);
         KBP_PROBE_V(::duetos::debug::ProbeId::kAcpiMcfgTruncated, mcfg.header.length);
         return;
     }
-    const u64 entries_bytes = mcfg.header.length - sizeof(McfgTable);
 
-    const auto* first = reinterpret_cast<const McfgEntry*>(reinterpret_cast<uptr>(&mcfg) + sizeof(McfgTable));
+    g_mcfg_entry_count =
+        AcpiParseMcfgEntries(reinterpret_cast<const u8*>(&mcfg), mcfg.header.length, g_mcfg_entries, kMaxMcfgEntries);
+    g_mcfg_address = 0;
+    g_mcfg_start_bus = 0;
+    g_mcfg_end_bus = 0;
 
-    // Only cache segment group 0. Walk the entries in case segment 0
-    // isn't the first record — firmware ordering isn't guaranteed.
-    const u64 count = entries_bytes / sizeof(McfgEntry);
-    for (u64 i = 0; i < count; ++i)
+    // Populate segment-0 convenience cache (ordering isn't guaranteed).
+    for (u32 i = 0; i < g_mcfg_entry_count; ++i)
     {
-        if (first[i].segment_group == 0)
+        if (g_mcfg_entries[i].segment_group == 0)
         {
-            g_mcfg_address = first[i].base_address;
-            g_mcfg_start_bus = first[i].start_bus;
-            g_mcfg_end_bus = first[i].end_bus;
-            return;
+            g_mcfg_address = g_mcfg_entries[i].base_address;
+            g_mcfg_start_bus = g_mcfg_entries[i].start_bus;
+            g_mcfg_end_bus = g_mcfg_entries[i].end_bus;
+            break;
         }
     }
 }
@@ -1399,12 +1410,36 @@ void AcpiInit(uptr multiboot_info_phys)
         SerialWriteHex(g_mcfg_start_bus);
         SerialWrite("..");
         SerialWriteHex(g_mcfg_end_bus);
+        SerialWrite(" entries=");
+        SerialWriteHex(g_mcfg_entry_count);
+    }
+    else if (g_mcfg_entry_count > 0)
+    {
+        SerialWrite("present(no-seg0) entries=");
+        SerialWriteHex(g_mcfg_entry_count);
     }
     else
     {
         SerialWrite("absent");
     }
     SerialWrite("\n");
+    for (u32 i = 0; i < g_mcfg_entry_count; ++i)
+    {
+        if (g_mcfg_entry_count > 1 || g_mcfg_entries[i].segment_group != 0)
+        {
+            SerialWrite("  mcfg[");
+            SerialWriteHex(i);
+            SerialWrite("] seg=");
+            SerialWriteHex(g_mcfg_entries[i].segment_group);
+            SerialWrite(" base=");
+            SerialWriteHex(g_mcfg_entries[i].base_address);
+            SerialWrite(" buses=");
+            SerialWriteHex(g_mcfg_entries[i].start_bus);
+            SerialWrite("..");
+            SerialWriteHex(g_mcfg_entries[i].end_bus);
+            SerialWrite("\n");
+        }
+    }
 
     SerialWrite("[acpi] dsdt=");
     if (g_dsdt_address != 0)
@@ -1545,6 +1580,20 @@ u8 HpetTimerCount()
 u8 HpetCounterWidth()
 {
     return g_hpet_counter_width;
+}
+
+u32 McfgEntryCount()
+{
+    return g_mcfg_entry_count;
+}
+
+McfgRecord McfgEntry(u32 idx)
+{
+    if (idx >= g_mcfg_entry_count)
+    {
+        return McfgRecord{};
+    }
+    return g_mcfg_entries[idx];
 }
 
 u64 McfgAddress()
@@ -1721,6 +1770,16 @@ u32 AcpiSmiCommandPort()
 u8 AcpiEnableValue()
 {
     return g_acpi_enable;
+}
+
+u32 PmTimerPort()
+{
+    return g_pm_tmr_blk;
+}
+
+bool PmTimerIs32Bit()
+{
+    return g_pm_tmr_32bit;
 }
 
 // Run the ACPI sleep-preparation control methods for `sleep_type`
@@ -1906,6 +1965,12 @@ void AcpiUnderflowSelfTest()
     const u64 saved_addr = g_mcfg_address;
     const u8 saved_start = g_mcfg_start_bus;
     const u8 saved_end = g_mcfg_end_bus;
+    const u32 saved_mcfg_count = g_mcfg_entry_count;
+    McfgRecord saved_mcfg_entries[kMaxMcfgEntries]{};
+    for (u32 i = 0; i < saved_mcfg_count && i < kMaxMcfgEntries; ++i)
+    {
+        saved_mcfg_entries[i] = g_mcfg_entries[i];
+    }
 
     // Force a deliberately-not-zero sentinel into g_mcfg_address so we
     // can prove ParseMcfg's early-return preserved it. (If the guard
@@ -1938,6 +2003,11 @@ void AcpiUnderflowSelfTest()
     g_mcfg_address = saved_addr;
     g_mcfg_start_bus = saved_start;
     g_mcfg_end_bus = saved_end;
+    g_mcfg_entry_count = saved_mcfg_count;
+    for (u32 i = 0; i < saved_mcfg_count && i < kMaxMcfgEntries; ++i)
+    {
+        g_mcfg_entries[i] = saved_mcfg_entries[i];
+    }
 
     // Fast, deterministic boot check for FADT 64-bit X_FIRMWARE_CTRL /
     // X_DSDT resolution (ACPI 6.5 §5.2.9): verify ACPI 1.0 116-byte

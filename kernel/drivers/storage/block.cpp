@@ -1,6 +1,7 @@
 #include "drivers/storage/block.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "drivers/storage/owned_write_registry.h"
 #include "log/klog.h"
@@ -186,7 +187,38 @@ constinit const BlockOps kPartitionBlockOpsRO = {
     /*.discard = */ nullptr,
 };
 
+bool IsRamBackedHandleLocked(u32 handle)
+{
+    u32 cur = handle;
+    for (u32 depth = 0u; depth < 8u; ++depth)
+    {
+        if (cur >= kMaxDevices || cur >= g_slots.high_water || !g_slots.entries[cur].alive)
+            return false;
+        const BlockDesc& desc = g_slots.entries[cur].desc;
+        if (desc.ops == &kRamBlockOps || desc.is_ram_backed)
+            return true;
+        if ((desc.ops == &kPartitionBlockOps || desc.ops == &kPartitionBlockOpsRO) && desc.cookie != nullptr)
+        {
+            cur = static_cast<const PartitionBlock*>(desc.cookie)->parent_handle;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool IsRamBackedHandle(u32 handle)
+{
+    sync::SpinLockGuard guard(g_slots_lock);
+    return IsRamBackedHandleLocked(handle);
+}
+
 } // namespace
+
+bool BlockDeviceIsRamBacked(u32 handle)
+{
+    return IsRamBackedHandle(handle);
+}
 
 void BlockLayerInit()
 {
@@ -375,10 +407,15 @@ u64 BlockDeviceSectorCount(u32 handle)
 
 bool BlockDeviceIsWritable(u32 handle)
 {
-    BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
+    sync::SpinLockGuard guard(g_slots_lock);
+    if (handle >= kMaxDevices || handle >= g_slots.high_water || !g_slots.entries[handle].alive)
         return false;
-    return d.ops != nullptr && d.ops->write != nullptr;
+    const BlockDesc& d = g_slots.entries[handle].desc;
+    if (d.ops == nullptr || d.ops->write == nullptr)
+        return false;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
+        return false;
+    return true;
 }
 
 bool BlockDeviceIsPartition(u32 handle)
@@ -696,6 +733,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         return -1;
     if (d.ops == nullptr || d.ops->write == nullptr)
         return -1;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
+        return -1;
     // Subtractive bound: mirror BlockDeviceRead / BlockDeviceDiscard's overflow guard.
     if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
@@ -768,6 +807,8 @@ i32 BlockDeviceFlush(u32 handle)
         return -1;
     if (d.ops == nullptr)
         return -1;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
+        return 0;
     // Absent flush = nothing-to-flush success. Filesystem code
     // that commits at every fsync doesn't need to special-case
     // backends without a flush op (RAM disk, read-only mounts).
@@ -806,6 +847,8 @@ i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
     if (!SnapshotAliveDesc(handle, &d))
         return -1;
     if (d.ops == nullptr)
+        return -1;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
         return -1;
     // Subtractive bound: mirror BlockDeviceRead's overflow guard.
     if (lba >= d.sector_count || count > d.sector_count - lba)
@@ -889,6 +932,8 @@ bool BlockDeviceSupportsDiscard(u32 handle)
     BlockDesc d{};
     if (!SnapshotAliveDesc(handle, &d))
         return false;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
+        return false;
     return d.ops != nullptr && d.ops->discard != nullptr;
 }
 
@@ -932,6 +977,7 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     desc.cookie = dev;
     desc.sector_size = sector_size;
     desc.sector_count = sector_count;
+    desc.is_ram_backed = true;
     const u32 handle = BlockDeviceRegister(desc);
     if (handle == kBlockHandleInvalid)
     {
@@ -979,6 +1025,7 @@ u32 PartitionBlockDeviceCreate(const char* name, u32 parent_handle, u64 first_lb
     desc.cookie = dev;
     desc.sector_size = parent.sector_size;
     desc.sector_count = (last_lba - first_lba) + 1;
+    desc.is_ram_backed = IsRamBackedHandle(parent_handle);
     return BlockDeviceRegister(desc);
 }
 

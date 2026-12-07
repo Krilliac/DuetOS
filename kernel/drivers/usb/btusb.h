@@ -130,6 +130,132 @@ void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx);
 /// registered L2CAP ingress hook.
 void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len);
 
+// ---- Wave 23: Real-silicon USB BT vendor table & firmware patch dispatch ----
+
+inline constexpr u16 kBtusbVendorIntel = 0x8087u;
+inline constexpr u16 kBtusbVendorRealtek = 0x0BDAu;
+inline constexpr u16 kBtusbVendorImcRealtek = 0x13D3u;
+inline constexpr u16 kBtusbVendorMediaTek = 0x0E8Du;
+inline constexpr u16 kBtusbVendorQualcomm = 0x0CF3u;
+
+// Vendor firmware envelope magic signatures (little-endian on wire).
+inline constexpr u32 kBtIntelTlvMagic = 0x564C5449u;        // "ITLV"
+inline constexpr u64 kBtRtlFwMagic = 0x686365746C616552ULL; // "Realtech"
+inline constexpr u32 kBtMtkPatchMagic = 0x504B544Du;        // "MTKP"
+inline constexpr u32 kBtQcaRampatchMagic = 0x41435152u;     // "RQCA"
+
+// Vendor-specific HCI firmware download opcodes (OGF = 0x3F).
+inline constexpr u16 kHciOpIntelSecureSend = 0xFC09u;
+inline constexpr u16 kHciOpRtlDownload = 0xFC20u;
+inline constexpr u16 kHciOpMtkWmtDownload = 0xFC6Fu;
+inline constexpr u16 kHciOpQcaDownload = 0xFC00u;
+
+enum class BtusbVendorFamily : u8
+{
+    Generic = 0,
+    Intel,
+    Realtek,
+    MediaTek,
+    Qualcomm,
+};
+
+enum class BtusbFwFormat : u8
+{
+    None = 0,
+    IntelTlv,
+    RtlFw,
+    MtkRomPatch,
+    QcaRampatch,
+};
+
+enum class BtusbFwPhase : u8
+{
+    Idle = 0,
+    QueryVersion,
+    LoadingBlob,
+    StreamingChunks,
+    WaitingReset,
+    Complete,
+    Failed,
+};
+
+struct BtusbDeviceMatch
+{
+    u16 vendor_id;
+    u16 product_id;
+    BtusbVendorFamily family;
+    BtusbFwFormat fw_format;
+    const char* chip_name;
+    const char* fw_vendor_key;
+    const char* fw_basename;
+    bool requires_firmware;
+    bool uses_bulk_fw_download;
+};
+
+struct BtusbFwEnvelopeInfo
+{
+    bool valid;
+    BtusbFwFormat format;
+    u32 payload_offset;
+    u32 payload_bytes;
+    u32 fw_version;
+    u16 patch_count;
+    u16 chunk_size;
+    u16 hci_download_opcode;
+};
+
+struct BtusbFwPatchState
+{
+    BtusbFwPhase phase;
+    BtusbDeviceMatch device;
+    BtusbFwEnvelopeInfo envelope;
+    u32 bytes_sent;
+    u32 chunks_sent;
+    u32 total_chunks;
+    u8 last_hci_status;
+    bool fw_load_attempted;
+    bool fw_load_succeeded;
+};
+
+/// Classify a USB Bluetooth adapter by VID/PID across Intel (`0x8087`),
+/// Realtek (`0x0BDA`/`0x13D3`), MediaTek (`0x0E8D`), and Qualcomm (`0x0CF3`).
+/// Returns true if an exact entry matched; on false, populates `out` with
+/// `BtusbVendorFamily::Generic` (firmware not required).
+bool BtusbClassifyDevice(u16 vendor_id, u16 product_id, BtusbDeviceMatch* out);
+
+/// Number of entries in the built-in USB Bluetooth silicon table.
+u32 BtusbKnownDeviceCount();
+
+/// Access entry `index` in the built-in USB Bluetooth silicon table, or nullptr.
+const BtusbDeviceMatch* BtusbKnownDeviceAt(u32 index);
+
+/// Validate and parse a vendor firmware patch envelope (`Intel_TLV`, `RTL_FW`
+/// `"Realtech"`, `MtkRomPatch`, or `QcaRampatch`). Pure, bounds-checked.
+bool BtusbParseFwEnvelope(BtusbFwFormat expected_format, const u8* blob, u32 blob_len, BtusbFwEnvelopeInfo* out);
+
+/// Initialize a firmware-patch dispatch state machine for a classified device.
+void BtusbFwPatchInit(BtusbFwPatchState* st, const BtusbDeviceMatch& dev);
+
+/// Validate and bind a caller-supplied firmware blob to `st`, transitioning to
+/// `StreamingChunks` (or `Complete` when `dev.requires_firmware == false`).
+bool BtusbFwPatchLoadBuffer(BtusbFwPatchState* st, const u8* blob, u32 blob_len);
+
+/// Format the next vendor HCI firmware-download command chunk into `out_hci_cmd`.
+/// Returns bytes written, or 0 if no more chunks remain or arguments are invalid.
+u32 BtusbFwPatchNextChunk(BtusbFwPatchState* st, const u8* blob, u32 blob_len, u8* out_hci_cmd, u32 out_cap);
+
+/// Record the controller's Command_Complete status for the previous chunk.
+/// Transitions to `WaitingReset` after the final chunk, or `Failed` on error.
+bool BtusbFwPatchAckChunk(BtusbFwPatchState* st, u8 hci_status);
+
+/// Record post-patch controller reset completion (`WaitingReset` -> `Complete`).
+bool BtusbFwPatchCompleteReset(BtusbFwPatchState* st, u8 hci_status);
+
+/// Attempt to load and validate firmware for `st->device` through `core::FwLoad`
+/// (kernel builds only; returns false cleanly under `DUETOS_HOST_TEST` or when
+/// the firmware image is not staged in `/lib/firmware`).
+bool BtusbTryLoadFirmware(BtusbFwPatchState* st, u32* out_blob_size = nullptr);
+
 /// Boot-time self-test of the transport-framing logic: HCI command
 /// class-request parameters, endpoint-role classification from a
 /// synthetic Bluetooth-interface config descriptor, and the ACL

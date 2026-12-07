@@ -36,15 +36,15 @@
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "subsystems/win32/apc_syscall.h"
 
 namespace duetos::subsystems::win32
 {
 
+static_assert(kIocpTimeoutInfiniteTicks == ipc::kIocpTimeoutInfinite);
+
 namespace
 {
-
-constexpr u64 kMsPerTick = 10; // scheduler runs at 100 Hz
-constexpr u64 kInfiniteMs = 0xFFFFFFFFu;
 
 // Validate and decode the generation-preserving Win32 type tag.
 ipc::Handle Win32HandleToIpc(u64 handle)
@@ -147,7 +147,9 @@ i64 SysIocpSet(u64 handle, u64 completion_key, u64 apc_context, u64 status, u64 
     return posted ? 0 : -1;
 }
 
-// Returns: 1 packet dequeued, 0 timeout / no packet, -1 bad handle.
+// Returns: 1 packet dequeued, 0 timeout / empty probe, 2 pending user APC
+// (alertable only), 3 thread alerted (alertable only), -2 port closed
+// (ERROR_ABANDONED_WAIT_0), -1 bad handle / probe or copy fault / cancelled.
 // Writes into the three out-pointers (completion_key, apc_context,
 // io_status_block[2]). All can be null.
 i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 timeout_ms)
@@ -155,12 +157,12 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
-        return -1;
+        return kIocpRemoveInvalid;
     }
     ipc::IocpPort* port = LookupPortRef(proc, handle, ipc::kHandleRightRead, "SysIocpRemove handle out of range");
     if (port == nullptr)
     {
-        return -1;
+        return kIocpRemoveInvalid;
     }
     // Reject stable-invalid destinations before a destructive dequeue. These
     // probes are deliberately not held across the possibly-INFINITE wait: they
@@ -171,28 +173,86 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
         (user_iosb != 0 && !mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_iosb), 2 * sizeof(u64))))
     {
         ipc::KObjectRelease(&port->base);
-        return -1;
+        return kIocpRemoveInvalid;
     }
-    // Timeout mapping: 0 = non-blocking probe, INFINITE (0xFFFFFFFF,
-    // or the full-width -1 ntdll passes) = block until post/close,
-    // anything else = best-effort tick-granularity budget. The
-    // legacy pool treated every non-zero value as "block forever";
-    // finite timeouts are honoured now.
-    u64 timeout_ticks;
-    if (timeout_ms == 0)
+    // Timeout & alertable decoding:
+    //   - `timeout_ms` low 32 bits = Win32 millisecond budget (`0` = probe,
+    //     `0xFFFFFFFF` or legacy `~u64{0}` = INFINITE, `1..9` rounds up to 1 tick).
+    //   - `kIocpRemoveFlagAlertable` (bit 62, never set on legacy 32-bit values
+    //     or `~u64{0}`) enables alertable APC / thread-alert interruption.
+    const bool alertable = IocpTimeoutArgIsAlertable(timeout_ms);
+    const u64 timeout_ticks = IocpTimeoutMsToTicks(IocpTimeoutArgMs(timeout_ms));
+
+    ipc::IocpCompletion c = {};
+    ipc::IocpWaitResult wait_result = ipc::IocpWaitResult::TimedOut;
+    if (!alertable || timeout_ticks == 0)
     {
-        timeout_ticks = 0;
-    }
-    else if (timeout_ms >= kInfiniteMs)
-    {
-        timeout_ticks = ipc::kIocpTimeoutInfinite;
+        wait_result = ipc::IocpWait(port, &c, timeout_ticks);
+        if (alertable && wait_result == ipc::IocpWaitResult::TimedOut)
+        {
+            if (HasPendingUserApcForCurrentTask())
+            {
+                ipc::KObjectRelease(&port->base);
+                return kIocpRemoveUserApc;
+            }
+            if (sched::SchedTaskTestAndClearAlert())
+            {
+                ipc::KObjectRelease(&port->base);
+                return kIocpRemoveAlerted;
+            }
+        }
     }
     else
     {
-        timeout_ticks = (timeout_ms + (kMsPerTick - 1)) / kMsPerTick;
+        // Alertable blocking wait: first try a non-blocking pop (a ready
+        // completion wins without parking), then check pending APC/alert state
+        // before parking in 1-tick (10 ms) slices so cross-thread QueueUserAPC
+        // or NtAlertThread breaks long/INFINITE waits promptly.
+        wait_result = ipc::IocpWait(port, &c, 0);
+        if (wait_result == ipc::IocpWaitResult::TimedOut)
+        {
+            if (HasPendingUserApcForCurrentTask())
+            {
+                ipc::KObjectRelease(&port->base);
+                return kIocpRemoveUserApc;
+            }
+            if (sched::SchedTaskTestAndClearAlert())
+            {
+                ipc::KObjectRelease(&port->base);
+                return kIocpRemoveAlerted;
+            }
+            u64 remaining_ticks = timeout_ticks;
+            for (;;)
+            {
+                const u64 slice = (timeout_ticks == ipc::kIocpTimeoutInfinite)
+                                      ? u64{1}
+                                      : ((remaining_ticks > 1) ? u64{1} : remaining_ticks);
+                wait_result = ipc::IocpWait(port, &c, slice);
+                if (wait_result != ipc::IocpWaitResult::TimedOut)
+                {
+                    break;
+                }
+                if (HasPendingUserApcForCurrentTask())
+                {
+                    ipc::KObjectRelease(&port->base);
+                    return kIocpRemoveUserApc;
+                }
+                if (sched::SchedTaskTestAndClearAlert())
+                {
+                    ipc::KObjectRelease(&port->base);
+                    return kIocpRemoveAlerted;
+                }
+                if (timeout_ticks != ipc::kIocpTimeoutInfinite)
+                {
+                    if (remaining_ticks <= slice)
+                    {
+                        break;
+                    }
+                    remaining_ticks -= slice;
+                }
+            }
+        }
     }
-    ipc::IocpCompletion c = {};
-    const ipc::IocpWaitResult wait_result = ipc::IocpWait(port, &c, timeout_ticks);
     ipc::KObjectRelease(&port->base);
     // The lookup reference is gone before any result mapping. Cancelled is
     // only an internal unwind sentinel: the syscall dispatcher's outer
@@ -200,11 +260,12 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
     switch (wait_result)
     {
     case ipc::IocpWaitResult::TimedOut:
+        return kIocpRemoveTimedOut;
     case ipc::IocpWaitResult::Closed:
-        return 0;
+        return kIocpRemoveAbandoned;
     case ipc::IocpWaitResult::Cancelled:
     case ipc::IocpWaitResult::Failed:
-        return -1;
+        return kIocpRemoveInvalid;
     case ipc::IocpWaitResult::Dequeued:
         break;
     }
@@ -212,14 +273,14 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
     {
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_key), &c.completion_key, sizeof(c.completion_key)))
         {
-            return -1;
+            return kIocpRemoveInvalid;
         }
     }
     if (user_apc != 0)
     {
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_apc), &c.overlapped_user_va, sizeof(c.overlapped_user_va)))
         {
-            return -1;
+            return kIocpRemoveInvalid;
         }
     }
     if (user_iosb != 0)
@@ -227,10 +288,10 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
         const u64 iosb[2] = {static_cast<u64>(c.ntstatus), c.bytes_transferred};
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_iosb), iosb, sizeof(iosb)))
         {
-            return -1;
+            return kIocpRemoveInvalid;
         }
     }
-    return 1;
+    return kIocpRemoveDequeued;
 }
 
 bool CloseIocpHandleForProcess(core::Process* proc, u64 handle)
@@ -355,15 +416,7 @@ u32 IocpDrainBoundedForProcess(core::Process* proc, u64 handle, ipc::IocpComplet
         return 0;
     }
     const u32 cap = (max_count > ipc::IocpPort::kCapacity) ? ipc::IocpPort::kCapacity : max_count;
-    u32 drained = 0;
-    while (drained < cap)
-    {
-        if (!ipc::IocpTryPop(port, &out[drained]))
-        {
-            break;
-        }
-        ++drained;
-    }
+    const u32 drained = ipc::IocpTryDequeueBatch(port, out, cap);
     ipc::KObjectRelease(&port->base);
     return drained;
 }

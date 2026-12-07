@@ -401,21 +401,41 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
         p = url + 7;
     }
 
-    // Host: up to ':' or '/' or end.
+    // Host: either bracketed IPv6 literal ("[...]") or hostname up to ':'/'/'/end.
     u32 hi = 0;
-    while (*p != '\0' && *p != ':' && *p != '/' && hi + 1 < host_cap)
+    if (*p == '[')
     {
+        while (*p != '\0' && *p != ']' && hi + 1 < host_cap)
+        {
+            host[hi++] = *p++;
+        }
+        if (*p != ']' || hi < 2 || hi + 1 >= host_cap)
+        {
+            return false;
+        }
         host[hi++] = *p++;
+        host[hi] = '\0';
+        if (*p != '\0' && *p != ':' && *p != '/')
+        {
+            return false;
+        }
     }
-    host[hi] = '\0';
-    if (hi == 0)
+    else
     {
-        return false;
-    }
-    // If host field overflowed (next char is still a host char), reject.
-    if (*p != '\0' && *p != ':' && *p != '/')
-    {
-        return false;
+        while (*p != '\0' && *p != ':' && *p != '/' && hi + 1 < host_cap)
+        {
+            host[hi++] = *p++;
+        }
+        host[hi] = '\0';
+        if (hi == 0)
+        {
+            return false;
+        }
+        // If host field overflowed (next char is still a host char), reject.
+        if (*p != '\0' && *p != ':' && *p != '/')
+        {
+            return false;
+        }
     }
 
     // Port (optional).
@@ -558,7 +578,7 @@ namespace
 u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path, char* buf, u32 cap)
 {
     if (HasBadUrlChar(host) || HasBadUrlChar(path) || HasHeaderCtl(spec.user_agent) || HasHeaderCtl(spec.accept) ||
-        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.content_type))
+        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.if_none_match) || HasHeaderCtl(spec.content_type))
     {
         return 0;
     }
@@ -578,6 +598,12 @@ u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path
     {
         Append(buf, &pos, cap, "\r\nCookie: ");
         Append(buf, &pos, cap, spec.cookie_header);
+    }
+
+    if (spec.if_none_match != nullptr && spec.if_none_match[0] != '\0')
+    {
+        Append(buf, &pos, cap, "\r\nIf-None-Match: ");
+        Append(buf, &pos, cap, spec.if_none_match);
     }
 
     if (spec.method == HttpMethod::Post)
@@ -630,6 +656,7 @@ struct Reader
     u8 buf[kRecvCap];
     u32 head = 0; // next unread byte
     u32 tail = 0; // one past last valid byte
+    u64 total_bytes_read = 0;
     bool eof = false;
     bool err = false;
 
@@ -653,6 +680,7 @@ struct Reader
             return;
         }
         tail = static_cast<u32>(n);
+        total_bytes_read += static_cast<u64>(n);
     }
 
     // -1 on EOF/error, else the next byte (0..255).
@@ -1090,6 +1118,9 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path, HttpTransport* transport,
                 HttpResult* out)
 {
+    out->body_framing_complete = false;
+    out->stale_eof_before_status = false;
+
     char req[kRequestBufCap];
     const u32 req_len = BuildRequest(spec, host, path, req, sizeof(req));
     if (req_len == 0)
@@ -1098,6 +1129,7 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     }
     if (!WriteAll(transport, reinterpret_cast<const u8*>(req), req_len))
     {
+        out->stale_eof_before_status = true;
         return HttpError::TransportWrite;
     }
     if (spec.method == HttpMethod::Post && spec.body != nullptr && spec.body_len > 0)
@@ -1116,6 +1148,10 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     const int sl = ReadLine(r, line, sizeof(line));
     if (sl < 0)
     {
+        if (r.total_bytes_read == 0u)
+        {
+            out->stale_eof_before_status = true;
+        }
         return r.err ? HttpError::TransportRead : HttpError::MalformedStatus;
     }
     if (static_cast<u32>(StrLen(line)) != static_cast<u32>(sl) ||
@@ -1154,6 +1190,7 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     // even when representation metadata headers like Content-Length are present.
     if (out->status_code == 204 || out->status_code == 304 || (out->status_code >= 100 && out->status_code < 200))
     {
+        out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
         return HttpError::None;
     }
 
@@ -1197,15 +1234,26 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     }
     if (te_chunked)
     {
-        return ReadChunkedBody(r, spec, out);
+        const HttpError ce = ReadChunkedBody(r, spec, out);
+        if (ce == HttpError::None)
+        {
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        }
+        return ce;
     }
     if (saw_cl)
     {
-        return ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
+        const HttpError fe = ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
+        if (fe == HttpError::None)
+        {
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        }
+        return fe;
     }
 
     // No framing header. For a body-bearing status, read to EOF
-    // (Connection: close semantics).
+    // (Connection: close semantics; never eligible for keep-alive reuse).
+    out->body_framing_complete = false;
     return ReadFixedBody(r, spec, out, /*have_len=*/false, 0);
 }
 
@@ -1273,6 +1321,8 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         out->trailer_count = 0;
         out->body_len = 0;
         out->body_truncated = false;
+        out->body_framing_complete = false;
+        out->stale_eof_before_status = false;
 
         // Record the URL this response corresponds to.
         out->final_url[0] = '\0';

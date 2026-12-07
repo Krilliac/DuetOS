@@ -137,6 +137,12 @@ bool IocpTryPost(IocpPort* port, const IocpCompletion& c);
 /// thunk consumes.
 bool IocpTryPop(IocpPort* port, IocpCompletion* out);
 
+/// Non-blocking FIFO batch dequeue under a single mutex acquisition.
+/// Drains up to `min(max_count, port->count)` completions into `out`
+/// and returns the count actually dequeued (0 if `port` or `out` is
+/// null, `max_count == 0`, the port is closed, or the ring is empty).
+u32 IocpTryDequeueBatch(IocpPort* port, IocpCompletion* out, u32 max_count);
+
 /// Block until a completion arrives, then drain one (FIFO).
 /// `timeout_ticks`:
 ///   - `0`            — behaves exactly like `IocpTryPop` (probe

@@ -65,6 +65,10 @@ struct BlockDesc
     u32 sector_size;
     /// Total addressable sector count.
     u64 sector_count;
+    /// True iff backed solely by volatile RAM (ramdisk, RAM-backed partition,
+    /// or composite array whose members are all RAM-backed). Checked by
+    /// `BootNoDiskWrite()` alongside `ops == &kRamBlockOps`.
+    bool is_ram_backed = false;
 };
 
 /// Back-end implementation vtable. Each driver provides one
@@ -260,6 +264,10 @@ const char* BlockDeviceName(u32 handle);
 u32 BlockDeviceSectorSize(u32 handle);
 u64 BlockDeviceSectorCount(u32 handle);
 bool BlockDeviceIsWritable(u32 handle);
+
+/// True when `handle` is volatile RAM-backed (ramdisk, RAM-backed partition,
+/// or a composite block device constructed strictly from RAM-backed members).
+bool BlockDeviceIsRamBacked(u32 handle);
 
 /// True when `handle` is a partition-view block device created by
 /// `PartitionBlockDeviceCreate` (LBA-translation wrapper over a

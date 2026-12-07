@@ -13,103 +13,86 @@ namespace duetos::cpu
 namespace
 {
 
-struct Cpuid
+CpuidLeafRegs DoCpuid(u32 leaf, u32 subleaf = 0)
 {
-    u32 eax;
-    u32 ebx;
-    u32 ecx;
-    u32 edx;
-};
-
-Cpuid DoCpuid(u32 leaf, u32 subleaf = 0)
-{
-    Cpuid r{};
+    CpuidLeafRegs r{};
     asm volatile("cpuid" : "=a"(r.eax), "=b"(r.ebx), "=c"(r.ecx), "=d"(r.edx) : "a"(leaf), "c"(subleaf));
     return r;
 }
 
-// CPUID extended-topology level types (leaves 0x0B / 0x1F).
-constexpr u8 kLevelTypeSmt = 1;
-constexpr u8 kLevelTypeCore = 2;
+bool VendorIsAmdFromLeaf0(const CpuidLeafRegs& r0)
+{
+    // "AuthenticAMD": EBX="Auth" (0x68747541), EDX="enti" (0x69746E65), ECX="cAMD" (0x444D4163)
+    return r0.ebx == 0x68747541u && r0.edx == 0x69746E65u && r0.ecx == 0x444D4163u;
+}
 
 constinit Topology k_topo[acpi::kMaxCpus] = {};
 constinit u8 g_cluster_count = 1;
 constinit bool g_assigned = false;
 
-// Smallest power-of-two-shift that covers `n` distinct values.
-// e.g. n=1 -> 0, n=2 -> 1, n=4 -> 2, n=5 -> 3.
-u32 CeilLog2(u32 n)
+bool TryDecodeExtLeaf(u32 leaf, u32 starting_apic_id, DecodedExtTopology* out)
 {
-    if (n <= 1)
+    CpuidLeafRegs leaves[16]{};
+    u32 count = 0u;
+    for (u32 level = 0u; level < 16u; ++level)
     {
-        return 0;
-    }
-    u32 shift = 0;
-    u32 v = n - 1;
-    while (v != 0)
-    {
-        v >>= 1;
-        ++shift;
-    }
-    return shift;
-}
-
-// Decode using CPUID leaf 0x0B / 0x1F (extended topology). Returns
-// true on success. On a successful leaf-0x1F walk we also overwrite
-// `apic_id` with the 32-bit x2APIC value from the last sub-leaf's
-// EDX, since x2APIC IDs are wider than the 8-bit LAPIC field.
-bool DecodeExtTopology(u32 max_basic_leaf, u32* apic_id, u16* package_id, u16* core_id, u8* smt_id)
-{
-    const u32 leaf = (max_basic_leaf >= 0x1F) ? 0x1F : ((max_basic_leaf >= 0x0B) ? 0x0B : 0);
-    if (leaf == 0)
-    {
-        return false;
-    }
-    u32 smt_shift = 0;
-    u32 core_shift = 0;
-    u32 last_edx = *apic_id;
-    bool any_level = false;
-    for (u32 level = 0; level < 8; ++level)
-    {
-        const Cpuid r = DoCpuid(leaf, level);
-        // Per spec, an EAX==0 && EBX==0 sub-leaf marks end of the
-        // topology enumeration.
-        if (r.eax == 0 && r.ebx == 0)
+        const CpuidLeafRegs r = DoCpuid(leaf, level);
+        leaves[count++] = r;
+        const u8 level_type = static_cast<u8>((r.ecx >> 8u) & 0xFFu);
+        if ((r.eax == 0u && r.ebx == 0u) || level_type == kTopologyLevelInvalid)
         {
             break;
         }
-        const u8 level_type = static_cast<u8>((r.ecx >> 8) & 0xFFu);
-        const u32 shift = r.eax & 0x1Fu;
-        if (level_type == kLevelTypeSmt)
-        {
-            smt_shift = shift;
-        }
-        else if (level_type == kLevelTypeCore)
-        {
-            core_shift = shift;
-        }
-        last_edx = r.edx;
-        any_level = true;
     }
-    if (!any_level)
+    const DecodedExtTopology decoded = TopologyDecodeCpuid1FOr0B(leaves, count, starting_apic_id);
+    if (!decoded.valid)
     {
         return false;
     }
-    // Sanity: core_shift must be >= smt_shift, else the package mask
-    // would underflow. Bogus hardware (or a quirky VM) trips this.
-    if (core_shift < smt_shift)
-    {
-        return false;
-    }
-    const u32 smt_mask = (smt_shift == 0) ? 0u : ((1u << smt_shift) - 1u);
-    const u32 core_bits = core_shift - smt_shift;
-    const u32 core_mask = (core_bits == 0) ? 0u : ((1u << core_bits) - 1u);
-
-    *apic_id = last_edx; // x2APIC-correct identifier
-    *smt_id = static_cast<u8>(last_edx & smt_mask);
-    *core_id = static_cast<u16>((last_edx >> smt_shift) & core_mask);
-    *package_id = static_cast<u16>(last_edx >> core_shift);
+    *out = decoded;
     return true;
+}
+
+// Decode using CPUID leaf 0x1F (preferred V2 extended topology: SMT/Core/
+// Module/Tile/Die) with clean fallback to leaf 0x0B when 0x1F is unpopulated.
+bool DecodeExtTopology(u32 max_basic_leaf, u32 starting_apic_id, DecodedExtTopology* out, u8* out_source)
+{
+    if (max_basic_leaf >= 0x1Fu && TryDecodeExtLeaf(0x1Fu, starting_apic_id, out))
+    {
+        *out_source = kTopologySourceCpuid1F;
+        return true;
+    }
+    if (max_basic_leaf >= 0x0Bu && TryDecodeExtLeaf(0x0Bu, starting_apic_id, out))
+    {
+        *out_source = kTopologySourceCpuid0B;
+        return true;
+    }
+    return false;
+}
+
+// Query AMD CPUID 0x8000001D for the L3 cache sharing thread count so dual-CCD
+// Zen CPUs (e.g. Ryzen 9 9900X3D running NPS=1) resolve distinct CCD domains.
+u32 ProbeAmdL3SharingThreads(u32 max_ext_leaf)
+{
+    if (max_ext_leaf < 0x8000001Du)
+    {
+        return 0u;
+    }
+    for (u32 sub = 0u; sub < 16u; ++sub)
+    {
+        const CpuidLeafRegs r = DoCpuid(0x8000001Du, sub);
+        const u32 cache_type = r.eax & 0x1Fu;
+        if (cache_type == 0u)
+        {
+            break;
+        }
+        const u32 cache_level = (r.eax >> 5u) & 0x7u;
+        if (cache_level == 3u)
+        {
+            return ((r.eax >> 14u) & 0xFFFu) + 1u;
+        }
+    }
+    return 0u;
 }
 
 // Fall-back decode using leaf 0x01 (logical processors per package)
@@ -118,7 +101,7 @@ bool DecodeExtTopology(u32 max_basic_leaf, u32* apic_id, u16* package_id, u16* c
 // some legacy VM configurations).
 bool DecodeLegacyTopology(u32 apic_id, u16* package_id, u16* core_id, u8* smt_id)
 {
-    const Cpuid r1 = DoCpuid(1);
+    const CpuidLeafRegs r1 = DoCpuid(1);
     const u32 logical_per_pkg = (r1.ebx >> 16) & 0xFFu;
     if (logical_per_pkg == 0)
     {
@@ -130,25 +113,25 @@ bool DecodeLegacyTopology(u32 apic_id, u16* package_id, u16* core_id, u8* smt_id
     // are SMT" which yields package_id = apic_id, core_id = 0,
     // smt_id = apic_id & smt_mask. That's still a valid (if coarse)
     // grouping for the cluster collapse rule.
-    const Cpuid r4 = DoCpuid(4, 0);
+    const CpuidLeafRegs r4 = DoCpuid(4, 0);
     const u32 cores_per_pkg_raw = ((r4.eax >> 26) & 0x3Fu);
     const u32 cores_per_pkg = (cores_per_pkg_raw == 0) ? 1u : (cores_per_pkg_raw + 1u);
     const u32 smt_per_core = (cores_per_pkg == 0) ? 1u : (logical_per_pkg / cores_per_pkg);
     const u32 smt_per_core_eff = (smt_per_core == 0) ? 1u : smt_per_core;
 
-    const u32 pkg_shift = CeilLog2(logical_per_pkg);
-    const u32 smt_shift = CeilLog2(smt_per_core_eff);
+    const u32 pkg_shift = detail::TopologyCeilLog2(logical_per_pkg);
+    const u32 smt_shift = detail::TopologyCeilLog2(smt_per_core_eff);
     if (pkg_shift < smt_shift)
     {
         return false;
     }
-    const u32 smt_mask = (smt_shift == 0) ? 0u : ((1u << smt_shift) - 1u);
+    const u32 smt_mask = detail::TopologyMask32(smt_shift);
     const u32 core_bits = pkg_shift - smt_shift;
-    const u32 core_mask = (core_bits == 0) ? 0u : ((1u << core_bits) - 1u);
+    const u32 core_mask = detail::TopologyMask32(core_bits);
 
     *smt_id = static_cast<u8>(apic_id & smt_mask);
-    *core_id = static_cast<u16>((apic_id >> smt_shift) & core_mask);
-    *package_id = static_cast<u16>(apic_id >> pkg_shift);
+    *core_id = static_cast<u16>(detail::TopologyShiftRight(apic_id, smt_shift) & core_mask);
+    *package_id = static_cast<u16>(detail::TopologyShiftRight(apic_id, pkg_shift));
     return true;
 }
 
@@ -169,18 +152,97 @@ void PopulateRow(u32 cpu_id, u32 starting_apic_id)
     row.numa_node = kTopologyUnknownNode;
     row.cluster_id = 0;
     row.core_class = kCoreClassUnknown;
+    row.topology_source = kTopologySourceUnknown;
+    row.module_id = kTopologyUnknownSubdomain;
+    row.tile_id = kTopologyUnknownSubdomain;
+    row.die_id = kTopologyUnknownSubdomain;
+    row.ccd_id = kTopologyUnknownSubdomain;
+    row.amd_compute_unit = kTopologyUnknownCore;
+    row.amd_threads_per_core = 0;
+    row.amd_nodes_per_pkg = 0;
 
-    const Cpuid r0 = DoCpuid(0);
+    const CpuidLeafRegs r0 = DoCpuid(0);
     const u32 max_basic_leaf = r0.eax;
+    const bool is_amd = VendorIsAmdFromLeaf0(r0);
 
-    u32 apic_id = starting_apic_id;
-    bool decoded = DecodeExtTopology(max_basic_leaf, &apic_id, &row.package_id, &row.core_id, &row.smt_id);
+    DecodedExtTopology ext{};
+    u8 source = kTopologySourceUnknown;
+    bool decoded = DecodeExtTopology(max_basic_leaf, starting_apic_id, &ext, &source);
+    if (decoded)
+    {
+        row.apic_id = ext.apic_id;
+        row.package_id = ext.package_id;
+        row.core_id = ext.core_id;
+        row.smt_id = ext.smt_id;
+        row.module_id = ext.module_id;
+        row.tile_id = ext.tile_id;
+        row.die_id = ext.die_id;
+        row.ccd_id = ext.ccd_id;
+        row.topology_source = source;
+    }
+
+    // AMD Zen extended topology (CPUID 0x8000001E + 0x8000001D L3 domain).
+    // Enriches CCD/CCX/Compute Unit ID on Zen 1-5 (including dual-CCD
+    // Ryzen 9 9900X3D) and also decodes package/core/SMT on Zen 1/2 parts
+    // that do not expose leaf 0x0B/0x1F.
+    if (is_amd)
+    {
+        const CpuidLeafRegs r80 = DoCpuid(0x80000000u);
+        const u32 max_ext_leaf = r80.eax;
+        bool topo_ext = false;
+        if (max_ext_leaf >= 0x80000001u)
+        {
+            const CpuidLeafRegs r81 = DoCpuid(0x80000001u);
+            topo_ext = ((r81.ecx >> 22u) & 1u) != 0u;
+        }
+        if (topo_ext && max_ext_leaf >= 0x8000001Eu)
+        {
+            const u32 l3_sharing = ProbeAmdL3SharingThreads(max_ext_leaf);
+            const DecodedAmdTopology amd = TopologyDecodeAmd1E(DoCpuid(0x8000001Eu), l3_sharing);
+            if (amd.valid)
+            {
+                row.amd_compute_unit = amd.compute_unit_id;
+                row.amd_threads_per_core = amd.threads_per_core;
+                row.amd_nodes_per_pkg = amd.nodes_per_pkg;
+                if (row.die_id == kTopologyUnknownSubdomain)
+                {
+                    row.die_id = amd.node_id;
+                }
+                if (amd.ccd_id != kTopologyUnknownSubdomain)
+                {
+                    row.ccd_id = amd.ccd_id;
+                }
+                if (!decoded)
+                {
+                    u32 pkg_shift = detail::TopologyCeilLog2(amd.threads_per_core);
+                    if (max_ext_leaf >= 0x80000008u)
+                    {
+                        const CpuidLeafRegs r88 = DoCpuid(0x80000008u);
+                        const u32 apic_bits = (r88.ecx >> 12u) & 0xFu;
+                        const u32 nc = (r88.ecx & 0xFFu) + 1u;
+                        pkg_shift = (apic_bits != 0u) ? apic_bits : detail::TopologyCeilLog2(nc);
+                    }
+                    const u32 smt_shift = detail::TopologyCeilLog2(amd.threads_per_core);
+                    row.apic_id = amd.apic_id;
+                    row.smt_id = static_cast<u8>(amd.apic_id & detail::TopologyMask32(smt_shift));
+                    row.core_id = amd.compute_unit_id;
+                    row.package_id = static_cast<u16>(detail::TopologyShiftRight(amd.apic_id, pkg_shift));
+                    row.topology_source = kTopologySourceAmd1E;
+                    decoded = true;
+                }
+            }
+        }
+    }
+
     if (!decoded)
     {
         decoded = DecodeLegacyTopology(starting_apic_id, &row.package_id, &row.core_id, &row.smt_id);
-        apic_id = starting_apic_id;
+        row.apic_id = starting_apic_id;
+        if (decoded)
+        {
+            row.topology_source = kTopologySourceLegacy;
+        }
     }
-    row.apic_id = apic_id;
 
     if (!decoded)
     {
@@ -207,22 +269,14 @@ void PopulateRow(u32 cpu_id, u32 starting_apic_id)
     // when the part advertises hybrid (CPUID.7.0:EDX[15]) and the
     // leaf exists; otherwise core_class stays Unknown and the
     // scheduler's hybrid bias is inert (uniform machine).
-    if (max_basic_leaf >= 0x1A)
+    if (max_basic_leaf >= 0x1Au)
     {
-        const Cpuid r7 = DoCpuid(7, 0);
-        const bool hybrid = ((r7.edx >> 15) & 1u) != 0u;
+        const CpuidLeafRegs r7 = DoCpuid(7, 0);
+        const bool hybrid = ((r7.edx >> 15u) & 1u) != 0u;
         if (hybrid)
         {
-            const Cpuid r1a = DoCpuid(0x1A);
-            const u32 core_type = (r1a.eax >> 24) & 0xFFu;
-            if (core_type == 0x40u)
-            {
-                row.core_class = kCoreClassPerf; // Intel Core (P)
-            }
-            else if (core_type == 0x20u)
-            {
-                row.core_class = kCoreClassEff; // Intel Atom (E)
-            }
+            const CpuidLeafRegs r1a = DoCpuid(0x1Au);
+            row.core_class = TopologyDecodeHybridCoreClass(true, r1a.eax);
         }
     }
 }
@@ -361,11 +415,14 @@ void TopologyAssignClusters()
         return;
     }
 
-    // Tally distinct NUMA nodes and packages across populated rows.
+    // Tally distinct NUMA nodes, packages, and CCD/tile/module domains across populated rows.
     bool nodes_seen[acpi::kMaxCpus] = {};
     bool pkgs_seen[acpi::kMaxCpus] = {};
+    u16 ccd_pkgs[acpi::kMaxCpus] = {};
+    u16 ccd_vals[acpi::kMaxCpus] = {};
     u8 distinct_nodes = 0;
     u8 distinct_pkgs = 0;
+    u8 distinct_ccds = 0;
     for (u32 i = 0; i < limit; ++i)
     {
         if (i >= acpi::kMaxCpus)
@@ -380,7 +437,7 @@ void TopologyAssignClusters()
         }
         if (row.numa_node != kTopologyUnknownNode)
         {
-            if (!nodes_seen[row.numa_node])
+            if (row.numa_node < acpi::kMaxCpus && !nodes_seen[row.numa_node])
             {
                 nodes_seen[row.numa_node] = true;
                 ++distinct_nodes;
@@ -388,16 +445,30 @@ void TopologyAssignClusters()
         }
         if (row.package_id != kTopologyUnknownPackage)
         {
-            // Compress package id to a small index by walking
-            // pkgs_seen[] keyed on row.package_id directly. Not
-            // every package_id fits in [0..kMaxCpus); accept the
-            // cap and treat IDs >= kMaxCpus as conflicting in the
-            // count — close enough for the collapse rule.
             const u32 idx = (row.package_id < acpi::kMaxCpus) ? row.package_id : (acpi::kMaxCpus - 1);
             if (!pkgs_seen[idx])
             {
                 pkgs_seen[idx] = true;
                 ++distinct_pkgs;
+            }
+        }
+        if (row.ccd_id != kTopologyUnknownSubdomain)
+        {
+            const u16 eff_pkg = (row.package_id == kTopologyUnknownPackage) ? u16{0} : row.package_id;
+            bool seen = false;
+            for (u8 d = 0; d < distinct_ccds; ++d)
+            {
+                if (ccd_pkgs[d] == eff_pkg && ccd_vals[d] == row.ccd_id)
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen && distinct_ccds < acpi::kMaxCpus)
+            {
+                ccd_pkgs[distinct_ccds] = eff_pkg;
+                ccd_vals[distinct_ccds] = row.ccd_id;
+                ++distinct_ccds;
             }
         }
     }
@@ -407,6 +478,7 @@ void TopologyAssignClusters()
         Single,
         ByNode,
         ByPackage,
+        ByCcd,
     };
     ClusterMode mode = ClusterMode::Single;
     if (distinct_nodes >= 2)
@@ -417,10 +489,16 @@ void TopologyAssignClusters()
     {
         mode = ClusterMode::ByPackage;
     }
+    else if (distinct_ccds >= 2)
+    {
+        mode = ClusterMode::ByCcd;
+    }
 
     // Assign cluster_id for each populated row + push into PerCpu.
-    g_cluster_count =
-        (mode == ClusterMode::Single) ? 1 : ((mode == ClusterMode::ByNode) ? distinct_nodes : distinct_pkgs);
+    g_cluster_count = (mode == ClusterMode::Single)      ? u8{1}
+                      : (mode == ClusterMode::ByNode)    ? distinct_nodes
+                      : (mode == ClusterMode::ByPackage) ? distinct_pkgs
+                                                         : distinct_ccds;
 
     // For ByPackage mode we need a dense 0..N-1 index keyed by
     // package_id. Build it by walking again.
@@ -487,6 +565,24 @@ void TopologyAssignClusters()
                 for (u8 d = 0; d < pkg_dense_n; ++d)
                 {
                     if (pkg_dense[d] == row.package_id)
+                    {
+                        cluster = d;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                any_failed = true;
+            }
+            break;
+        case ClusterMode::ByCcd:
+            if (row.ccd_id != kTopologyUnknownSubdomain)
+            {
+                const u16 eff_pkg = (row.package_id == kTopologyUnknownPackage) ? u16{0} : row.package_id;
+                for (u8 d = 0; d < distinct_ccds; ++d)
+                {
+                    if (ccd_pkgs[d] == eff_pkg && ccd_vals[d] == row.ccd_id)
                     {
                         cluster = d;
                         break;
@@ -577,11 +673,28 @@ u8 TopologyDistance(u32 cpu_a, u32 cpu_b)
     }
     if (a->numa_node != kTopologyUnknownNode && b->numa_node != kTopologyUnknownNode)
     {
-        return acpi::slit::SlitDistance(a->numa_node, b->numa_node);
+        const u8 d = acpi::slit::SlitDistance(a->numa_node, b->numa_node);
+        if (d > kTopologyLocalDistance)
+        {
+            return d;
+        }
+        if (a->ccd_id != kTopologyUnknownSubdomain && b->ccd_id != kTopologyUnknownSubdomain && a->ccd_id != b->ccd_id)
+        {
+            return kTopologyCrossCcdDistance;
+        }
+        return d;
     }
     if (a->package_id != kTopologyUnknownPackage && b->package_id != kTopologyUnknownPackage)
     {
-        return (a->package_id == b->package_id) ? kTopologyLocalDistance : kTopologyDefaultRemoteDistance;
+        if (a->package_id != b->package_id)
+        {
+            return kTopologyDefaultRemoteDistance;
+        }
+        if (a->ccd_id != kTopologyUnknownSubdomain && b->ccd_id != kTopologyUnknownSubdomain && a->ccd_id != b->ccd_id)
+        {
+            return kTopologyCrossCcdDistance;
+        }
+        return kTopologyLocalDistance;
     }
     return (a->cluster_id == b->cluster_id) ? kTopologyLocalDistance : kTopologyDefaultRemoteDistance;
 }

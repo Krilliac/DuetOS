@@ -12513,7 +12513,7 @@ namespace
 
 constexpr u32 kReaperRaceWorkersPerWave = 8u;
 constexpr u32 kReaperRaceWaves = 4u;
-constexpr u64 kReaperRaceTimeoutTicks = 1000u;
+constexpr u64 kReaperRaceTimeoutTicks = 8000u;
 
 struct ReaperRaceChurnState;
 

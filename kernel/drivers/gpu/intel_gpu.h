@@ -160,10 +160,17 @@ inline constexpr u32 kIntelMiStoreDwordImm = (0x20u << 23) | (4u - 2u); // opcod
 /// self-test, the `gpu` shell command, or a CI smoke harness.
 u32 IntelRcsStoreImmProbe(u32 value);
 
-/// Synchronously submit one validated XY_COLOR_BLT into a kernel-owned
-/// surface. Returns true only after the RCS head catches the submitted tail
-/// and the destination has been ordered for CPU readers. The operation is
-/// gated by `IntelBltColorFillVerified()`, owns a serialized ring critical
+/// True iff the operator passed `intel_safe` or `intel_safe=1` on the
+/// kernel command line, suppressing all Intel iGPU MMIO writes (forcewake,
+/// GGTT, RCS ring bring-up, display AUX/GMBUS probes, and PCH PWM writes)
+/// so UEFI GOP scanout remains untouched on untried silicon.
+bool IntelSafeModeEnabled();
+
+/// Synchronously submit one validated solid color BLT (legacy XY_COLOR_BLT
+/// on Gen9–Gen11 or XY_FAST_COLOR_BLT on Gen12+/Xe/Arc/Xe2) into a
+/// kernel-owned surface. Returns true only after the RCS head catches the
+/// submitted tail and the destination has been ordered for CPU readers.
+/// Gated by `IntelBltColorFillVerified()`, owns a serialized ring critical
 /// section, and returns false for invalid/unavailable/timed-out hardware so
 /// the caller can take its unchanged CPU fallback.
 bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width, u32 height, u32 argb);

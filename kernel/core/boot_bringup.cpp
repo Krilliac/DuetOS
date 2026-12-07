@@ -98,6 +98,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/touchpad.h"
 #include "drivers/input/touchpad_hid.h"
+#include "drivers/input/touchpad_ptp.h"
 #include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu.h"
@@ -127,6 +128,7 @@
 #include "net/drsh/drsh.h"
 #include "net/cookies.h"
 #include "net/http.h"
+#include "net/http_pool.h"
 #include "net/ipp.h"
 #include "net/print_spooler.h"
 #include "net/net_adv_selftest.h"
@@ -136,6 +138,7 @@
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/bt_stack_selftest.h"
+#include "net/bluetooth/btuart.h"
 #include "net/smb2.h"
 #include "net/wireless/beacon.h"
 #include "net/wireless/inventory.h"
@@ -170,6 +173,7 @@
 #include "drivers/mei/mei.h"
 #include "drivers/npu/npu.h"
 #include "drivers/pci/pci.h"
+#include "drivers/pci/smbus_i2c.h"
 #include "drivers/psp/psp.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/power/power.h"
@@ -381,6 +385,7 @@
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
+#include "core/boot_safety_policy.h"
 #include "core/init.h"
 #include "core/livepatch.h"
 #include "core/livepatch_elf.h"
@@ -508,27 +513,6 @@ constinit bool g_uefi_read_vars = false;
 // `DuetosBootInfo::mb_info_phys` on direct UEFI handoff.
 constinit duetos::uptr g_resolved_mb_info_phys = 0;
 
-// Minimal substring search — the kernel has no strstr in scope here and
-// the cmdline is a short, NUL-terminated string.
-bool CmdlineContains(const char* haystack, const char* needle)
-{
-    if (haystack == nullptr || needle == nullptr)
-        return false;
-    for (const char* h = haystack; *h != '\0'; ++h)
-    {
-        const char* a = h;
-        const char* b = needle;
-        while (*a != '\0' && *b != '\0' && *a == *b)
-        {
-            ++a;
-            ++b;
-        }
-        if (*b == '\0')
-            return true;
-    }
-    return false;
-}
-
 bool CmdlineEnablesExpensiveSelfTests(const char* cmdline)
 {
     // Explicit opt-in ONLY. Deliberately not triggered by `smoke=` —
@@ -630,6 +614,32 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     {
         SerialWrite("[boot] debug stub attached — standing down int3/DR boot "
                     "self-tests (host owns #BP/#DB)\n");
+    }
+
+    duetos::core::BootSafetyPolicyInit(duetos::core::FindBootCmdline(mb_info_phys));
+    {
+        const auto policy = duetos::core::BootSafetyPolicyGet();
+        if (policy.nomodeset)
+        {
+            duetos::drivers::gpu::SetSafeMode(true);
+            duetos::drivers::gpu::amd::SetSafeMode(true);
+        }
+        if (policy.no_disk_write)
+        {
+            duetos::drivers::storage::NvmeSetNoDiskWrite(true);
+            duetos::drivers::storage::AhciSetNoDiskWrite(true);
+        }
+        SerialWrite("[boot] safety-policy safe=");
+        SerialWrite(policy.safe_mode ? "1" : "0");
+        SerialWrite(" nomodeset=");
+        SerialWrite(policy.nomodeset ? "1" : "0");
+        SerialWrite(" no_disk_write=");
+        SerialWrite(policy.no_disk_write ? "1" : "0");
+        SerialWrite(" hw_probe=");
+        SerialWrite(policy.hw_probe ? "1" : "0");
+        SerialWrite(" iommu=");
+        SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
+        SerialWrite("\n");
     }
 
     // Parse the learned-autonomic-policy knobs from the same cmdline
@@ -1686,6 +1696,30 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // DUETOS_BOOT_SELFTESTS=OFF (Release/LTO) still initialize VtdPagingInit
     // before IommuEnableAtBoot() runs. The self-test below exercises the
     // in-memory walk regardless of hardware presence.
+    switch (duetos::core::BootIommuPolicy())
+    {
+    case duetos::core::BootIommuMode::Off:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Off);
+        break;
+    case duetos::core::BootIommuMode::Passthrough:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Passthrough);
+        break;
+    case duetos::core::BootIommuMode::Strict:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Strict);
+        break;
+    case duetos::core::BootIommuMode::Default:
+        break;
+    }
+    if (duetos::drivers::video::FramebufferAvailable())
+    {
+        const auto fb_info = duetos::drivers::video::FramebufferGet();
+        if (fb_info.phys != 0ULL && fb_info.pitch != 0U && fb_info.height != 0U)
+        {
+            const duetos::u64 fb_bytes = static_cast<duetos::u64>(fb_info.pitch) * fb_info.height;
+            (void)duetos::drivers::iommu::IommuRegisterCriticalUnityRegion(fb_info.phys, fb_bytes, "uefi-gop-fb");
+        }
+    }
+
     duetos::drivers::iommu::IommuInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::vtd_paging::VtdPagingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultSelfTest());
@@ -1700,7 +1734,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // `iommu=off` on the kernel cmdline is the boot-time escape hatch:
     // if VT-d enforcement is suspected in a real-hardware regression, an
     // operator disables it without rebuilding.
-    if (CmdlineContains(cmdline, "iommu=off"))
+    if (duetos::core::BootIommuPolicy() == duetos::core::BootIommuMode::Off || CmdlineContains(cmdline, "iommu=off"))
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
     }
@@ -2430,6 +2464,8 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Enumerating PCI bus.\n");
     duetos::drivers::pci::PciEnumerate();
+    duetos::drivers::pci::SmbusI2cProbe();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::SmbusI2cSelfTest());
 
     // NetStackInit starts the TCP timer task, so it belongs after scheduler
     // bring-up, but every protocol table and built-in interface self-test must
@@ -2651,8 +2687,10 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::GamepadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadHidSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadPtpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::uart::BtUartSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbAudioSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::ipp::UvcPrinterIppSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::spooler::PrintSpoolerSelfTest());
@@ -2886,7 +2924,14 @@ void BootBringupDevices(bool force_net_smoke)
     // GPT registry was empty so DumpReservedLba always returned 0, and
     // AHCI wasn't up yet. Here it can actually exercise the owned-region
     // write path on an installed disk that carries a crash-dump partition.
-    DUETOS_BOOT_SELFTEST(duetos::diag::minidump::DiskPersistSelfTest());
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        DUETOS_BOOT_SELFTEST(duetos::diag::minidump::DiskPersistSelfTest());
+    }
+    else
+    {
+        SerialWrite("[boot] no-disk-write=1 active — skipping minidump::DiskPersistSelfTest\n");
+    }
 
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     duetos::fs::fat32::Fat32ProbeAllBlockDevices();
@@ -2943,6 +2988,7 @@ void BootBringupDevices(bool force_net_smoke)
     // and asserts Content-Length + chunked decode, redirect chains,
     // the Set-Cookie hook, and hostile-input rejection.
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::http::HttpPoolSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::ipv6::NetIpv6WireSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::smb2::Smb2SelfTest());
@@ -3012,7 +3058,8 @@ void BootBringupDevices(bool force_net_smoke)
         if (duetos::fs::duetfs::ResolveRootPivotTarget(cmdline, &root_handle, root_mount, sizeof(root_mount)))
         {
             const auto dev = duetos::fs::duetfs::DeviceForMountHandle(root_handle);
-            if (dev.read != nullptr)
+            if (dev.read != nullptr &&
+                (!duetos::core::BootNoDiskWrite() || root_handle == duetos::fs::duetfs::kBootHandleSentinel))
             {
                 duetos::fs::duetfs::SeedBootRootLayout(dev, "DuetOS v0 (DuetFS root)\n");
             }
@@ -3039,10 +3086,18 @@ void BootBringupDevices(bool force_net_smoke)
     // Notes save/load round-trip — runs here (post-FAT32-probe) so
     // the SKIP path stays only "no FAT32 volume" rather than "Notes
     // ran before storage was up". Skipped silently if NOTES.TXT
-    // pre-exists on the boot image.
-    DUETOS_BOOT_SELFTEST(duetos::apps::notes::NotesPersistSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::apps::trash::TrashSelfTest());
+    // pre-exists on the boot image or `no-disk-write=1` / `hw-safe=1`.
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        DUETOS_BOOT_SELFTEST(duetos::apps::notes::NotesPersistSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::apps::trash::TrashSelfTest());
+    }
+    else
+    {
+        SerialWrite("[boot] no-disk-write=1 active — skipping FAT32 write self-tests (chrome-only screenshot)\n");
+        DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
+    }
 
     // FAT32 is online. Promote the Files app's default view from
     // RAM to DISK so the first time a user clicks Start -> FILES
@@ -3056,28 +3111,31 @@ void BootBringupDevices(bool force_net_smoke)
     // boot Calendar simply starts with an empty event store.
     duetos::apps::calendar::CalendarLoad();
 
-    // Install the FAT32 file sink — replaces the early tmpfs
-    // sink (single-slot API). The tmpfs `/tmp/boot.log`
-    // captured the early-boot lines; from here on, every
-    // Info+ log entry goes to `KERNEL.LOG` on the FAT32 root.
-    // Non-fatal if FAT32 is unavailable — Install logs and
-    // returns.
-    duetos::core::KlogPersistInstall();
-    DUETOS_BOOT_SELFTEST(duetos::core::KlogPersistSelfTest());
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        // Install the FAT32 file sink — replaces the early tmpfs
+        // sink (single-slot API). The tmpfs `/tmp/boot.log`
+        // captured the early-boot lines; from here on, every
+        // Info+ log entry goes to `KERNEL.LOG` on the FAT32 root.
+        // Non-fatal if FAT32 is unavailable — Install logs and
+        // returns.
+        duetos::core::KlogPersistInstall();
+        DUETOS_BOOT_SELFTEST(duetos::core::KlogPersistSelfTest());
 
-    // Install the FAT32 sink for the fix journal — KERNEL.FIX on
-    // the root volume. Same install-after-FAT32 contract as klog;
-    // the rotation policy ages the prior session's KERNEL.FIX into
-    // KERNEL.F0..F<N-1> so a reviewer can pull gaps from previous
-    // boots too.
-    duetos::diag::FixJournalPersistInstall();
-    DUETOS_BOOT_SELFTEST(duetos::diag::FixJournalPersistSelfTest());
+        // Install the FAT32 sink for the fix journal — KERNEL.FIX on
+        // the root volume. Same install-after-FAT32 contract as klog;
+        // the rotation policy ages the prior session's KERNEL.FIX into
+        // KERNEL.F0..F<N-1> so a reviewer can pull gaps from previous
+        // boots too.
+        duetos::diag::FixJournalPersistInstall();
+        DUETOS_BOOT_SELFTEST(duetos::diag::FixJournalPersistSelfTest());
 
-    // KPath FAT32 sink — KERNEL.KPATH.TSV. Pairs with the fix-
-    // journal sink (same FAT32 volume, same install-after-mount
-    // ordering). Lets the offline diff tool
-    // `tools/test/kpath-coverage.sh` compare coverage across runs.
-    duetos::diag::KPathPersistInstall();
+        // KPath FAT32 sink — KERNEL.KPATH.TSV. Pairs with the fix-
+        // journal sink (same FAT32 volume, same install-after-mount
+        // ordering). Lets the offline diff tool
+        // `tools/test/kpath-coverage.sh` compare coverage across runs.
+        duetos::diag::KPathPersistInstall();
+    }
 
     // Cross-boot introspection: load the prior boot's journal
     // (KERNEL.F0, which the persist install just rotated into
@@ -3196,8 +3254,88 @@ void BootBringupDevices(bool force_net_smoke)
     // persist now — deferring it past the boot self-test storm avoids
     // a measured ~1 s full-core CPU spike from repeated KERNEL.FIX
     // rewrites colliding with the storage self-tests.
-    duetos::diag::FixJournalPersistEnablePeriodic();
-    SerialWrite("[bringup-tail] fix-journal-periodic armed\n");
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        duetos::diag::FixJournalPersistEnablePeriodic();
+        SerialWrite("[bringup-tail] fix-journal-periodic armed\n");
+    }
+
+    if (duetos::core::BootIsHwProbe())
+    {
+        auto write_dec = [](duetos::u64 v)
+        {
+            char buf[24];
+            duetos::u32 pos = sizeof(buf);
+            buf[--pos] = '\0';
+            if (v == 0ULL)
+            {
+                buf[--pos] = '0';
+            }
+            while (v != 0ULL && pos > 0)
+            {
+                buf[--pos] = static_cast<char>('0' + (v % 10ULL));
+                v /= 10ULL;
+            }
+            SerialWrite(&buf[pos]);
+        };
+        const auto& cpu = duetos::arch::CpuInfoGet();
+        const auto fb = duetos::drivers::video::FramebufferGet();
+        const auto iommu_vendor = duetos::drivers::iommu::IommuDetectedVendor();
+        const char* iommu_vstr = "none";
+        switch (iommu_vendor)
+        {
+        case duetos::drivers::iommu::IommuVendor::Intel:
+            iommu_vstr = "intel-vtd";
+            break;
+        case duetos::drivers::iommu::IommuVendor::Amd:
+            iommu_vstr = "amd-vi";
+            break;
+        case duetos::drivers::iommu::IommuVendor::Both:
+            iommu_vstr = "both";
+            break;
+        case duetos::drivers::iommu::IommuVendor::None:
+            iommu_vstr = "none";
+            break;
+        }
+        SerialWrite("[hw-probe] cpu_vendor=");
+        SerialWrite(cpu.vendor[0] != '\0' ? cpu.vendor : "unknown");
+        SerialWrite(" phys_bits=");
+        write_dec(cpu.max_phys_addr_bits);
+        SerialWrite(" inv_tsc=");
+        SerialWrite(cpu.invariant_tsc ? "1" : "0");
+        SerialWrite(" pci=");
+        write_dec(duetos::drivers::pci::PciDeviceCount());
+        SerialWrite(" smbus_i2c=");
+        write_dec(duetos::drivers::pci::SmbusI2cControllerCount());
+        SerialWrite(" gpu=");
+        write_dec(duetos::drivers::gpu::GpuCount());
+        SerialWrite(" nic=");
+        write_dec(duetos::drivers::net::NicCount());
+        SerialWrite(" fb=");
+        if (duetos::drivers::video::FramebufferAvailable())
+        {
+            write_dec(fb.width);
+            SerialWrite("x");
+            write_dec(fb.height);
+            SerialWrite("x");
+            write_dec(fb.bpp);
+            SerialWrite("@");
+            SerialWriteHex(fb.phys);
+        }
+        else
+        {
+            SerialWrite("none");
+        }
+        SerialWrite(" iommu=");
+        SerialWrite(iommu_vstr);
+        SerialWrite(":");
+        SerialWrite(duetos::drivers::iommu::IommuPolicyModeName(duetos::drivers::iommu::IommuGetPolicyMode()));
+        SerialWrite(" safe=");
+        SerialWrite(duetos::core::BootIsSafeMode() ? "1" : "0");
+        SerialWrite(" no_disk_write=");
+        SerialWrite(duetos::core::BootNoDiskWrite() ? "1" : "0");
+        SerialWrite("\n");
+    }
 
     // Metrics checkpoint: everything above is bringup overhead; what
     // the system consumes from here on is steady-state.

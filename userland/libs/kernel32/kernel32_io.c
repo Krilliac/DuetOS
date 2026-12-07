@@ -3,9 +3,16 @@
 typedef unsigned long NTSTATUS;
 
 #define STATUS_SUCCESS 0x00000000UL
+#define STATUS_USER_APC 0x000000C0UL
+#define STATUS_ALERTED 0x00000101UL
 #define STATUS_PENDING 0x00000103UL
 #define STATUS_PROCESS_NOT_IN_JOB 0x00000123UL
 #define STATUS_PROCESS_IN_JOB 0x00000124UL
+
+#define WAIT_OBJECT_0_IO 0x00000000UL
+#define WAIT_IO_COMPLETION_IO 0x000000C0UL
+#define WAIT_TIMEOUT_IO 258UL
+#define WAIT_FAILED_IO 0xFFFFFFFFUL
 
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
@@ -17,8 +24,11 @@ typedef unsigned long NTSTATUS;
 #define ERROR_INSUFFICIENT_BUFFER 122UL
 #define ERROR_ALREADY_EXISTS 183UL
 #define ERROR_FILENAME_EXCED_RANGE 206UL
+#define ERROR_ABANDONED_WAIT_0 735UL
 #define ERROR_IO_INCOMPLETE 996UL
 #define ERROR_NOT_SUPPORTED 50UL
+
+#define IOCP_REMOVE_FLAG_ALERTABLE (1ULL << 62)
 
 #define JOB_OBJECT_ALL_ACCESS 0x001F001FUL
 
@@ -31,6 +41,9 @@ extern NTSTATUS NtQueryInformationJobObject(HANDLE JobHandle, ULONG JobObjectInf
                                             void* JobObjectInformation, ULONG JobObjectInformationLength,
                                             ULONG* ReturnLength);
 extern ULONG RtlNtStatusToDosError(NTSTATUS Status);
+extern unsigned int kernel32_drain_user_apcs(void);
+extern NTSTATUS kernel32_test_alert(void);
+extern __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable);
 
 static BOOL kernel32_job_fail(NTSTATUS status)
 {
@@ -537,10 +550,10 @@ static long long kernel32_iocp_set_kernel(HANDLE iocp, unsigned long long key, v
 }
 
 static long long kernel32_iocp_remove_kernel(HANDLE iocp, unsigned long long* out_key, unsigned long long* out_ov,
-                                             unsigned long long out_iosb[2], DWORD timeout)
+                                             unsigned long long out_iosb[2], unsigned long long timeout_arg)
 {
     register long long r10_iosb __asm__("r10") = (long long)(unsigned long long)(UINT_PTR)out_iosb;
-    register long long r8_to __asm__("r8") = (long long)(unsigned long long)timeout;
+    register long long r8_to __asm__("r8") = (long long)timeout_arg;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -750,7 +763,7 @@ __declspec(dllexport) BOOL GetQueuedCompletionStatus(HANDLE iocp, DWORD* bytes, 
         unsigned long long out_key = 0;
         unsigned long long out_ov = 0;
         unsigned long long iosb[2] = {0, 0};
-        const long long rv = kernel32_iocp_remove_kernel(iocp, &out_key, &out_ov, iosb, timeout);
+        const long long rv = kernel32_iocp_remove_kernel(iocp, &out_key, &out_ov, iosb, (unsigned long long)timeout);
         if (rv == 1)
         {
             if (bytes != (DWORD*)0)
@@ -768,14 +781,29 @@ __declspec(dllexport) BOOL GetQueuedCompletionStatus(HANDLE iocp, DWORD* bytes, 
         }
         if (ov != (void**)0)
             *ov = (void*)0;
-        SetLastError(rv == 0 ? 258UL /* WAIT_TIMEOUT */ : ERROR_INVALID_HANDLE);
+        if (rv == 0)
+            SetLastError(WAIT_TIMEOUT_IO);
+        else if (rv == -2)
+            SetLastError(ERROR_ABANDONED_WAIT_0);
+        else
+            SetLastError(ERROR_INVALID_HANDLE);
         return 0;
     }
     int slot = win32_iocp_slot_of_handle(iocp);
     if (slot < 0)
+    {
+        if (ov != (void**)0)
+            *ov = (void*)0;
+        SetLastError(ERROR_INVALID_HANDLE);
         return 0;
+    }
     if (g_iocp[slot].head == g_iocp[slot].tail)
+    {
+        if (ov != (void**)0)
+            *ov = (void*)0;
+        SetLastError(WAIT_TIMEOUT_IO);
         return 0; /* empty — legacy fallback is non-blocking. */
+    }
     if (bytes != (DWORD*)0)
         *bytes = g_iocp[slot].ring[g_iocp[slot].head].bytes;
     if (key != (unsigned long long*)0)
@@ -784,6 +812,162 @@ __declspec(dllexport) BOOL GetQueuedCompletionStatus(HANDLE iocp, DWORD* bytes, 
         *ov = g_iocp[slot].ring[g_iocp[slot].head].ov;
     g_iocp[slot].head = (g_iocp[slot].head + 1) % DUETOS_IOCP_RING;
     return 1;
+}
+
+typedef struct
+{
+    UINT_PTR lpCompletionKey;
+    void* lpOverlapped;
+    UINT_PTR Internal;
+    DWORD dwNumberOfBytesTransferred;
+} DUETOS_OVERLAPPED_ENTRY;
+
+static void win32_iocp_store_entry(DUETOS_OVERLAPPED_ENTRY* dst, unsigned long long key, unsigned long long ov,
+                                   unsigned long long status, unsigned long long bytes)
+{
+    dst->lpCompletionKey = (UINT_PTR)key;
+    dst->lpOverlapped = (void*)(UINT_PTR)ov;
+    dst->Internal = (UINT_PTR)status;
+    dst->dwNumberOfBytesTransferred = (DWORD)bytes;
+}
+
+__declspec(dllexport) BOOL GetQueuedCompletionStatusEx(HANDLE CompletionPort,
+                                                       DUETOS_OVERLAPPED_ENTRY* lpCompletionPortEntries, ULONG ulCount,
+                                                       ULONG* ulNumEntriesRemoved, DWORD dwMilliseconds,
+                                                       BOOL fAlertable)
+{
+    if (ulNumEntriesRemoved != (ULONG*)0)
+        *ulNumEntriesRemoved = 0UL;
+    if (lpCompletionPortEntries == (DUETOS_OVERLAPPED_ENTRY*)0 || ulNumEntriesRemoved == (ULONG*)0 || ulCount == 0UL)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (CompletionPort == (HANDLE)0 || CompletionPort == (HANDLE)(long long)-1)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+
+    const unsigned long long h_raw = (unsigned long long)(UINT_PTR)CompletionPort;
+    if (kernel32_is_kernel_iocp_handle(h_raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        long long rv;
+
+        if (fAlertable)
+        {
+            /* Non-blocking probe first: validates the handle before any APC
+             * fires and dequeues an already-ready completion without parking. */
+            rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0ULL);
+            if (rv == 0)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+                if (dwMilliseconds != 0u)
+                {
+                    const unsigned long long timeout_arg =
+                        IOCP_REMOVE_FLAG_ALERTABLE | (unsigned long long)dwMilliseconds;
+                    rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, timeout_arg);
+                }
+            }
+        }
+        else
+        {
+            rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb,
+                                             (unsigned long long)dwMilliseconds);
+        }
+
+        if (rv == 1)
+        {
+            ULONG filled = 1UL;
+            win32_iocp_store_entry(&lpCompletionPortEntries[0], out_key, out_ov, iosb[0], iosb[1]);
+            while (filled < ulCount)
+            {
+                out_key = 0;
+                out_ov = 0;
+                iosb[0] = 0;
+                iosb[1] = 0;
+                if (kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0ULL) != 1)
+                    break;
+                win32_iocp_store_entry(&lpCompletionPortEntries[filled], out_key, out_ov, iosb[0], iosb[1]);
+                ++filled;
+            }
+            *ulNumEntriesRemoved = filled;
+            return 1;
+        }
+        if (rv == 2)
+        {
+            (void)kernel32_test_alert();
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+        if (rv == 3)
+        {
+            (void)kernel32_drain_user_apcs();
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+        if (rv == 0)
+        {
+            if (fAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(WAIT_TIMEOUT_IO);
+            return 0;
+        }
+        if (rv == -2)
+        {
+            SetLastError(ERROR_ABANDONED_WAIT_0);
+            return 0;
+        }
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+
+    int slot = win32_iocp_slot_of_handle(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    ULONG filled = 0UL;
+    while (filled < ulCount && g_iocp[slot].head != g_iocp[slot].tail)
+    {
+        const DuetosIocpEntry* e = &g_iocp[slot].ring[g_iocp[slot].head];
+        win32_iocp_store_entry(&lpCompletionPortEntries[filled], e->key, (unsigned long long)(UINT_PTR)e->ov, 0ULL,
+                               (unsigned long long)e->bytes);
+        g_iocp[slot].head = (g_iocp[slot].head + 1) % DUETOS_IOCP_RING;
+        ++filled;
+    }
+    if (filled > 0UL)
+    {
+        *ulNumEntriesRemoved = filled;
+        return 1;
+    }
+    if (fAlertable)
+    {
+        const NTSTATUS alert_st = kernel32_test_alert();
+        if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+        {
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+    }
+    SetLastError(WAIT_TIMEOUT_IO);
+    return 0;
 }
 
 /* OVERLAPPED layout (Microsoft SDK):
@@ -820,13 +1004,23 @@ static void win32_overlapped_complete(void* ov, unsigned long long status, unsig
     __builtin_memcpy(p + OVERLAPPED_OFF_INTERNAL_HIGH, &bytes, sizeof(bytes));
 }
 
-/* DuetOS currently completes file OVERLAPPED operations synchronously.  Keep
- * the result APIs honest about the completion block nonetheless: callers get
- * the transferred byte count for terminal states, STATUS_PENDING remains
- * incomplete, and failures are translated through ntdll just like the other
- * kernel32 NTSTATUS facades.  Waiting is intentionally deferred until an
- * asynchronous backend can signal hEvent without polling. */
-static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred)
+static unsigned long long win32_overlapped_read_u64(const void* ov, unsigned int off)
+{
+    const volatile unsigned char* p = (const volatile unsigned char*)ov + off;
+    unsigned long long val = 0;
+    unsigned char* dst = (unsigned char*)&val;
+    for (unsigned int i = 0; i < sizeof(val); ++i)
+        dst[i] = p[i];
+    return val;
+}
+
+/* GetOverlappedResultEx — honours dwMilliseconds + bAlertable by waiting on
+ * OVERLAPPED::hEvent (masked for low-bit IOCP suppression) via
+ * WaitForSingleObjectEx when the operation is still STATUS_PENDING.
+ * Preserves the caller's prior LastError on STATUS_SUCCESS and keeps
+ * hEvent==NULL pending calls honest (ERROR_IO_INCOMPLETE after alert check). */
+__declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
+                                                 DWORD dwMilliseconds, BOOL bAlertable)
 {
     if (lpOverlapped == (void*)0 || lpNumberOfBytesTransferred == (DWORD*)0)
     {
@@ -839,19 +1033,72 @@ static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD*
         return 0;
     }
 
-    const unsigned char* p = (const unsigned char*)lpOverlapped;
-    unsigned long long raw_status = 0;
-    unsigned long long raw_bytes = 0;
-    __builtin_memcpy(&raw_status, p + OVERLAPPED_OFF_INTERNAL, sizeof(raw_status));
-    __builtin_memcpy(&raw_bytes, p + OVERLAPPED_OFF_INTERNAL_HIGH, sizeof(raw_bytes));
-    const NTSTATUS status = (NTSTATUS)raw_status;
+    unsigned long long raw_status = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL);
+    NTSTATUS status = (NTSTATUS)raw_status;
 
     if (status == STATUS_PENDING)
     {
-        SetLastError(ERROR_IO_INCOMPLETE);
-        return 0;
+        const unsigned long long raw_event = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_HEVENT);
+        const HANDLE ev = (HANDLE)(UINT_PTR)(raw_event & ~1ULL);
+
+        if (dwMilliseconds == 0u)
+        {
+            if (bAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return 0;
+        }
+
+        if (ev != (HANDLE)0)
+        {
+            const DWORD w = WaitForSingleObjectEx(ev, dwMilliseconds, bAlertable);
+            if (w == WAIT_IO_COMPLETION_IO)
+            {
+                SetLastError(WAIT_IO_COMPLETION_IO);
+                return 0;
+            }
+            if (w == WAIT_TIMEOUT_IO)
+            {
+                SetLastError(WAIT_TIMEOUT_IO);
+                return 0;
+            }
+            if (w != WAIT_OBJECT_0_IO)
+            {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            raw_status = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL);
+            status = (NTSTATUS)raw_status;
+            if (status == STATUS_PENDING)
+            {
+                SetLastError(ERROR_IO_INCOMPLETE);
+                return 0;
+            }
+        }
+        else
+        {
+            if (bAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return 0;
+        }
     }
 
+    const unsigned long long raw_bytes = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL_HIGH);
     *lpNumberOfBytesTransferred = (DWORD)raw_bytes;
     if (status == STATUS_SUCCESS)
         return 1;
@@ -863,16 +1110,7 @@ static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD*
 __declspec(dllexport) BOOL GetOverlappedResult(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
                                                BOOL bWait)
 {
-    (void)bWait;
-    return win32_get_overlapped_result(hFile, lpOverlapped, lpNumberOfBytesTransferred);
-}
-
-__declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
-                                                 DWORD dwMilliseconds, BOOL bAlertable)
-{
-    (void)dwMilliseconds;
-    (void)bAlertable;
-    return win32_get_overlapped_result(hFile, lpOverlapped, lpNumberOfBytesTransferred);
+    return GetOverlappedResultEx(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait ? 0xFFFFFFFFUL : 0UL, 0);
 }
 
 /* CreateTimerQueue / DeleteTimerQueue — sentinel handle. */

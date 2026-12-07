@@ -23,7 +23,6 @@ namespace
 {
 
 // Canonical Linux negative errno constants (x86_64 ABI).
-inline constexpr i64 kErrPerm = -1;
 inline constexpr i64 kErrNoEnt = -2;
 inline constexpr i64 kErrSrch = -3;
 inline constexpr i64 kErrBadf = -9;
@@ -404,6 +403,49 @@ u32 PackDirent64Record(u8* dst, u64 dst_cap, u64 d_ino, i64 d_off, u8 d_type, co
         dst[i] = 0u;
     }
     return rec_len;
+}
+
+i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, usize len)
+{
+    if (len == 0u)
+    {
+        return 0;
+    }
+    if (kernel_src == nullptr || len > static_cast<usize>(proc::cgroup::kCgroupFsMaxWriteLen))
+    {
+        return kErrInval;
+    }
+
+    proc::cgroup::CgroupFsResolvedPath resolved{};
+    const i64 res_rc = proc::cgroup::CgroupFsResolvePath(nullptr, rel_path, &resolved);
+    if (res_rc != 0)
+    {
+        return res_rc;
+    }
+    if (resolved.type != proc::cgroup::CgroupFsNodeType::File)
+    {
+        return kErrIsDir;
+    }
+
+    if (resolved.control_file == proc::cgroup::CgroupFsControlFile::CgroupProcs)
+    {
+        u64 target_pid = 0ULL;
+        const i64 parse_rc = ParseCgroupProcsPidStrict(kernel_src, len, &target_pid);
+        if (parse_rc != 0)
+        {
+            return parse_rc;
+        }
+        // Validate live target process existence and pin it across the cgroup
+        // table update so nonexistent/dead PIDs cannot be injected or leak slots.
+        core::ScopedProcessRef target_proc(sched::SchedFindProcessByPidRetained(target_pid));
+        if (!target_proc)
+        {
+            return kErrSrch;
+        }
+        return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
+    }
+
+    return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
 }
 
 void EmitSelfTestFail(const char* step)
@@ -841,6 +883,21 @@ i64 LinuxCgroupRead(const core::Process::LinuxFd& snap, u64 user_buf, u64 count,
     return static_cast<i64>(total);
 }
 
+i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd& snapshot, const char* kernel_src, usize len)
+{
+    char rel_path[proc::cgroup::kCgroupFsMaxPath];
+    const i64 path_rc = ResolveFdToRelPath(snapshot, rel_path);
+    if (path_rc != 0)
+    {
+        return path_rc;
+    }
+    if (snapshot.vfs_subkind == kLinuxCgroupSubkindDir)
+    {
+        return kErrIsDir;
+    }
+    return WriteCgroupRelPathValidated(rel_path, kernel_src, len);
+}
+
 i64 LinuxCgroupWrite(core::Process* p, const core::Process::LinuxFd& snap, u64 user_buf, u64 count)
 {
     char rel_path[proc::cgroup::kCgroupFsMaxPath];
@@ -877,41 +934,7 @@ i64 LinuxCgroupWrite(core::Process* p, const core::Process::LinuxFd& snap, u64 u
         return kErrFault;
     }
 
-    proc::cgroup::CgroupFsResolvedPath resolved{};
-    const i64 res_rc = proc::cgroup::CgroupFsResolvePath(nullptr, rel_path, &resolved);
-    if (res_rc != 0)
-    {
-        return res_rc;
-    }
-    if (resolved.type != proc::cgroup::CgroupFsNodeType::File)
-    {
-        return kErrIsDir;
-    }
-
-    if (resolved.control_file == proc::cgroup::CgroupFsControlFile::CgroupProcs)
-    {
-        u64 target_pid = 0ULL;
-        const i64 parse_rc = ParseCgroupProcsPidStrict(kbuf, static_cast<usize>(count), &target_pid);
-        if (parse_rc != 0)
-        {
-            return parse_rc;
-        }
-        if (target_pid != p->pid && !CanMutateCgroup(p))
-        {
-            core::RecordSandboxDenial(core::kCapServiceControl);
-            return kErrPerm;
-        }
-        // Validate live target process existence and pin it across the cgroup
-        // table update so nonexistent/dead PIDs cannot be injected or leak slots.
-        core::ScopedProcessRef target_proc(sched::SchedFindProcessByPidRetained(target_pid));
-        if (!target_proc)
-        {
-            return kErrSrch;
-        }
-        return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kbuf, static_cast<usize>(count));
-    }
-
-    return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kbuf, static_cast<usize>(count));
+    return WriteCgroupRelPathValidated(rel_path, kbuf, static_cast<usize>(count));
 }
 
 i64 LinuxCgroupGetdents64(const core::Process::LinuxFd& snap, u64 user_dirp, u64 count, u64* cursor)

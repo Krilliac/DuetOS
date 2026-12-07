@@ -479,6 +479,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
 
     u32 common_ss = 0u;
     bool all_writable = true;
+    bool all_ram_backed = true;
     bool all_owned = true;
     u64 data_sectors[kRaidMaxMembers] = {};
     u64 sb_lbas[kRaidMaxMembers] = {};
@@ -511,6 +512,10 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         if (!BlockDeviceIsWritable(h))
         {
             all_writable = false;
+        }
+        if (!BlockDeviceIsRamBacked(h))
+        {
+            all_ram_backed = false;
         }
         if (sc > 0xFFFFFFFFULL || !DiskRegionIsOwned(h, 0u, static_cast<u32>(sc)))
         {
@@ -625,6 +630,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         desc.cookie = &g_cookies[cookie_idx];
         desc.sector_size = arr.sector_size;
         desc.sector_count = arr.array_sectors;
+        desc.is_ram_backed = all_ram_backed;
 
         const u32 h = BlockDeviceRegister(desc);
         if (h == kBlockHandleInvalid)

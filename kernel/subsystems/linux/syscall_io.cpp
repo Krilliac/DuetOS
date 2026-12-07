@@ -248,13 +248,8 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
                 return FinishRegularIo(&guard, acquired, 0);
             if (len > static_cast<u64>(proc::cgroup::kCgroupFsMaxWriteLen))
                 return FinishRegularIo(&guard, acquired, kEINVAL);
-            char rel_path[proc::cgroup::kCgroupFsMaxPath]{};
-            const char* cg_path = snapshot.path;
-            if (LinuxCgroupIsPath(snapshot.path) &&
-                LinuxCgroupToRelativePath(snapshot.path, rel_path, sizeof(rel_path)))
-                cg_path = rel_path;
-            const i64 rc = proc::cgroup::CgroupFsWrite(nullptr, cg_path, static_cast<const char*>(kernel_src),
-                                                       static_cast<usize>(len));
+            const i64 rc =
+                LinuxCgroupWriteKernel(snapshot, static_cast<const char*>(kernel_src), static_cast<usize>(len));
             return FinishRegularIo(&guard, acquired, rc);
         }
         return FinishRegularIo(&guard, acquired, LinuxCgroupWrite(process, snapshot, user_buf, len));

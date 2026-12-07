@@ -23,6 +23,7 @@ namespace
 
 constexpr u32 kMaxIommus = 16;                  // matches dmar_rust's DMAR_MAX_DRHDS
 constexpr u32 kVtdRegisterWindowBytes = 0x1000; // 4 KiB MMIO window per Intel VT-d spec
+constexpr u8 kVtdIotlbDomainOnlyOrder = 0xFFu;
 
 constinit VtdIommuInfo g_iommus[kMaxIommus]{};
 constinit u32 g_iommu_count = 0;
@@ -71,8 +72,7 @@ VtdFaultRecord LoadLastFaultRecord()
 inline u64 AtomicAddU64(u64* ptr, u64 delta)
 {
 #if defined(DUETOS_HOST_TEST)
-    auto* a = reinterpret_cast<std::atomic<u64>*>(ptr);
-    return a->fetch_add(delta, std::memory_order_relaxed) + delta;
+    return std::atomic_ref<u64>(*ptr).fetch_add(delta, std::memory_order_relaxed) + delta;
 #else
     return __atomic_add_fetch(ptr, delta, __ATOMIC_RELAXED);
 #endif
@@ -81,8 +81,7 @@ inline u64 AtomicAddU64(u64* ptr, u64 delta)
 inline u64 AtomicLoadU64(const u64* ptr)
 {
 #if defined(DUETOS_HOST_TEST)
-    const auto* a = reinterpret_cast<const std::atomic<u64>*>(ptr);
-    return a->load(std::memory_order_relaxed);
+    return std::atomic_ref<u64>(*const_cast<u64*>(ptr)).load(std::memory_order_relaxed);
 #else
     return __atomic_load_n(ptr, __ATOMIC_RELAXED);
 #endif
@@ -118,7 +117,6 @@ inline void WriteReg64(void* base, u32 offset, u64 value)
     *reinterpret_cast<volatile u64*>(reinterpret_cast<u8*>(base) + offset) = value;
 }
 
-#if !defined(DUETOS_HOST_TEST)
 // Spin until ReadReg32(mmio, offset) & mask == expected, bounded
 // by `iter_cap`. The spec recommends ~1 ms for SRTP/TES status
 // changes — 100k iterations of plain register reads is generous
@@ -142,7 +140,6 @@ bool SpinUntilReg64Clear(void* mmio, u32 offset, u64 mask, u32 iter_cap = 100000
     }
     return false;
 }
-#endif
 
 #if !defined(DUETOS_HOST_TEST)
 void SerialWriteHex64(u64 v)
@@ -178,13 +175,9 @@ void SerialWriteDec(u32 v)
         buf[bi++] = rev[--rl];
     arch::SerialWrite(buf);
 }
-#endif
 
-#if !defined(DUETOS_HOST_TEST)
 // Decode the Version / CAP / ECAP registers into the typed
 // VtdIommuInfo. Pure; no side effects beyond writing `*info`.
-// Exposed as a free function so the self-test can hit it with a
-// synthesised register window without going through MapMmio.
 void DecodeFromMmio(VtdIommuInfo* info, void* mmio)
 {
     using namespace vtd;
@@ -200,8 +193,8 @@ void DecodeFromMmio(VtdIommuInfo* info, void* mmio)
 
     info->sagaw_mask = static_cast<u8>((cap & kCapSagawMask) >> kCapSagawShift);
     info->max_gaw_minus_1 = static_cast<u8>((cap & kCapMgawMask) >> kCapMgawShift);
-    info->num_fault_records = static_cast<u8>((cap & kCapNfrMask) >> kCapNfrShift) + 1;
-    info->fault_record_offset = static_cast<u32>(((cap & kCapFroMask) >> kCapFroShift) * 16);
+    info->num_fault_records = static_cast<u8>(((cap & kCapNfrMask) >> kCapNfrShift) + 1ULL);
+    info->fault_record_offset = static_cast<u32>(((cap & kCapFroMask) >> kCapFroShift) * 16ULL);
     info->caching_mode = (cap & kCapCm) != 0;
     info->plmr_supported = (cap & kCapPlmr) != 0;
     info->phmr_supported = (cap & kCapPhmr) != 0;
@@ -216,11 +209,9 @@ void DecodeFromMmio(VtdIommuInfo* info, void* mmio)
     info->extended_intr_mode = (ecap & kEcapEim) != 0;
     info->pass_through = (ecap & kEcapPt) != 0;
     info->snoop_control = (ecap & kEcapSc) != 0;
-    info->iotlb_register_offset = static_cast<u32>(((ecap & kEcapIroMask) >> kEcapIroShift) * 16);
+    info->iotlb_register_offset = static_cast<u32>(((ecap & kEcapIroMask) >> kEcapIroShift) * 16ULL);
 }
-#endif
 
-#if !defined(DUETOS_HOST_TEST)
 void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
 {
     arch::SerialWrite("[vtd] iommu[");
@@ -232,7 +223,7 @@ void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
     arch::SerialWrite(".");
     SerialWriteDec(info.version_minor);
     arch::SerialWrite(" mgaw=");
-    SerialWriteDec(info.max_gaw_minus_1 + 1);
+    SerialWriteDec(static_cast<u32>(info.max_gaw_minus_1) + 1u);
     arch::SerialWrite(" sagaw=");
     SerialWriteHex64(info.sagaw_mask);
     arch::SerialWrite(" cap=");
@@ -257,6 +248,32 @@ void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
     arch::SerialWrite("\n");
 }
 #endif
+
+// Read FSTS + the fault-record buffer, log + clear any pending DMA
+// fault. Translation already confined the bad DMA; this reports it.
+void LogAndClearFaults(const VtdIommuInfo& info, bool report_clean)
+{
+    VtdFaultRecord last{};
+    bool overflow = false;
+    const u32 drained = VtdDrainFaultsOnMmio(info, &last, &overflow, /*log_serial=*/true);
+    if (drained > 0)
+    {
+        AtomicAddU64(&g_faults_drained_total, drained);
+        StoreLastFaultRecord(last);
+    }
+    if (overflow)
+    {
+        AtomicAddU64(&g_fault_overflows_total, 1);
+    }
+#if !defined(DUETOS_HOST_TEST)
+    if (drained == 0 && !overflow && report_clean)
+    {
+        arch::SerialWrite("[vtd] no DMA faults pending\n");
+    }
+#else
+    (void)report_clean;
+#endif
+}
 
 } // namespace
 
@@ -322,16 +339,55 @@ const VtdIommuInfo* VtdGetIommu(u32 index)
     return &g_iommus[index];
 }
 
+bool VtdAllIommusSupportPassthrough()
+{
+    if (!VtdAvailable())
+        return false;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!g_iommus[i].pass_through)
+            return false;
+    }
+    return true;
+}
+
+u8 VtdCommonSagawMask()
+{
+    if (!VtdAvailable())
+        return 0u;
+    u8 mask = g_iommus[0].sagaw_mask;
+    for (u32 i = 1u; i < g_iommu_count; ++i)
+        mask = static_cast<u8>(mask & g_iommus[i].sagaw_mask);
+    return mask;
+}
+
+bool VtdAllIommusSupport1G()
+{
+    if (!VtdAvailable())
+        return false;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!g_iommus[i].sllps_1g_supported)
+            return false;
+    }
+    return true;
+}
+
+bool VtdAllIommusSupport2M()
+{
+    if (!VtdAvailable())
+        return false;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!g_iommus[i].sllps_2m_supported)
+            return false;
+    }
+    return true;
+}
+
 void VtdSelfTest()
 {
 #if !defined(DUETOS_HOST_TEST)
-    // Build a synthetic 4 KiB register window in stack memory, fill
-    // the registers we decode with deterministic non-trivial values,
-    // run the decode, and assert every field round-trips.
-    //
-    // alignas(8) is required: ReadReg64 dereferences a u64* at
-    // offset kRegCap = 0x008 and kRegEcap = 0x010.
-
     alignas(8) static u8 fake_window[kVtdRegisterWindowBytes];
     for (u32 i = 0; i < sizeof(fake_window); ++i)
         fake_window[i] = 0;
@@ -339,11 +395,7 @@ void VtdSelfTest()
     // Version 1.0 — what every shipping VT-d implementation reports.
     *reinterpret_cast<volatile u32*>(fake_window + vtd::kRegVer) = (1u << 4) | 0u;
 
-    // CAP — set fields with distinct, identifiable values so a wrong
-    // shift produces a visibly wrong decode:
-    //   ND=4 (32 domains), CM=1, SAGAW=0x6 (39+48-bit AGAW),
-    //   MGAW=46 (47-bit physical), FRO=0x40 (=> offset 0x400),
-    //   SLLPS_2M=1, SLLPS_1G=1, NFR=15 (=> 16 records).
+    // CAP — set fields with distinct, identifiable values.
     u64 cap = 0;
     cap |= 4ULL;                            // ND
     cap |= vtd::kCapCm;                     // CM
@@ -388,12 +440,17 @@ void VtdSelfTest()
     KASSERT(!info.device_tlb, "drivers/iommu/vtd", "DT false-positive");
     KASSERT(info.iotlb_register_offset == 0x800, "drivers/iommu/vtd", "IRO scale wrong (should be *16)");
 
-    // SAGAW bit → AGAW value lookup. SAGAW=0x6 means bits 1+2 set:
-    // 39-bit AGAW (bit 1) and 48-bit AGAW (bit 2).
     KASSERT(vtd::SagawBitToAgawBits(1) == 39, "drivers/iommu/vtd", "SAGAW bit 1 should map to AGAW 39");
     KASSERT(vtd::SagawBitToAgawBits(2) == 48, "drivers/iommu/vtd", "SAGAW bit 2 should map to AGAW 48");
     KASSERT(vtd::SagawBitToAgawBits(0) == 30, "drivers/iommu/vtd", "SAGAW bit 0 should map to AGAW 30");
     KASSERT(vtd::SagawBitToAgawBits(5) == 0, "drivers/iommu/vtd", "SAGAW bit 5 should be invalid");
+
+    // Quick IR readiness + IRTA_REG sanity check on the synthetic unit.
+    KASSERT(VtdInterruptRemapReady(info, kVtdDmarFlagIntrRemap, /*require_x2apic=*/true), "drivers/iommu/vtd",
+            "IR readiness check failed");
+    auto irta = VtdComputeIrtaReg(0x0000000020000000ULL, 256u, true);
+    KASSERT(irta.has_value() && irta.value() == (0x0000000020000000ULL | kVtdIrtaEime | 7ULL), "drivers/iommu/vtd",
+            "IRTA_REG encoding mismatch");
 
     arch::SerialWrite("[vtd-selftest] PASS\n");
 #endif
@@ -408,104 +465,272 @@ bool VtdEnableRequested()
 #endif
 }
 
-namespace
-{
-
-// Read FSTS + the fault-record buffer, log + clear any pending DMA
-// fault. Translation already confined the bad DMA; this reports it.
-void LogAndClearFaults(const VtdIommuInfo& info, bool report_clean)
-{
-    VtdFaultRecord last{};
-    bool overflow = false;
-    const u32 drained = VtdDrainFaultsOnMmio(info, &last, &overflow, /*log_serial=*/true);
-    if (drained > 0)
-    {
-        AtomicAddU64(&g_faults_drained_total, drained);
-        StoreLastFaultRecord(last);
-    }
-    if (overflow)
-    {
-        AtomicAddU64(&g_fault_overflows_total, 1);
-    }
-#if !defined(DUETOS_HOST_TEST)
-    if (drained == 0 && !overflow && report_clean)
-    {
-        arch::SerialWrite("[vtd] no DMA faults pending\n");
-    }
-#else
-    (void)report_clean;
-#endif
-}
-
-#if !defined(DUETOS_HOST_TEST)
-::duetos::core::Result<void> ProgramOneIommu(const VtdIommuInfo& info, u64 root_table_phys, u32 bsp_apic_id,
-                                             u8 fault_vector)
+::duetos::core::Result<void> VtdDisableTranslationOnMmio(const VtdIommuInfo& info, bool wait_hw_ready)
 {
     using namespace vtd;
     void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    // If translation is already on we're idempotent: ensure fault IRQ is armed
-    // and leave translation untouched.
-    if ((ReadReg32(mmio, kRegGsts) & kGstsTes) != 0)
-    {
-        VtdArmFaultIrqOnMmio(info, bsp_apic_id, fault_vector);
-        arch::SerialWrite("[vtd] iommu[base=");
-        SerialWriteHex64(info.register_base_phys);
-        arch::SerialWrite("] already enabled — fault IRQ armed\n");
+    const u32 gsts = ReadReg32(mmio, kRegGsts);
+    if ((gsts & kGstsTes) == 0u)
         return {};
+
+    // Intel VT-d §10.4.4: flush internal write buffers when CAP.RWBF is set.
+    if ((info.cap_raw & kCapRwbf) != 0ULL)
+    {
+        const u32 sticky_wbf = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
+        WriteReg32(mmio, kRegGcmd, sticky_wbf | kGcmdWbf);
+        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsWbfs, 0u))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
+    const u32 sticky_disable = (ReadReg32(mmio, kRegGsts) & kGcmdStickyMask) & ~kGcmdTe;
+    WriteReg32(mmio, kRegGcmd, sticky_disable);
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsTes, 0u))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    return {};
+}
+
+::duetos::core::Result<void> VtdInvalidateContextCacheOnMmio(const VtdIommuInfo& info, u16 domain_id, bool global,
+                                                             bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u64 req = global ? (kCcmdIcc | kCcmdCirgGlobal)
+                           : (kCcmdIcc | kVtdCcmdCirgDomain | (static_cast<u64>(domain_id) & kVtdCcmdDidMask));
+    WriteReg64(mmio, kRegCcmd, req);
+    if (wait_hw_ready && !SpinUntilReg64Clear(mmio, kRegCcmd, kCcmdIcc))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    return {};
+}
+
+::duetos::core::Result<void> VtdInvalidateIotlbOnMmio(const VtdIommuInfo& info, u16 domain_id, u64 iova,
+                                                      u8 addr_mask_order, bool global, bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 iva_off = info.iotlb_register_offset + kRegIvaOffset;
+    const u32 iotlb_off = info.iotlb_register_offset + kRegIotlbOffset;
+    if (iotlb_off + 8u > kVtdRegisterWindowBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u64 drain_bits = 0ULL;
+    if ((info.cap_raw & kCapDrd) != 0ULL)
+        drain_bits |= kVtdIotlbDr;
+    if ((info.cap_raw & kCapDwd) != 0ULL)
+        drain_bits |= kVtdIotlbDw;
+
+    u64 req = kIotlbIvt | drain_bits;
+    if (global)
+    {
+        req |= kIotlbIirgGlobal;
+    }
+    else if (addr_mask_order == kVtdIotlbDomainOnlyOrder)
+    {
+        req |= kVtdIotlbIirgDomain | (static_cast<u64>(domain_id) << kVtdIotlbDidShift);
+    }
+    else
+    {
+        const u64 iva = (iova & ~0xFFFULL) | static_cast<u64>(addr_mask_order & 0x3Fu);
+        WriteReg64(mmio, iva_off, iva);
+        req |= kVtdIotlbIirgPage | (static_cast<u64>(domain_id) << kVtdIotlbDidShift);
+    }
+
+    WriteReg64(mmio, iotlb_off, req);
+    if (wait_hw_ready && !SpinUntilReg64Clear(mmio, iotlb_off, kIotlbIvt))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    return {};
+}
+
+void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context)
+{
+    if (!VtdAvailable())
+        return;
+
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        void* mmio = g_iommus[i].register_mmio;
+        if (mmio == nullptr)
+            continue;
+        if ((ReadReg32(mmio, vtd::kRegGsts) & vtd::kGstsTes) == 0u)
+            continue;
+        if (inv_context)
+        {
+            (void)VtdInvalidateContextCacheOnMmio(g_iommus[i], domain_id, /*global=*/g_iommus[i].caching_mode,
+                                                  /*wait_hw_ready=*/true);
+        }
+        (void)VtdInvalidateIotlbOnMmio(g_iommus[i], domain_id, 0ULL, kVtdIotlbDomainOnlyOrder,
+                                       /*global=*/g_iommus[i].caching_mode, /*wait_hw_ready=*/true);
+    }
+}
+
+::duetos::core::Result<void> VtdProgramOneMmio(const VtdIommuInfo& info, u64 root_table_phys, u32 bsp_apic_id,
+                                               u8 fault_vector, bool wait_hw_ready, bool* disabled_preenabled_out)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (disabled_preenabled_out != nullptr)
+        *disabled_preenabled_out = false;
+    if (mmio == nullptr || root_table_phys == 0ULL || (root_table_phys & 0xFFFULL) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 gsts = ReadReg32(mmio, kRegGsts);
+    if ((gsts & kGstsTes) != 0u)
+    {
+        const u64 cur_rtaddr = ReadReg64(mmio, kRegRtaddr) & ~0xFFFULL;
+        if (cur_rtaddr == (root_table_phys & ~0xFFFULL))
+        {
+            // Already enabled with OUR root table — idempotent.
+            VtdArmFaultIrqOnMmio(info, bsp_apic_id, fault_vector);
+            return {};
+        }
+
+        // BIOS/UEFI pre-boot DMA protection left translation enabled with a
+        // foreign root table. Cleanly disable translation before reprogramming.
+        auto dis_r = VtdDisableTranslationOnMmio(info, wait_hw_ready);
+        if (!dis_r.has_value())
+            return dis_r;
+        if (disabled_preenabled_out != nullptr)
+            *disabled_preenabled_out = true;
     }
 
     // 1. RTADDR write. Bit 11 = 0 selects legacy root format.
     WriteReg64(mmio, kRegRtaddr, root_table_phys);
 
-    // 2. GCMD = (current sticky bits) | SRTP. RMW pattern: read
-    //    GSTS, mask to sticky bits, OR in the one-shot command,
-    //    write to GCMD. Poll GSTS.RTPS until it flips to 1.
+    // 2. GCMD = (current sticky bits) | SRTP; poll GSTS.RTPS until set.
     const u32 sticky_before = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
     WriteReg32(mmio, kRegGcmd, sticky_before | kGcmdSrtp);
-    if (!SpinUntilReg32(mmio, kRegGsts, kGstsRtps, kGstsRtps))
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsRtps, kGstsRtps))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
-    // 3. Context-cache global invalidate. Required by spec between
-    //    SRTP and TE because the IOMMU may have stale entries from
-    //    a prior root table.
-    const u64 ccmd_request = kCcmdIcc | kCcmdCirgGlobal;
-    WriteReg64(mmio, kRegCcmd, ccmd_request);
-    if (!SpinUntilReg64Clear(mmio, kRegCcmd, kCcmdIcc))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    // 2b. Optional write-buffer flush if CAP.RWBF is set.
+    if ((info.cap_raw & kCapRwbf) != 0ULL)
+    {
+        const u32 sticky_wbf = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
+        WriteReg32(mmio, kRegGcmd, sticky_wbf | kGcmdWbf);
+        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsWbfs, 0u))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
 
-    // 4. IOTLB global invalidate. The IOTLB register pair lives at
-    //    register-base + IRO (offset cached during decode). Write
-    //    IOTLB_REG with IVT + global granularity; poll IVT to clear.
-    const u32 iotlb_off = info.iotlb_register_offset + kRegIotlbOffset;
-    const u64 iotlb_request = kIotlbIvt | kIotlbIirgGlobal;
-    WriteReg64(mmio, iotlb_off, iotlb_request);
-    if (!SpinUntilReg64Clear(mmio, iotlb_off, kIotlbIvt))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    // 3. Context-cache global invalidate.
+    auto ctx_r = VtdInvalidateContextCacheOnMmio(info, 0u, /*global=*/true, wait_hw_ready);
+    if (!ctx_r.has_value())
+        return ctx_r;
 
-    // 5. Translation Enable. Preserves any other sticky bits the
-    //    firmware may have already set (rare but possible).
+    // 4. IOTLB global invalidate.
+    auto iotlb_r = VtdInvalidateIotlbOnMmio(info, 0u, 0ULL, kVtdIotlbDomainOnlyOrder, /*global=*/true, wait_hw_ready);
+    if (!iotlb_r.has_value())
+        return iotlb_r;
+
+    // 5. Translation Enable.
     const u32 sticky_now = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
     WriteReg32(mmio, kRegGcmd, sticky_now | kGcmdTe);
-    if (!SpinUntilReg32(mmio, kRegGsts, kGstsTes, kGstsTes))
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsTes, kGstsTes))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
-    // 6. Program FEADDR/FEUADDR/FEDATA, clear sticky FSTS/FRCD faults, and
-    //    unmask FECTL.IM so future DMA faults raise the IDT fault vector.
+    // 6. Arm primary fault event interrupt.
     VtdArmFaultIrqOnMmio(info, bsp_apic_id, fault_vector);
-
-    arch::SerialWrite("[vtd] iommu[base=");
-    SerialWriteHex64(info.register_base_phys);
-    arch::SerialWrite("] translation ENABLED (root=");
-    SerialWriteHex64(root_table_phys);
-    arch::SerialWrite(" fault_vec=");
-    SerialWriteHex64(fault_vector);
-    arch::SerialWrite(")\n");
     return {};
 }
-#endif
 
-} // namespace
+VtdIrte EncodeVtdIrte(const VtdIrteConfig& cfg)
+{
+    VtdIrte irte{};
+    u64 lo = 0ULL;
+    if (cfg.present)
+        lo |= (1ULL << 0u);
+    if (cfg.fpd)
+        lo |= (1ULL << 1u);
+    if (cfg.logical_dest)
+        lo |= (1ULL << 2u);
+    if (cfg.redir_hint)
+        lo |= (1ULL << 3u);
+    if (cfg.level_trigger)
+        lo |= (1ULL << 4u);
+    lo |= (static_cast<u64>(static_cast<u8>(cfg.delivery_mode) & 0x7u) << 5u);
+    lo |= (static_cast<u64>(cfg.vector) << 16u);
+    if (cfg.x2apic)
+        lo |= (static_cast<u64>(cfg.dest_apic_id) << 32u);
+    else
+        lo |= ((static_cast<u64>(cfg.dest_apic_id) & 0xFFULL) << 40u);
+
+    u64 hi = static_cast<u64>(cfg.source_id);
+    hi |= (static_cast<u64>(cfg.sq & 0x3u) << 16u);
+    hi |= (static_cast<u64>(static_cast<u8>(cfg.svt) & 0x3u) << 18u);
+
+    irte.lo = lo;
+    irte.hi = hi;
+    return irte;
+}
+
+VtdIrteConfig DecodeVtdIrte(const VtdIrte& irte, bool x2apic)
+{
+    VtdIrteConfig cfg{};
+    cfg.present = (irte.lo & (1ULL << 0u)) != 0ULL;
+    cfg.fpd = (irte.lo & (1ULL << 1u)) != 0ULL;
+    cfg.logical_dest = (irte.lo & (1ULL << 2u)) != 0ULL;
+    cfg.redir_hint = (irte.lo & (1ULL << 3u)) != 0ULL;
+    cfg.level_trigger = (irte.lo & (1ULL << 4u)) != 0ULL;
+    cfg.delivery_mode = static_cast<VtdIrteDeliveryMode>((irte.lo >> 5u) & 0x7ULL);
+    cfg.vector = static_cast<u8>((irte.lo >> 16u) & 0xFFULL);
+    cfg.x2apic = x2apic;
+    if (x2apic)
+        cfg.dest_apic_id = static_cast<u32>((irte.lo >> 32u) & 0xFFFFFFFFULL);
+    else
+        cfg.dest_apic_id = static_cast<u32>((irte.lo >> 40u) & 0xFFULL);
+
+    cfg.source_id = static_cast<u16>(irte.hi & 0xFFFFULL);
+    cfg.sq = static_cast<u8>((irte.hi >> 16u) & 0x3ULL);
+    cfg.svt = static_cast<VtdIrteSvt>((irte.hi >> 18u) & 0x3ULL);
+    return cfg;
+}
+
+::duetos::core::Result<u64> VtdComputeIrtaReg(u64 table_phys, u32 num_entries, bool enable_x2apic_eime)
+{
+    if (table_phys == 0ULL || (table_phys & 0xFFFULL) != 0ULL || table_phys >= (1ULL << 52))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (num_entries < 2u || num_entries > 65536u || (num_entries & (num_entries - 1u)) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u32 size_exp = 0u;
+    u32 n = num_entries >> 1u;
+    while (n > 1u)
+    {
+        n >>= 1u;
+        ++size_exp;
+    }
+
+    const u64 reg = (table_phys & kVtdIrtaPhysMask) | (enable_x2apic_eime ? kVtdIrtaEime : 0ULL) |
+                    (static_cast<u64>(size_exp) & kVtdIrtaSizeMask);
+    return reg;
+}
+
+bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool require_x2apic)
+{
+    // Intel VT-d requires both ECAP.IR and ECAP.QI (Queued Invalidation) for IRTE flushes.
+    if (!info.intr_remap || !info.queued_invalidation)
+        return false;
+    if ((dmar_header_flags & kVtdDmarFlagIntrRemap) == 0u)
+        return false;
+    if (require_x2apic)
+    {
+        if (!info.extended_intr_mode)
+            return false;
+        if ((dmar_header_flags & kVtdDmarFlagX2ApicOptOut) != 0u)
+            return false;
+    }
+    return true;
+}
 
 void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
 {
@@ -585,8 +810,7 @@ u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, boo
 #endif
     }
 
-    // RW1C sticky overflow / error status bits (PPF clears in hardware once
-    // all valid FRCD entries are acknowledged above).
+    // RW1C sticky overflow / error status bits.
     const u32 clear_bits = fsts & kFstsClearMask;
     if (clear_bits != 0u)
     {
@@ -664,7 +888,9 @@ VtdFaultStats VtdFaultStatsSnapshot()
 
     for (u32 i = 0; i < g_iommu_count; ++i)
     {
-        auto r = ProgramOneIommu(g_iommus[i], root_phys, bsp_apic_id, g_fault_irq_vector);
+        bool disabled_preenabled = false;
+        auto r = VtdProgramOneMmio(g_iommus[i], root_phys, bsp_apic_id, g_fault_irq_vector, /*wait_hw_ready=*/true,
+                                   &disabled_preenabled);
         if (!r.has_value())
         {
             arch::SerialWrite("[vtd] iommu[");
@@ -672,6 +898,19 @@ VtdFaultStats VtdFaultStatsSnapshot()
             arch::SerialWrite("] program FAILED — leaving translation off\n");
             return r;
         }
+        if (disabled_preenabled)
+        {
+            arch::SerialWrite("[vtd] iommu[base=");
+            SerialWriteHex64(g_iommus[i].register_base_phys);
+            arch::SerialWrite("] disabled BIOS pre-enabled translation before re-init\n");
+        }
+        arch::SerialWrite("[vtd] iommu[base=");
+        SerialWriteHex64(g_iommus[i].register_base_phys);
+        arch::SerialWrite("] translation ENABLED (root=");
+        SerialWriteHex64(root_phys);
+        arch::SerialWrite(" fault_vec=");
+        SerialWriteHex64(g_fault_irq_vector);
+        arch::SerialWrite(")\n");
     }
     g_fault_irq_armed = true;
     return {};
@@ -702,9 +941,8 @@ void VtdFaultSelfTest()
 {
 #if !defined(DUETOS_HOST_TEST)
     using ::duetos::core::PanicWithValue;
-    // Synthetic FRCD: F=1, reason=0x05, SID=0x0010 (00:02.0), addr bits.
     const u64 high = (1ULL << 63) | (0x05ULL << 32) | 0x0010ULL;
-    const u64 low = 0x0000000012345678ULL; // low 12 bits dropped from addr
+    const u64 low = 0x0000000012345678ULL;
     const VtdFaultRecord r = VtdDecodeFault(low, high);
     if (!r.valid)
         PanicWithValue("drivers/iommu", "fault F-bit not decoded", 0);
@@ -714,7 +952,6 @@ void VtdFaultSelfTest()
         PanicWithValue("drivers/iommu", "fault SID decode wrong", r.sid);
     if (r.addr != 0x0000000012345000ULL)
         PanicWithValue("drivers/iommu", "fault addr decode wrong", r.addr);
-    // F=0 ⇒ not a valid record regardless of the other fields.
     if (VtdDecodeFault(low, 0x05ULL << 32).valid)
         PanicWithValue("drivers/iommu", "F=0 decoded as valid", 1);
     arch::SerialWrite("[vtd-fault-selftest] PASS (FRCD reason/SID/addr decode)\n");
@@ -736,13 +973,11 @@ void VtdFaultIrqSelfTest()
     info.fault_record_offset = 0x400;
     info.num_fault_records = 4;
 
-    // Seed masked FECTL + sticky overflow/fault before arming.
     WriteReg32(fake_window, kRegFectl, kFectlIm);
     WriteReg32(fake_window, kRegFsts, kFstsPfo | kFstsPpf);
     WriteReg64(fake_window, 0x400, 0x00000000DEAD0000ULL);
     WriteReg64(fake_window, 0x408, kFrcdFaultBit | (0x06ULL << 32) | 0x0028ULL);
 
-    // Arm fault IRQ for BSP APIC ID 0x03 on kVtdFaultIrqVector (0x58).
     VtdArmFaultIrqOnMmio(info, 0x03u, kVtdFaultIrqVector);
 
     if (ReadReg32(fake_window, kRegFeaddr) != MakeFeaddr(0x03u))
@@ -758,7 +993,6 @@ void VtdFaultIrqSelfTest()
     if (ReadReg32(fake_window, kRegFsts) != kFstsPfo)
         PanicWithValue("drivers/iommu", "pre-arm FSTS RW1C clear mismatch", ReadReg32(fake_window, kRegFsts));
 
-    // Inject a runtime fault and drain via VtdDrainFaultsOnMmio (same path as VtdHandleFaultIrq).
     WriteReg32(fake_window, kRegFsts, kFstsPpf | kFstsPfo);
     WriteReg64(fake_window, 0x400, 0x00000000BEEF1234ULL);
     WriteReg64(fake_window, 0x408, kFrcdFaultBit | (0x07ULL << 32) | 0x0108ULL);
@@ -777,7 +1011,6 @@ void VtdFaultIrqSelfTest()
     if (ReadReg64(fake_window, 0x408) != kFrcdFaultBit)
         PanicWithValue("drivers/iommu", "fault-IRQ FRCD RW1C clear missing", ReadReg64(fake_window, 0x408));
 
-    // Verify VtdHandleFaultIrq updates counters safely even with saved/restored live state.
     const u64 saved_irqs = AtomicLoadU64(&g_fault_irq_count);
     const u64 saved_drained = AtomicLoadU64(&g_faults_drained_total);
     const u64 saved_ovf = AtomicLoadU64(&g_fault_overflows_total);
@@ -821,10 +1054,10 @@ void VtdResetForHostTest()
         g_iommus[i] = {};
     g_iommu_count = 0;
     g_initialized = false;
-    g_fault_irq_count = 0;
-    g_faults_drained_total = 0;
-    g_fault_overflows_total = 0;
-    g_fault_irq_serial_logs = 0;
+    std::atomic_ref<u64>(g_fault_irq_count).store(0ULL, std::memory_order_relaxed);
+    std::atomic_ref<u64>(g_faults_drained_total).store(0ULL, std::memory_order_relaxed);
+    std::atomic_ref<u64>(g_fault_overflows_total).store(0ULL, std::memory_order_relaxed);
+    std::atomic_ref<u64>(g_fault_irq_serial_logs).store(0ULL, std::memory_order_relaxed);
     StoreLastFaultRecord(VtdFaultRecord{});
     g_fault_irq_vector = kVtdFaultIrqVector;
     g_fault_irq_installed = false;

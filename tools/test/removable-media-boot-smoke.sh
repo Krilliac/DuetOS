@@ -17,6 +17,11 @@ readonly STATIC_IP="${DUETOS_STATIC_IP-192.0.2.2/30}"
 readonly STATIC_IFACE="${DUETOS_STATIC_IFACE:-0}"
 readonly STATIC_GATEWAY="${DUETOS_GATEWAY-192.0.2.1}"
 readonly STATIC_DNS="${DUETOS_DNS:-}"
+readonly SAFE_MODE="${DUETOS_SAFE_MODE:-0}"
+readonly NO_DISK_WRITE="${DUETOS_NO_DISK_WRITE:-0}"
+readonly LOG_PARTITION_MIB="${DUETOS_LOG_PARTITION_MIB:-}"
+readonly EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
+readonly UEFI_DIRECT="${DUETOS_UEFI_DIRECT:-}"
 
 for tool in qemu-system-x86_64 timeout; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -53,6 +58,21 @@ readonly SERIAL_LOG="${TMP_DIR}/serial.log"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 BUILDER_ARGS=(--kernel "${KERNEL_ELF}" --output "${IMAGE}" --size-mib 128 --boot-mode smoke)
+if [[ "${SAFE_MODE}" == "1" ]]; then
+    BUILDER_ARGS+=(--safe-mode)
+fi
+if [[ "${NO_DISK_WRITE}" == "1" ]]; then
+    BUILDER_ARGS+=(--no-disk-write)
+fi
+if [[ -n "${LOG_PARTITION_MIB}" ]]; then
+    BUILDER_ARGS+=(--log-partition-mib "${LOG_PARTITION_MIB}")
+fi
+if [[ -n "${EXTRA_CMDLINE}" ]]; then
+    BUILDER_ARGS+=(--extra-cmdline "${EXTRA_CMDLINE}")
+fi
+if [[ -n "${UEFI_DIRECT}" ]]; then
+    BUILDER_ARGS+=(--uefi-direct "${UEFI_DIRECT}")
+fi
 if [[ -n "${STATIC_IP}" ]]; then
     BUILDER_ARGS+=(--static-ip "${STATIC_IP}" --static-iface "${STATIC_IFACE}")
     [[ -z "${STATIC_GATEWAY}" ]] || BUILDER_ARGS+=(--gateway "${STATIC_GATEWAY}")

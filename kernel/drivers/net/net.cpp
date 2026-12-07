@@ -30,6 +30,7 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/fma/ereport.h"
 #include "drivers/net/bcm43xx.h"
+#include "drivers/net/intel_wired.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
 #include "drivers/net/pcnet.h"
@@ -152,10 +153,9 @@ struct VendorEntry
 };
 
 constexpr VendorEntry kVendors[] = {
-    {kVendorIntel, "Intel"},           {kVendorRealtek, "Realtek"},
-    {kVendorBroadcom, "Broadcom"},     {kVendorAmd, "AMD"},
-    {kVendorMarvell, "Marvell"},       {kVendorMellanox, "Mellanox"},
-    {kVendorRedHatVirt, "virtio-net"}, {kVendorMediaTek, "MediaTek"},
+    {kVendorIntel, "Intel"},       {kVendorRealtek, "Realtek"},       {kVendorBroadcom, "Broadcom"},
+    {kVendorAmd, "AMD"},           {kVendorMarvell, "Marvell"},       {kVendorAquantia, "Aquantia"},
+    {kVendorMellanox, "Mellanox"}, {kVendorRedHatVirt, "virtio-net"}, {kVendorMediaTek, "MediaTek"},
     {kVendorIttim, "ITTIM"},
 };
 
@@ -1141,6 +1141,9 @@ bool RunVendorProbe(NicInfo& n, u32 iface_index)
     case kVendorBroadcom:
         family = BroadcomNicTag(n.device_id, n.subsystem_vendor_id, n.subsystem_device_id, n.subsystem_known);
         break;
+    case kVendorAquantia:
+        family = AquantiaNicTag(n.device_id);
+        break;
     case kVendorRedHatVirt:
         family = VirtioNetTag(n.device_id);
         break;
@@ -1168,6 +1171,13 @@ bool RunVendorProbe(NicInfo& n, u32 iface_index)
         // MMIO. E1000BringUp enables PCI memory decode before its sole
         // post-reset MAC/status read; every other Intel family is inventory.
         brought_up = E1000BringUp(n, iface_index);
+    }
+    else if (n.vendor_id == kVendorIntel && nic_ids::IntelWiredExtendedProbeEligible(n.device_id))
+    {
+        // Verified modern Intel igb/igc/I219 BAR0 probe, MAC/STATUS decode,
+        // and BME-off descriptor-ring / MSI-X scaffold.
+        (void)IntelWiredBringUp(n, iface_index);
+        brought_up = n.driver_online;
     }
     // Wireless dispatch — order matters only insofar as each `Matches`
     // is keyed off vendor_id, so at most one will fire per NIC.
@@ -1345,30 +1355,56 @@ bool NicRecordIsWireless(const NicInfo& nic)
         // metadata records BAR2 for future split backends, but its safe-probe
         // gate is closed, so no speculative register read occurs.
         nic.mmio_bar = d.vendor_id == kVendorRealtek ? nic_ids::RealtekWirelessPreferredMmioBar(d.device_id) : 0;
-        if (d.vendor_id == kVendorRealtek && nic_ids::Realtek8125BringUpEligible(d.device_id, d.subsystem_vendor_id,
-                                                                                 d.subsystem_device_id, d.revision_id))
-            nic.mmio_bar = 0;
+        const bool is_intel_e1000 = d.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(d.device_id);
+        const bool is_intel_wired =
+            d.vendor_id == kVendorIntel && nic_ids::IntelWiredExtendedProbeEligible(d.device_id);
+        const bool is_rtl8125 =
+            d.vendor_id == kVendorRealtek && nic_ids::Realtek8125BringUpEligible(d.device_id, d.subsystem_vendor_id,
+                                                                                 d.subsystem_device_id, d.revision_id);
         const bool requires_mapped_mmio =
-            (d.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(d.device_id)) ||
-            (d.vendor_id == kVendorRealtek &&
-             nic_ids::Realtek8125BringUpEligible(d.device_id, d.subsystem_vendor_id, d.subsystem_device_id,
-                                                 d.revision_id)) ||
-            IwlwifiMatches(d.vendor_id, d.device_id) || Rtl88xxMatches(d.vendor_id, d.device_id) ||
-            Bcm43xxMatches(nic) || Mt76Matches(d.vendor_id, d.device_id);
+            is_intel_e1000 || is_intel_wired || is_rtl8125 || IwlwifiMatches(d.vendor_id, d.device_id) ||
+            Rtl88xxMatches(d.vendor_id, d.device_id) || Bcm43xxMatches(nic) || Mt76Matches(d.vendor_id, d.device_id);
         if (requires_mapped_mmio)
         {
             if (!DisablePciBusMasterForProbe(d.addr))
             {
                 KLOG_ERROR_V("drivers/net", "could not disarm NIC before BAR sizing", nic.device_id);
             }
+            else if (is_rtl8125)
+            {
+                // Realtek RTL8125/8125BG/8125D/8126 expose MMIO on BAR2 on most
+                // motherboards, BAR4 on some RTL8125D/8126 boards, and BAR0 only
+                // on synthetic/legacy layouts. Prefer BAR2 -> BAR4 -> BAR0.
+                const pci::Bar bar2 = pci::PciReadBar(d.addr, 2);
+                const pci::Bar bar4 = pci::PciReadBar(d.addr, 4);
+                const pci::Bar bar0 = pci::PciReadBar(d.addr, 0);
+                const rtl8125::contract::BarCandidate candidates[3] = {
+                    {2, bar2.address, bar2.size, bar2.is_io, bar2.is_64bit},
+                    {4, bar4.address, bar4.size, bar4.is_io, bar4.is_64bit},
+                    {0, bar0.address, bar0.size, bar0.is_io, bar0.is_64bit},
+                };
+                const u8 selected_bar = rtl8125::contract::SelectMmioBar(candidates, 3);
+                if (selected_bar != rtl8125::contract::kInvalidBar)
+                {
+                    const pci::Bar& chosen = (selected_bar == 2) ? bar2 : (selected_bar == 4) ? bar4 : bar0;
+                    nic.mmio_bar = selected_bar;
+                    nic.mmio_phys = chosen.address;
+                    constexpr u64 kMmioCap = 2ULL * 1024 * 1024;
+                    const u64 map_bytes = (chosen.size > kMmioCap) ? kMmioCap : chosen.size;
+                    nic.mmio_virt = AcquireNicMmioMapping(d.addr, nic.mmio_bar, chosen.address, map_bytes);
+                    if (nic.mmio_virt != nullptr)
+                        nic.mmio_size = map_bytes;
+                }
+            }
             else
             {
                 const pci::Bar bar = pci::PciReadBar(d.addr, nic.mmio_bar);
-                const u64 minimum_bytes =
-                    (d.vendor_id == kVendorIntel && nic_ids::IntelE1000BringUpEligible(d.device_id))
-                        ? kE1000MinimumMmioBytes
-                        : 1;
-                if (bar.size >= minimum_bytes && !bar.is_io)
+                const u64 minimum_bytes = is_intel_e1000 ? kE1000MinimumMmioBytes
+                                          : is_intel_wired
+                                              ? intel_wired_contract::MinimumBar0Bytes(
+                                                    intel_wired_contract::GenerationFromDeviceId(d.device_id))
+                                              : 1;
+                if (bar.size >= minimum_bytes && !bar.is_io && bar.address != 0)
                 {
                     nic.mmio_phys = bar.address;
                     constexpr u64 kMmioCap = 2ULL * 1024 * 1024;
@@ -1714,8 +1750,15 @@ bool E1000SuspendPrepare()
     const bool pcnet_quiesced = PcnetQuiesceAll();
     const bool e1000_quiesced = E1000QuiesceAll();
     const bool rtl8125_quiesced = Rtl8125QuiesceAll();
+    const bool intel_wired_quiesced = IntelWiredQuiesceAll();
     const bool virtio_net_quiesced = ::duetos::drivers::virtio::VirtioNetQuiesce();
     if (unsupported_online || !pcnet_quiesced || !e1000_quiesced || !rtl8125_quiesced || !virtio_net_quiesced)
+    {
+        sync::SpinLockGuard guard(g_nic_registry_lock);
+        g_nic_registry_state = NicRegistryState::Quarantined;
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    }
+    if (!intel_wired_quiesced)
     {
         sync::SpinLockGuard guard(g_nic_registry_lock);
         g_nic_registry_state = NicRegistryState::Quarantined;
@@ -1829,17 +1872,24 @@ void NetHealthPoll()
     E1000HealthPoll();
     PcnetHealthPoll();
     Rtl8125HealthPoll();
+    IntelWiredHealthPoll();
 }
 
 void NetSurpriseRemovalSelfTest()
 {
+    const auto rtl_2500 = rtl8125::contract::DecodePhyStatus(u16{0x0403u});
+    const auto igc_2500 = intel_wired_contract::DecodeStatus(intel_wired_contract::Generation::Igc, 0x00400083u);
     const bool ok = !E1000StatusGone(0x00000083u) && E1000StatusGone(kNicMmioGone) && E1000StatusLinkUp(0x00000082u) &&
                     !E1000StatusLinkUp(0x00000080u) && !E1000StatusLinkUp(kNicMmioGone) &&
                     !pcnet_contract::Csr0IoGone(0x00000133u) && pcnet_contract::Csr0IoGone(pcnet_contract::kIoGone) &&
                     pcnet_contract::Csr0IoGone(0x0000FFFFu) && !rtl8125::contract::MmioWordGone(0x0000000Eu) &&
                     rtl8125::contract::MmioWordGone(rtl8125::contract::kMmioGone) &&
                     rtl8125::contract::PhyStatusLinkUp(0x02u) && !rtl8125::contract::PhyStatusLinkUp(0x00u) &&
-                    !rtl8125::contract::PhyStatusLinkUp(0xFFu);
+                    !rtl8125::contract::PhyStatusLinkUp(0xFFu) && rtl_2500.link_up && rtl_2500.speed_mbps == 2500u &&
+                    !rtl8125::contract::DecodePhyStatus(u16{0xFFFFu}).link_up &&
+                    intel_wired_contract::StatusGone(intel_wired_contract::kMmioGone) && igc_2500.valid &&
+                    igc_2500.link_up && igc_2500.speed_mbps == 2500u &&
+                    !intel_wired_contract::DecodeStatus(intel_wired_contract::Generation::Igc, kNicMmioGone).valid;
     if (!ok)
     {
         arch::SerialWrite("[net] self-test FAILED: surprise-removal predicate misclassified\n");
@@ -1951,12 +2001,19 @@ const char* RealtekNicTag(u16 device_id)
 
 const char* BroadcomNicTag(u16 device_id, u16 subsystem_vendor_id, u16 subsystem_device_id, bool subsystem_known)
 {
-    // bcm57xx wired (tg3 family — gigabit ethernet).
-    if (device_id >= 0x1600 && device_id <= 0x16FF)
-        return "bcm57xx-tg3";
+    // bcm57xx wired (tg3 family — explicit Linux tg3 PCI ID table).
+    const char* wired = nic_ids::BroadcomWiredTag(device_id);
+    if (wired != nullptr)
+        return wired;
     const char* wifi =
         nic_ids::BroadcomWirelessTagFromIdentity(device_id, subsystem_vendor_id, subsystem_device_id, subsystem_known);
     return wifi != nullptr ? wifi : "broadcom-unknown";
+}
+
+const char* AquantiaNicTag(u16 device_id)
+{
+    const char* wired = nic_ids::AquantiaWiredTag(device_id);
+    return wired != nullptr ? wired : "aquantia-unknown";
 }
 
 const char* VirtioNetTag(u16 device_id)

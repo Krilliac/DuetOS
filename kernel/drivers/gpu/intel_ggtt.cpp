@@ -18,16 +18,31 @@
 namespace duetos::drivers::gpu::intel
 {
 
-// Compile-time proof of the PTE encoder.
+// Compile-time proof of the 64-bit GGTT PTE encoder across Gen9–Xe2.
 static_assert(EncodeGgttPte(0x12345000ull) == 0x12345001ull, "ggtt pte present + addr");
 static_assert(EncodeGgttPte(0) == 0x1ull, "ggtt pte present on null");
 static_assert(EncodeGgttPte(0x12345ABCull) == 0x12345001ull, "ggtt pte page-aligns the address");
-static_assert((EncodeGgttPte(0x1000ull) & (1ull << 1)) == 0, "ggtt pte LM bit stays clear for iGPU");
+static_assert((EncodeGgttPte(0x1000ull) & kGgttLocalMem) == 0, "ggtt pte LM bit stays clear for iGPU");
+static_assert((EncodeGgttPte(0xFFFF000012345000ull) >> 48) == 0, "ggtt pte masks upper bits [63:48]");
+static_assert(EncodeGgttPteForGen(0x00003FFF12345000ull, IntelGpuGen::Gen9) == 0x00003FFF12345001ull, "gen9 46-bit pa");
+static_assert(EncodeGgttPteForGen(0x0000800012345000ull, IntelGpuGen::Gen12XeLp) == 0x0000800012345001ull,
+              "gen12 48-bit pa");
+static_assert(EncodeGgttPteForGen(0x12345000ull, IntelGpuGen::XeHpgAlchemist, 0u, true) == 0x12345003ull,
+              "dg2 local mem bit");
+static_assert(EncodeGgttPteForGen(0x12345000ull, IntelGpuGen::XeLpgMeteorLake, 2u, false) == 0x12345011ull,
+              "mtl pat[1:0] bits 4:3");
+static_assert(EncodeGgttPteForGen(0x12345000ull, IntelGpuGen::Xe2Battlemage, 5u, false) ==
+                  (0x12345009ull | kGgttXe2PatBit2),
+              "xe2 pat[2:0] bits 52 + 4:3");
+static_assert(GgttPhysAddrSupported(0x00003FFFFFFFF000ull, IntelGpuGen::Gen9), "gen9 max 46-bit pa");
+static_assert(!GgttPhysAddrSupported(0x0000400000000000ull, IntelGpuGen::Gen9), "gen9 rejects >46-bit pa");
+static_assert(GgttPhysAddrSupported(0x0000FFFFFFFFF000ull, IntelGpuGen::Xe2Battlemage), "xe2 max 48-bit pa");
 
 namespace
 {
 
 bool g_ready = false;
+IntelGpuGen g_gen = IntelGpuGen::Unknown;
 u64 g_gtt_offset = 0; // byte offset of the PTE table within BAR0
 u64 g_va_lo_idx = 0;  // first slot of our high window
 u64 g_va_hi_idx = 0;  // one past the last slot
@@ -40,11 +55,18 @@ u64 GgttInit(const GpuInfo& g)
 {
     if (g_ready)
         return g_va_hi_idx - g_va_lo_idx;
-    if (g.mmio_virt == nullptr || g.mmio_size < 0x400000)
+    if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live || g.mmio_size < 0x400000)
     {
-        KLOG_WARN("drivers/gpu/intel", "GGTT: BAR0 unmapped or < 4 MiB — init skipped");
+        KLOG_WARN("drivers/gpu/intel", "GGTT: BAR0 unmapped, non-Intel, or < 4 MiB — init skipped");
         return 0;
     }
+    const ForcewakeProfile prof = IntelForcewakeProfile(g.device_id);
+    if (!prof.verified_gen)
+    {
+        KLOG_WARN_V("drivers/gpu/intel", "GGTT: unverified Intel device_id — init skipped", g.device_id);
+        return 0;
+    }
+    g_gen = prof.gen;
 
     // PTEs occupy the upper half of BAR0 (GTTMMADR). One 8-byte PTE
     // per 4 KiB of GPU VA.
@@ -65,8 +87,14 @@ u64 GgttInit(const GpuInfo& g)
         KLOG_WARN("drivers/gpu/intel", "GGTT: scratch page alloc failed");
         return 0;
     }
+    if (!GgttPhysAddrSupported(sr.value().phys, g_gen))
+    {
+        mm::FreeDmaCoherent(sr.value());
+        KLOG_WARN("drivers/gpu/intel", "GGTT: scratch page phys exceeds generation PA width");
+        return 0;
+    }
     g_scratch = sr.value();
-    const u64 scratch_pte = EncodeGgttPte(g_scratch.phys);
+    const u64 scratch_pte = EncodeGgttPteForGen(g_scratch.phys, g_gen, /*pat_index=*/0u, /*local_mem=*/false);
     for (u64 i = g_va_lo_idx; i < g_va_hi_idx; ++i)
         IntelReg64Write(g, g_gtt_offset + i * 8, scratch_pte);
     (void)IntelReg64(g, g_gtt_offset + g_va_lo_idx * 8); // posting read flushes the WC writes
@@ -78,17 +106,19 @@ u64 GgttInit(const GpuInfo& g)
     arch::SerialWriteHex(g_va_hi_idx - g_va_lo_idx);
     arch::SerialWrite(" base_gva=");
     arch::SerialWriteHex(g_va_lo_idx * 0x1000ull);
+    arch::SerialWrite(" gen=");
+    arch::SerialWrite(prof.gen_name);
     arch::SerialWrite("\n");
     return g_va_hi_idx - g_va_lo_idx;
 }
 
 u64 GgttMapPage(const GpuInfo& g, u64 host_phys)
 {
-    if (!g_ready)
+    if (!g_ready || g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
         return 0;
-    if ((host_phys & 0xFFFull) != 0)
+    if (!GgttPhysAddrSupported(host_phys, g_gen))
     {
-        KLOG_WARN_V("drivers/gpu/intel", "GGTT map: phys not page-aligned", host_phys);
+        KLOG_WARN_V("drivers/gpu/intel", "GGTT map: phys unaligned or out of gen PA range", host_phys);
         return 0;
     }
     if (g_next_idx >= g_va_hi_idx)
@@ -97,7 +127,8 @@ u64 GgttMapPage(const GpuInfo& g, u64 host_phys)
         return 0;
     }
     const u64 idx = g_next_idx++;
-    IntelReg64Write(g, g_gtt_offset + idx * 8, EncodeGgttPte(host_phys));
+    IntelReg64Write(g, g_gtt_offset + idx * 8,
+                    EncodeGgttPteForGen(host_phys, g_gen, /*pat_index=*/0u, /*local_mem=*/false));
     (void)IntelReg64(g, g_gtt_offset + idx * 8); // posting read
     return idx * 0x1000ull;
 }
@@ -110,12 +141,15 @@ bool GgttReady()
 void IntelGgttSelfTest()
 {
     // Encoder already compile-proven above; this emits the grep-able
-    // sentinel and re-checks at runtime for completeness.
-    const bool ok = EncodeGgttPte(0x12345000ull) == 0x12345001ull && EncodeGgttPte(0) == 0x1ull &&
-                    EncodeGgttPte(0x12345ABCull) == 0x12345001ull && (EncodeGgttPte(0x1000ull) & (1ull << 1)) == 0;
+    // sentinel and re-checks at runtime across Gen9..Xe2 for completeness.
+    const bool ok =
+        EncodeGgttPte(0x12345000ull) == 0x12345001ull && EncodeGgttPte(0) == 0x1ull &&
+        EncodeGgttPte(0x12345ABCull) == 0x12345001ull && (EncodeGgttPte(0x1000ull) & kGgttLocalMem) == 0 &&
+        EncodeGgttPteForGen(0x12345000ull, IntelGpuGen::XeLpgMeteorLake, 2u, false) == 0x12345011ull &&
+        EncodeGgttPteForGen(0x12345000ull, IntelGpuGen::Xe2Battlemage, 5u, false) == (0x12345009ull | kGgttXe2PatBit2);
     if (ok)
     {
-        arch::SerialWrite("[gpu/intel/ggtt] selftest PASS (PTE encode compile-verified)\n");
+        arch::SerialWrite("[gpu/intel/ggtt] selftest PASS (Gen9..Xe2 64-bit PTE encode compile-verified)\n");
         return;
     }
     KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x6754u /* 'gt' */);

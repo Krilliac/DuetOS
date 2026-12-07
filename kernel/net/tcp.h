@@ -48,7 +48,8 @@ inline constexpr u32 kRcvBufBytes = 32768;
 inline constexpr u32 kSndBufBytes = 32768;
 inline constexpr u32 kSegmentBytes = 1460; ///< One MSS-sized segment payload buffer.
 inline constexpr u32 kDefaultMss = 1460;
-inline constexpr u32 kMaxRetries = 7; ///< RFC-6298: drop the connection after 7 retransmits.
+inline constexpr u32 kDefaultMssV6 = 1400; ///< IPv6 MSS: fits 14B Eth + 40B IPv6 + <=60B TCP + 1400B in 1514B.
+inline constexpr u32 kMaxRetries = 7;      ///< RFC-6298: drop the connection after 7 retransmits.
 
 // Default RTO bounds (ms). RFC-6298 §2.4 says min 1 s for the
 // initial RTO; we use 1 s to stay friendly to real networks. The
@@ -220,6 +221,16 @@ bool PeerClosed(TcbId id);
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
 bool GetPeerEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
 
+/// Native IPv6 TCP API (RFC 8200 / RFC 793). Shares the TCB table with IPv4
+/// without altering IPv4 lookup, hashing, or framing behavior.
+TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u32 backlog);
+TcbId AcceptNonblockingV6(TcbId listener, Ipv6Address* out_peer_ip6, u16* out_peer_port);
+TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 local_port,
+                const MacAddress* peer_mac_opt = nullptr);
+bool GetLocalEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
+bool GetPeerEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
+bool IsIpv6(TcbId id);
+
 /// Wait queues for blocking I/O at the socket layer.
 sched::WaitQueue* RecvWaitQueue(TcbId id);
 sched::WaitQueue* SendWaitQueue(TcbId id);
@@ -243,6 +254,12 @@ bool SetKeepAlive(TcbId id, bool on);
 
 void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
                u8 ip_ecn = 0);
+
+/// IPv6 TCP RX hook. Called from `Ipv6HandleIncoming` in `net/ipv6.cpp` after
+/// RFC 8200 fixed/extension header parsing, pseudo-header checksum validation,
+/// and IPv6 ingress firewall evaluation.
+void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6,
+                 const u8* tcp, u64 tcp_len, u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
 // Timer tick. The tcp-timer kernel task calls this every kTimerTickMs

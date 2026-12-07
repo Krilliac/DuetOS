@@ -184,6 +184,11 @@ reject, OOB-discard reject, hint counter advancement, flush.
 - **AHCI uses one command slot.** Read/write/flush/discard are
   all serial. NCQ slots 0..3 is the next throughput slice.
 
+## Wave 23 Real-Hardware Quirks & `no-disk-write` Safety
+
+- **NVMe 1.2–2.0 Quirks & Write Gate (`nvme_quirks.h`, `nvme.{h,cpp}`, `nvme_ns.h`):** Adds `NvmeQuirkTable` (`DisableApst`, `NoSanitize`, `CapQueueDepth`, `DisableHmb`, `ForcePmActive`), SMART/health/deadline policy helpers, and `NvmeSetNoDiskWrite(true)` enforcement for non-destructive hardware probe boots (`no-disk-write=1` / `hw-safe=1`).
+- **AHCI / SDHCI / USB Attached SCSI (`ahci.{h,cpp}`, `sdhci*.{h,cpp}`, `uas.h`):** Adds `AhciSetNoDiskWrite(true)` write blocking and USB Attached SCSI (`usb::uas`, Class `0x08`/`0x06`/`0x62`) IU + Pipe Usage descriptor contracts (`test_storage_hw_wave23`, `test_usb_storage_bt_wave23`; physical controller silicon remains unverified).
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

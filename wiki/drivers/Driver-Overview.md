@@ -105,12 +105,12 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 |-------|--------------|------|
 | `audio` | 5 | `kernel/drivers/audio/` |
 | `gpu` | 27 | `kernel/drivers/gpu/` |
-| `input` | 7 | `kernel/drivers/input/` |
+| `input` | 8 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
-| `net` | 22 | `kernel/drivers/net/` |
+| `net` | 23 | `kernel/drivers/net/` |
 | `npu` | 1 | `kernel/drivers/npu/` |
-| `pci` | 1 | `kernel/drivers/pci/` |
+| `pci` | 2 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `storage` | 6 | `kernel/drivers/storage/` |

@@ -1,5 +1,6 @@
 /*
- * DuetOS — AMD GFX9 CP microcode upload. See amd_cp_ucode.h.
+ * DuetOS — AMD GFX9/GFX10 CP microcode upload & GFX11/GFX12 PSP
+ * mediation gate. See amd_cp_ucode.h.
  *
  * Halt-mask constants proven at COMPILE time. The upload sequence is
  * gated on a live AMD BAR5 and unverified on silicon (no AMD model in
@@ -49,12 +50,14 @@ bool HasPrefix(const char* value, const char* prefix)
 AmdCpFirmwarePath AmdCpFirmwarePathForFamily(const char* family)
 {
     // The family tags are deliberately coarse strings from AmdGenTag:
-    // gfx9-*, gfx10-* / gfx10.3-*, and gfx11-*. Keep this parser narrow
-    // so a future GFX generation cannot silently enter an old upload path.
+    // gfx9-*, gfx10-* / gfx10.3-*, gfx11-* (RDNA 3), and gfx12-* /
+    // gfx1200 / gfx1201 (RDNA 4 / RX 9060 XT). Keep this parser narrow
+    // so a future GFX generation cannot silently enter an old direct
+    // host MMIO upload path.
     if (HasPrefix(family, "gfx9") || HasPrefix(family, "gfx10"))
         return AmdCpFirmwarePath::kDirectHostUpload;
-    if (HasPrefix(family, "gfx11"))
-        return AmdCpFirmwarePath::kPspRequired;
+    if (HasPrefix(family, "gfx11") || HasPrefix(family, "gfx12"))
+        return AmdCpFirmwarePath::kPspMediated;
     return AmdCpFirmwarePath::kUnsupported;
 }
 
@@ -64,8 +67,8 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
     {
     case AmdCpFirmwarePath::kDirectHostUpload:
         return "direct-host-upload";
-    case AmdCpFirmwarePath::kPspRequired:
-        return "psp-required";
+    case AmdCpFirmwarePath::kPspMediated:
+        return "psp-mediated";
     case AmdCpFirmwarePath::kUnsupported:
     default:
         return "unsupported";
@@ -154,7 +157,10 @@ void AmdCpUcodeSelfTest()
         AmdCpFirmwarePathForFamily("gfx9-raven") == AmdCpFirmwarePath::kDirectHostUpload &&
         AmdCpFirmwarePathForFamily("gfx10-navi1x") == AmdCpFirmwarePath::kDirectHostUpload &&
         AmdCpFirmwarePathForFamily("gfx10.3-navi2x") == AmdCpFirmwarePath::kDirectHostUpload &&
-        AmdCpFirmwarePathForFamily("gfx11-navi3x") == AmdCpFirmwarePath::kPspRequired &&
+        AmdCpFirmwarePathForFamily("gfx11-navi3x") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx12-navi4x") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx12-rdna4") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx1200") == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForFamily("amd-pre-gfx9-or-unknown") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily(nullptr) == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("") == AmdCpFirmwarePath::kUnsupported &&

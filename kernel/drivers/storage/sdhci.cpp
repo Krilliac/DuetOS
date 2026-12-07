@@ -975,4 +975,647 @@ u64 Adma2TotalBytes64(const Adma2Desc64* descs, u32 count)
     return total;
 }
 
+Adma2Mode SelectAdma2Mode(const Capabilities& caps, bool v4_enabled)
+{
+    if (!caps.supports_adma2)
+    {
+        return Adma2Mode::None;
+    }
+    if (v4_enabled && caps.v4_capable && caps.supports_64bit_v4)
+    {
+        return Adma2Mode::Bit64V4;
+    }
+    if (caps.supports_64bit_v3)
+    {
+        return Adma2Mode::Bit64V3;
+    }
+    return Adma2Mode::Bit32;
+}
+
+SdhciStatus BuildAdma2Descriptors64V3(const Adma2ScatterSegment* segs, u32 seg_count, Adma2Desc64V3* out_descs,
+                                      u32 max_descs, u32* out_count, bool interrupt_on_end)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0u;
+    }
+    if (segs == nullptr || seg_count == 0u || out_descs == nullptr || max_descs == 0u || out_count == nullptr)
+    {
+        return SdhciStatus::InvalidArg;
+    }
+
+    u32 written = 0u;
+    for (u32 s = 0u; s < seg_count; ++s)
+    {
+        u64 cur = segs[s].phys_addr;
+        u32 rem = segs[s].length;
+        if (rem == 0u)
+        {
+            return SdhciStatus::InvalidArg;
+        }
+        if ((cur & 3ULL) != 0ULL)
+        {
+            return SdhciStatus::InvalidAlignment;
+        }
+        if (cur > (0xFFFFFFFFFFFFFFFFULL - static_cast<u64>(rem - 1u)))
+        {
+            return SdhciStatus::AddressOverflow;
+        }
+
+        while (rem > 0u)
+        {
+            if (written >= max_descs)
+            {
+                return SdhciStatus::DescriptorOverflow;
+            }
+            const u32 chunk = (rem > kAdma2MaxChunkBytes) ? kAdma2MaxChunkBytes : rem;
+            out_descs[written].attr = static_cast<u16>(kAdma2Valid | kAdma2ActTran);
+            out_descs[written].length = Adma2EncodeLength16(chunk);
+            out_descs[written].addr_lo = static_cast<u32>(cur & 0xFFFFFFFFULL);
+            out_descs[written].addr_hi = static_cast<u32>(cur >> 32u);
+            ++written;
+            cur += static_cast<u64>(chunk);
+            rem -= chunk;
+        }
+    }
+
+    u16 end_flags = kAdma2End;
+    if (interrupt_on_end)
+    {
+        end_flags = static_cast<u16>(end_flags | kAdma2Int);
+    }
+    out_descs[written - 1u].attr = static_cast<u16>(out_descs[written - 1u].attr | end_flags);
+    *out_count = written;
+    return SdhciStatus::Ok;
+}
+
+SdhciStatus BuildAdma2Table64V3(u64 phys_addr, u64 total_bytes, Adma2Desc64V3* out_descs, u32 max_descs, u32* out_count,
+                                bool interrupt_on_end)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0u;
+    }
+    if (total_bytes == 0ULL || out_descs == nullptr || max_descs == 0u || out_count == nullptr)
+    {
+        return SdhciStatus::InvalidArg;
+    }
+    if ((phys_addr & 3ULL) != 0ULL)
+    {
+        return SdhciStatus::InvalidAlignment;
+    }
+    if (phys_addr > (0xFFFFFFFFFFFFFFFFULL - (total_bytes - 1ULL)))
+    {
+        return SdhciStatus::AddressOverflow;
+    }
+
+    u64 cur = phys_addr;
+    u64 rem = total_bytes;
+    u32 written = 0u;
+    while (rem > 0ULL)
+    {
+        if (written >= max_descs)
+        {
+            return SdhciStatus::DescriptorOverflow;
+        }
+        const u32 chunk = (rem > static_cast<u64>(kAdma2MaxChunkBytes)) ? kAdma2MaxChunkBytes : static_cast<u32>(rem);
+        out_descs[written].attr = static_cast<u16>(kAdma2Valid | kAdma2ActTran);
+        out_descs[written].length = Adma2EncodeLength16(chunk);
+        out_descs[written].addr_lo = static_cast<u32>(cur & 0xFFFFFFFFULL);
+        out_descs[written].addr_hi = static_cast<u32>(cur >> 32u);
+        ++written;
+        cur += static_cast<u64>(chunk);
+        rem -= static_cast<u64>(chunk);
+    }
+
+    u16 end_flags = kAdma2End;
+    if (interrupt_on_end)
+    {
+        end_flags = static_cast<u16>(end_flags | kAdma2Int);
+    }
+    out_descs[written - 1u].attr = static_cast<u16>(out_descs[written - 1u].attr | end_flags);
+    *out_count = written;
+    return SdhciStatus::Ok;
+}
+
+u64 Adma2TotalBytes64V3(const Adma2Desc64V3* descs, u32 count)
+{
+    if (descs == nullptr || count == 0u)
+    {
+        return 0ULL;
+    }
+    u64 total = 0ULL;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if ((descs[i].attr & kAdma2Valid) == 0u)
+        {
+            return 0ULL;
+        }
+        if ((descs[i].attr & 0x0030u) == kAdma2ActTran)
+        {
+            total += static_cast<u64>(Adma2DecodeLength16(descs[i].length));
+        }
+        if ((descs[i].attr & kAdma2End) != 0u)
+        {
+            break;
+        }
+    }
+    return total;
+}
+
+bool ValidateAdma2Chain64V3(const Adma2Desc64V3* descs, u32 count, u64* out_total_bytes)
+{
+    if (out_total_bytes != nullptr)
+    {
+        *out_total_bytes = 0ULL;
+    }
+    if (descs == nullptr || count == 0u)
+    {
+        return false;
+    }
+    u64 total = 0ULL;
+    bool saw_end = false;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if ((descs[i].attr & kAdma2Valid) == 0u)
+        {
+            return false;
+        }
+        const u64 addr = static_cast<u64>(descs[i].addr_lo) | (static_cast<u64>(descs[i].addr_hi) << 32u);
+        if ((addr & 3ULL) != 0ULL)
+        {
+            return false;
+        }
+        if ((descs[i].attr & 0x0030u) == kAdma2ActTran)
+        {
+            total += static_cast<u64>(Adma2DecodeLength16(descs[i].length));
+        }
+        if ((descs[i].attr & kAdma2End) != 0u)
+        {
+            saw_end = true;
+            if (i + 1u != count)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    if (!saw_end || total == 0ULL)
+    {
+        return false;
+    }
+    if (out_total_bytes != nullptr)
+    {
+        *out_total_bytes = total;
+    }
+    return true;
+}
+
+bool ValidateAdma2Chain64V4(const Adma2Desc64* descs, u32 count, u64* out_total_bytes)
+{
+    if (out_total_bytes != nullptr)
+    {
+        *out_total_bytes = 0ULL;
+    }
+    if (descs == nullptr || count == 0u)
+    {
+        return false;
+    }
+    u64 total = 0ULL;
+    bool saw_end = false;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if ((descs[i].attr & kAdma2Valid) == 0u || descs[i].reserved != 0u)
+        {
+            return false;
+        }
+        const u64 addr = static_cast<u64>(descs[i].addr_lo) | (static_cast<u64>(descs[i].addr_hi) << 32u);
+        if ((addr & 3ULL) != 0ULL)
+        {
+            return false;
+        }
+        if ((descs[i].attr & 0x0030u) == kAdma2ActTran)
+        {
+            total += static_cast<u64>(Adma2DecodeLength16(descs[i].length));
+        }
+        if ((descs[i].attr & kAdma2End) != 0u)
+        {
+            saw_end = true;
+            if (i + 1u != count)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    if (!saw_end || total == 0ULL)
+    {
+        return false;
+    }
+    if (out_total_bytes != nullptr)
+    {
+        *out_total_bytes = total;
+    }
+    return true;
+}
+
+bool ClassifyPciSdReader(u16 vendor_id, u16 device_id, u8 pci_class, u8 pci_subclass, u8 pci_prog_if,
+                         PciSdReaderMatch* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    *out = {};
+    out->vendor_id = vendor_id;
+    out->device_id = device_id;
+    out->pci_class = pci_class;
+    out->pci_subclass = pci_subclass;
+    out->pci_prog_if = pci_prog_if;
+
+    if (vendor_id == kPciVendorRealtek)
+    {
+        RtsxChipFamily fam = RtsxChipFamily::Unknown;
+        const char* label = nullptr;
+        u32 q = quirk::kRealtekRtsxCommandRing | quirk::kSupportsUhsSdr104 | quirk::kSupportsUhsDdr50;
+        switch (device_id)
+        {
+        case kRtsxDev5227:
+            fam = RtsxChipFamily::Rts5227;
+            label = "Realtek RTS5227 PCIe Card Reader";
+            break;
+        case kRtsxDev5229:
+            fam = RtsxChipFamily::Rts5229;
+            label = "Realtek RTS5229 PCIe Card Reader";
+            q |= quirk::kNeedsClockDelay;
+            break;
+        case kRtsxDev522A:
+            fam = RtsxChipFamily::Rts522A;
+            label = "Realtek RTS522A PCIe Card Reader";
+            q |= quirk::kNeedsL1SubstateDisable;
+            break;
+        case kRtsxDev525A:
+            fam = RtsxChipFamily::Rts525A;
+            label = "Realtek RTS525A PCIe Card Reader";
+            q |= quirk::kNeedsL1SubstateDisable;
+            break;
+        case kRtsxDev5260:
+            fam = RtsxChipFamily::Rts5260;
+            label = "Realtek RTS5260 PCIe Card Reader";
+            q |= quirk::kNeedsL1SubstateDisable;
+            break;
+        case kRtsxDev5287:
+            fam = RtsxChipFamily::Rts5287;
+            label = "Realtek RTS5287 PCIe Card Reader";
+            break;
+        case kRtsxDev5289:
+            fam = RtsxChipFamily::Rts5289;
+            label = "Realtek RTS5289 PCIe Card Reader";
+            q |= quirk::kNeedsClockDelay;
+            break;
+        default:
+            break;
+        }
+        if (fam != RtsxChipFamily::Unknown)
+        {
+            out->kind = SdCardReaderKind::RealtekRtsxPci;
+            out->rtsx_family = fam;
+            out->quirks = q;
+            out->name = label;
+            return true;
+        }
+    }
+
+    if (pci_class == kPciClassBaseSystem && pci_subclass == kPciSubClassSdhci)
+    {
+        out->kind = SdCardReaderKind::StandardSdhci;
+        out->rtsx_family = RtsxChipFamily::Unknown;
+        out->quirks = quirk::kNone;
+        out->name = (pci_prog_if == 0x01u) ? "Standard PCI SDHCI (DMA)" : "Standard PCI SDHCI";
+        return true;
+    }
+
+    return false;
+}
+
+SdhciStatus RtsxBuildSdCommandFrame(u8 cmd_index, u32 arg, u16 sdhci_cmd_flags, RtsxSdCommandFrame* out)
+{
+    if (out == nullptr || cmd_index > 63u)
+    {
+        return SdhciStatus::InvalidArg;
+    }
+    *out = {};
+
+    u8 rsp_bits = rtsx::kSdRspTypeR0;
+    const u16 resp_kind = static_cast<u16>(sdhci_cmd_flags & 0x0003u);
+    if (resp_kind == cmd_reg::kResp136)
+    {
+        rsp_bits = rtsx::kSdRspTypeR2;
+    }
+    else if (resp_kind == cmd_reg::kResp48Busy)
+    {
+        rsp_bits = rtsx::kSdRspTypeR1b;
+    }
+    else if (resp_kind == cmd_reg::kResp48)
+    {
+        rsp_bits = ((sdhci_cmd_flags & cmd_reg::kCrcCheckEn) != 0u) ? rtsx::kSdRspTypeR1 : rtsx::kSdRspTypeR3;
+    }
+
+    u8 cfg2 = static_cast<u8>(rsp_bits | rtsx::kSdCalculateCrc7);
+    if ((sdhci_cmd_flags & cmd_reg::kCrcCheckEn) == 0u)
+    {
+        cfg2 = static_cast<u8>(cfg2 | rtsx::kSdRspNoCheckCrc7);
+    }
+
+    u32 n = 0u;
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCmd0, 0xFFu, static_cast<u8>(0x40u | (cmd_index & 0x3Fu)));
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCmd1, 0xFFu, static_cast<u8>((arg >> 24u) & 0xFFu));
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCmd2, 0xFFu, static_cast<u8>((arg >> 16u) & 0xFFu));
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCmd3, 0xFFu, static_cast<u8>((arg >> 8u) & 0xFFu));
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCmd4, 0xFFu, static_cast<u8>(arg & 0xFFu));
+    out->cmds[n++] = rtsx::PackWriteReg(rtsx::kSdCfg2, 0xFFu, cfg2);
+    out->cmds[n++] =
+        rtsx::PackWriteReg(rtsx::kSdTransfer, 0xFFu, static_cast<u8>(rtsx::kSdTransferStart | rtsx::kSdTmCmdRsp));
+    out->cmds[n++] = rtsx::PackCheckReg(rtsx::kSdTransfer, rtsx::kSdTransferEnd, rtsx::kSdTransferEnd);
+
+    out->count = n;
+    out->sd_cmd_index = cmd_index;
+    out->sd_arg = arg;
+    out->rsp_type = rsp_bits;
+    return SdhciStatus::Ok;
+}
+
+SdhciStatus RtsxProbeSafe(const PciSdReaderMatch& match, const SdhciRegOps* ops, bool* out_card_present)
+{
+    if (out_card_present != nullptr)
+    {
+        *out_card_present = false;
+    }
+    if (match.kind != SdCardReaderKind::RealtekRtsxPci || !ValidOps(ops))
+    {
+        return SdhciStatus::InvalidArg;
+    }
+
+    const u32 bipr = ops->read32(ops->ctx, rtsx::kRegBipr);
+    if (bipr == 0xFFFFFFFFu)
+    {
+        return SdhciStatus::DeviceAbsent;
+    }
+    if (out_card_present != nullptr)
+    {
+        *out_card_present = (bipr & rtsx::kCardExistSd) != 0u;
+    }
+    return SdhciStatus::Ok;
+}
+
+UhsCapabilities EvaluateUhsCapabilities(const Capabilities& caps, u32 card_ocr, u32 quirks)
+{
+    UhsCapabilities out{};
+    const bool quirk_no_1v8 = (quirks & quirk::kNo1v8Signaling) != 0u;
+    const bool card_s18a = ((card_ocr & kOcrHcsCcs) != 0u) && ((card_ocr & kOcrS18r) != 0u);
+
+    out.supports_sdr50 = !quirk_no_1v8 && caps.supports_1v8 && caps.supports_sdr50;
+    out.supports_ddr50 = !quirk_no_1v8 && caps.supports_1v8 && caps.supports_ddr50;
+    out.supports_sdr104 = !quirk_no_1v8 && caps.supports_1v8 && caps.supports_sdr104;
+    out.tuning_required_sdr50 = (caps.raw_cap1 & cap1::kUseTuningForSdr50) != 0u;
+    out.can_switch_1v8 = card_s18a && !quirk_no_1v8 && caps.supports_1v8 &&
+                         (out.supports_sdr104 || out.supports_ddr50 || out.supports_sdr50);
+
+    if (out.can_switch_1v8)
+    {
+        if (out.supports_sdr104)
+        {
+            out.best_mode = SdhciSpeedMode::UhsSdr104;
+            out.best_clock_khz = 208000u;
+        }
+        else if (out.supports_sdr50)
+        {
+            out.best_mode = SdhciSpeedMode::UhsSdr50;
+            out.best_clock_khz = 100000u;
+        }
+        else if (out.supports_ddr50)
+        {
+            out.best_mode = SdhciSpeedMode::UhsDdr50;
+            out.best_clock_khz = 50000u;
+        }
+        else
+        {
+            out.best_mode = SdhciSpeedMode::UhsSdr25;
+            out.best_clock_khz = 50000u;
+        }
+    }
+    else if (caps.supports_high_speed)
+    {
+        out.best_mode = SdhciSpeedMode::HighSpeed;
+        out.best_clock_khz = 50000u;
+    }
+    else
+    {
+        out.best_mode = SdhciSpeedMode::DefaultSpeed;
+        out.best_clock_khz = 25000u;
+    }
+
+    return out;
+}
+
+UhsVoltageSwitchResult ExecuteUhsVoltageSwitch(SdhciController* ctrl, u32 quirks)
+{
+    UhsVoltageSwitchResult res{};
+    res.status = SdhciStatus::InvalidArg;
+    res.reached_stage = UhsSwitchStage::NotStarted;
+    res.negotiated_mode = SdhciSpeedMode::DefaultSpeed;
+    res.negotiated_clock_khz = 25000u;
+
+    if (ctrl == nullptr || !ctrl->probed || !ctrl->online || !ValidOps(ctrl->ops))
+    {
+        res.status = SdhciStatus::NotProbed;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+
+    const UhsCapabilities uhs = EvaluateUhsCapabilities(ctrl->host_caps, ctrl->card.ocr, quirks);
+    if (!uhs.can_switch_1v8)
+    {
+        res.status = SdhciStatus::VoltageMismatch;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+
+    // Step 1: Issue CMD11 (VOLTAGE_SWITCH) with R1 response.
+    u32 resp[4] = {};
+    const u16 r1_flags = static_cast<u16>(cmd_reg::kResp48 | cmd_reg::kCrcCheckEn | cmd_reg::kIndexCheckEn);
+    const SdhciStatus cmd11_st = SendCommand(ctrl, kCmdVoltageSwitch, 0u, r1_flags, resp);
+    if (cmd11_st != SdhciStatus::Ok)
+    {
+        res.status = cmd11_st;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    res.reached_stage = UhsSwitchStage::Cmd11Sent;
+
+    // Step 2: Stop SD clock (keep internal clock enabled).
+    const u16 clk_before = Read16(ctrl, reg::kClockControl);
+    if (clk_before == 0xFFFFu)
+    {
+        ctrl->online = false;
+        ctrl->state = SdhciCardState::Faulted;
+        res.status = SdhciStatus::DeviceAbsent;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    Write16(ctrl, reg::kClockControl, static_cast<u16>(clk_before & static_cast<u16>(~clock_ctrl::kSdClkEn)));
+    res.reached_stage = UhsSwitchStage::ClockStopped;
+
+    // Step 3: Verify DAT[3:0] lines are driven LOW by the card.
+    const u32 ps_low = Read32(ctrl, reg::kPresentState);
+    if (ps_low == 0xFFFFFFFFu)
+    {
+        ctrl->online = false;
+        ctrl->state = SdhciCardState::Faulted;
+        res.status = SdhciStatus::DeviceAbsent;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    if ((ps_low & present_state::kDat3To0LineMask) != 0u)
+    {
+        res.status = SdhciStatus::VoltageMismatch;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    res.reached_stage = UhsSwitchStage::DatLowConfirmed;
+
+    // Step 4: Latch 1.8V signaling enable in HostControl2 and verify readback.
+    const u16 hc2_cur = Read16(ctrl, reg::kHostControl2);
+    if (hc2_cur == 0xFFFFu)
+    {
+        ctrl->online = false;
+        ctrl->state = SdhciCardState::Faulted;
+        res.status = SdhciStatus::DeviceAbsent;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    u16 uhs_mode_bits = host_ctrl2::kUhsSdr25;
+    if (uhs.best_mode == SdhciSpeedMode::UhsSdr104)
+    {
+        uhs_mode_bits = host_ctrl2::kUhsSdr104;
+    }
+    else if (uhs.best_mode == SdhciSpeedMode::UhsSdr50)
+    {
+        uhs_mode_bits = host_ctrl2::kUhsSdr50;
+    }
+    else if (uhs.best_mode == SdhciSpeedMode::UhsDdr50)
+    {
+        uhs_mode_bits = host_ctrl2::kUhsDdr50;
+    }
+    const u16 hc2_new = static_cast<u16>((hc2_cur & static_cast<u16>(~host_ctrl2::kUhsModeMask)) | uhs_mode_bits |
+                                         host_ctrl2::kSignaling1v8En);
+    Write16(ctrl, reg::kHostControl2, hc2_new);
+
+    const u16 hc2_rb = Read16(ctrl, reg::kHostControl2);
+    if (hc2_rb == 0xFFFFu)
+    {
+        ctrl->online = false;
+        ctrl->state = SdhciCardState::Faulted;
+        res.status = SdhciStatus::DeviceAbsent;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    if ((hc2_rb & host_ctrl2::kSignaling1v8En) == 0u)
+    {
+        res.status = SdhciStatus::VoltageMismatch;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    res.reached_stage = UhsSwitchStage::Signaling1v8Latched;
+
+    // Step 5: Re-enable SD clock.
+    Write16(ctrl, reg::kClockControl, static_cast<u16>(clk_before | clock_ctrl::kIntClkEn | clock_ctrl::kSdClkEn));
+    res.reached_stage = UhsSwitchStage::ClockRestarted;
+
+    // Step 6: Poll DAT[3:0] until card releases lines HIGH.
+    bool dat_high = false;
+    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    {
+        const u32 ps_hi = Read32(ctrl, reg::kPresentState);
+        if (ps_hi == 0xFFFFFFFFu)
+        {
+            ctrl->online = false;
+            ctrl->state = SdhciCardState::Faulted;
+            res.status = SdhciStatus::DeviceAbsent;
+            res.reached_stage = UhsSwitchStage::Failed;
+            return res;
+        }
+        if ((ps_hi & present_state::kDat3To0LineMask) == present_state::kDat3To0LineMask)
+        {
+            dat_high = true;
+            break;
+        }
+    }
+    if (!dat_high)
+    {
+        res.status = SdhciStatus::VoltageMismatch;
+        res.reached_stage = UhsSwitchStage::Failed;
+        return res;
+    }
+    res.reached_stage = UhsSwitchStage::DatHighConfirmed;
+
+    ctrl->card.uhs_1v8_accepted = true;
+    ctrl->card.speed_mode = uhs.best_mode;
+    res.status = SdhciStatus::Ok;
+    res.reached_stage = UhsSwitchStage::Complete;
+    res.negotiated_mode = uhs.best_mode;
+    res.negotiated_clock_khz = uhs.best_clock_khz;
+    res.signaling_1v8_active = true;
+    return res;
+}
+
+SdhciStatus SafeProbeWithQuirks(SdhciController* ctrl, const SdhciRegOps* ops, const PciSdReaderMatch& pci_match)
+{
+    if (ctrl == nullptr || !ValidOps(ops))
+    {
+        return SdhciStatus::InvalidArg;
+    }
+    if (pci_match.kind == SdCardReaderKind::None)
+    {
+        return SdhciStatus::DeviceAbsent;
+    }
+    if (pci_match.kind == SdCardReaderKind::RealtekRtsxPci)
+    {
+        // Realtek rtsx_pci BARs are NOT standard SDHCI MMIO registers;
+        // verify device reachability via BIPR without writing SDHCI offsets.
+        ResetController(ctrl);
+        bool card_present = false;
+        const SdhciStatus st = RtsxProbeSafe(pci_match, ops, &card_present);
+        if (st != SdhciStatus::Ok)
+        {
+            return st;
+        }
+        ctrl->ops = ops;
+        ctrl->probed = true;
+        ctrl->online = true;
+        ctrl->state = card_present ? SdhciCardState::Probed : SdhciCardState::Uninitialized;
+        return SdhciStatus::Ok;
+    }
+
+    const SdhciStatus st = ProbeController(ctrl, ops);
+    if (st != SdhciStatus::Ok)
+    {
+        return st;
+    }
+    if ((pci_match.quirks & quirk::kBroken64BitDma) != 0u)
+    {
+        ctrl->host_caps.supports_64bit_v3 = false;
+        ctrl->host_caps.supports_64bit_v4 = false;
+        ctrl->host_caps.supports_64bit_adma = false;
+    }
+    if ((pci_match.quirks & quirk::kNo1v8Signaling) != 0u)
+    {
+        ctrl->host_caps.supports_1v8 = false;
+        ctrl->host_caps.supports_sdr50 = false;
+        ctrl->host_caps.supports_sdr104 = false;
+        ctrl->host_caps.supports_ddr50 = false;
+    }
+    return SdhciStatus::Ok;
+}
+
 } // namespace duetos::drivers::storage::sdhci

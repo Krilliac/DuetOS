@@ -177,6 +177,14 @@ u8 Gpe1Base();
 u32 AcpiSmiCommandPort();
 u8 AcpiEnableValue();
 
+/// ACPI Power Management Timer I/O port from FADT `PM_TMR_BLK` (3.579545 MHz
+/// architectural counter). Returns 0 when absent or `PM_TMR_LEN < 4`.
+u32 PmTimerPort();
+
+/// True iff the FADT `TMR_VAL_EXT` flag (bit 8) advertises a 32-bit PM timer
+/// counter; false for the standard 24-bit counter.
+bool PmTimerIs32Bit();
+
 /// Trigger ACPI soft-off (S5) by reading SLP_TYP from AML `\_S5`
 /// and writing `(SLP_TYP << 10) | SLP_EN` to PM1a (and PM1b if
 /// present). On full-ACPI-compliant hardware this powers the
@@ -241,20 +249,78 @@ u8 HpetTimerCount();
 /// event-timer-block-id), 32 otherwise. Returns 0 if no HPET.
 u8 HpetCounterWidth();
 
+/// Maximum number of ACPI MCFG segment-allocation entries cached at boot.
+inline constexpr u32 kMaxMcfgEntries = 16u;
+inline constexpr u32 kMcfgHeaderBytes = 44u; // 36-byte SDT header + 8-byte reserved
+inline constexpr u32 kMcfgEntryBytes = 16u;
+
+/// Decoded ACPI MCFG Configuration Space Base Address Allocation entry
+/// (PCI Firmware Specification §4.1.2).
+struct McfgRecord
+{
+    u64 base_address;
+    u16 segment_group;
+    u8 start_bus;
+    u8 end_bus;
+};
+
+/// Pure, bounds-checked ACPI MCFG entry parser shared by `acpi.cpp` and host
+/// unit tests. Extracts all valid 16-byte allocation entries from raw MCFG
+/// table bytes (skipping entries with `base_address == 0` or `end_bus < start_bus`)
+/// into `out_entries[0..out_cap)`. Returns the number of entries written.
+inline constexpr u32 AcpiParseMcfgEntries(const u8* table_bytes, u32 table_len, McfgRecord* out_entries, u32 out_cap)
+{
+    if (table_bytes == nullptr || out_entries == nullptr || out_cap == 0u ||
+        table_len < (kMcfgHeaderBytes + kMcfgEntryBytes))
+    {
+        return 0u;
+    }
+    const u32 entry_count = (table_len - kMcfgHeaderBytes) / kMcfgEntryBytes;
+    u32 written = 0u;
+    for (u32 i = 0u; i < entry_count && written < out_cap; ++i)
+    {
+        const u8* e = table_bytes + kMcfgHeaderBytes + i * kMcfgEntryBytes;
+        const u64 base = static_cast<u64>(e[0]) | (static_cast<u64>(e[1]) << 8u) | (static_cast<u64>(e[2]) << 16u) |
+                         (static_cast<u64>(e[3]) << 24u) | (static_cast<u64>(e[4]) << 32u) |
+                         (static_cast<u64>(e[5]) << 40u) | (static_cast<u64>(e[6]) << 48u) |
+                         (static_cast<u64>(e[7]) << 56u);
+        const u16 seg = static_cast<u16>(static_cast<u16>(e[8]) | (static_cast<u16>(e[9]) << 8u));
+        const u8 start_bus = e[10];
+        const u8 end_bus = e[11];
+        if (base == 0ULL || end_bus < start_bus)
+        {
+            continue;
+        }
+        out_entries[written++] = McfgRecord{
+            .base_address = base,
+            .segment_group = seg,
+            .start_bus = start_bus,
+            .end_bus = end_bus,
+        };
+    }
+    return written;
+}
+
+/// Number of valid MCFG allocation entries parsed across all PCI segment groups.
+u32 McfgEntryCount();
+
+/// Return the `idx`-th MCFG allocation entry, or a zeroed `McfgRecord{}` if
+/// `idx >= McfgEntryCount()`.
+McfgRecord McfgEntry(u32 idx);
+
 /// MCFG (PCIe Memory-Mapped Configuration Space) base address for
-/// segment group 0 (the only segment that exists on every x86_64
-/// machine we target). Returns 0 if no MCFG table was present —
-/// callers fall back to legacy port-IO config access in that case.
+/// segment group 0. Returns 0 if no MCFG table or segment-0 entry was
+/// present — callers fall back to legacy port-IO config access in that case.
 ///
 /// The region runs from `McfgAddress()` to
 /// `McfgAddress() + (McfgEndBus() - McfgStartBus() + 1) * 0x100000`;
 /// each bus covers 1 MiB, each device 32 KiB, each function 4 KiB.
 u64 McfgAddress();
 
-/// First PCI bus covered by the MCFG region. Usually 0.
+/// First PCI bus covered by the segment-0 MCFG region. Usually 0.
 u8 McfgStartBus();
 
-/// Last PCI bus covered by the MCFG region (inclusive).
+/// Last PCI bus covered by the segment-0 MCFG region (inclusive).
 u8 McfgEndBus();
 
 /// Embedded Controller Boot Resources Table (ECDT, ACPI 6.5 §5.2.15).

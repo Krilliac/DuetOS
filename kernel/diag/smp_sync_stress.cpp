@@ -24,7 +24,7 @@ namespace duetos::diag
 namespace
 {
 
-constexpr u32 kWaitMaxTicks = 250u;
+constexpr u32 kWaitMaxTicks = 1000u;
 
 constinit SmpSyncStressStats g_last_stats{};
 

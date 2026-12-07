@@ -3737,4 +3737,219 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 
+# Wave 23 Track 1: GPU SafeMode / >4 GiB BAR0 bounds, AMD GFX11/GFX12 fail-closed gate, IP Discovery, & 2016-2026 GPU IDs.
+add_host_test(gpu_safety_wave23)
+target_compile_definitions(test_gpu_safety_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gpu_safety_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gpu.cpp"
+)
+
+# Wave 23 Track 3: UEFI >4 GiB GOP aperture, mode selection, cmdline LoadOptions, & BGRX/RGBX/24bpp/WC framebuffer.
+add_host_test(gop_cmdline_wave23)
+target_compile_definitions(test_gop_cmdline_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gop_cmdline_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/boot_cmdline.cpp"
+)
+
+# Wave 23 Track 4: 2016-2026 x86_64 CPUID telemetry, HPET/PM-timer calibration, hybrid/X3D topology, MCFG, PCIe Gen1-5/ReBAR.
+add_host_test(cpu_pci_hw_wave23)
+target_compile_definitions(test_cpu_pci_hw_wave23 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 23 Track 5: 2016-2026 Realtek/Intel/Aquantia/Broadcom wired NIC IDs & RTL8125/igb/igc contracts.
+add_host_test(nic_hw_wave23)
+target_compile_definitions(test_nic_hw_wave23 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 23 Track 6: Storage hardware breadth & FL-04 NVMe completion visibility/timeout recovery + no-disk-write.
+add_host_test(storage_hw_wave23)
+target_compile_definitions(test_storage_hw_wave23 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 23 Track 7: xHCI USBLEGSUP BIOS handoff, Intel/AMD/ASMedia/Renesas quirks, PORTSC.PP/WPR, Hub cascade, composite HID.
+add_host_test(xhci_hw_wave23)
+target_compile_definitions(test_xhci_hw_wave23 PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(
+    test_xhci_hw_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_descparse.cpp"
+)
+
+# Wave 23 Track 8: IOMMU Strict/Passthrough/Off policy, GOP/xHCI >512 GiB unity mapping, VT-d/AMD-Vi isolation & IRTE.
+add_host_test(iommu_hw_wave23)
+target_compile_definitions(test_iommu_hw_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_iommu_hw_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+
+# Wave 23 Track 9: HDA analog-over-GPU prioritization, Realtek/ALC4080 UAC2 quirks, Zen4/5 + Intel thermal, _BIX/S0ix.
+add_host_test(hda_thermal_wave23)
+target_compile_definitions(test_hda_thermal_wave23 PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(
+    test_hda_thermal_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+)
+
+# Wave 23 Track 10: NVIDIA Blackwell, AMD PSP $TOC/GFX12, Intel GSC $CPD/$MN2 FW manifest & multi-vendor GPU telemetry.
+add_host_test(gpu_fw_telemetry_wave23)
+target_compile_definitions(test_gpu_fw_telemetry_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gpu_fw_telemetry_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gsp_fw.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gfx_fw.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_cp_ucode.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gsc_fw.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_telemetry.cpp"
+)
+
+# Wave 23 Track 11: SMBus/DesignWare I2C read-only probe, TPM2 CRB/GetCapability, NPU breadth, I2C-HID PTP bridge.
+add_host_test(chipset_tpm_npu_wave23)
+target_compile_definitions(test_chipset_tpm_npu_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_chipset_tpm_npu_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/pci/smbus_i2c.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/npu/npu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_ptp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+)
+
+# Wave 23 Track 12: IPv6 SLAAC RS/RA/RDNSS + native IPv6 TCP + HTTP/1.1 Keep-Alive Pool & RFC 7234/9111 Cache.
+add_host_test(net_ipv6_http_wave23)
+target_include_directories(
+    test_net_ipv6_http_wave23
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+if(NOT MSVC)
+    target_compile_definitions(
+        test_net_ipv6_http_wave23
+        PRIVATE
+            DUETOS_HOST_TEST=1
+            DUETOS_ENABLE_IPV6_WIRE_HOOK=1
+    )
+    target_compile_options(
+        test_net_ipv6_http_wave23
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_net_ipv6_http_wave23
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+    )
+    target_sources(
+        test_net_ipv6_http_wave23
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_net_ipv6_http_wave23 duetos_net_parsers_host_rust)
+    target_link_libraries(
+        test_net_ipv6_http_wave23
+        PRIVATE
+            Threads::Threads
+            "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_net_ipv6_http_wave23
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+else()
+    target_compile_definitions(test_net_ipv6_http_wave23 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_net_ipv6_http_wave23
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+    )
+endif()
+
+# Wave 23 Track 13: FL-05 cgroup write check, FL-03 virtio-blk timeout recovery, & usershell PTY slave wiring.
+add_host_test(shell_pty_fl03_fl05_wave23)
+target_compile_definitions(test_shell_pty_fl03_fl05_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_shell_pty_fl03_fl05_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/terminal.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/cgroup_linux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup_fs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
+)
+
+# Wave 23 Track 14: NtRemoveIoCompletionEx & GetQueuedCompletionStatusEx / GetOverlappedResultEx (64-bit & 32-bit).
+add_host_test(win32_gqcsex_wave23)
+target_compile_definitions(test_win32_gqcsex_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_win32_gqcsex_wave23 PRIVATE Threads::Threads)
+
+# Wave 23 Track 15: USB UAS/MSC recovery, SDHCI/rtsx_pci ADMA2 V3/V4, btusb/btuart H:4/H:5, UVC iso & USB Printer.
+add_host_test(usb_storage_bt_wave23)
+target_compile_definitions(test_usb_storage_bt_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_storage_bt_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_scsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/btuart.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/uvc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_printer.cpp"
+)
+
+# Wave 23 Track 16: Intel iGPU ForceWake/GGTT/DP-AUX/XY_FAST_COLOR_BLT, ACPI FACS wakeup, S0ix & PCH/DCN backlight.
+add_host_test(intel_igpu_power_wave23)
+target_compile_definitions(test_intel_igpu_power_wave23 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_igpu_power_wave23
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+)
+
 

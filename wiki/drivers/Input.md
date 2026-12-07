@@ -115,7 +115,7 @@ gamepad-candidate arm of `XhciDescriptorSelfTest`, which runs at
 `XhciInit`.
 
 Composite HID devices are claimed per-interface. A `PortRecord`
-carries `hid_ifaces[kMaxHidInterfacesPerPort]` (cap 4) in
+carries `hid_ifaces[kMaxHidInterfacesPerPort]` (cap 8) in
 descriptor order rather than a single first-match claim, so a
 gaming keyboard whose consumer-control interface precedes its boot
 keyboard — the shape real hardware ships — yields both, each with
@@ -128,8 +128,8 @@ interface with no usable interrupt-IN endpoint is dropped.
 over the array for consumers that only need "is there one behind
 this port". Host-tested by
 `tests/host/test_xhci_hid_composite.cpp`. GAP: interfaces past the
-cap of 4 are counted in `hid_ifaces_dropped` and logged rather than
-bound — revisit if hardware appears with more than four HID
+cap of 8 are counted in `hid_ifaces_dropped` and logged rather than
+bound — revisit if hardware appears with more than eight HID
 interfaces on one device.
 
 The consumer side landed the same day. `SYS_GAMEPAD_STATE` (230)

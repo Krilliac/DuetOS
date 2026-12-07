@@ -70,7 +70,11 @@ inline constexpr u32 kXhciUsbStsHce = 1u << 12; // Host Controller Error
 inline constexpr u32 kXhciPortScCcs = 1u << 0;  // Current Connect Status
 inline constexpr u32 kXhciPortScPed = 1u << 1;  // Port Enabled/Disabled
 inline constexpr u32 kXhciPortScPr = 1u << 4;   // Port Reset
+inline constexpr u32 kXhciPortScPp = 1u << 9;   // Port Power
 inline constexpr u32 kXhciPortScCsc = 1u << 17; // Connect Status Change (RW1C)
+inline constexpr u32 kXhciPortScWrc = 1u << 19; // Warm Port Reset Change (RW1C)
+inline constexpr u32 kXhciPortScPrc = 1u << 21; // Port Reset Change (RW1C)
+inline constexpr u32 kXhciPortScWpr = 1u << 31; // Warm Port Reset (RW1S, USB3)
 
 /// Hot-unplug / hot-reattach transition decision for an xHCI root-hub port.
 enum class XhciHotplugAction : u8
@@ -114,15 +118,14 @@ constexpr bool XhciPortDeviceGone(u32 portsc)
 }
 
 /// How many HID interfaces one USB device (one port, one xHCI slot)
-/// may claim. Real composite HID hardware — gaming keyboards with a
-/// consumer-control interface, headsets with a telephony interface,
-/// keyboard+mouse dongles — ships two or three; four covers every
-/// device we have seen with headroom. The cap is deliberate: port
-/// records live in a `constinit` per-controller table, so this array
-/// is BSS with no allocator on the enumeration path. Interfaces past
-/// the cap are counted in `hid_ifaces_dropped` and logged, never
-/// silently discarded.
-inline constexpr u32 kMaxHidInterfacesPerPort = 4;
+/// may claim. Real composite HID hardware — gaming keyboards with
+/// NKRO + consumer-control + macro/RGB interfaces, wireless gaming
+/// dongles combining keyboard+mouse+headset+config — routinely ships
+/// 4 to 7 HID interfaces; eight gives headroom without dynamic
+/// allocation on the enumeration path. Interfaces past the cap are
+/// counted in `hid_ifaces_dropped` and logged, never silently
+/// discarded.
+inline constexpr u32 kMaxHidInterfacesPerPort = 8;
 
 /// What a claimed HID interface was classified as by the
 /// Configuration-descriptor walk. `GamepadCandidate` is a claim the
@@ -210,6 +213,19 @@ struct PortRecord
     u8 hid_iface_count;
     u8 hid_ifaces_dropped; // interfaces past kMaxHidInterfacesPerPort
     HidInterfaceRecord hid_ifaces[kMaxHidInterfacesPerPort];
+    // Mass Storage Class (Bulk-Only Transport 0x08/0x06/0x50) readiness
+    // captured during Configuration descriptor walk so interface-level
+    // USB flash drives are immediately discoverable.
+    bool msc_present;
+    u8 msc_iface_num;
+    u8 msc_bulk_in_ep;
+    u16 msc_bulk_in_mps;
+    u8 msc_bulk_out_ep;
+    u16 msc_bulk_out_mps;
+    // Hub cascade state when device_class == 0x09 (USB Hub).
+    bool is_hub;
+    u8 hub_num_ports;
+    u8 hub_downstream_enumerated;
 };
 
 /// Per-controller stats. One slot per discovered xHCI; populated
@@ -242,6 +258,15 @@ struct ControllerInfo
     u32 hid_gamepads_bound;  // count of candidates whose report descriptor confirmed + endpoint came up
     u32 context_bytes;       // HCCPARAMS1.CSZ → 32 or 64
     PortRecord ports[kMaxXhciPortsPerController];
+    u16 vendor_id;              // PCI vendor ID (Intel/AMD/ASMedia/Renesas/...)
+    u16 device_id;              // PCI device ID
+    u32 quirks;                 // kXhciQuirk* bitmask from XhciClassifyControllerQuirks
+    bool ac64;                  // HCCPARAMS1.AC64 (64-bit addressing capability)
+    bool bar0_is_64bit;         // PCI BAR0 64-bit MMIO decode
+    u8 legsup_result;           // XhciLegSupResult from BIOS -> OS handoff
+    u32 hubs_enumerated;        // USB hubs brought up (depth 1..2)
+    u32 hub_devices_enumerated; // downstream devices enumerated behind hubs
+    u32 msc_devices_found;      // MSC Bulk-Only interfaces discovered
 };
 
 /// Walk drivers::usb::HostController() entries; for each xHCI run

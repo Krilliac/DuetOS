@@ -164,6 +164,10 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 - **No format conversion / sample-rate conversion.** Producers
   must submit S16LE / 48 kHz / stereo.
 
+## Wave 23 HDA Codec Quirks (`hda_codec_quirks.h`)
+
+- `kernel/drivers/audio/hda_codec_quirks.h` adds per-vendor codec quirk classification (`HdaControllerClass`, Realtek analog `kHdaRealtekAnalogFlags` for EAPD/HP-amp/Mic-VREF80/D0/jack-sense/unmute, and GPU HDMI/DP digital flags) wired into `hda.{h,cpp}` and `hda_jack*.{h,cpp}` (`test_hda_thermal_wave23`; physical analog/HDMI silicon output remains unverified).
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

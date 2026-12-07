@@ -26,6 +26,7 @@
 
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "fs/disk_path_policy.h"
 #include "fs/duetfs.h"
@@ -2108,9 +2109,11 @@ void SelfTest()
     // wall clock. The ownership self-test already covers FAT32
     // read/write on a RAM-backed format fixture; the full physical-
     // disk route remains a bare-metal-only diagnostic.
-    if (::duetos::arch::IsEmulator())
+    if (::duetos::arch::IsEmulator() || ::duetos::core::BootNoDiskWrite())
     {
-        SerialWrite("[fs/route-selftest] emulator detected — skipping read/write phases (probe only)\n");
+        SerialWrite(::duetos::core::BootNoDiskWrite()
+                        ? "[fs/route-selftest] no-disk-write=1 active — skipping read/write phases (probe only)\n"
+                        : "[fs/route-selftest] emulator detected — skipping read/write phases (probe only)\n");
         return;
     }
 

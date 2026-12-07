@@ -107,6 +107,10 @@ struct Tcb
     u16 peer_port;
     MacAddress local_mac;
     MacAddress peer_mac;
+    bool is_ipv6;
+    u8 _pad_v6[3];
+    Ipv6Address local_ip6;
+    Ipv6Address remote_ip6;
 
     u32 refs;
     bool initializing; // reserved while heap-backed buffers are allocated
@@ -317,6 +321,8 @@ u32 MsToTicks(u32 ms);
 bool IpEq(Ipv4Address a, Ipv4Address b);
 bool IpZero(Ipv4Address a);
 u32 BucketHash(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                 const Ipv6Address& remote_ip6, u16 peer_port);
 // ML-02 (net-0): RFC 6528 keyed ISN. Returns a coarse-clock component
 // (NowTicks >> 6, ~640ms granularity) plus a secret-keyed hash of the
 // connection 4-tuple. The clock term keeps successive connections on
@@ -324,13 +330,17 @@ u32 BucketHash(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port
 // makes the ISN unpredictable to an off-path attacker. Defined in
 // tcp.cpp; called from the active-open and passive-open paths.
 u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6, u16 peer_port);
 TcbId MakeId(u32 idx, u8 generation);
 bool DecodeId(TcbId id, u32* out_idx);
 Tcb* TcbFromId(TcbId id);
 void BucketInsert(u32 idx);
 void BucketRemove(u32 idx);
 u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                  const Ipv6Address& remote_ip6, u16 peer_port);
 u32 LookupListener(NetInterfaceBinding binding, u16 local_port);
+u32 LookupListenerV6(NetInterfaceBinding binding, const Ipv6Address& dst_ip6, u16 local_port);
 u32 AllocSlot();
 u16 AllocEphemeralPort();
 void ResetTcbStorage(Tcb& t);
@@ -384,6 +394,9 @@ inline void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer
 // any TCB. Used as the default reject path.
 void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, Ipv4Address peer_ip,
                        u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack, u8 peer_flags);
+void SendStandaloneRstV6(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, const Ipv6Address& peer_ip6,
+                         const Ipv6Address& local_ip6, u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack,
+                         u8 peer_flags);
 
 // Selftest hooks — exposed for the boot-time self-test in
 // tcp_selftest.cpp. Production callers go through OnSegment /

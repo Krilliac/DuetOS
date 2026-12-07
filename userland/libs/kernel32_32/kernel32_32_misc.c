@@ -24,6 +24,8 @@
 
 void __stdcall SetLastError(DWORD err);
 BOOL __stdcall IsDebuggerPresent(void);
+DWORD __stdcall WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable);
+DWORD __stdcall SleepEx(DWORD dwMilliseconds, BOOL bAlertable);
 __declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
                                                     DWORD nNumberOfArguments, const void* lpArguments);
 
@@ -1273,22 +1275,215 @@ __declspec(dllexport) BOOL __stdcall DuplicateHandle(HANDLE hSrcProc, HANDLE hSr
     return 1;
 }
 
+/* ------------------------------------------------------------------
+ * 32-bit (PE32) IOCP & Overlapped Result parity (Wave 23 Track 14)
+ *
+ * Backed by the kernel `ipc::IocpPort` via SYS_IOCP_CREATE (159) /
+ * SYS_IOCP_POST (213) / SYS_IOCP_REMOVE (161), with a small in-process
+ * fallback ring ONLY if SYS_IOCP_CREATE is denied in a cap-restricted
+ * sandbox. Kernel CopyToUser outputs for SYS_IOCP_REMOVE are 64-bit
+ * (`u64 key`, `u64 ov`, `u64 iosb[2]`), so every stack sink below is
+ * explicitly `unsigned long long` to avoid overflowing the i386 stack.
+ * ------------------------------------------------------------------ */
+
+#define DUET32_IOCP_FALLBACK_MAX 4
+#define DUET32_IOCP_FALLBACK_RING 32
+#define DUET32_IOCP_FALLBACK_BASE 0x10C00001u
+
+typedef struct
+{
+    DWORD bytes;
+    unsigned key;
+    void* ov;
+} DUET32_IOCP_FALLBACK_ENTRY;
+
+typedef struct
+{
+    DUET32_IOCP_FALLBACK_ENTRY ring[DUET32_IOCP_FALLBACK_RING];
+    int head;
+    int tail;
+    int in_use;
+} DUET32_IOCP_FALLBACK_PORT;
+
+static DUET32_IOCP_FALLBACK_PORT s_iocp32[DUET32_IOCP_FALLBACK_MAX];
+
+typedef struct
+{
+    unsigned lpCompletionKey;
+    void* lpOverlapped;
+    unsigned Internal;
+    DWORD dwNumberOfBytesTransferred;
+} DUET32_OVERLAPPED_ENTRY;
+
+typedef struct
+{
+    unsigned Internal;
+    unsigned InternalHigh;
+    DWORD Offset;
+    DWORD OffsetHigh;
+    HANDLE hEvent;
+} DUET32_OVERLAPPED;
+
+static int duet32_is_kernel_iocp_handle(unsigned raw)
+{
+    const unsigned tag = raw & 0xFFFu;
+    const unsigned gen = raw >> 12u;
+    return raw <= 0x7FFFFFFFu && gen != 0u && tag >= 0xB00u && tag < 0xB40u;
+}
+
+static int duet32_iocp_fallback_slot(HANDLE h)
+{
+    const unsigned raw = (unsigned)(unsigned long)h;
+    if (raw < DUET32_IOCP_FALLBACK_BASE || raw >= DUET32_IOCP_FALLBACK_BASE + DUET32_IOCP_FALLBACK_MAX)
+        return -1;
+    const int slot = (int)(raw - DUET32_IOCP_FALLBACK_BASE);
+    if (!s_iocp32[slot].in_use)
+        return -1;
+    return slot;
+}
+
+static DWORD duet32_ntstatus_to_dos_error(unsigned status)
+{
+    switch (status)
+    {
+    case 0x00000000u: /* STATUS_SUCCESS */
+        return 0u;
+    case 0x00000103u: /* STATUS_PENDING */
+        return 997u;  /* ERROR_IO_PENDING */
+    case 0xC0000011u: /* STATUS_END_OF_FILE */
+        return 38u;   /* ERROR_HANDLE_EOF */
+    case 0xC0000120u: /* STATUS_CANCELLED */
+        return 995u;  /* ERROR_OPERATION_ABORTED */
+    case 0xC0000022u: /* STATUS_ACCESS_DENIED */
+        return 5u;    /* ERROR_ACCESS_DENIED */
+    case 0xC0000008u: /* STATUS_INVALID_HANDLE */
+        return 6u;    /* ERROR_INVALID_HANDLE */
+    case 0xC000000Du: /* STATUS_INVALID_PARAMETER */
+        return 87u;   /* ERROR_INVALID_PARAMETER */
+    case 0xC0000017u: /* STATUS_NO_MEMORY */
+        return 8u;    /* ERROR_NOT_ENOUGH_MEMORY */
+    default:
+        return 31u; /* ERROR_GEN_FAILURE */
+    }
+}
+
+/* Check pending user APCs (via SleepEx(0, TRUE), which drains both kernel and
+ * local overflow queues without sleeping) plus kernel thread alert state.
+ * Returns 1 if an APC or thread alert fired, else 0. */
+static int duet32_check_alertable_interrupt(void)
+{
+    if (SleepEx(0u, 1) == 0x000000C0u /* WAIT_IO_COMPLETION */)
+        return 1;
+    const unsigned alert_rv = (unsigned)duet_syscall1(56 /* SYS_NT_INVOKE */, 0x01D3u /* NtTestAlert */);
+    if (alert_rv == 0x000000C0u /* STATUS_USER_APC */)
+    {
+        (void)SleepEx(0u, 1);
+        return 1;
+    }
+    if (alert_rv == 0x00000101u /* STATUS_ALERTED */)
+        return 1;
+    return 0;
+}
+
+static int duet32_iocp_remove_kernel(HANDLE iocp, unsigned long long* out_key, unsigned long long* out_ov,
+                                     unsigned long long out_iosb[2], DWORD timeout_ms)
+{
+    return duet_syscall5(161 /* SYS_IOCP_REMOVE */, (unsigned)(unsigned long)iocp, (unsigned)(unsigned long)out_key,
+                         (unsigned)(unsigned long)out_ov, (unsigned)(unsigned long)out_iosb, timeout_ms);
+}
+
+static void duet32_iocp_store_entry(DUET32_OVERLAPPED_ENTRY* dst, unsigned long long key, unsigned long long ov,
+                                    unsigned long long status, unsigned long long bytes)
+{
+    dst->lpCompletionKey = (unsigned)key;
+    dst->lpOverlapped = (void*)(unsigned long)(unsigned)ov;
+    dst->Internal = (unsigned)status;
+    dst->dwNumberOfBytesTransferred = (DWORD)bytes;
+}
+
 __declspec(dllexport) HANDLE __stdcall CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingCompletionPort,
                                                               unsigned CompletionKey, DWORD NumberOfConcurrentThreads)
 {
-    (void)FileHandle;
-    (void)CompletionKey;
     (void)NumberOfConcurrentThreads;
-    return ExistingCompletionPort ? ExistingCompletionPort : (HANDLE)0x10C00001u;
+    HANDLE iocp = ExistingCompletionPort;
+    int created_here = 0;
+    if (iocp == (HANDLE)0)
+    {
+        const int kh = duet_syscall0(159 /* SYS_IOCP_CREATE */);
+        if (kh > 0)
+        {
+            iocp = (HANDLE)(unsigned long)(unsigned)kh;
+            created_here = 1;
+        }
+        else
+        {
+            for (int i = 0; i < DUET32_IOCP_FALLBACK_MAX; ++i)
+            {
+                if (!s_iocp32[i].in_use)
+                {
+                    s_iocp32[i].head = 0;
+                    s_iocp32[i].tail = 0;
+                    s_iocp32[i].in_use = 1;
+                    iocp = (HANDLE)(unsigned long)(DUET32_IOCP_FALLBACK_BASE + (unsigned)i);
+                    created_here = 1;
+                    break;
+                }
+            }
+            if (iocp == (HANDLE)0)
+            {
+                SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+                return (HANDLE)0;
+            }
+        }
+    }
+
+    const unsigned fh_raw = (unsigned)(unsigned long)FileHandle;
+    const unsigned iocp_raw = (unsigned)(unsigned long)iocp;
+    if (fh_raw != 0xFFFFFFFFu && fh_raw < 256u && (ExistingCompletionPort != (HANDLE)0 || fh_raw != 0u) &&
+        duet32_is_kernel_iocp_handle(iocp_raw))
+    {
+        const int bind_rv =
+            duet_syscall4(153 /* SYS_SOCKET_OP */, 17u /* kSockOpBindIocp */, fh_raw, iocp_raw, CompletionKey);
+        if (bind_rv < 0)
+        {
+            if (created_here)
+                (void)duet_syscall1(162 /* SYS_IOCP_CLOSE */, iocp_raw);
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+            return (HANDLE)0;
+        }
+    }
+    return iocp;
 }
 
 __declspec(dllexport) BOOL __stdcall PostQueuedCompletionStatus(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
                                                                 unsigned dwCompletionKey, void* lpOverlapped)
 {
-    (void)CompletionPort;
-    (void)dwNumberOfBytesTransferred;
-    (void)dwCompletionKey;
-    (void)lpOverlapped;
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        const int rv = duet_syscall4(213 /* SYS_IOCP_POST */, raw, dwNumberOfBytesTransferred, dwCompletionKey,
+                                     (unsigned)(unsigned long)lpOverlapped);
+        if (rv == 0)
+            return 1;
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const int next = (s_iocp32[slot].tail + 1) % DUET32_IOCP_FALLBACK_RING;
+    if (next == s_iocp32[slot].head)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    s_iocp32[slot].ring[s_iocp32[slot].tail].bytes = dwNumberOfBytesTransferred;
+    s_iocp32[slot].ring[s_iocp32[slot].tail].key = dwCompletionKey;
+    s_iocp32[slot].ring[s_iocp32[slot].tail].ov = lpOverlapped;
+    s_iocp32[slot].tail = next;
     return 1;
 }
 
@@ -1296,16 +1491,293 @@ __declspec(dllexport) BOOL __stdcall GetQueuedCompletionStatus(HANDLE Completion
                                                                unsigned* lpCompletionKey, void** lpOverlapped,
                                                                DWORD dwMilliseconds)
 {
-    (void)CompletionPort;
-    (void)dwMilliseconds;
-    if (lpNumberOfBytesTransferred)
-        *lpNumberOfBytesTransferred = 0u;
-    if (lpCompletionKey)
-        *lpCompletionKey = 0u;
-    if (lpOverlapped)
-        *lpOverlapped = (void*)0;
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        const int rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, dwMilliseconds);
+        if (rv == 1)
+        {
+            if (lpNumberOfBytesTransferred != (DWORD*)0)
+                *lpNumberOfBytesTransferred = (DWORD)iosb[1];
+            if (lpCompletionKey != (unsigned*)0)
+                *lpCompletionKey = (unsigned)out_key;
+            if (lpOverlapped != (void**)0)
+                *lpOverlapped = (void*)(unsigned long)(unsigned)out_ov;
+            if (iosb[0] != 0ULL)
+            {
+                SetLastError(duet32_ntstatus_to_dos_error((unsigned)iosb[0]));
+                return 0;
+            }
+            return 1;
+        }
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        if (rv == 0)
+            SetLastError(258u /* WAIT_TIMEOUT */);
+        else if (rv == -2)
+            SetLastError(735u /* ERROR_ABANDONED_WAIT_0 */);
+        else
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if (s_iocp32[slot].head == s_iocp32[slot].tail)
+    {
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        SetLastError(258u /* WAIT_TIMEOUT */);
+        return 0;
+    }
+    if (lpNumberOfBytesTransferred != (DWORD*)0)
+        *lpNumberOfBytesTransferred = s_iocp32[slot].ring[s_iocp32[slot].head].bytes;
+    if (lpCompletionKey != (unsigned*)0)
+        *lpCompletionKey = s_iocp32[slot].ring[s_iocp32[slot].head].key;
+    if (lpOverlapped != (void**)0)
+        *lpOverlapped = s_iocp32[slot].ring[s_iocp32[slot].head].ov;
+    s_iocp32[slot].head = (s_iocp32[slot].head + 1) % DUET32_IOCP_FALLBACK_RING;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetQueuedCompletionStatusEx(HANDLE CompletionPort,
+                                                                 DUET32_OVERLAPPED_ENTRY* lpCompletionPortEntries,
+                                                                 unsigned long ulCount,
+                                                                 unsigned long* ulNumEntriesRemoved,
+                                                                 DWORD dwMilliseconds, BOOL fAlertable)
+{
+    if (ulNumEntriesRemoved != (unsigned long*)0)
+        *ulNumEntriesRemoved = 0UL;
+    if (lpCompletionPortEntries == (DUET32_OVERLAPPED_ENTRY*)0 || ulNumEntriesRemoved == (unsigned long*)0 ||
+        ulCount == 0UL)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (raw == 0u || raw == 0xFFFFFFFFu)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        int rv = 0;
+
+        if (!fAlertable)
+        {
+            rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, dwMilliseconds);
+        }
+        else
+        {
+            /* Non-blocking probe first validates the handle before firing APCs
+             * and returns immediately if a completion is already queued. */
+            rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0u);
+            if (rv == 0)
+            {
+                if (duet32_check_alertable_interrupt())
+                {
+                    SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                    return 0;
+                }
+                if (dwMilliseconds != 0u)
+                {
+                    DWORD remaining = dwMilliseconds;
+                    const DWORD kSliceMs = 10u;
+                    for (;;)
+                    {
+                        DWORD chunk = kSliceMs;
+                        if (dwMilliseconds != 0xFFFFFFFFu)
+                        {
+                            if (remaining == 0u)
+                                break;
+                            if (remaining < kSliceMs)
+                                chunk = remaining;
+                        }
+                        rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, chunk);
+                        if (rv != 0)
+                            break;
+                        if (duet32_check_alertable_interrupt())
+                        {
+                            SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                            return 0;
+                        }
+                        if (dwMilliseconds != 0xFFFFFFFFu)
+                            remaining = (remaining <= chunk) ? 0u : (remaining - chunk);
+                    }
+                }
+            }
+        }
+
+        if (rv == 1)
+        {
+            unsigned long filled = 1UL;
+            duet32_iocp_store_entry(&lpCompletionPortEntries[0], out_key, out_ov, iosb[0], iosb[1]);
+            while (filled < ulCount)
+            {
+                out_key = 0;
+                out_ov = 0;
+                iosb[0] = 0;
+                iosb[1] = 0;
+                if (duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0u) != 1)
+                    break;
+                duet32_iocp_store_entry(&lpCompletionPortEntries[filled], out_key, out_ov, iosb[0], iosb[1]);
+                ++filled;
+            }
+            *ulNumEntriesRemoved = filled;
+            return 1;
+        }
+        if (rv == 0)
+            SetLastError(258u /* WAIT_TIMEOUT */);
+        else if (rv == -2)
+            SetLastError(735u /* ERROR_ABANDONED_WAIT_0 */);
+        else
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    unsigned long filled = 0UL;
+    while (filled < ulCount && s_iocp32[slot].head != s_iocp32[slot].tail)
+    {
+        const DUET32_IOCP_FALLBACK_ENTRY* e = &s_iocp32[slot].ring[s_iocp32[slot].head];
+        duet32_iocp_store_entry(&lpCompletionPortEntries[filled], (unsigned long long)e->key,
+                                (unsigned long long)(unsigned)(unsigned long)e->ov, 0ULL, (unsigned long long)e->bytes);
+        s_iocp32[slot].head = (s_iocp32[slot].head + 1) % DUET32_IOCP_FALLBACK_RING;
+        ++filled;
+    }
+    if (filled > 0UL)
+    {
+        *ulNumEntriesRemoved = filled;
+        return 1;
+    }
+    if (fAlertable && duet32_check_alertable_interrupt())
+    {
+        SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+        return 0;
+    }
     SetLastError(258u /* WAIT_TIMEOUT */);
     return 0;
+}
+
+static unsigned duet32_overlapped_read_u32(const void* ov, unsigned off)
+{
+    const volatile unsigned char* p = (const volatile unsigned char*)ov + off;
+    unsigned val = 0;
+    unsigned char* dst = (unsigned char*)&val;
+    for (unsigned i = 0; i < sizeof(val); ++i)
+        dst[i] = p[i];
+    return val;
+}
+
+static int duet32_is_live_file_handle(HANDLE hFile)
+{
+    if (!Duet32IsFileHandle(hFile))
+        return 0;
+    unsigned long long fsize = 0;
+    return duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsize) == 0;
+}
+
+__declspec(dllexport) BOOL __stdcall GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped,
+                                                           DWORD* lpNumberOfBytesTransferred, DWORD dwMilliseconds,
+                                                           BOOL bAlertable)
+{
+    if (lpOverlapped == (void*)0 || lpNumberOfBytesTransferred == (DWORD*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if (!duet32_is_live_file_handle(hFile))
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    unsigned status = duet32_overlapped_read_u32(lpOverlapped, 0u /* Internal */);
+    if (status == 0x00000103u /* STATUS_PENDING */)
+    {
+        const unsigned raw_ev = duet32_overlapped_read_u32(lpOverlapped, 16u /* hEvent */);
+        const HANDLE ev = (HANDLE)(unsigned long)(raw_ev & ~1u);
+
+        if (dwMilliseconds == 0u)
+        {
+            if (bAlertable && duet32_check_alertable_interrupt())
+            {
+                SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                return 0;
+            }
+            SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+            return 0;
+        }
+
+        if (ev != (HANDLE)0)
+        {
+            const DWORD w = WaitForSingleObjectEx(ev, dwMilliseconds, bAlertable);
+            if (w == 0x000000C0u /* WAIT_IO_COMPLETION */)
+            {
+                SetLastError(0x000000C0u);
+                return 0;
+            }
+            if (w == 258u /* WAIT_TIMEOUT */)
+            {
+                SetLastError(258u);
+                return 0;
+            }
+            if (w != 0u /* WAIT_OBJECT_0 */)
+            {
+                SetLastError(6u /* ERROR_INVALID_HANDLE */);
+                return 0;
+            }
+            status = duet32_overlapped_read_u32(lpOverlapped, 0u /* Internal */);
+            if (status == 0x00000103u /* STATUS_PENDING */)
+            {
+                SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+                return 0;
+            }
+        }
+        else
+        {
+            if (bAlertable && duet32_check_alertable_interrupt())
+            {
+                SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                return 0;
+            }
+            SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+            return 0;
+        }
+    }
+
+    const unsigned bytes = duet32_overlapped_read_u32(lpOverlapped, 4u /* InternalHigh */);
+    *lpNumberOfBytesTransferred = (DWORD)bytes;
+    if (status == 0x00000000u /* STATUS_SUCCESS */)
+        return 1;
+
+    SetLastError(duet32_ntstatus_to_dos_error(status));
+    return 0;
+}
+
+__declspec(dllexport) BOOL __stdcall GetOverlappedResult(HANDLE hFile, void* lpOverlapped,
+                                                         DWORD* lpNumberOfBytesTransferred, BOOL bWait)
+{
+    return GetOverlappedResultEx(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait ? 0xFFFFFFFFu : 0u, 0);
 }
 
 static char s_cwd32[260] = "C:\\";

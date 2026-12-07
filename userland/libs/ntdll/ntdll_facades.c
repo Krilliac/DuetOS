@@ -264,13 +264,72 @@ __declspec(dllexport) NTSTATUS NtSetIoCompletion(HANDLE IoCompletionHandle, void
     return NTSTATUS_SUCCESS;
 }
 
+/* Convert an NT LARGE_INTEGER* Timeout (100 ns units) to a Win32 millisecond
+ * budget for SYS_IOCP_REMOVE:
+ *   - NULL          -> 0xFFFFFFFF (INFINITE)
+ *   - *Timeout == 0 -> 0 (immediate non-blocking probe)
+ *   - *Timeout < 0  -> relative duration in 100 ns units, rounded up to ms
+ *                      (sub-ms -1..-9999 -> 1 ms; INT64_MIN safe; capped at
+ *                      0xFFFFFFFE so a finite timeout never becomes INFINITE)
+ *   - *Timeout > 0  -> absolute FILETIME compared against NtQuerySystemTime */
+static unsigned long long ntdll_iocp_timeout_ms(const void* Timeout)
+{
+    if (Timeout == (const void*)0)
+        return 0xFFFFFFFFULL;
+    const long long raw = *(const long long*)Timeout;
+    if (raw == 0LL)
+        return 0ULL;
+    unsigned long long ns100 = 0ULL;
+    if (raw < 0LL)
+    {
+        ns100 = 0ULL - (unsigned long long)raw;
+    }
+    else
+    {
+        long long now_ft = 0LL;
+        (void)NtQuerySystemTime(&now_ft);
+        if (raw <= now_ft)
+            return 0ULL;
+        ns100 = (unsigned long long)(raw - now_ft);
+    }
+    unsigned long long ms = (ns100 / 10000ULL) + ((ns100 % 10000ULL) != 0ULL ? 1ULL : 0ULL);
+    if (ms >= 0xFFFFFFFFULL)
+        ms = 0xFFFFFFFEULL;
+    return ms;
+}
+
+static long long ntdll_iocp_remove_raw(HANDLE IoCompletionHandle, void* CompletionKey, void* CompletionValue,
+                                       void* IoStatusBlock, unsigned long long timeout_arg)
+{
+    long long rv;
+    __asm__ volatile("mov %[iosb], %%r10\n\t"
+                     "mov %[timeout], %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)161), /* SYS_IOCP_REMOVE */
+                       "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
+                       "d"((long long)CompletionValue), [iosb] "r"((long long)IoStatusBlock), [timeout] "r"(timeout_arg)
+                     : "r10", "r8", "rcx", "r11", "memory");
+    return rv;
+}
+
+__declspec(dllexport) NTSTATUS NtTestAlert(void);
+
+typedef struct
+{
+    void* KeyContext;
+    void* ApcContext;
+    NTSTATUS Status;
+    ULONG _pad_status;
+    unsigned long long Information;
+} DUETOS_FILE_IO_COMPLETION_INFORMATION;
+
 __declspec(dllexport) NTSTATUS NtRemoveIoCompletion(HANDLE IoCompletionHandle, void* CompletionKey,
                                                     void* CompletionValue, void* IoStatusBlock, void* Timeout)
 {
-    /* Timeout is a pointer to a LARGE_INTEGER (NT 100ns ticks).
-     * v0 collapses to "infinite if non-null, immediate if null".
-     * Sub-GAP: real timeout integration not wired. */
-    const unsigned long long timeout_ms = (Timeout != (void*)0) ? (unsigned long long)-1 : 0;
+    if (IoCompletionHandle == (HANDLE)0 || IoCompletionHandle == (HANDLE)(long long)-1)
+        return NTSTATUS_INVALID_HANDLE;
+    const unsigned long long timeout_ms = ntdll_iocp_timeout_ms(Timeout);
     long long rv;
     __asm__ volatile("mov %[iosb], %%r10\n\t"
                      "mov %[timeout], %%r8\n\t"
@@ -280,58 +339,89 @@ __declspec(dllexport) NTSTATUS NtRemoveIoCompletion(HANDLE IoCompletionHandle, v
                        "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
                        "d"((long long)CompletionValue), [iosb] "r"((long long)IoStatusBlock), [timeout] "r"(timeout_ms)
                      : "r10", "r8", "rcx", "r11", "memory");
-    if (rv < 0)
-        return (NTSTATUS)0xC0000008;
+    if (rv == 1)
+        return NTSTATUS_SUCCESS;
     if (rv == 0)
-        return (NTSTATUS)0x00000102; /* STATUS_TIMEOUT */
-    return NTSTATUS_SUCCESS;
+        return (NTSTATUS)0x00000102UL; /* STATUS_TIMEOUT */
+    if (rv == -2)
+        return (NTSTATUS)0x00000080UL; /* STATUS_ABANDONED_WAIT_0 */
+    return NTSTATUS_INVALID_HANDLE;
 }
 
-__declspec(dllexport) NTSTATUS NtRemoveIoCompletionEx(HANDLE IoCompletionHandle, void* IoCompletionInformation,
+__declspec(dllexport) NTSTATUS NtRemoveIoCompletionEx(HANDLE IoCompletionHandle,
+                                                      DUETOS_FILE_IO_COMPLETION_INFORMATION* IoCompletionInformation,
                                                       ULONG Count, ULONG* NumEntriesRemoved, void* Timeout,
-                                                      BOOL Alertable)
+                                                      unsigned char Alertable)
 {
-    (void)Alertable;
     if (NumEntriesRemoved != (ULONG*)0)
-        *NumEntriesRemoved = 0;
-    if (Count == 0 || IoCompletionInformation == (void*)0)
+        *NumEntriesRemoved = 0UL;
+    if (Count == 0UL || IoCompletionInformation == (DUETOS_FILE_IO_COMPLETION_INFORMATION*)0 ||
+        NumEntriesRemoved == (ULONG*)0)
         return NTSTATUS_INVALID_PARAMETER;
-    /* Loop NtRemoveIoCompletion to fill the caller's array. Each
-     * record is 32 bytes (key + apcctx + IO_STATUS_BLOCK). The
-     * shape matches OVERLAPPED_ENTRY {lpCompletionKey, lpOverlapped,
-     * Internal, dwNumberOfBytesTransferred}. */
-    unsigned char* out = (unsigned char*)IoCompletionInformation;
-    unsigned filled = 0;
-    for (unsigned i = 0; i < Count; ++i)
+    if (IoCompletionHandle == (HANDLE)0 || IoCompletionHandle == (HANDLE)(long long)-1)
+        return NTSTATUS_INVALID_HANDLE;
+
+    const unsigned long long first_ms = ntdll_iocp_timeout_ms(Timeout);
+    const unsigned long long timeout_ms = Alertable ? ((1ULL << 62) | first_ms) : first_ms;
+
+    unsigned long long key = 0;
+    unsigned long long apc = 0;
+    unsigned long long iosb[2] = {0, 0};
+    long long rv;
+    __asm__ volatile("mov %[iosb], %%r10\n\t"
+                     "mov %[timeout], %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)161), /* SYS_IOCP_REMOVE */
+                       "D"((long long)IoCompletionHandle), "S"((long long)&key),
+                       "d"((long long)&apc), [iosb] "r"((long long)iosb), [timeout] "r"(timeout_ms)
+                     : "r10", "r8", "rcx", "r11", "memory");
+    if (rv == 2)
     {
-        unsigned long long iosb[2];
-        unsigned long long key = 0;
-        unsigned long long apc = 0;
-        const unsigned long long timeout_ms = (i == 0 && Timeout != (void*)0) ? (unsigned long long)-1 : 0;
-        long long rv;
-        __asm__ volatile("mov %[iosb], %%r10\n\t"
-                         "mov %[timeout], %%r8\n\t"
-                         "int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)161), /* SYS_IOCP_REMOVE */
-                           "D"((long long)IoCompletionHandle), "S"((long long)&key),
-                           "d"((long long)&apc), [iosb] "r"((long long)iosb), [timeout] "r"(timeout_ms)
-                         : "r10", "r8", "rcx", "r11", "memory");
-        if (rv != 1)
-            break;
-        unsigned base = i * 32;
-        for (unsigned j = 0; j < 8; ++j)
+        (void)NtTestAlert();
+        return (NTSTATUS)0x000000C0UL; /* STATUS_USER_APC */
+    }
+    if (rv == 3)
+        return (NTSTATUS)0x00000101UL; /* STATUS_ALERTED */
+    if (rv == -2)
+        return (NTSTATUS)0x00000080UL; /* STATUS_ABANDONED_WAIT_0 */
+    if (rv < 0)
+        return NTSTATUS_INVALID_HANDLE;
+    if (rv == 0)
+    {
+        if (Alertable)
         {
-            out[base + j] = (unsigned char)((key >> (j * 8)) & 0xFF);
-            out[base + 8 + j] = (unsigned char)((apc >> (j * 8)) & 0xFF);
-            out[base + 16 + j] = (unsigned char)((iosb[0] >> (j * 8)) & 0xFF);
-            out[base + 24 + j] = (unsigned char)((iosb[1] >> (j * 8)) & 0xFF);
+            const NTSTATUS alert_st = NtTestAlert();
+            if (alert_st == (NTSTATUS)0x000000C0UL || alert_st == (NTSTATUS)0x00000101UL)
+                return alert_st;
         }
+        return (NTSTATUS)0x00000102UL; /* STATUS_TIMEOUT */
+    }
+
+    IoCompletionInformation[0].KeyContext = (void*)key;
+    IoCompletionInformation[0].ApcContext = (void*)apc;
+    IoCompletionInformation[0].Status = (NTSTATUS)iosb[0];
+    IoCompletionInformation[0]._pad_status = 0UL;
+    IoCompletionInformation[0].Information = iosb[1];
+
+    ULONG filled = 1UL;
+    while (filled < Count)
+    {
+        key = 0;
+        apc = 0;
+        iosb[0] = 0;
+        iosb[1] = 0;
+        if (ntdll_iocp_remove_raw(IoCompletionHandle, &key, &apc, iosb, 0ULL) != 1)
+            break;
+        IoCompletionInformation[filled].KeyContext = (void*)key;
+        IoCompletionInformation[filled].ApcContext = (void*)apc;
+        IoCompletionInformation[filled].Status = (NTSTATUS)iosb[0];
+        IoCompletionInformation[filled]._pad_status = 0UL;
+        IoCompletionInformation[filled].Information = iosb[1];
         ++filled;
     }
-    if (NumEntriesRemoved != (ULONG*)0)
-        *NumEntriesRemoved = filled;
-    return filled > 0 ? NTSTATUS_SUCCESS : (NTSTATUS)0x00000102;
+    *NumEntriesRemoved = filled;
+    return NTSTATUS_SUCCESS;
 }
 
 /* PostQueuedCompletionStatus — Win32-shaped post onto a
