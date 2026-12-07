@@ -9,8 +9,11 @@
 #include "core/panic.h"
 #include "net/nfs.h"
 #include "net/smb2.h"
+#include "fs/quota_bridge.h"
+#include "proc/credentials.h"
 #include "proc/process.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 #include "util/saturating.h"
 #include "util/compiler.h"
 
@@ -937,23 +940,79 @@ i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len
     {
         return -1;
     }
+    const u64 ulen = static_cast<u64>(len);
+    if (ulen > (~0ULL - offset))
+    {
+        return -1;
+    }
+    u32 backend_handle = 0u;
     if (file_node.backend == VfsBackend::Smb2)
     {
         if (file_node.backend_path[0] != '/' || file_node.smb2_read_only)
         {
             return -1;
         }
-        return net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false);
+        backend_handle = file_node.smb2_mount_handle;
     }
-    if (file_node.backend == VfsBackend::Nfs3)
+    else if (file_node.backend == VfsBackend::Nfs3)
     {
         if (file_node.backend_path[0] != '/' || file_node.nfs_read_only)
         {
             return -1;
         }
-        return net::nfs::NfsWriteFile(file_node.nfs_mount_handle, file_node.backend_path, offset, data, len, false);
+        backend_handle = file_node.nfs_mount_handle;
     }
-    return -1;
+    else
+    {
+        return -1;
+    }
+
+    const u64 write_end = offset + ulen;
+    u32 q_bs = 0u;
+    bool q_enforced = false;
+    const u32 q_vol = quota::QuotaBridgeLookupVolumeId(file_node.backend, backend_handle, &q_bs, &q_enforced);
+    quota::QuotaReservation q_res{};
+    u64 old_sz = 0u;
+    u64 now_tick = 0u;
+    if (q_vol != quota::kQuotaInvalidVolumeId && q_enforced)
+    {
+        u32 uid = 0u;
+        if (const auto* proc = core::CurrentProcess(); proc != nullptr)
+        {
+            core::CredentialSnapshot cred{};
+            if (core::CredentialInspectExact(proc->credentials, &cred))
+            {
+                uid = cred.security.fs_uid;
+            }
+        }
+        now_tick = time::TickCount();
+        old_sz = VfsNodeSize(file_node);
+        const u64 end_sz = (write_end > old_sz) ? write_end : old_sz;
+        const auto qst = quota::QuotaPreWrite(q_vol, uid, old_sz, end_sz, q_bs, now_tick, &q_res);
+        if (qst != quota::QuotaStatus::Ok)
+        {
+            return quota::QuotaMapStatusToErr(qst);
+        }
+    }
+
+    const i64 rc =
+        (file_node.backend == VfsBackend::Smb2)
+            ? net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false)
+            : net::nfs::NfsWriteFile(file_node.nfs_mount_handle, file_node.backend_path, offset, data, len, false);
+    if (q_res.active)
+    {
+        if (rc < 0)
+        {
+            (void)quota::QuotaAbortWrite(&q_res);
+        }
+        else
+        {
+            const u64 actual_end = offset + static_cast<u64>(rc);
+            const u64 final_size = (actual_end > old_sz) ? actual_end : old_sz;
+            (void)quota::QuotaCommitWrite(&q_res, final_size, old_sz, q_bs, now_tick);
+        }
+    }
+    return rc;
 }
 
 VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)

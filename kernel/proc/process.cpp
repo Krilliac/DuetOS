@@ -33,6 +33,7 @@
 #include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/window_syscall.h"
+#include "subsystems/win32/controls_dispatch.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "syscall/service_endpoint_ingress.h"
@@ -2381,6 +2382,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         // separate pools. Reaping Vulkan before AddressSpaceRelease unmaps any
         // borrowed user memory cleanly while p->as is still live.
         duetos::subsystems::win32::TrackPopupCancelByOwner(p->pid);
+        (void)duetos::subsystems::win32::controls::ControlsCleanupProcess(p->pid);
         duetos::subsystems::win32::GdiReapByOwner(p->pid);
         (void)duetos::subsystems::graphics::VkReapByOwner(p->pid);
 

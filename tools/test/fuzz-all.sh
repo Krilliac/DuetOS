@@ -61,7 +61,8 @@ maxlen_for() {
         fuzz_gpt|fuzz_fat32|fuzz_exfat|fuzz_ntfs) echo 262144 ;;
         fuzz_aml)   echo 262144  ;;
         fuzz_net)   echo 2048    ;;
-        fuzz_acpi)  echo 65536   ;;
+        fuzz_acpi|fuzz_nfs) echo 65536 ;;
+        fuzz_ipp|fuzz_rdp)  echo 8192  ;;
         *)          echo 4096    ;;
     esac
 }

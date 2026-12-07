@@ -22,6 +22,7 @@
 #include "diag/fma/ereport.h"
 #include "diag/hung_task.h"
 #include "diag/kstat.h"
+#include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
 
 namespace duetos::core
@@ -465,6 +466,10 @@ void RegisterHeartbeatKstats()
         // Userland tooling reads /proc/kstat for typed metrics in
         // parallel with the human-readable klog emissions below.
         ::duetos::fs::RamfsKstatSnapshot();
+        if (::duetos::diag::profiler::ProfilerTotalSamples(::duetos::diag::profiler::ProfilerDefaultSession()) > 0ULL)
+        {
+            ::duetos::diag::profiler::PerfEmitHeartbeatSummary(::duetos::diag::profiler::ProfilerDefaultSession());
+        }
 
         prev_tick_sample = sched_stats.total_ticks;
         prev_sched_stats = sched_stats;

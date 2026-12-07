@@ -3302,4 +3302,194 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
 )
 
+# Wave 21 Track 1: Live UDP/TCP NFSv3 Socket Transport, Portmapper v2 & TCP Record Marking Framer.
+add_host_test(nfs_transport_wave21)
+target_compile_definitions(test_nfs_transport_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_nfs_transport_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/nfs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/nfs_transport.cpp"
+)
+
+# Wave 21 Track 2: VFS/DuetFS/FAT32/exFAT Disk Quota Chokepoint Bridge & CLI Reporter.
+add_host_test(quota_bridge_wave21)
+target_compile_definitions(test_quota_bridge_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_quota_bridge_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+)
+
+# Wave 21 Track 3: ACPI TPM2 CRB/ACPI-Start Auto-Probe & PCR-Bound FDE Key-Unseal Policy Engine.
+add_host_test(tpm_crb_fde_wave21)
+target_compile_definitions(test_tpm_crb_fde_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_tpm_crb_fde_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb_fde.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# Wave 21 Track 4: Signed ELF64 `.kpatch` Bundle Parser, Ed25519+SHA256 Verifier, KCFI Pre-Flight, & Atomic Driver.
+add_host_test(livepatch_elf_wave21)
+target_compile_definitions(test_livepatch_elf_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_livepatch_elf_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch_elf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+
+# Wave 21 Track 5: /sys/fs/cgroup Pseudo-FS Control-File Engine & Linux RT Scheduler Adapter.
+add_host_test(cgroup_fs_wave21)
+target_compile_definitions(test_cgroup_fs_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_cgroup_fs_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup_fs.cpp"
+)
+
+# Wave 21 Track 6: Folded Flamegraph / Top-K / Heartbeat Perf Reporter & VFS-Streamed Checkpoint I/O Controller.
+add_host_test(checkpoint_perf_wave21)
+target_compile_definitions(test_checkpoint_perf_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_checkpoint_perf_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint_io.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/perf_report.cpp"
+)
+
+# Wave 21 Track 7: Win32 user32 Controls Kernel Dispatch Layer (menus, dialogs, scrollbars, thread queue, PID isolation).
+add_host_test(controls_dispatch_wave21)
+target_compile_definitions(test_controls_dispatch_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_controls_dispatch_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/win32_controls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/controls_dispatch.cpp"
+)
+
+# Wave 21 Track 8: Per-RT Vulkan Depth Pool, Multi-Format Image Conversion, & D2D/DWrite Command-List Bridge.
+add_host_test(d2d_vk_depth_wave21)
+target_compile_definitions(test_d2d_vk_depth_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_d2d_vk_depth_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+)
+
+# Wave 21 Track 9: HID Precision Touchpad Descriptor/Report Decoder, Compositor Gesture Translator, & Multi-Device Manager.
+add_host_test(touchpad_hid_wave21)
+target_compile_definitions(test_touchpad_hid_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_touchpad_hid_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad_hid.cpp"
+)
+
+# Wave 21 Track 10: Multi-Job IPP/USB Print Spooler & UVC Frame-Buffer Ring Bridge.
+add_host_test(print_spooler_wave21)
+target_compile_definitions(test_print_spooler_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_print_spooler_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/uvc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_printer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/print_spooler.cpp"
+)
+
+# Wave 21 Track 11: SDHCI Block-Device Adapter & PCIe USB4 NHI Enumeration / Telemetry Bridge.
+add_host_test(sdhci_usb4_bus_wave21)
+target_compile_definitions(test_sdhci_usb4_bus_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_sdhci_usb4_bus_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb4.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb4_pci.cpp"
+)
+
+# Wave 21 Track 12: /dev/kvm-Style VMM VM/vCPU Lifecycle & Flat Guest Boot Harness.
+add_host_test(vmm_device_wave21)
+target_compile_definitions(test_vmm_device_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vmm_device_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmm_device.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmx_svm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/ept_npt.cpp"
+)
+
+# Wave 21 Track 13: AArch64 Platform (PL011 UART, PSCI v1.0 / SMCCC Virt SMP, & Exception/IRQ Dispatch).
+add_host_test(aarch64_platform_wave21)
+target_compile_definitions(test_aarch64_platform_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_aarch64_platform_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/gicv3.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/pl011_uart.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/psci_virt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/exc_dispatch.cpp"
+)
+
+# Wave 21 Track 14: /dev/ptmx + /dev/pts/<N> VFS/FD/Ioctl Bridge & ConsoleMux Terminal Connector.
+add_host_test(devpts_wave21)
+target_compile_definitions(test_devpts_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_devpts_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+
+# Wave 21 Track 15: A11y Compositor Bridge, Per-Session IME Overlay Router, & Settings Locale Switcher.
+add_host_test(i18n_a11y_bridge_wave21)
+target_compile_definitions(test_i18n_a11y_bridge_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i18n_a11y_bridge_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+)
+
+# Wave 21 Track 16: Authenticated RDP Tile-Delta & Input-Replay Server & Transactional duet-pkg Package Manager.
+add_host_test(multiuser_pkg_rdp_srv_wave21)
+target_compile_definitions(test_multiuser_pkg_rdp_srv_wave21 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_multiuser_pkg_rdp_srv_wave21
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+)
+
 

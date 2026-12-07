@@ -61,7 +61,8 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_tls \
              $(BIN)/fuzz_nvidia_gsp_fw $(BIN)/fuzz_amd_gfx_fw \
              $(BIN)/fuzz_acpi $(BIN)/fuzz_aml $(BIN)/fuzz_ec \
-             $(BIN)/fuzz_bt_hci
+             $(BIN)/fuzz_bt_hci $(BIN)/fuzz_nfs $(BIN)/fuzz_touchpad \
+             $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -598,6 +599,27 @@ $(BIN)/fuzz_bt_hci: fuzz_bt_hci.cpp \
 		host_shim/bt_hci_stubs.cpp \
 		$(BIN)/libduetos_hci_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(HCI_RUST)/include $^ -o $@
+
+# --- ONC-RPC v2 / XDR + NFSv3 + MOUNT v3 + Portmapper v2 + TCP RM ---
+$(BIN)/fuzz_nfs: fuzz_nfs.cpp $(NET)/nfs.cpp $(NET)/nfs_transport.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- HID Precision Touchpad Descriptor/Report + Gesture Translator ---
+$(BIN)/fuzz_touchpad: fuzz_touchpad.cpp $(KERNEL)/drivers/input/touchpad.cpp \
+		$(KERNEL)/drivers/input/touchpad_hid.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- IPP / Print Spooler / UVC / USB Printer parsers ----------------
+$(BIN)/fuzz_ipp: fuzz_ipp.cpp $(NET)/ipp.cpp $(NET)/print_spooler.cpp \
+		$(KERNEL)/drivers/usb/uvc.cpp \
+		$(KERNEL)/drivers/usb/usb_printer.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- RDP X.224 / MCS / Fast-Path Input Server + Codec ---------------
+$(BIN)/fuzz_rdp: fuzz_rdp.cpp $(NET)/rdp_proto.cpp $(NET)/rdp_server.cpp \
+		$(KERNEL)/security/session_switch.cpp $(FS)/pkg_index.cpp \
+		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha1.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the
