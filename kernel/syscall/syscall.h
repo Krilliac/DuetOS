@@ -2463,6 +2463,39 @@ enum SyscallNumber : u64
     //   rsi = u64 byte capacity of destination buffer
     // Returns frames copied, or 0 if capture inactive / empty / fault.
     SYS_AUDIO_READ = 235,
+
+    // SYS_WIN_CONTROLS_DISPATCH — dispatch a multiplexed Win32 controls,
+    // menu, dialog, or flat scrollbar call into ControlsDispatchRegistry.
+    //   rdi = u64 op (WinControlsOp opcode 1..22)
+    //   rsi = WinControlsRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(WinControlsRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_WIN_CONTROLS_DISPATCH = 236,
+
+    // SYS_D2D_CALL — execute a bounded Direct2D / DirectWrite graphics
+    // operation (target lifecycle, batched draw list, pixel readback, text
+    // measurement or hit-test).
+    //   rdi = u64 op (D2dSyscallOp 1..6)
+    //   rsi = void* user request pointer
+    //   rdx = u64 request byte size (must match op request struct size)
+    // Returns 0 on success, or a negative kD2dSyscallErr* code on failure.
+    SYS_D2D_CALL = 237,
+
+    // SYS_CHECKPOINT_OP — save, restore, list, verify, or remove process
+    // checkpoint snapshots backed by the kernel CheckpointSessionRegistry.
+    //   rdi = u64 op (CheckpointOp)
+    //   rsi = CheckpointOpRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(CheckpointOpRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_CHECKPOINT_OP = 238,
+
+    // SYS_LIVEPATCH_OP — verify, stage, commit, revert, or query signed
+    // kernel livepatch bundles (requires kCapDiag and kCapServiceControl).
+    //   rdi = u64 op (LivepatchOp)
+    //   rsi = LivepatchOpRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(LivepatchOpRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_LIVEPATCH_OP = 239,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

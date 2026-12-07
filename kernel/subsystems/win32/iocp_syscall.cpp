@@ -33,6 +33,7 @@
 #include "ipc/iocp.h"
 #include "ipc/kobject.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 
@@ -250,6 +251,10 @@ bool CloseIocpHandleForProcess(core::Process* proc, u64 handle)
         return false;
     }
     ipc::KObject* obj = detached.value();
+    if (obj == nullptr)
+    {
+        return false;
+    }
     auto* port = reinterpret_cast<ipc::IocpPort*>(obj);
     // Flip `closed` + broadcast ONLY when the last live handle-table reference
     // has been detached (`handle_count == 0`): duplicated handles keep the port
@@ -262,6 +267,105 @@ bool CloseIocpHandleForProcess(core::Process* proc, u64 handle)
     }
     ipc::KObjectRelease(obj); // drop the detached table-owned ref
     return true;
+}
+
+i64 DuplicateIocpHandleForProcess(core::Process* src_proc, core::Process* dst_proc, u64 handle, u64 requested_rights)
+{
+    if (src_proc == nullptr || dst_proc == nullptr)
+    {
+        return -1;
+    }
+    const ipc::Handle ipc_h = Win32HandleToIpc(handle);
+    if (ipc_h == ipc::kHandleInvalid)
+    {
+        KLOG_ONCE_WARN_V("subsystems/win32/iocp", "DuplicateIocpHandleForProcess handle out of range", handle);
+        return -1;
+    }
+    // Pin and verify `KObjectType::Iocp` + `kHandleRightDuplicate` BEFORE
+    // delegating to `HandleTableDuplicate*`, which accepts `KObjectType::Invalid`
+    // (any type) on raw handles. Holding this pin also keeps the port alive
+    // across source/destination table operations.
+    ipc::IocpPort* port =
+        LookupPortRef(src_proc, handle, ipc::kHandleRightDuplicate, "DuplicateIocpHandleForProcess lookup failed");
+    if (port == nullptr)
+    {
+        return -1;
+    }
+    auto dup_r =
+        (requested_rights == 0)
+            ? ipc::HandleTableDuplicate(src_proc->kobj_handles, dst_proc->kobj_handles, ipc_h)
+            : ipc::HandleTableDuplicateRights(src_proc->kobj_handles, dst_proc->kobj_handles, ipc_h, requested_rights);
+    ipc::KObjectRelease(&port->base);
+    if (!dup_r.has_value())
+    {
+        return -1;
+    }
+    u64 dup_handle = 0;
+    if (!ipc::HandleEncodeTagged(dup_r.value(), static_cast<u32>(core::Process::kWin32IocpBase), &dup_handle))
+    {
+        auto rollback = ipc::HandleTableDetach(dst_proc->kobj_handles, dup_r.value(), ipc::KObjectType::Iocp, 0);
+        if (rollback.has_value() && rollback.value() != nullptr)
+        {
+            if (ipc::KObjectHandleCount(rollback.value()) == 0)
+            {
+                ipc::IocpClose(reinterpret_cast<ipc::IocpPort*>(rollback.value()));
+            }
+            ipc::KObjectRelease(rollback.value());
+        }
+        return -1;
+    }
+    return static_cast<i64>(dup_handle);
+}
+
+i64 IocpGetCountForProcess(core::Process* proc, u64 handle)
+{
+    if (proc == nullptr)
+    {
+        return -1;
+    }
+    ipc::IocpPort* port =
+        LookupPortRef(proc, handle, ipc::kHandleRightRead, "IocpGetCountForProcess handle out of range");
+    if (port == nullptr)
+    {
+        return -1;
+    }
+    sched::MutexLock(&port->inner);
+    const bool closed = port->closed;
+    const u32 count = port->count;
+    sched::MutexUnlock(&port->inner);
+    ipc::KObjectRelease(&port->base);
+    return closed ? -1 : static_cast<i64>(count);
+}
+
+i64 SysIocpGetCount(u64 handle)
+{
+    return IocpGetCountForProcess(core::CurrentProcess(), handle);
+}
+
+u32 IocpDrainBoundedForProcess(core::Process* proc, u64 handle, ipc::IocpCompletion* out, u32 max_count)
+{
+    if (proc == nullptr || out == nullptr || max_count == 0)
+    {
+        return 0;
+    }
+    ipc::IocpPort* port =
+        LookupPortRef(proc, handle, ipc::kHandleRightRead, "IocpDrainBoundedForProcess handle out of range");
+    if (port == nullptr)
+    {
+        return 0;
+    }
+    const u32 cap = (max_count > ipc::IocpPort::kCapacity) ? ipc::IocpPort::kCapacity : max_count;
+    u32 drained = 0;
+    while (drained < cap)
+    {
+        if (!ipc::IocpTryPop(port, &out[drained]))
+        {
+            break;
+        }
+        ++drained;
+    }
+    ipc::KObjectRelease(&port->base);
+    return drained;
 }
 
 ipc::IocpPort* RetainIocpPortForProcess(core::Process* proc, u64 handle, u64 required_rights)
@@ -290,7 +394,7 @@ void IocpAdjustAssociationCount(ipc::IocpPort* port, i32 delta)
     }
     else
     {
-        const u32 sub = static_cast<u32>(-delta);
+        const u32 sub = static_cast<u32>(0u - static_cast<u32>(delta));
         port->association_count = (port->association_count > sub) ? (port->association_count - sub) : 0;
     }
     sched::MutexUnlock(&port->inner);
@@ -325,6 +429,134 @@ i64 SysIocpPost(u64 handle, u64 bytes_transferred, u64 completion_key, u64 overl
     const bool posted = ipc::IocpTryPost(port, c);
     ipc::KObjectRelease(&port->base);
     return posted ? 0 : -1;
+}
+
+void IocpSyscallSelfTest()
+{
+    auto* raw_proc = static_cast<u8*>(mm::KMalloc(sizeof(core::Process)));
+    if (raw_proc == nullptr)
+    {
+        KLOG_WARN("win32/iocp", "iocp-syscall-selftest SKIP (OOM)");
+        return;
+    }
+    for (u64 i = 0; i < sizeof(core::Process); ++i)
+    {
+        raw_proc[i] = 0;
+    }
+    auto* proc = reinterpret_cast<core::Process*>(raw_proc);
+
+    bool ok = true;
+    auto create_r = ipc::IocpCreate();
+    if (!create_r.has_value())
+    {
+        KLOG_WARN("win32/iocp", "iocp-syscall-selftest FAIL (IocpCreate)");
+        mm::KFree(raw_proc);
+        return;
+    }
+    ipc::IocpPort* port = create_r.value();
+    const u64 full_rights = ipc::kHandleRightRead | ipc::kHandleRightWrite | ipc::kHandleRightWait |
+                            ipc::kHandleRightDuplicate | ipc::kHandleRightDestroy;
+    auto ins_r = ipc::HandleTableInsert(proc->kobj_handles, &port->base, full_rights);
+    u64 h1 = 0;
+    if (!ins_r.has_value() ||
+        !ipc::HandleEncodeTagged(ins_r.value(), static_cast<u32>(core::Process::kWin32IocpBase), &h1))
+    {
+        if (ins_r.has_value())
+        {
+            (void)ipc::HandleTableRemove(proc->kobj_handles, ins_r.value());
+        }
+        else
+        {
+            ipc::KObjectRelease(&port->base);
+        }
+        ipc::HandleTableDrain(proc->kobj_handles);
+        mm::KFree(raw_proc);
+        KLOG_WARN("win32/iocp", "iocp-syscall-selftest FAIL (insert/encode)");
+        return;
+    }
+
+    const i64 h2_s = DuplicateIocpHandleForProcess(proc, proc, h1, 0);
+    const i64 h3_s = DuplicateIocpHandleForProcess(proc, proc, h1, ipc::kHandleRightRead | ipc::kHandleRightDestroy);
+    if (h2_s <= 0 || h3_s <= 0)
+    {
+        ipc::HandleTableDrain(proc->kobj_handles);
+        mm::KFree(raw_proc);
+        KLOG_WARN("win32/iocp", "iocp-syscall-selftest FAIL (duplicate)");
+        return;
+    }
+    const u64 h2 = static_cast<u64>(h2_s);
+    const u64 h3 = static_cast<u64>(h3_s);
+
+    // Narrowed h3 lacks kHandleRightDuplicate, and invalid handle 0 fails SysIocpGetCount.
+    if (DuplicateIocpHandleForProcess(proc, proc, h3, 0) != -1)
+    {
+        ok = false;
+    }
+    if (SysIocpGetCount(0) != -1)
+    {
+        ok = false;
+    }
+
+    // Post 3 packets, close alias h1, confirm completions & count survive on h2/h3.
+    for (u64 k = 0; k < 3; ++k)
+    {
+        ipc::IocpCompletion pkt{};
+        pkt.completion_key = 0x500ULL + k;
+        pkt.bytes_transferred = 32ULL + k;
+        if (!ipc::IocpTryPost(port, pkt))
+        {
+            ok = false;
+        }
+    }
+    if (!CloseIocpHandleForProcess(proc, h1))
+    {
+        ok = false;
+    }
+    if (IocpGetCountForProcess(proc, h2) != 3 || IocpGetCountForProcess(proc, h3) != 3)
+    {
+        ok = false;
+    }
+
+    // Bounded FIFO drain in two chunks (2 + 1).
+    ipc::IocpCompletion batch[4]{};
+    const u32 n1 = IocpDrainBoundedForProcess(proc, h2, batch, 2);
+    if (n1 != 2 || batch[0].completion_key != 0x500ULL || batch[1].completion_key != 0x501ULL)
+    {
+        ok = false;
+    }
+    const u32 n2 = IocpDrainBoundedForProcess(proc, h3, batch, 4);
+    if (n2 != 1 || batch[0].completion_key != 0x502ULL || IocpGetCountForProcess(proc, h2) != 0)
+    {
+        ok = false;
+    }
+
+    // INT32_MIN association delta clamps cleanly to 0 without signed-overflow UB.
+    IocpAdjustAssociationCount(port, 5);
+    IocpAdjustAssociationCount(port, static_cast<i32>(0x80000000u));
+    if (port->association_count != 0)
+    {
+        ok = false;
+    }
+
+    if (h2 != 0 && !CloseIocpHandleForProcess(proc, h2))
+    {
+        ok = false;
+    }
+    if (h3 != 0 && !CloseIocpHandleForProcess(proc, h3))
+    {
+        ok = false;
+    }
+    ipc::HandleTableDrain(proc->kobj_handles);
+    mm::KFree(raw_proc);
+
+    if (ok)
+    {
+        KLOG_INFO("win32/iocp", "iocp-syscall-selftest PASS");
+    }
+    else
+    {
+        KLOG_WARN("win32/iocp", "iocp-syscall-selftest FAIL");
+    }
 }
 
 } // namespace duetos::subsystems::win32

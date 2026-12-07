@@ -799,6 +799,11 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // all online CPUs (and degrades cleanly on UP).
     DUETOS_BOOT_SELFTEST(duetos::diag::SmpSyncStressSelfTest());
 
+    // Wave 22 sched/reaper atomic dying-slot drain + SMP churn regression
+    // self-test. Runs after SchedStartIdle + SchedStartReaper + SmpStartAps
+    // so idle_task, ReaperMain, timer ticks, and all online CPUs are live.
+    DUETOS_BOOT_SELFTEST(duetos::sched::SchedReaperRaceSelfTest());
+
     // Runtime invariant checker baseline is owned by
     // `BootBringupKernelServices`: it runs `RuntimeCheckerTeardown`
     // + `RuntimeCheckerInit` immediately after `linux::SyscallInit`

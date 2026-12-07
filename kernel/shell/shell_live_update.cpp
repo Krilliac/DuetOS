@@ -43,6 +43,8 @@
 
 #include "util/build_config.h"
 
+#include "core/livepatch_elf.h"
+#include "core/sys_checkpoint_livepatch.h"
 #include "debug/hot_patch.h"
 #include "drivers/video/console.h"
 #include "fs/ramfs.h"
@@ -52,9 +54,12 @@
 #include "loader/pe_loader.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
+#include "proc/checkpoint_io.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "sched/sched.h"
+#include "security/auth.h"
+#include "security/kcfi.h"
 
 namespace duetos::core::shell::internal
 {
@@ -685,6 +690,506 @@ void CmdLiveUpdate(u32 argc, char** argv)
     ConsoleWrite("[live-update] unknown subcommand: ");
     ConsoleWriteln(sub);
     SubcmdHelp();
+}
+
+// =========================================================================
+// Kernel shell: `checkpoint` & `livepatch` commands (Wave 22).
+// =========================================================================
+
+namespace
+{
+
+constexpr u32 kCmdMaxTokens = 8u;
+constexpr u32 kCmdLineScratchCap = 192u;
+
+u32 TokenizeArgsString(const char* cmd_name, const char* args, char* scratch, u32 scratch_cap, char** argv_out,
+                       u32 max_tokens)
+{
+    if (argv_out == nullptr || max_tokens == 0u)
+    {
+        return 0u;
+    }
+    argv_out[0] = const_cast<char*>(cmd_name);
+    u32 argc = 1u;
+    if (args == nullptr || scratch == nullptr || scratch_cap < 2u)
+    {
+        return argc;
+    }
+
+    u32 n = 0u;
+    while (n + 1u < scratch_cap && args[n] != '\0')
+    {
+        scratch[n] = args[n];
+        ++n;
+    }
+    scratch[n] = '\0';
+
+    u32 pos = 0u;
+    while (pos < n && argc < max_tokens)
+    {
+        while (pos < n && (scratch[pos] == ' ' || scratch[pos] == '\t'))
+        {
+            ++pos;
+        }
+        if (pos >= n)
+        {
+            break;
+        }
+        argv_out[argc++] = &scratch[pos];
+        while (pos < n && scratch[pos] != ' ' && scratch[pos] != '\t')
+        {
+            ++pos;
+        }
+        if (pos < n)
+        {
+            scratch[pos++] = '\0';
+        }
+    }
+    return argc;
+}
+
+const char* CheckpointStateName(duetos::proc::checkpoint::CheckpointSessionState st)
+{
+    switch (st)
+    {
+    case duetos::proc::checkpoint::CheckpointSessionState::Free:
+        return "Free";
+    case duetos::proc::checkpoint::CheckpointSessionState::Created:
+        return "Created";
+    case duetos::proc::checkpoint::CheckpointSessionState::Staging:
+        return "Staging";
+    case duetos::proc::checkpoint::CheckpointSessionState::Committed:
+        return "Committed";
+    }
+    return "Unknown";
+}
+
+void SubcmdCheckpointHelp()
+{
+    ConsoleWriteln("checkpoint — process checkpoint session administration");
+    ConsoleWriteln("usage:");
+    ConsoleWriteln("  checkpoint list                      list live checkpoint sessions");
+    ConsoleWriteln("  checkpoint save <pid> <path>         create & commit snapshot (admin)");
+    ConsoleWriteln("  checkpoint verify <slot_id>          verify committed slot CRC32 & decode");
+    ConsoleWriteln("  checkpoint remove <slot_id>          delete session & backing slots (admin)");
+}
+
+void SubcmdCheckpointList()
+{
+    duetos::core::CheckpointRegistrySummary summary{};
+    duetos::core::CheckpointGetRegistrySummary(&summary);
+    ConsoleWrite("[checkpoint] sessions: live=");
+    WriteU64Dec(summary.live_count);
+    ConsoleWrite("/");
+    WriteU64Dec(summary.max_sessions);
+    ConsoleWrite("  commits=");
+    WriteU64Dec(summary.total_commits);
+    ConsoleWrite("  restores=");
+    WriteU64Dec(summary.total_restores);
+    ConsoleWrite("  rollbacks=");
+    WriteU64Dec(summary.total_rollbacks);
+    ConsoleWrite("  removals=");
+    WriteU64Dec(summary.total_removals);
+    ConsoleWriteChar('\n');
+
+    u32 shown = 0u;
+    for (u32 i = 0u; i < duetos::proc::checkpoint::kMaxCheckpointSessions; ++i)
+    {
+        duetos::core::CheckpointSessionSlotView view{};
+        if (!duetos::core::CheckpointLookupSlot(i, &view) || !view.live)
+        {
+            continue;
+        }
+        ++shown;
+        ConsoleWrite("  [");
+        WriteU64Dec(view.slot);
+        ConsoleWrite("] gen=");
+        WriteU64Dec(view.generation);
+        ConsoleWrite("  pid=");
+        WriteU64Dec(view.pid);
+        ConsoleWrite("  state=");
+        ConsoleWrite(CheckpointStateName(view.state));
+        ConsoleWrite("  active=");
+        if (view.active_slot < 2u)
+        {
+            WriteU64Dec(view.active_slot);
+        }
+        else
+        {
+            ConsoleWrite("none");
+        }
+        ConsoleWrite("  commits=");
+        WriteU64Dec(view.commit_count);
+        ConsoleWrite("  bytes=");
+        WriteU64Dec(view.committed_bytes);
+        ConsoleWrite("  crc=0x");
+        WriteU64Hex(view.committed_header_crc32, 8);
+        ConsoleWrite("/0x");
+        WriteU64Hex(view.committed_payload_crc32, 8);
+        ConsoleWrite("  path=");
+        ConsoleWriteln(view.base_path);
+    }
+    if (shown == 0u)
+    {
+        ConsoleWriteln("  (none — `checkpoint save <pid> <path>` to create a session)");
+    }
+}
+
+void SubcmdCheckpointSave(u32 argc, char** argv)
+{
+    if (!duetos::core::AuthIsAdmin())
+    {
+        (void)RequireAdmin("CHECKPOINT");
+        return;
+    }
+    if (argc < 4u)
+    {
+        ConsoleWriteln("[checkpoint] USAGE: checkpoint save <pid> <path>");
+        ShellSetExit(2);
+        return;
+    }
+    u32 pid = 0u;
+    if (!ParseU32(argv[2], &pid) || pid == 0u)
+    {
+        ConsoleWriteln("[checkpoint] save FAILED: invalid pid");
+        ShellSetExit(1);
+        return;
+    }
+    const char* path = argv[3];
+    if (path == nullptr || path[0] == '\0')
+    {
+        ConsoleWriteln("[checkpoint] save FAILED: empty path");
+        ShellSetExit(1);
+        return;
+    }
+
+    duetos::core::Process* target_proc = duetos::sched::SchedFindProcessByPidRetained(static_cast<u64>(pid));
+    if (target_proc == nullptr)
+    {
+        ConsoleWrite("[checkpoint] save FAILED: pid ");
+        WriteU64Dec(pid);
+        ConsoleWriteln(" not found");
+        ShellSetExit(1);
+        return;
+    }
+    duetos::core::ProcessRelease(target_proc);
+
+    duetos::core::SyscallCallerAuth auth{};
+    auth.caller_pid = static_cast<u64>(pid);
+    auth.has_cap_service_control = true;
+    auth.has_cap_fs_read = true;
+    auth.has_cap_fs_write = true;
+    auth.root_jailed = false;
+
+    duetos::core::CheckpointOpRequest req{};
+    req.target_pid = pid;
+    CopyName(req.base_path, path, duetos::proc::checkpoint::kCheckpointPathCap);
+    const i64 crc = duetos::core::SysCheckpointOpExecute(duetos::core::CheckpointOp::CreateSession, &auth, &req);
+    if (crc != 0)
+    {
+        ConsoleWrite("[checkpoint] create FAILED: ");
+        ConsoleWriteln(duetos::proc::checkpoint::CheckpointIoStatusName(
+            static_cast<duetos::proc::checkpoint::CheckpointIoStatus>(req.status)));
+        ShellSetExit(1);
+        return;
+    }
+
+    const u32 created_slot = req.slot;
+    const u32 created_gen = req.generation;
+    req = duetos::core::CheckpointOpRequest{};
+    req.slot = created_slot;
+    req.generation = created_gen;
+    req.target_pid = pid;
+    const i64 src =
+        duetos::core::SysCheckpointOpExecute(duetos::core::CheckpointOp::SaveAndCommitSnapshot, &auth, &req);
+    if (src != 0)
+    {
+        const u32 failed_status = req.status;
+        req = duetos::core::CheckpointOpRequest{};
+        req.slot = created_slot;
+        req.generation = created_gen;
+        (void)duetos::core::SysCheckpointOpExecute(duetos::core::CheckpointOp::RemoveSession, &auth, &req);
+        ConsoleWrite("[checkpoint] save FAILED: ");
+        ConsoleWriteln(duetos::proc::checkpoint::CheckpointIoStatusName(
+            static_cast<duetos::proc::checkpoint::CheckpointIoStatus>(failed_status)));
+        ShellSetExit(1);
+        return;
+    }
+
+    ConsoleWrite("[checkpoint] saved slot=");
+    WriteU64Dec(req.slot);
+    ConsoleWrite("  gen=");
+    WriteU64Dec(req.generation);
+    ConsoleWrite("  pid=");
+    WriteU64Dec(req.target_pid);
+    ConsoleWrite("  bytes=");
+    WriteU64Dec(req.committed_bytes);
+    ConsoleWrite("  hdr_crc=0x");
+    WriteU64Hex(req.header_crc32, 8);
+    ConsoleWrite("  payload_crc=0x");
+    WriteU64Hex(req.payload_crc32, 8);
+    ConsoleWrite("  path=");
+    ConsoleWriteln(path);
+    KLOG_INFO_V("checkpoint", "snapshot saved", req.slot);
+}
+
+void SubcmdCheckpointVerify(u32 argc, char** argv)
+{
+    if (argc < 3u)
+    {
+        ConsoleWriteln("[checkpoint] USAGE: checkpoint verify <slot_id>");
+        ShellSetExit(2);
+        return;
+    }
+    u32 slot_id = 0u;
+    if (!ParseU32(argv[2], &slot_id) || slot_id >= duetos::proc::checkpoint::kMaxCheckpointSessions)
+    {
+        ConsoleWriteln("[checkpoint] verify FAILED: invalid slot_id");
+        ShellSetExit(1);
+        return;
+    }
+    duetos::core::CheckpointSessionSlotView view{};
+    if (!duetos::core::CheckpointLookupSlot(slot_id, &view) || !view.live)
+    {
+        ConsoleWrite("[checkpoint] verify FAILED: slot ");
+        WriteU64Dec(slot_id);
+        ConsoleWriteln(" is not active");
+        ShellSetExit(1);
+        return;
+    }
+
+    duetos::core::SyscallCallerAuth auth{};
+    auth.caller_pid = static_cast<u64>(view.pid);
+    auth.has_cap_service_control = true;
+    auth.has_cap_fs_read = true;
+    auth.root_jailed = false;
+
+    duetos::core::CheckpointOpRequest req{};
+    req.slot = view.slot;
+    req.generation = view.generation;
+    const i64 rc =
+        duetos::core::SysCheckpointOpExecute(duetos::core::CheckpointOp::RestoreAndVerifySnapshot, &auth, &req);
+    if (rc != 0)
+    {
+        ConsoleWrite("[checkpoint] verify FAILED slot=");
+        WriteU64Dec(slot_id);
+        ConsoleWrite("  status=");
+        ConsoleWriteln(duetos::proc::checkpoint::CheckpointIoStatusName(
+            static_cast<duetos::proc::checkpoint::CheckpointIoStatus>(req.status)));
+        ShellSetExit(1);
+        return;
+    }
+
+    ConsoleWrite("[checkpoint] verify OK slot=");
+    WriteU64Dec(view.slot);
+    ConsoleWrite("  gen=");
+    WriteU64Dec(view.generation);
+    ConsoleWrite("  pid=");
+    WriteU64Dec(req.target_pid);
+    ConsoleWrite("  bytes=");
+    WriteU64Dec(req.committed_bytes);
+    ConsoleWrite("  hdr_crc=0x");
+    WriteU64Hex(req.header_crc32, 8);
+    ConsoleWrite("  payload_crc=0x");
+    WriteU64Hex(req.payload_crc32, 8);
+    ConsoleWriteChar('\n');
+}
+
+void SubcmdCheckpointRemove(u32 argc, char** argv)
+{
+    if (!duetos::core::AuthIsAdmin())
+    {
+        (void)RequireAdmin("CHECKPOINT");
+        return;
+    }
+    if (argc < 3u)
+    {
+        ConsoleWriteln("[checkpoint] USAGE: checkpoint remove <slot_id>");
+        ShellSetExit(2);
+        return;
+    }
+    u32 slot_id = 0u;
+    if (!ParseU32(argv[2], &slot_id) || slot_id >= duetos::proc::checkpoint::kMaxCheckpointSessions)
+    {
+        ConsoleWriteln("[checkpoint] remove FAILED: invalid slot_id");
+        ShellSetExit(1);
+        return;
+    }
+    duetos::core::CheckpointSessionSlotView view{};
+    if (!duetos::core::CheckpointLookupSlot(slot_id, &view) || !view.live)
+    {
+        ConsoleWrite("[checkpoint] remove FAILED: slot ");
+        WriteU64Dec(slot_id);
+        ConsoleWriteln(" is not active");
+        ShellSetExit(1);
+        return;
+    }
+
+    duetos::core::SyscallCallerAuth auth{};
+    auth.caller_pid = static_cast<u64>(view.pid);
+    auth.has_cap_service_control = true;
+    auth.has_cap_fs_write = true;
+    auth.root_jailed = false;
+
+    duetos::core::CheckpointOpRequest req{};
+    req.slot = view.slot;
+    req.generation = view.generation;
+    const i64 rc = duetos::core::SysCheckpointOpExecute(duetos::core::CheckpointOp::RemoveSession, &auth, &req);
+    if (rc != 0)
+    {
+        ConsoleWrite("[checkpoint] remove FAILED: ");
+        ConsoleWriteln(duetos::proc::checkpoint::CheckpointIoStatusName(
+            static_cast<duetos::proc::checkpoint::CheckpointIoStatus>(req.status)));
+        ShellSetExit(1);
+        return;
+    }
+
+    ConsoleWrite("[checkpoint] removed slot=");
+    WriteU64Dec(view.slot);
+    ConsoleWrite("  gen=");
+    WriteU64Dec(view.generation);
+    ConsoleWriteChar('\n');
+    KLOG_INFO_V("checkpoint", "session removed", view.slot);
+}
+
+void SubcmdLivepatchHelp()
+{
+    ConsoleWriteln("livepatch — signed ELF64 .kpatch kernel live-patch administration");
+    ConsoleWriteln("usage:");
+    ConsoleWriteln("  livepatch status                     show ledger, arena, and KCFI status");
+    ConsoleWriteln("  livepatch selftest                   run ELF + syscall livepatch self-tests (admin)");
+}
+
+void SubcmdLivepatchStatus()
+{
+    duetos::core::LivepatchStatusSnapshot st{};
+    duetos::core::LivepatchSysGetStatus(&st);
+    ConsoleWriteln("[livepatch] signed .kpatch engine status:");
+    ConsoleWrite("  ledger_state    : ");
+    ConsoleWriteln(duetos::core::livepatch::LivePatchStateName(st.ledger_state));
+    ConsoleWrite("  active_patches  : ");
+    WriteU64Dec(st.active_patch_count);
+    ConsoleWriteChar('\n');
+    ConsoleWrite("  total_commits   : ");
+    WriteU64Dec(st.tx_count);
+    ConsoleWrite("  total_reverts=");
+    WriteU64Dec(st.revert_count);
+    ConsoleWriteChar('\n');
+    ConsoleWrite("  arena_prot      : ");
+    ConsoleWrite(duetos::core::KpatchArenaProtName(st.arena_prot));
+    ConsoleWrite("  used=");
+    WriteU64Dec(st.arena_used_bytes);
+    ConsoleWrite("/");
+    WriteU64Dec(st.arena_capacity);
+    ConsoleWriteln(" B");
+    ConsoleWrite("  kcfi_mode       : ");
+    ConsoleWrite(duetos::security::kcfi::KcfiModeName(st.kcfi_mode));
+    ConsoleWrite("  targets=");
+    WriteU64Dec(st.kcfi_registered_targets);
+    ConsoleWriteChar('\n');
+    ConsoleWrite("  trusted_pubkey  : ");
+    ConsoleWriteln(st.trusted_pubkey_configured ? "configured" : "unconfigured (fail-closed)");
+    ConsoleWrite("  quiescence      : ");
+    ConsoleWriteln(st.quiescence_sampler_configured ? "kernel-sampled" : "unconfigured (fail-closed)");
+}
+
+void SubcmdLivepatchSelftest()
+{
+    if (!duetos::core::AuthIsAdmin())
+    {
+        (void)RequireAdmin("LIVEPATCH");
+        return;
+    }
+    ConsoleWriteln("[livepatch] running livepatch-elf + chkpt-livepatch-sys self-tests...");
+    duetos::core::livepatch::LivepatchElfSelfTest();
+    duetos::core::CheckpointLivepatchSyscallSelfTest();
+    ConsoleWriteln("[livepatch] selftest complete (see serial log for PASS/FAIL markers)");
+}
+
+} // namespace
+
+void CmdCheckpoint(u32 argc, char** argv)
+{
+    if (argc < 2u)
+    {
+        SubcmdCheckpointHelp();
+        return;
+    }
+    const char* sub = argv[1];
+    if (StrEq(sub, "list"))
+    {
+        SubcmdCheckpointList();
+        return;
+    }
+    if (StrEq(sub, "save"))
+    {
+        SubcmdCheckpointSave(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "verify"))
+    {
+        SubcmdCheckpointVerify(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "remove"))
+    {
+        SubcmdCheckpointRemove(argc, argv);
+        return;
+    }
+    if (StrEq(sub, "help") || StrEq(sub, "-h") || StrEq(sub, "--help"))
+    {
+        SubcmdCheckpointHelp();
+        return;
+    }
+    ConsoleWrite("[checkpoint] unknown subcommand: ");
+    ConsoleWriteln(sub);
+    SubcmdCheckpointHelp();
+    ShellSetExit(2);
+}
+
+void CmdCheckpoint(const char* args)
+{
+    char scratch[kCmdLineScratchCap] = {};
+    char* argv[kCmdMaxTokens] = {};
+    const u32 argc = TokenizeArgsString("checkpoint", args, scratch, kCmdLineScratchCap, argv, kCmdMaxTokens);
+    CmdCheckpoint(argc, argv);
+}
+
+void CmdLivepatch(u32 argc, char** argv)
+{
+    if (argc < 2u)
+    {
+        SubcmdLivepatchHelp();
+        return;
+    }
+    const char* sub = argv[1];
+    if (StrEq(sub, "status"))
+    {
+        SubcmdLivepatchStatus();
+        return;
+    }
+    if (StrEq(sub, "selftest"))
+    {
+        SubcmdLivepatchSelftest();
+        return;
+    }
+    if (StrEq(sub, "help") || StrEq(sub, "-h") || StrEq(sub, "--help"))
+    {
+        SubcmdLivepatchHelp();
+        return;
+    }
+    ConsoleWrite("[livepatch] unknown subcommand: ");
+    ConsoleWriteln(sub);
+    SubcmdLivepatchHelp();
+    ShellSetExit(2);
+}
+
+void CmdLivepatch(const char* args)
+{
+    char scratch[kCmdLineScratchCap] = {};
+    char* argv[kCmdMaxTokens] = {};
+    const u32 argc = TokenizeArgsString("livepatch", args, scratch, kCmdLineScratchCap, argv, kCmdMaxTokens);
+    CmdLivepatch(argc, argv);
 }
 
 } // namespace duetos::core::shell::internal

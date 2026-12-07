@@ -838,6 +838,9 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
  * ------------------------------------------------------------------ */
 
 #define WAIT_IO_COMPLETION 0xC0u
+#define STATUS_USER_APC_ 0x000000C0UL
+#define STATUS_ALERTED_ 0x00000101UL
+#define ERROR_INVALID_HANDLE_ 6UL
 #define WIN32_APC_QUEUE_SLOTS 16
 
 typedef void(__stdcall* PAPCFUNC)(unsigned long long ulData);
@@ -851,116 +854,190 @@ typedef struct Win32ApcSlot
 } Win32ApcSlot;
 
 static Win32ApcSlot g_apc_queue[WIN32_APC_QUEUE_SLOTS];
+static volatile int g_apc_queue_lock = 0;
 
+static void win32_apc_lock(void)
+{
+    while (__atomic_exchange_n(&g_apc_queue_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        syscall_yield();
+}
+
+static void win32_apc_unlock(void)
+{
+    __atomic_store_n(&g_apc_queue_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Append to the local overflow queue in strict FIFO order (compact any holes
+ * first so newly queued entries always sit after earlier entries). */
+static int win32_apc_overflow_push(DWORD target_tid, PAPCFUNC pfn, unsigned long long data)
+{
+    int pushed = 0;
+    win32_apc_lock();
+    int write_idx = 0;
+    for (int read_idx = 0; read_idx < WIN32_APC_QUEUE_SLOTS; ++read_idx)
+    {
+        if (g_apc_queue[read_idx].in_use)
+        {
+            if (write_idx != read_idx)
+            {
+                g_apc_queue[write_idx] = g_apc_queue[read_idx];
+                g_apc_queue[read_idx].in_use = 0;
+                g_apc_queue[read_idx].target_tid = 0;
+                g_apc_queue[read_idx].pfn = (PAPCFUNC)0;
+                g_apc_queue[read_idx].data = 0;
+            }
+            ++write_idx;
+        }
+    }
+    if (write_idx < WIN32_APC_QUEUE_SLOTS)
+    {
+        g_apc_queue[write_idx].target_tid = target_tid;
+        g_apc_queue[write_idx].pfn = pfn;
+        g_apc_queue[write_idx].data = data;
+        g_apc_queue[write_idx].in_use = 1;
+        pushed = 1;
+    }
+    win32_apc_unlock();
+    return pushed;
+}
+
+/* Pop the oldest overflow APC for `self_tid`, shifting subsequent entries left
+ * so remaining entries preserve exact FIFO order. Lock is dropped before return
+ * so re-entrant QueueUserAPC inside a callback never deadlocks. */
+static int win32_apc_overflow_pop(DWORD self_tid, PAPCFUNC* out_pfn, unsigned long long* out_data)
+{
+    int found = 0;
+    win32_apc_lock();
+    for (int i = 0; i < WIN32_APC_QUEUE_SLOTS; ++i)
+    {
+        if (g_apc_queue[i].in_use && g_apc_queue[i].target_tid == self_tid)
+        {
+            *out_pfn = g_apc_queue[i].pfn;
+            *out_data = g_apc_queue[i].data;
+            for (int j = i + 1; j < WIN32_APC_QUEUE_SLOTS; ++j)
+                g_apc_queue[j - 1] = g_apc_queue[j];
+            g_apc_queue[WIN32_APC_QUEUE_SLOTS - 1].in_use = 0;
+            g_apc_queue[WIN32_APC_QUEUE_SLOTS - 1].target_tid = 0;
+            g_apc_queue[WIN32_APC_QUEUE_SLOTS - 1].pfn = (PAPCFUNC)0;
+            g_apc_queue[WIN32_APC_QUEUE_SLOTS - 1].data = 0;
+            found = 1;
+            break;
+        }
+    }
+    win32_apc_unlock();
+    return found;
+}
+
+static DWORD win32_apc_errno_to_error(long long rv)
+{
+    if (rv == -11 /* -EAGAIN */ || rv == -12 /* -ENOMEM */)
+        return 8u; /* ERROR_NOT_ENOUGH_MEMORY */
+    if (rv == -28 /* -ENOSPC */)
+        return 122u; /* ERROR_INSUFFICIENT_BUFFER */
+    if (rv == -13 /* -EACCES */)
+        return 5u; /* ERROR_ACCESS_DENIED */
+    if (rv == -22 /* -EINVAL */)
+        return (DWORD)ERROR_INVALID_PARAMETER;
+    return (DWORD)ERROR_INVALID_HANDLE_;
+}
 
 __declspec(dllexport) DWORD QueueUserAPC(PAPCFUNC pfn, HANDLE hThread, unsigned long long dwData)
 {
     if (pfn == (PAPCFUNC)0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_PARAMETER);
         return 0;
-    /* hThread is opaque; v0 dispatches by TID. The CRT typically
-     * maps thread handles to TIDs via a shadow table; we treat
-     * the low 32 bits of the handle as the target TID. -1 (the
-     * GetCurrentThread pseudo-handle) routes to the caller. */
-    DWORD target_tid = (hThread == (HANDLE)(long long)-2 || hThread == (HANDLE)0) ? (DWORD)syscall_get_tid()
-                                                                                  : (DWORD)(unsigned long long)hThread;
-    /* Try the kernel-resident queue first — that path delivers
-     * across kernel-blocked alertable waits without relying on the
-     * 10ms slice-poll. Fall through to the legacy user-space queue
-     * on any failure (queue full, foreign tid, kCapSpawnThread
-     * denied) so single-threaded callers still see the same
-     * happy-path semantics they did before T8-02 wiring.
-     *
-     * QueueUserAPC carries a single ulData (PAPCFUNC shape).
-     * Zero r10 / r8 explicitly so the kernel stores SA1=SA2=0
-     * for the slot rather than reading the compiler's leftover
-     * register state — this is how a future drain path
-     * distinguishes "no SA1/SA2 was ever supplied" from "the
-     * caller passed SystemArgument*=0". */
+    }
+    /* Recognize all Win32 self pseudo-handles (0, -1, -2, and 32-bit zero-extended
+     * forms) as well as the caller's own TID. Real CreateThread handles (0x400..0x417)
+     * and peer TIDs pass unmodified to SYS_QUEUE_USER_APC so the kernel validates
+     * live same-process ownership and resolves win32_threads[] -> scheduler TID. */
+    unsigned long long raw_h = (unsigned long long)(UINT_PTR)hThread;
+    DWORD self_tid = (DWORD)syscall_get_tid();
+    int is_self =
+        (raw_h == 0ULL || raw_h == (unsigned long long)(long long)-1 || raw_h == (unsigned long long)(long long)-2 ||
+         raw_h == 0xFFFFFFFFULL || raw_h == 0xFFFFFFFEULL || raw_h == (unsigned long long)self_tid);
+    unsigned long long kernel_target = is_self ? 0ULL : raw_h;
+
+    /* Try the kernel-resident queue first (SYS_QUEUE_USER_APC = 187). Zero r10/r8
+     * explicitly so the kernel records SA1=SA2=0 for 1-arg PAPCFUNC callers. */
     register long long r10 __asm__("r10") = 0;
     register long long r8 __asm__("r8") = 0;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)187), /* SYS_QUEUE_USER_APC */
-                       "D"((long long)target_tid), "S"((long long)pfn), "d"((long long)dwData), "r"(r10), "r"(r8)
+                       "D"((long long)kernel_target), "S"((long long)(unsigned long long)(UINT_PTR)pfn),
+                       "d"((long long)dwData), "r"(r10), "r"(r8)
                      : "memory");
     if (rv == 0)
         return 1;
 
-    for (int i = 0; i < WIN32_APC_QUEUE_SLOTS; ++i)
+    /* Only self-targeted APCs fall back to the local overflow buffer (e.g. >16
+     * queued self-APCs or cap-restricted sandboxes). Non-self failures preserve
+     * distinct Win32 errors (queue full / OOM vs access / invalid handle). */
+    if (!is_self)
     {
-        if (!g_apc_queue[i].in_use)
-        {
-            g_apc_queue[i].target_tid = target_tid;
-            g_apc_queue[i].pfn = pfn;
-            g_apc_queue[i].data = dwData;
-            g_apc_queue[i].in_use = 1;
-            return 1;
-        }
+        SetLastError(win32_apc_errno_to_error(rv));
+        return 0;
     }
-    return 0; /* Queue full. */
+    if (win32_apc_overflow_push(self_tid, pfn, dwData))
+        return 1u;
+    SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+    return 0u;
 }
 
-/* Drain APCs queued for the calling thread. Returns the count
- * fired. Called by SleepEx / WaitForSingleObjectEx when
- * bAlertable=TRUE. Drains both the kernel-resident queue
- * (SYS_DRAIN_USER_APC = 188) and the legacy user-space queue.
+/* Drain APCs queued for the calling thread in strict FIFO order. Returns the
+ * count fired. Called by SleepEx / WaitForSingleObjectEx / WaitForMultipleObjectsEx
+ * when bAlertable=TRUE and by kernel32_test_alert. Drains both the kernel-resident
+ * queue (SYS_DRAIN_USER_APC = 188) and the local overflow queue.
  *
- * Reads the full (pfn, NormalContext, SA1, SA2) tuple from the
- * kernel slot so an NtQueueApcThread caller that supplied
- * SystemArgument1 / SystemArgument2 gets all three args delivered
- * to the routine. Single-arg PAPCFUNC pfns simply ignore the
- * trailing register inputs — Microsoft x64 ABI puts each arg in
- * a dedicated register, so a callee that only reads RCX is
- * unaffected by writes to RDX / R8. */
+ * Reads the full (pfn, NormalContext, SA1, SA2) tuple from the kernel slot so an
+ * NtQueueApcThread caller that supplied SystemArgument1 / SystemArgument2 gets all
+ * three args delivered to the routine. Single-arg PAPCFUNC pfns simply ignore the
+ * trailing register inputs (Microsoft x64 ABI: arg0=RCX, arg1=RDX, arg2=R8). */
 static unsigned int win32_drain_apc_queue(void)
 {
     DWORD self_tid = (DWORD)syscall_get_tid();
     unsigned int fired = 0;
-    /* Drain the kernel queue first. Each successful pop returns
-     * the (pfn, NormalContext, SA1, SA2) tuple; we invoke from
-     * user mode. */
-    for (;;)
+    /* Drain the kernel queue first (strict FIFO). Bound rounds to avoid an
+     * infinite loop if an APC callback continuously re-queues itself. */
+    for (unsigned int round = 0; round < 64u; ++round)
     {
         unsigned long long pfn_raw = 0;
         unsigned long long data = 0;
         unsigned long long arg1 = 0;
         unsigned long long arg2 = 0;
         /* SYS_DRAIN_USER_APC contract:
-         *   rdi = &pfn  rsi = &data  rdx = &arg1  r10 = &arg2.
-         * arg1/arg2 sinks are optional in the kernel; we pass real
-         * pointers here so a 3-arg NtQueueApcThread caller's
-         * SystemArgument* values reach the routine. */
-        register long long r10 __asm__("r10") = (long long)&arg2;
+         *   rdi = &pfn  rsi = &data  rdx = &arg1  r10 = &arg2. */
+        register long long r10 __asm__("r10") = (long long)(unsigned long long)(UINT_PTR)&arg2;
         long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
                          : "a"((long long)188), /* SYS_DRAIN_USER_APC */
-                           "D"((long long)&pfn_raw), "S"((long long)&data), "d"((long long)&arg1), "r"(r10)
+                           "D"((long long)(unsigned long long)(UINT_PTR)&pfn_raw),
+                           "S"((long long)(unsigned long long)(UINT_PTR)&data),
+                           "d"((long long)(unsigned long long)(UINT_PTR)&arg1), "r"(r10)
                          : "memory");
         if (rv != 1)
             break;
         typedef void (*PIO_APC_ROUTINE)(unsigned long long, unsigned long long, unsigned long long);
-        PIO_APC_ROUTINE pfn3 = (PIO_APC_ROUTINE)(void*)(unsigned long long)pfn_raw;
+        PIO_APC_ROUTINE pfn3 = (PIO_APC_ROUTINE)(void*)(UINT_PTR)pfn_raw;
         if (pfn3 != (PIO_APC_ROUTINE)0)
         {
-            /* Microsoft x64 ABI: arg0=RCX, arg1=RDX, arg2=R8.
-             * A PAPCFUNC (single-arg) callee reads RCX only; the
-             * extra register writes are inert. */
             pfn3(data, arg1, arg2);
             ++fired;
         }
     }
-    /* Then drain the legacy user-space overflow queue. */
-    for (int i = 0; i < WIN32_APC_QUEUE_SLOTS; ++i)
+    /* Then drain the local overflow queue in strict FIFO order. */
+    for (unsigned int round = 0; round < WIN32_APC_QUEUE_SLOTS * 2u; ++round)
     {
-        if (g_apc_queue[i].in_use && g_apc_queue[i].target_tid == self_tid)
+        PAPCFUNC pfn = (PAPCFUNC)0;
+        unsigned long long data = 0;
+        if (!win32_apc_overflow_pop(self_tid, &pfn, &data))
+            break;
+        if (pfn != (PAPCFUNC)0)
         {
-            PAPCFUNC pfn = g_apc_queue[i].pfn;
-            unsigned long long data = g_apc_queue[i].data;
-            g_apc_queue[i].in_use = 0;
-            g_apc_queue[i].pfn = (PAPCFUNC)0;
-            g_apc_queue[i].data = 0;
             pfn(data);
             ++fired;
         }
@@ -968,27 +1045,111 @@ static unsigned int win32_drain_apc_queue(void)
     return fired;
 }
 
+/* Cross-TU internal helpers for kernel32.c / alertable wait consolidation. */
+unsigned int kernel32_drain_user_apcs(void);
+NTSTATUS kernel32_test_alert(void);
+extern __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                          DWORD dwMilliseconds);
+DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
+                                        BOOL bAlertable);
+
+unsigned int kernel32_drain_user_apcs(void)
+{
+    return win32_drain_apc_queue();
+}
+
+/* Drain all queued user APCs via SYS_DRAIN_USER_APC (188) and consume the
+ * calling thread's kernel alert flag via SYS_NT_INVOKE (56, NtTestAlert=0x01D3).
+ * Returns STATUS_USER_APC (0xC0) if >= 1 APC executed, STATUS_ALERTED (0x101)
+ * if alerted with no APCs, else STATUS_SUCCESS (0). */
+NTSTATUS kernel32_test_alert(void)
+{
+    unsigned int fired = win32_drain_apc_queue();
+    long long alert_rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(alert_rv)
+                     : "a"((long long)56),    /* SYS_NT_INVOKE */
+                       "D"((long long)0x01D3) /* NtTestAlert */
+                     : "memory");
+    if ((NTSTATUS)alert_rv == (NTSTATUS)STATUS_USER_APC_)
+        fired += win32_drain_apc_queue();
+    if (fired > 0u)
+        return (NTSTATUS)STATUS_USER_APC_;
+    if ((NTSTATUS)alert_rv == (NTSTATUS)STATUS_ALERTED_)
+        return (NTSTATUS)STATUS_ALERTED_;
+    return (NTSTATUS)STATUS_SUCCESS;
+}
+
+DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
+                                        BOOL bAlertable)
+{
+    if (!bAlertable || nCount == 0u || lpHandles == (const HANDLE*)0)
+        return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
+    if (win32_drain_apc_queue() > 0u)
+        return WAIT_IO_COMPLETION;
+    if (dwMilliseconds == 0u)
+    {
+        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, 0u);
+        if (rv != WAIT_TIMEOUT)
+            return rv;
+        if (win32_drain_apc_queue() > 0u)
+            return WAIT_IO_COMPLETION;
+        return WAIT_TIMEOUT;
+    }
+    DWORD remaining = dwMilliseconds;
+    const DWORD kSliceMs = 10u;
+    for (;;)
+    {
+        DWORD chunk = kSliceMs;
+        if (dwMilliseconds != 0xFFFFFFFFu)
+        {
+            if (remaining == 0u)
+                return WAIT_TIMEOUT;
+            if (remaining < kSliceMs)
+                chunk = remaining;
+        }
+        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, chunk);
+        if (rv != WAIT_TIMEOUT)
+            return rv;
+        if (win32_drain_apc_queue() > 0u)
+            return WAIT_IO_COMPLETION;
+        if (dwMilliseconds != 0xFFFFFFFFu)
+        {
+            if (remaining <= chunk)
+                remaining = 0u;
+            else
+                remaining -= chunk;
+        }
+    }
+}
+
 __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
 {
     if (!bAlertable)
         return WaitForSingleObject(h, timeout_ms);
-    /* Alertable: chunk the wait into 10ms slices so a peer-queued
-     * APC observed in g_apc_queue fires promptly. Same rationale as
-     * SleepEx — without chunking, a peer thread's QueueUserAPC
-     * couldn't break the calling thread out of an INFINITE wait.
-     * The inner WaitForSingleObject returns WAIT_TIMEOUT (0x102) on
-     * a slice-level timeout; loop until either the overall budget
-     * is exhausted, an APC fires, or the wait actually signals. */
-    if (win32_drain_apc_queue() > 0)
+    /* Alertable: drain any already-queued user APCs first; for timeout_ms == 0
+     * still poll the target handle once before reporting WAIT_TIMEOUT so a
+     * signaled handle is never missed. Longer/INFINITE waits chunk into 10ms
+     * slices so peer-queued APCs break the wait promptly. */
+    if (win32_drain_apc_queue() > 0u)
         return WAIT_IO_COMPLETION;
+    if (timeout_ms == 0u)
+    {
+        DWORD rv = WaitForSingleObject(h, 0u);
+        if (rv != WAIT_TIMEOUT)
+            return rv;
+        if (win32_drain_apc_queue() > 0u)
+            return WAIT_IO_COMPLETION;
+        return WAIT_TIMEOUT;
+    }
     DWORD remaining = timeout_ms;
-    const DWORD kSliceMs = 10;
+    const DWORD kSliceMs = 10u;
     for (;;)
     {
         DWORD chunk = kSliceMs;
         if (timeout_ms != 0xFFFFFFFFu)
         {
-            if (remaining == 0)
+            if (remaining == 0u)
                 return WAIT_TIMEOUT;
             if (remaining < kSliceMs)
                 chunk = remaining;
@@ -996,12 +1157,12 @@ __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BO
         DWORD rv = WaitForSingleObject(h, chunk);
         if (rv != WAIT_TIMEOUT)
             return rv; /* signaled / abandoned / failed */
-        if (win32_drain_apc_queue() > 0)
+        if (win32_drain_apc_queue() > 0u)
             return WAIT_IO_COMPLETION;
         if (timeout_ms != 0xFFFFFFFFu)
         {
             if (remaining <= chunk)
-                remaining = 0;
+                remaining = 0u;
             else
                 remaining -= chunk;
         }
@@ -1009,24 +1170,20 @@ __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BO
 }
 
 /* SleepEx(dwMilliseconds, bAlertable) — alertable variant of Sleep.
- * If bAlertable=TRUE and APCs are pending, fire them and return
- * WAIT_IO_COMPLETION; otherwise sleep the requested duration.
+ * If bAlertable=TRUE and APCs are pending, fire them in FIFO order and return
+ * WAIT_IO_COMPLETION (0xC0); otherwise sleep the requested duration.
  *
- * Cross-thread APC delivery: when alertable, the sleep is chunked
- * into 10ms slices so an APC queued from another thread (which
- * lands in the process-wide g_apc_queue table) is observed within
- * one slice. Without chunking, a thread asleep in SleepEx(INFINITE,
- * TRUE) would never observe an APC queued from a peer until its
- * own timer fired. The chunk size is small enough to keep the
- * cross-thread wake latency bounded but large enough that the
- * syscall traffic from a long Sleep is still amortised. */
+ * Cross-thread APC delivery: when alertable, the sleep is chunked into 10ms
+ * slices so an APC queued from a same-process peer thread via SYS_QUEUE_USER_APC
+ * is observed within one slice. SleepEx(0, TRUE) drains pending APCs, yields
+ * via SYS_SLEEP_MS(0), and re-drains before returning 0. */
 __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
 {
-    if (bAlertable && win32_drain_apc_queue() > 0)
+    if (bAlertable && win32_drain_apc_queue() > 0u)
         return WAIT_IO_COMPLETION;
     if (!bAlertable)
     {
-        /* Non-alertable Sleep — single SYS_SLEEP syscall. */
+        /* Non-alertable Sleep — single SYS_SLEEP_MS syscall. */
         long long discard;
         __asm__ volatile("int $0x80"
                          : "=a"(discard)
@@ -1034,17 +1191,28 @@ __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
                          : "memory");
         return 0;
     }
+    if (dwMilliseconds == 0u)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)0)
+                         : "memory");
+        if (win32_drain_apc_queue() > 0u)
+            return WAIT_IO_COMPLETION;
+        return 0;
+    }
     /* Alertable: chunk into 10ms slices, polling the APC queue
      * between each. INFINITE (0xFFFFFFFF) loops until an APC fires.
      * After the last partial slice expires, return 0 (timeout) as
      * the contract requires. */
     DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10;
+    const DWORD kSliceMs = 10u;
     for (;;)
     {
-        if (win32_drain_apc_queue() > 0)
+        if (win32_drain_apc_queue() > 0u)
             return WAIT_IO_COMPLETION;
-        if (remaining == 0 && dwMilliseconds != 0xFFFFFFFFu)
+        if (remaining == 0u && dwMilliseconds != 0xFFFFFFFFu)
             return 0;
         DWORD chunk = kSliceMs;
         if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
@@ -1057,7 +1225,7 @@ __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
         if (dwMilliseconds != 0xFFFFFFFFu)
         {
             if (remaining <= chunk)
-                remaining = 0;
+                remaining = 0u;
             else
                 remaining -= chunk;
         }

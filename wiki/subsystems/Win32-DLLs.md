@@ -151,6 +151,12 @@ named export is real. Page-level limits:
   preloads at spawn (the emulator skip-list is the only trim).
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
+- Wave 22 wired ring-3 syscalls across `user32`/`comctl32`
+  (`SYS_WIN_CONTROLS_DISPATCH = 236`, `[controls-syscall-selftest] PASS`),
+  `d2d1`/`dwrite` (`SYS_D2D_CALL = 237`, `[d2d-syscall-selftest] PASS`),
+  `kernel32` IOCP/APC/FLS paths (`test_win32_iocp_apc_wave22`), and
+  PE32 32-bit `kernel32_32`/`user32_32`/`msvcrt_32_wide` residuals
+  (`test_pe32_residuals_wave22`).
 
 ## DLL Authoring Conventions
 
@@ -186,7 +192,7 @@ named export is real. Page-level limits:
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
 | `bcrypt` | 13 | `userland/libs/bcrypt/` |
 | `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
-| `comctl32` | 56 | `userland/libs/comctl32/` |
+| `comctl32` | 58 | `userland/libs/comctl32/` |
 | `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
 | `comdlg32` | 19 | `userland/libs/comdlg32/` |
 | `comtest` | 2 | `userland/libs/comtest/` |
@@ -218,7 +224,7 @@ named export is real. Page-level limits:
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
 | `kernel32_32` | 239 | `userland/libs/kernel32_32/` |
-| `kernel32` | 622 | `userland/libs/kernel32/` |
+| `kernel32` | 623 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |

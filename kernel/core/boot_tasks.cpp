@@ -39,6 +39,7 @@
 #include "drivers/net/net.h"
 #include "drivers/power/backlight.h"
 #include "drivers/usb/xhci.h"
+#include "i18n/live_ui_hooks.h"
 #include "drivers/video/aero_start_menu.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/alt_tab_hud_core.h"
@@ -179,6 +180,7 @@ void NotifyShowKindSafe(const char* text, duetos::drivers::video::NotifyKind kin
 
 void UiTickerTask(void*)
 {
+    duetos::i18n::UiArmHardwareAudioCues(true);
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
     duetos::u64 prev_cpu_total = 0;
     duetos::u64 prev_cpu_idle = 0;
@@ -229,6 +231,11 @@ void UiTickerTask(void*)
         // app hasn't been initialised yet.
         duetos::apps::sysmon::SysmonTick();
         duetos::apps::dbg::DbgTick();
+        (void)duetos::i18n::UiDrainNarrationsToCue(true);
+        if (duetos::i18n::UiHasPendingAudioCue())
+        {
+            (void)duetos::i18n::UiFlushPendingAudioCues();
+        }
         const auto sched_st = duetos::sched::SchedStatsRead();
         duetos::u32 cpu_pct = 0u;
         if (cpu_seeded && sched_st.total_ticks > prev_cpu_total)
@@ -264,6 +271,7 @@ void UiTickerTask(void*)
         // compose. No-op unless a resolution change is awaiting an
         // unconfirmed Keep past its 10 s deadline.
         duetos::apps::settings::SettingsDisplayRevertTick();
+        (void)duetos::apps::terminal::TerminalPumpPtySessions();
         // While the login gate is up the full-screen login
         // panel owns the framebuffer. Repaint it from its
         // own canonical state so the 1 Hz compose doesn't
@@ -1413,6 +1421,7 @@ void KbdReaderTask(void*)
     // through a 60s boot with no input at all). The detector would
     // otherwise correctly report it as "blocked > 30s" every minute.
     duetos::sched::SchedExemptCurrentFromHungTask();
+    duetos::i18n::UiArmHardwareAudioCues(true);
     // Sample at each compose call so Ctrl+Alt+Y (theme cycle)
     // takes effect on the very next repaint — don't cache.
     auto desktop_bg = []() { return duetos::drivers::video::ThemeCurrent().desktop_bg; };
@@ -3277,14 +3286,104 @@ void KbdReaderTask(void*)
             bool app_consumed = false;
             duetos::drivers::video::CompositorLock();
             const auto active = duetos::drivers::video::WindowActive();
+            auto feed_char_to_active = [&](char ch) -> bool
+            {
+                if (active == duetos::apps::notes::NotesWindow())
+                {
+                    duetos::apps::notes::NotesFeedChar(ch);
+                    return true;
+                }
+                if (active == duetos::apps::calculator::CalculatorWindow())
+                    return duetos::apps::calculator::CalculatorFeedChar(ch);
+                if (active == duetos::apps::files::FilesWindow())
+                    return duetos::apps::files::FilesFeedChar(ch);
+                if (active == duetos::apps::gfxdemo::GfxDemoWindow())
+                    return duetos::apps::gfxdemo::GfxDemoFeedChar(ch);
+                if (active == duetos::apps::settings::SettingsWindow())
+                    return duetos::apps::settings::SettingsFeedChar(ch);
+                if (active == duetos::apps::imageview::ImageViewWindow())
+                    return duetos::apps::imageview::ImageViewFeedChar(ch);
+                if (active == duetos::apps::browser::BrowserWindow())
+                    return duetos::apps::browser::BrowserFeedChar(ch);
+                if (active == duetos::apps::calendar::CalendarWindow())
+                    return duetos::apps::calendar::CalendarFeedChar(ch);
+                if (active == duetos::apps::clock::ClockWindow())
+                    return duetos::apps::clock::ClockFeedChar(ch);
+                if (active == duetos::apps::notify_center::NotifyCenterWindow())
+                    return duetos::apps::notify_center::NotifyCenterFeedChar(ch);
+                if (active == duetos::apps::hexview::HexViewWindow())
+                    return duetos::apps::hexview::HexViewFeedChar(ch);
+                if (active == duetos::apps::charmap::CharMapWindow())
+                    return duetos::apps::charmap::CharMapFeedChar(ch);
+                if (active == duetos::apps::terminal::TerminalWindow())
+                    return duetos::apps::terminal::TerminalFeedChar(ch);
+                if (active == duetos::apps::sysmon::SysmonWindow())
+                    return duetos::apps::sysmon::SysmonFeedChar(ch);
+                if (active == duetos::apps::dbg::DbgWindow())
+                    return duetos::apps::dbg::DbgFeedChar(ch);
+                if (active == duetos::apps::taskman::TaskmanWindow())
+                    return duetos::apps::taskman::TaskmanFeedChar(ch);
+                if (active == duetos::apps::help::HelpWindow())
+                    return duetos::apps::help::HelpFeedChar(ch);
+                return false;
+            };
+            auto map_ime_keycode = [&]() -> duetos::u16
+            {
+                using namespace duetos::drivers::input::ime;
+                if (ev.code == kKeyEnter)
+                    return kImeKeyEnter;
+                if (ev.code == kKeyBackspace)
+                    return kImeKeyBackspace;
+                if (ev.code == kKeyTab && !alt)
+                    return kImeKeyTab;
+                if (ev.code == kKeyEsc)
+                    return kImeKeyEsc;
+                if (ev.code == kKeyArrowUp)
+                    return kImeKeyArrowUp;
+                if (ev.code == kKeyArrowDown)
+                    return kImeKeyArrowDown;
+                if (ev.code == kKeyArrowLeft)
+                    return kImeKeyArrowLeft;
+                if (ev.code == kKeyArrowRight)
+                    return kImeKeyArrowRight;
+                if (!ctrl && !alt && !meta && ev.code >= 0x20 && ev.code <= 0x7E)
+                    return static_cast<duetos::u16>(ev.code);
+                return kImeKeyNone;
+            };
             if (active != duetos::drivers::video::kWindowInvalid)
             {
+                if (!ctrl && !alt && !meta && duetos::i18n::GlobalImeInputBridge().IsSessionComposing(0u))
+                {
+                    const duetos::u16 ime_key = map_ime_keycode();
+                    if (ime_key != duetos::drivers::input::ime::kImeKeyNone)
+                    {
+                        const auto ime_mode_before = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0u);
+                        const auto ime_res = duetos::i18n::UiProcessKeyThroughIme(0u, ime_key, false, nullptr);
+                        bool fed_any = false;
+                        if (ime_res.consumed && ime_res.outcome == duetos::drivers::input::ime::ImeOutcome::Committed)
+                        {
+                            for (duetos::u32 bi = 0u; bi < ime_res.committed_len; ++bi)
+                            {
+                                fed_any |= feed_char_to_active(ime_res.committed[bi]);
+                            }
+                        }
+                        if (duetos::i18n::UiShouldConsumeAppKeyAfterIme(ime_mode_before, true, ime_key, ime_res,
+                                                                        fed_any))
+                        {
+                            app_consumed = true;
+                        }
+                    }
+                }
+                if (app_consumed)
+                {
+                }
                 // Non-ASCII navigation & Escape keys — routed per app.
                 // Bare F2 routes via FilesFeedKey(kKeyF2) -> FilesRenameSelected().
-                if (active == duetos::apps::files::FilesWindow() &&
-                    (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyHome ||
-                     ev.code == kKeyEnd || ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyDelete ||
-                     (!ctrl && !alt && !shift && ev.code == kKeyF2) || ev.code == kKeyF4 || ev.code == kKeyF5))
+                else if (active == duetos::apps::files::FilesWindow() &&
+                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyHome || ev.code == kKeyEnd || ev.code == kKeyPageUp ||
+                          ev.code == kKeyPageDown || ev.code == kKeyDelete ||
+                          (!ctrl && !alt && !shift && ev.code == kKeyF2) || ev.code == kKeyF4 || ev.code == kKeyF5))
                 {
                     app_consumed = duetos::apps::files::FilesFeedKey(static_cast<duetos::u16>(ev.code));
                 }
@@ -3379,90 +3478,47 @@ void KbdReaderTask(void*)
                 }
                 else
                 {
-                    char c = 0;
-                    if (ev.code == kKeyEnter)
-                        c = '\n';
-                    else if (ev.code == kKeyBackspace)
-                        c = 0x08;
-                    else if (ev.code == kKeyTab && !alt)
-                        c = '\t';
-                    else if (ev.code >= 0x20 && ev.code <= 0x7E)
-                        c = static_cast<char>(ev.code);
-                    if (c != 0)
+                    bool handled_by_ime = false;
+                    if (!ctrl && !alt && !meta && ev.code >= 0x20 && ev.code <= 0x7E)
                     {
-                        if (active == duetos::apps::notes::NotesWindow())
+                        const auto ime_mode_before = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0u);
+                        const auto ime_res =
+                            duetos::i18n::UiProcessKeyThroughIme(0u, static_cast<duetos::u16>(ev.code), false, nullptr);
+                        if (ime_res.consumed)
                         {
-                            duetos::apps::notes::NotesFeedChar(c);
-                            app_consumed = true;
+                            handled_by_ime = true;
+                            bool fed_any = false;
+                            if (ime_res.outcome == duetos::drivers::input::ime::ImeOutcome::Committed)
+                            {
+                                for (duetos::u32 bi = 0u; bi < ime_res.committed_len; ++bi)
+                                {
+                                    fed_any |= feed_char_to_active(ime_res.committed[bi]);
+                                }
+                            }
+                            app_consumed = duetos::i18n::UiShouldConsumeAppKeyAfterIme(
+                                ime_mode_before, false, static_cast<duetos::u16>(ev.code), ime_res, fed_any);
                         }
-                        else if (active == duetos::apps::calculator::CalculatorWindow())
+                    }
+                    if (!handled_by_ime)
+                    {
+                        char c = 0;
+                        if (ev.code == kKeyEnter)
+                            c = '\n';
+                        else if (ev.code == kKeyBackspace)
+                            c = 0x08;
+                        else if (ev.code == kKeyTab && !alt)
+                            c = '\t';
+                        else if (ev.code >= 0x20 && ev.code <= 0x7E)
+                            c = static_cast<char>(ev.code);
+                        if (c != 0)
                         {
-                            app_consumed = duetos::apps::calculator::CalculatorFeedChar(c);
-                        }
-                        else if (active == duetos::apps::files::FilesWindow())
-                        {
-                            app_consumed = duetos::apps::files::FilesFeedChar(c);
-                        }
-                        else if (active == duetos::apps::gfxdemo::GfxDemoWindow())
-                        {
-                            app_consumed = duetos::apps::gfxdemo::GfxDemoFeedChar(c);
-                        }
-                        else if (active == duetos::apps::settings::SettingsWindow())
-                        {
-                            app_consumed = duetos::apps::settings::SettingsFeedChar(c);
-                        }
-                        else if (active == duetos::apps::imageview::ImageViewWindow())
-                        {
-                            app_consumed = duetos::apps::imageview::ImageViewFeedChar(c);
-                        }
-                        else if (active == duetos::apps::browser::BrowserWindow())
-                        {
-                            app_consumed = duetos::apps::browser::BrowserFeedChar(c);
-                        }
-                        else if (active == duetos::apps::calendar::CalendarWindow())
-                        {
-                            app_consumed = duetos::apps::calendar::CalendarFeedChar(c);
-                        }
-                        else if (active == duetos::apps::clock::ClockWindow())
-                        {
-                            app_consumed = duetos::apps::clock::ClockFeedChar(c);
-                        }
-                        else if (active == duetos::apps::notify_center::NotifyCenterWindow())
-                        {
-                            app_consumed = duetos::apps::notify_center::NotifyCenterFeedChar(c);
-                        }
-                        else if (active == duetos::apps::hexview::HexViewWindow())
-                        {
-                            app_consumed = duetos::apps::hexview::HexViewFeedChar(c);
-                        }
-                        else if (active == duetos::apps::charmap::CharMapWindow())
-                        {
-                            app_consumed = duetos::apps::charmap::CharMapFeedChar(c);
-                        }
-                        else if (active == duetos::apps::terminal::TerminalWindow())
-                        {
-                            app_consumed = duetos::apps::terminal::TerminalFeedChar(c);
-                        }
-                        else if (active == duetos::apps::sysmon::SysmonWindow())
-                        {
-                            app_consumed = duetos::apps::sysmon::SysmonFeedChar(c);
-                        }
-                        else if (active == duetos::apps::dbg::DbgWindow())
-                        {
-                            app_consumed = duetos::apps::dbg::DbgFeedChar(c);
-                        }
-                        else if (active == duetos::apps::taskman::TaskmanWindow())
-                        {
-                            app_consumed = duetos::apps::taskman::TaskmanFeedChar(c);
-                        }
-                        else if (active == duetos::apps::help::HelpWindow())
-                        {
-                            app_consumed = duetos::apps::help::HelpFeedChar(c);
+                            app_consumed = feed_char_to_active(c);
                         }
                     }
                 }
             }
             duetos::drivers::video::CompositorUnlock();
+            (void)duetos::i18n::UiDrainNarrationsToCue(true);
             if (app_consumed)
             {
                 dirty = true;

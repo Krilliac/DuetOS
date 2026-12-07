@@ -1,5 +1,6 @@
 #include "apps/settings.h"
 
+#include "accessibility/a11y_compositor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "drivers/gpu/dpms.h"
@@ -13,6 +14,9 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "i18n/ime_input_bridge.h"
+#include "i18n/live_ui_hooks.h"
+#include "i18n/locale_table.h"
 
 namespace duetos::apps::settings
 {
@@ -39,8 +43,8 @@ static_assert(kThemeSwatches[4].theme_id == static_cast<u8>(ThemeId::Amber), "Sw
 static_assert(kThemeSwatches[5].theme_id == static_cast<u8>(ThemeId::HighContrast),
               "Swatch 5 must map to HighContrast");
 
-constinit char g_disp_header[16] = "DISPLAY";
-constinit char g_disp_footer[64] = "Swatch: theme  [-/+]: bright  B/W/Y/U: DPMS";
+constinit char g_disp_header[64] = "DISPLAY";
+constinit char g_disp_footer[128] = "Swatch: theme  [-/+]: bright  B/W/Y/U: DPMS";
 
 constinit auto g_settings_display = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
@@ -81,6 +85,23 @@ constinit u32 g_hovered_aero_swatch = kAeroSwatchCount;
 constinit u32 g_pressed_aero_swatch = kAeroSwatchCount;
 constinit u32 g_hovered_aero_toggle = kAeroToggleCount;
 constinit u32 g_pressed_aero_toggle = kAeroToggleCount;
+
+// Scrollable Language & Accessibility quick-toggle section (strictly below
+// kAeroStudioSectionH so all legacy theme-swatch / brightness / modeset /
+// Aero Studio geometry stays unchanged).
+constexpr u32 kLangA11yToggleCount = 2U;
+constexpr u32 kLangA11yToggleH = 20U;
+constexpr u32 kLangA11yToggleGap = 6U;
+constexpr u32 kLangA11ySectionH = 56U;
+constexpr u32 kSettingsA11yFallbackWindowId = 0x5E77U;
+constexpr u32 kSettingsScreenReaderWidgetId = 0x2090U;
+
+constexpr const char* kSettingsLocaleTags[duetos::i18n::kLocaleCount] = {
+    "en-US", "es-ES", "fr-FR", "de-DE", "ja-JP",
+};
+
+constinit u32 g_hovered_lang_a11y_toggle = kLangA11yToggleCount;
+constinit u32 g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
 
 constexpr u32 kDispHeaderH = 14U;
 constexpr u32 kDispFooterH = 12U;
@@ -169,9 +190,27 @@ u32 AeroStudioVirtualY()
     return kModeListVirtualY + mode_rows * 12U + 28U;
 }
 
+u32 LangA11yVirtualY()
+{
+    return AeroStudioVirtualY() + kAeroStudioSectionH + 6U;
+}
+
 u32 DisplayTotalContentHeight()
 {
-    return AeroStudioVirtualY() + kAeroStudioSectionH;
+    return LangA11yVirtualY() + kLangA11ySectionH;
+}
+
+SwatchCardPlacement ComputeLangA11yToggleRect(u32 x, u32 body_y0, u32 w, u32 idx, u32 scroll_y)
+{
+    if (idx >= kLangA11yToggleCount || w <= kThemeSwatchScrollBarReserve + kLangA11yToggleGap + 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const u32 usable_w = w - kThemeSwatchScrollBarReserve;
+    const u32 btn_w = (usable_w - kLangA11yToggleGap) / kLangA11yToggleCount;
+    if (btn_w < 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const i64 sx = static_cast<i64>(x) + static_cast<i64>(idx * (btn_w + kLangA11yToggleGap));
+    const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(LangA11yVirtualY() + 16U) - static_cast<i64>(scroll_y);
+    return SwatchCardPlacement{static_cast<i32>(sx), static_cast<i32>(sy), btn_w, kLangA11yToggleH, true};
 }
 
 SwatchCardPlacement ComputeAeroSwatchRect(u32 x, u32 body_y0, u32 w, u32 idx, u32 scroll_y)
@@ -285,8 +324,115 @@ AppLabel& DspFooter()
     return g_settings_display.chain.tail.head;
 }
 
+void AppendStr(char* out, u32 cap, u32* o, const char* s);
+
+void RefreshLocalizedChromeLabels()
+{
+    const duetos::i18n::LocaleId loc = duetos::i18n::GetSessionLocale(0U);
+
+    u32 ho = 0U;
+    AppendStr(g_disp_header, static_cast<u32>(sizeof(g_disp_header)), &ho,
+              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::Settings));
+    AppendStr(g_disp_header, static_cast<u32>(sizeof(g_disp_header)), &ho, " - DISPLAY [");
+    AppendStr(g_disp_header, static_cast<u32>(sizeof(g_disp_header)), &ho, duetos::i18n::LocaleTag(loc));
+    AppendStr(g_disp_header, static_cast<u32>(sizeof(g_disp_header)), &ho, "]");
+    g_disp_header[ho] = '\0';
+
+    u32 fo = 0U;
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
+              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::InputMethod));
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": L  ");
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
+              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessScreenReader));
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": R  [-/+]: bright");
+    g_disp_footer[fo] = '\0';
+}
+
+u32 ResolveSettingsA11yWindowId()
+{
+    const u32 pub = duetos::drivers::video::WindowPublicHandle(SettingsWindow());
+    return (pub != 0U) ? pub : kSettingsA11yFallbackWindowId;
+}
+
+u32 EnsureSettingsA11yCheckboxRegistered(bool* out_created_window = nullptr)
+{
+    using duetos::accessibility::A11yRect;
+    using duetos::accessibility::A11yRole;
+    using duetos::accessibility::GlobalA11yCompositor;
+    using duetos::accessibility::kA11yStateChecked;
+    using duetos::accessibility::kA11yStateNone;
+    using duetos::accessibility::kInvalidNodeId;
+
+    auto& a11y = GlobalA11yCompositor();
+    const u32 win_id = ResolveSettingsA11yWindowId();
+    bool created_win = false;
+    if (a11y.ResolveNode(win_id) == kInvalidNodeId)
+    {
+        if (a11y.RegisterWindowLocalized(win_id, 0U, duetos::i18n::MsgId::Settings, A11yRect{0, 0, 480U, 360U}) !=
+            kInvalidNodeId)
+        {
+            created_win = true;
+        }
+    }
+    if (a11y.ResolveNode(win_id, kSettingsScreenReaderWidgetId) == kInvalidNodeId)
+    {
+        const u32 states = a11y.IsScreenReaderEnabled() ? kA11yStateChecked : kA11yStateNone;
+        const char* sr_lbl =
+            duetos::i18n::LookupString(duetos::i18n::GetSessionLocale(0U), duetos::i18n::MsgId::AccessScreenReader);
+        if (a11y.RegisterWidget(win_id, kSettingsScreenReaderWidgetId, A11yRole::CheckBox, sr_lbl,
+                                A11yRect{0, 0, 180U, 20U}, states) != kInvalidNodeId)
+        {
+            (void)a11y.BindLocalizedLabel(win_id, kSettingsScreenReaderWidgetId, 0U,
+                                          duetos::i18n::MsgId::AccessScreenReader);
+        }
+    }
+    if (out_created_window != nullptr)
+    {
+        *out_created_window = created_win;
+    }
+    return win_id;
+}
+
+void CycleSettingsDisplayLocale(bool emit_cue = true)
+{
+    const duetos::i18n::LocaleId cur = duetos::i18n::GetSessionLocale(0U);
+    const u32 next_idx = (static_cast<u32>(cur) + 1U) % duetos::i18n::kLocaleCount;
+    (void)EnsureSettingsA11yCheckboxRegistered();
+    (void)duetos::i18n::ApplySettingsLocaleSelection(0U, kSettingsLocaleTags[next_idx], true);
+    (void)duetos::i18n::UiDrainNarrationsToCue(emit_cue);
+    RefreshLocalizedChromeLabels();
+
+    if (emit_cue)
+    {
+        char toast[64];
+        u32 to = 0U;
+        AppendStr(toast, static_cast<u32>(sizeof(toast)), &to, "Locale: ");
+        AppendStr(toast, static_cast<u32>(sizeof(toast)), &to, kSettingsLocaleTags[next_idx]);
+        toast[to] = '\0';
+        duetos::drivers::video::NotifyShow(toast);
+    }
+}
+
+void ToggleSettingsDisplayScreenReader(bool emit_cue = true)
+{
+    auto& a11y = duetos::accessibility::GlobalA11yCompositor();
+    const bool next_enabled = !a11y.IsScreenReaderEnabled();
+    const u32 win_id = EnsureSettingsA11yCheckboxRegistered();
+    (void)a11y.SyncScreenReaderToggle(win_id, kSettingsScreenReaderWidgetId, next_enabled);
+    if (next_enabled)
+    {
+        (void)duetos::i18n::UiDrainNarrationsToCue(emit_cue);
+    }
+    RefreshLocalizedChromeLabels();
+    if (emit_cue)
+    {
+        duetos::drivers::video::NotifyShow(next_enabled ? "Screen Reader: On" : "Screen Reader: Off");
+    }
+}
+
 void BindSettingsDisplayOnce()
 {
+    RefreshLocalizedChromeLabels();
     const AppThemeSurface surf = DisplaySurface();
 
     AppLabel& h = DspHeader();
@@ -817,6 +963,97 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         }
     }
 
+    // Scrollable Language & Accessibility quick-toggle section below Aero Studio.
+    {
+        using duetos::drivers::input::ime::ImeMode;
+        using duetos::drivers::video::ChromeTextMeasure;
+        using duetos::drivers::video::ChromeTextRoleHeight;
+        using duetos::drivers::video::FramebufferDrawRect;
+        using duetos::drivers::video::FramebufferDrawRoundRect;
+        using duetos::drivers::video::FramebufferFillRoundRect;
+
+        const duetos::i18n::LocaleId loc = duetos::i18n::GetSessionLocale(0U);
+        const bool sr_on = duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled();
+        const ImeMode ime_mode = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0U);
+        const u32 lang_vy = LangA11yVirtualY();
+
+        o = 0U;
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o,
+                  duetos::i18n::LookupString(loc, duetos::i18n::MsgId::InputMethod));
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, " & ");
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o,
+                  duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessScreenReader));
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, ":");
+        line[o] = '\0';
+        draw_scrolled_line(lang_vy, ChromeTextRole::Body, x, line, surf.header_fg);
+
+        char loc_btn_lbl[32];
+        u32 lo = 0U;
+        AppendStr(loc_btn_lbl, static_cast<u32>(sizeof(loc_btn_lbl)), &lo, "Locale: ");
+        AppendStr(loc_btn_lbl, static_cast<u32>(sizeof(loc_btn_lbl)), &lo, duetos::i18n::LocaleTag(loc));
+        loc_btn_lbl[lo] = '\0';
+
+        const char* lang_labels[kLangA11yToggleCount] = {
+            loc_btn_lbl,
+            sr_on ? "Reader: On" : "Reader: Off",
+        };
+        const bool lang_on[kLangA11yToggleCount] = {
+            loc != duetos::i18n::LocaleId::EnUs,
+            sr_on,
+        };
+
+        for (u32 i = 0U; i < kLangA11yToggleCount; ++i)
+        {
+            const SwatchCardPlacement r = ComputeLangA11yToggleRect(x, body_y0, w, i, scroll_y);
+            if (!r.valid)
+                continue;
+            const bool full_inside = (r.y >= static_cast<i32>(body_y0) &&
+                                      static_cast<i64>(r.y) + static_cast<i64>(r.h) <= static_cast<i64>(body_y1));
+            if (!full_inside)
+            {
+                ClipFillRect(static_cast<u32>(r.x), r.y, r.w, r.h, body_y0, body_y1, surf.surface_recess);
+                continue;
+            }
+            const u32 bx = static_cast<u32>(r.x);
+            const u32 by = static_cast<u32>(r.y);
+            const bool hov = (g_hovered_lang_a11y_toggle == i);
+            const bool prs = (g_pressed_lang_a11y_toggle == i);
+            u32 bbg = lang_on[i] ? surf.sel_bg : surf.surface_recess;
+            if (prs)
+                bbg = BlendOver(bbg, 0x00000000U, 40U);
+            else if (hov)
+                bbg = BlendOver(bbg, surf.header_fg, 36U);
+            const u32 bborder = (lang_on[i] || hov) ? surf.header_fg : surf.surface_line;
+            if (surf.aurora)
+            {
+                FramebufferFillRoundRect(bx, by, r.w, r.h, 4U, bbg);
+                FramebufferDrawRoundRect(bx, by, r.w, r.h, 4U, bborder);
+            }
+            else
+            {
+                ClipFillRect(bx, static_cast<i32>(by), r.w, r.h, body_y0, body_y1, bbg);
+                FramebufferDrawRect(bx, by, r.w, r.h, bborder, 1U);
+            }
+            const u32 bfg = PickContrastingInk(bbg, lang_on[i] ? surf.sel_fg : surf.fg);
+            const u32 th_px = ChromeTextRoleHeight(ChromeTextRole::Caption);
+            const u32 ty = (r.h > th_px) ? (by + (r.h - th_px) / 2U) : by;
+            if (ChromeTextMeasure(ChromeTextRole::Caption, lang_labels[i]) + 8U <= r.w)
+            {
+                ChromeTextDraw(ChromeTextRole::Caption, bx + 6U, ty, lang_labels[i], bfg, bbg,
+                               lang_on[i] ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
+            }
+        }
+
+        const char* mode_name =
+            (ime_mode == ImeMode::RomajiKana) ? "Romaji" : ((ime_mode == ImeMode::DeadKeyLatin) ? "DeadKey" : "Direct");
+        o = 0U;
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, "IME: ");
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, mode_name);
+        AppendStr(line, static_cast<u32>(sizeof(line)), &o, "  L: cycle locale  R: screen reader");
+        line[o] = '\0';
+        draw_scrolled_line(lang_vy + 16U + kLangA11yToggleH + 4U, ChromeTextRole::Caption, x, line, dim);
+    }
+
     // Vertical scroll indicator when Display content overflows the viewport.
     if (total_h > view_h && view_h > 8U && w >= 8U)
     {
@@ -854,6 +1091,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_bright_bar = false;
         g_hovered_aero_swatch = kAeroSwatchCount;
         g_hovered_aero_toggle = kAeroToggleCount;
+        g_hovered_lang_a11y_toggle = kLangA11yToggleCount;
         if (release_edge)
         {
             g_pressed_swatch = kThemeSwatchCount;
@@ -862,6 +1100,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             g_bright_drag_last_pct = kBacklightLevelUnknown;
             g_pressed_aero_swatch = kAeroSwatchCount;
             g_pressed_aero_toggle = kAeroToggleCount;
+            g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
         }
         return false;
     }
@@ -991,9 +1230,11 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         }
     }
 
-    // Duet Aero Studio preset cards + ShellStyleConfig toggles (below DPMS row).
+    // Duet Aero Studio preset cards + ShellStyleConfig toggles (below DPMS row)
+    // and Language / Accessibility quick toggles (below Aero Studio).
     u32 hit_aero_swatch = kAeroSwatchCount;
     u32 hit_aero_toggle = kAeroToggleCount;
+    u32 hit_lang_a11y_toggle = kLangA11yToggleCount;
     if (cy >= body_y0 && cy < body_y1)
     {
         const i64 cxi = static_cast<i64>(cx);
@@ -1021,6 +1262,19 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
                 }
             }
         }
+        if (hit_aero_swatch == kAeroSwatchCount && hit_aero_toggle == kAeroToggleCount)
+        {
+            for (u32 i = 0U; i < kLangA11yToggleCount; ++i)
+            {
+                const SwatchCardPlacement r = ComputeLangA11yToggleRect(x, body_y0, w, i, scroll_y);
+                if (r.valid && cxi >= r.x && cxi < static_cast<i64>(r.x) + static_cast<i64>(r.w) && cyi >= r.y &&
+                    cyi < static_cast<i64>(r.y) + static_cast<i64>(r.h))
+                {
+                    hit_lang_a11y_toggle = i;
+                    break;
+                }
+            }
+        }
     }
 
     if (g_hovered_aero_swatch != hit_aero_swatch)
@@ -1033,6 +1287,11 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_aero_toggle = hit_aero_toggle;
         changed = true;
     }
+    if (g_hovered_lang_a11y_toggle != hit_lang_a11y_toggle)
+    {
+        g_hovered_lang_a11y_toggle = hit_lang_a11y_toggle;
+        changed = true;
+    }
     if (press_edge)
     {
         if (hit_aero_swatch < kAeroSwatchCount)
@@ -1043,6 +1302,11 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         else if (hit_aero_toggle < kAeroToggleCount)
         {
             g_pressed_aero_toggle = hit_aero_toggle;
+            changed = true;
+        }
+        else if (hit_lang_a11y_toggle < kLangA11yToggleCount)
+        {
+            g_pressed_lang_a11y_toggle = hit_lang_a11y_toggle;
             changed = true;
         }
     }
@@ -1083,6 +1347,21 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
                 break;
             default:
                 break;
+            }
+            changed = true;
+        }
+
+        const u32 was_lang_tg = g_pressed_lang_a11y_toggle;
+        g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
+        if (was_lang_tg < kLangA11yToggleCount && hit_lang_a11y_toggle == was_lang_tg)
+        {
+            if (hit_lang_a11y_toggle == 0U)
+            {
+                CycleSettingsDisplayLocale(true);
+            }
+            else if (hit_lang_a11y_toggle == 1U)
+            {
+                ToggleSettingsDisplayScreenReader(true);
             }
             changed = true;
         }
@@ -1210,6 +1489,16 @@ bool Key(char c)
         duetos::drivers::video::NotifyShow("monitor suspend");
         return true;
     }
+    if (c == 'l' || c == 'L')
+    {
+        CycleSettingsDisplayLocale(true);
+        return true;
+    }
+    if (c == 'r' || c == 'R')
+    {
+        ToggleSettingsDisplayScreenReader(true);
+        return true;
+    }
     return false;
 }
 
@@ -1258,6 +1547,53 @@ void SettingsDisplaySelfTest()
         bright_lay.bar_x + bright_lay.bar_w >= bright_lay.plus_x)
         ok = false;
 
+    // Verify Language / Accessibility section sits strictly below kAeroStudioSectionH
+    // and round-trips locale cycling + screen-reader toggle without leaking boot state.
+    {
+        const duetos::i18n::LocaleId saved_locale = duetos::i18n::GetSessionLocale(0U);
+        const bool had_session_override = duetos::i18n::HasSessionLocale(0U);
+        const auto saved_ime_mode = duetos::i18n::GlobalImeInputBridge().GetSessionImeMode(0U);
+        const bool saved_sr = duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled();
+        bool created_a11y_win = false;
+        const u32 a11y_win_id = EnsureSettingsA11yCheckboxRegistered(&created_a11y_win);
+
+        if (LangA11yVirtualY() < AeroStudioVirtualY() + kAeroStudioSectionH)
+            ok = false;
+        const SwatchCardPlacement loc_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, 0U, 0U);
+        const SwatchCardPlacement sr_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, 1U, 0U);
+        if (!loc_btn.valid || !sr_btn.valid || loc_btn.x + static_cast<i32>(loc_btn.w) >= sr_btn.x)
+            ok = false;
+
+        if (ok)
+        {
+            CycleSettingsDisplayLocale(false);
+            if (duetos::i18n::GetSessionLocale(0U) == saved_locale)
+                ok = false;
+            ToggleSettingsDisplayScreenReader(false);
+            if (duetos::accessibility::GlobalA11yCompositor().IsScreenReaderEnabled() == saved_sr)
+                ok = false;
+        }
+
+        // Restore saved locale, IME mode, screen reader toggle, and temporary a11y window.
+        (void)duetos::accessibility::GlobalA11yCompositor().SyncScreenReaderToggle(
+            a11y_win_id, kSettingsScreenReaderWidgetId, saved_sr);
+        if (had_session_override)
+        {
+            (void)duetos::i18n::SetSessionLocale(0U, saved_locale);
+        }
+        else
+        {
+            (void)duetos::i18n::ClearSessionLocale(0U);
+        }
+        (void)duetos::i18n::GlobalImeInputBridge().SetSessionImeMode(0U, saved_ime_mode);
+        if (created_a11y_win)
+        {
+            (void)duetos::accessibility::GlobalA11yCompositor().CloseWindow(a11y_win_id);
+        }
+        (void)duetos::i18n::UiDrainNarrationsToCue(false);
+        RefreshLocalizedChromeLabels();
+    }
+
     g_hovered_swatch = kThemeSwatchCount;
     g_pressed_swatch = kThemeSwatchCount;
     g_hovered_bright_btn = BrightnessBtn::None;
@@ -1269,6 +1605,8 @@ void SettingsDisplaySelfTest()
     g_pressed_aero_swatch = kAeroSwatchCount;
     g_hovered_aero_toggle = kAeroToggleCount;
     g_pressed_aero_toggle = kAeroToggleCount;
+    g_hovered_lang_a11y_toggle = kLangA11yToggleCount;
+    g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
     SettingsSetPanelScrollY(Panel::Display, saved_scroll);
     duetos::drivers::video::ThemeSet(saved_theme);
     duetos::drivers::video::ThemeApplyToAll();

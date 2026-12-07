@@ -28,6 +28,9 @@ NETDRV   := $(KERNEL)/drivers/net
 CXXFLAGS := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
             -fsanitize=fuzzer,address,undefined \
             -I host_shim -I $(KERNEL)
+CXXFLAGS_NO_SHIM := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
+            -fsanitize=fuzzer,address,undefined \
+            -I $(KERNEL)
 
 LOADER   := $(KERNEL)/loader
 EXEC_META := $(LOADER)/exec_meta_rust
@@ -62,7 +65,9 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_nvidia_gsp_fw $(BIN)/fuzz_amd_gfx_fw \
              $(BIN)/fuzz_acpi $(BIN)/fuzz_aml $(BIN)/fuzz_ec \
              $(BIN)/fuzz_bt_hci $(BIN)/fuzz_nfs $(BIN)/fuzz_touchpad \
-             $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp
+             $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp \
+             $(BIN)/fuzz_kpatch $(BIN)/fuzz_vmm \
+             $(BIN)/fuzz_sdhci $(BIN)/fuzz_usb4
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -620,6 +625,29 @@ $(BIN)/fuzz_rdp: fuzz_rdp.cpp $(NET)/rdp_proto.cpp $(NET)/rdp_server.cpp \
 		$(KERNEL)/security/session_switch.cpp $(FS)/pkg_index.cpp \
 		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha1.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- Signed ELF64 .kpatch Bundle + LivePatch + KCFI -----------------
+$(BIN)/fuzz_kpatch: fuzz_kpatch.cpp $(KERNEL)/core/livepatch_elf.cpp \
+		$(KERNEL)/core/livepatch.cpp $(KERNEL)/security/kcfi.cpp \
+		$(CRYPTO)/ed25519.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha512.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- /dev/kvm-Style VMM + VMX/SVM + EPT/NPT -------------------------
+$(BIN)/fuzz_vmm: fuzz_vmm.cpp $(KERNEL)/virt/vmm_device.cpp \
+		$(KERNEL)/virt/vmx_svm.cpp $(KERNEL)/virt/ept_npt.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- SDHCI v3/v4 ADMA2 / CSD / Block Adapter ------------------------
+$(BIN)/fuzz_sdhci: fuzz_sdhci.cpp $(KERNEL)/drivers/storage/sdhci.cpp \
+		$(KERNEL)/drivers/storage/sdhci_blk.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
+
+# --- USB4/Thunderbolt Connection Mgr + DROM + PCIe NHI ---------------
+$(BIN)/fuzz_usb4: fuzz_usb4.cpp $(KERNEL)/drivers/usb/usb4.cpp \
+		$(KERNEL)/drivers/usb/usb4_pci.cpp \
+		$(KERNEL)/drivers/storage/sdhci.cpp \
+		$(KERNEL)/drivers/storage/sdhci_blk.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the

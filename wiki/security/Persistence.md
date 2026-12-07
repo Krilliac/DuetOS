@@ -4,15 +4,20 @@
 >
 > **Execution context:** Kernel (read/write) + boot installer (write-only first-boot path)
 >
-> **Maturity:** v0 — design only. Code currently re-seeds defaults on every boot.
+> **Maturity:** v1 — sealed ChaCha20-Poly1305 + Argon2id envelopes are
+> live for both RBAC (`/system/secrets/rbac.duet`, Wave 10) and accounts
+> (`/system/secrets/auth.duet`, Wave 22, `[auth-persist-selftest] PASS`),
+> with custom persistence backends and fail-closed reload; TPM NV-sealed
+> wrap keys remain pending.
 
 ## What problem this solves
 
-The kernel today seeds two hardcoded accounts (`admin / admin`,
-`guest / ""`) at every `AuthInit()` and bakes the role + membership
-tables in memory at every `RbacInit()`. Anything added or changed at
-runtime (`useradd`, `roleadd`, `passwd`) is lost on reboot. Without
-persistence:
+Historically the kernel seeded two hardcoded accounts (`admin / admin`,
+`guest / ""`) on every `AuthInit()` and rebuilt role/membership tables on
+every `RbacInit()`. RBAC (`rbac.cpp`, Wave 10) and account records
+(`auth.cpp`, Wave 22) now persist sealed snapshots automatically on
+mutations and reload fail-closed at boot; TPM-sealed hardware KEK wrapping
+remains a follow-on. Without persistence:
 
 - The first-time-user UX is "log in as `admin / admin`" — which is
   the canonical default-credential vulnerability every threat model

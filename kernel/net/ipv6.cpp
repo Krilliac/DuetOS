@@ -20,6 +20,7 @@
  */
 
 #include "net/firewall.h"
+#include "net/ipv6_wire.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
@@ -28,6 +29,9 @@
 #include "debug/probes.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+#include "time/tick.h"
+#endif
 #include "util/string.h"
 
 // Firewall-gated TX trampoline exported by stack.cpp. Going through
@@ -467,6 +471,11 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
         if (hdr.hop_limit != 255 || icmp[1] != 0)
             return;
         Ipv6StatIncrement(&Ipv6Stats::nd_solicit_rx);
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+        // Lock-order-clean: HandleIcmpv6 holds no stack locks here.
+        (void)ipv6::GlobalNdpIngest(iface_index, hdr.src, hdr.dst, hdr.hop_limit, icmp, static_cast<usize>(icmp_len),
+                                    time::TickCount());
+#endif
         // Target address sits at bytes 8..23 of the NS message.
         Ipv6Address target = {};
         for (u32 i = 0; i < 16; ++i)
@@ -479,6 +488,18 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
         if (!Ipv6Eq(hdr.dst, our_ll) && !Ipv6Eq(hdr.dst, snm))
             return;
         SendNeighborAdvert(iface_index, eth, hdr, our_ll);
+    }
+    else if (icmp[0] == kIcmpv6NeighborAdvert && icmp_len >= 24)
+    {
+        // RFC 4861 §7.1.2: Neighbor Advertisements MUST have hop_limit == 255
+        // and ICMP code == 0. GlobalNdpIngest enforces §7.2.5 (silently drops
+        // NAs for targets not already present in the Neighbor Cache).
+        if (hdr.hop_limit != 255 || icmp[1] != 0)
+            return;
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+        (void)ipv6::GlobalNdpIngest(iface_index, hdr.src, hdr.dst, hdr.hop_limit, icmp, static_cast<usize>(icmp_len),
+                                    time::TickCount());
+#endif
     }
 }
 

@@ -63,6 +63,8 @@ maxlen_for() {
         fuzz_net)   echo 2048    ;;
         fuzz_acpi|fuzz_nfs) echo 65536 ;;
         fuzz_ipp|fuzz_rdp)  echo 8192  ;;
+        fuzz_kpatch)        echo 32768 ;;
+        fuzz_vmm|fuzz_sdhci|fuzz_usb4) echo 8192 ;;
         *)          echo 4096    ;;
     esac
 }

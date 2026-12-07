@@ -54,6 +54,7 @@
 #include "drivers/video/desktop_gadgets.h"
 #include "drivers/video/desktop_icons.h"
 #include "drivers/video/dialog.h"
+#include "i18n/live_ui_hooks.h"
 #include "drivers/video/dnd.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/magnifier.h"
@@ -1460,6 +1461,12 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
         SerialWrite(title ? title : "");
         SerialWrite("\"\n");
     }
+    const u32 pub_h = WindowPublicHandle(h);
+    duetos::i18n::UiNotifyWindowOpened(pub_h, title ? title : "", static_cast<i32>(chrome.x),
+                                       static_cast<i32>(chrome.y), static_cast<i32>(chrome.w),
+                                       static_cast<i32>(chrome.h), 0u);
+    duetos::i18n::UiNotifyWindowFocused(pub_h, static_cast<i32>(chrome.x) + 8, static_cast<i32>(chrome.y) + 32, 16u, 0u,
+                                        /*emit_audio_cue_now=*/false);
     return h;
 }
 
@@ -2547,6 +2554,7 @@ void WindowClose(WindowHandle h)
     {
         g_focus_hwnd = kWindowInvalid;
     }
+    duetos::i18n::UiNotifyWindowClosed(public_hwnd);
     if (!g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
         g_widgets[g_tooltip_widget].owner == h)
     {
@@ -3280,6 +3288,7 @@ void WindowDrawAllOrdered()
 void CompositorLock()
 {
     duetos::sched::MutexLock(&g_compositor_mutex);
+    duetos::i18n::UiEnterAudioCueDefer();
 }
 
 void CompositorUnlock()
@@ -3294,6 +3303,7 @@ void CompositorUnlock()
         g_pending_present_free[i] = nullptr;
     }
     g_pending_present_free_count = 0;
+    duetos::i18n::UiLeaveAudioCueDefer();
     duetos::sched::MutexUnlock(&g_compositor_mutex);
     for (u32 i = 0; i < free_count; ++i)
     {
@@ -3302,6 +3312,10 @@ void CompositorUnlock()
     if (wake_messages)
     {
         WakeWindowMsgWaitersNow();
+    }
+    if (duetos::i18n::UiHasPendingAudioCue())
+    {
+        (void)duetos::i18n::UiFlushPendingAudioCues();
     }
 }
 
@@ -3554,6 +3568,10 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         // Owner gone / not focused: stop the blink phase so the next
         // full compose's background redraw clears any residual bar.
         g_caret_on = false;
+    }
+    {
+        const auto fb = FramebufferGet();
+        (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
     }
     // Overlay the cursor sprite into the offscreen compose buffer
     // BEFORE EndCompose blits. The blit then publishes cursor pixels
@@ -4983,6 +5001,13 @@ void WindowSetFocus(WindowHandle h)
     if (h_valid)
     {
         WindowPostMessage(h, kWmSetFocus, same_owner ? WindowPublicHandle(prev) : 0, 0);
+        duetos::i18n::UiNotifyWindowFocused(WindowPublicHandle(h), static_cast<i32>(g_windows[h].chrome.x) + 8,
+                                            static_cast<i32>(g_windows[h].chrome.y) + 32, 16u, 0u,
+                                            /*emit_audio_cue_now=*/false);
+    }
+    else
+    {
+        duetos::i18n::UiNotifyWindowFocused(0u, 0, 0, 16u, 0u, /*emit_audio_cue_now=*/false);
     }
 }
 

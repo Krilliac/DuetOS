@@ -174,10 +174,12 @@ Result<JsValue> ThrowRangeError(Interp& I, const char* msg, ErrorCode uncaughtCo
 
 // ----------------------- object-to-primitive -----------------------
 
-// Is this value a primitive (i.e. not an object/array)?
-static bool IsPrimitive(const JsValue& v)
+// Is this value a JS primitive (neither Object nor Function)?
+// Used to validate the return value of [Symbol.toPrimitive], valueOf(), and
+// toString() per ES2023 §7.1.1 (a Function is an Object, not a primitive).
+static bool IsPrimitiveValue(const JsValue& v)
 {
-    return v.type != JsType::Object;
+    return v.type != JsType::Object && v.type != JsType::Function;
 }
 
 // Invoke a callable JsValue with the given receiver and args,
@@ -220,7 +222,7 @@ static Result<JsValue> CallCoercionMethod(Interp& I, const JsValue& callee, cons
 //      TypeError.
 Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
 {
-    if (IsPrimitive(v))
+    if (v.type != JsType::Object)
         return v;
 
     JS_TRY_ASSIGN(JsValue exotic, GetSymbolMember(I, v, kSymToPrimitive));
@@ -238,12 +240,16 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
             return Err{ErrorCode::OutOfMemory};
         JsValue arg = JsValue::Str(hintStr);
         JS_TRY_ASSIGN(JsValue res, CallCoercionMethod(I, exotic, v, &arg, 1));
-        if (!IsPrimitive(res))
+        if (!IsPrimitiveValue(res))
             return ThrowTypeError(I, "Cannot convert object to primitive value");
         return res;
     }
 
-    const bool preferString = (hint == PrimHint::String);
+    // ES2023 §21.4.4.45 Date.prototype[@@toPrimitive]: Date objects treat
+    // "default" hint as "string" (toString -> valueOf), while "number" hint
+    // still prefers valueOf -> toString.
+    const bool isDateDefault = (hint == PrimHint::Default && v.as.obj != nullptr && v.as.obj->isDate);
+    const bool preferString = (hint == PrimHint::String || isDateDefault);
     const char* order[2];
     if (preferString)
     {
@@ -264,7 +270,7 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
         if (!method.IsCallable())
             continue;
         JS_TRY_ASSIGN(JsValue r, CallCoercionMethod(I, method, v, nullptr, 0));
-        if (IsPrimitive(r))
+        if (IsPrimitiveValue(r))
             return r;
     }
 
@@ -811,16 +817,15 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     Sf32 val = Sf32Add(baseInt, fracAcc);
     if (sawExp && !Sf32IsZero(val))
     {
-        if (expVal > 45)
+        // Scale iteratively rather than computing 10^expVal into a single
+        // factor: 10^39 overflows binary32 to +Inf even when the final scaled
+        // value (e.g. 1e10 * 1e-40 = 1e-30 or 1e-10 * 1e40 = 1e30) fits.
+        const i64 steps = expVal > 100 ? 100 : expVal;
+        for (i64 q = 0; q < steps; ++q)
         {
-            val = (expSign < 0) ? Sf32Zero() : Sf32Inf();
-        }
-        else
-        {
-            Sf32 factor = Sf32One();
-            for (i64 q = 0; q < expVal; ++q)
-                factor = Sf32Mul(factor, ten);
-            val = (expSign < 0) ? Sf32Div(val, factor) : Sf32Mul(val, factor);
+            val = (expSign < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
+            if (Sf32IsZero(val) || Sf32IsInf(val))
+                break;
         }
     }
     if (neg)

@@ -552,18 +552,20 @@ __declspec(dllexport) BOOL __stdcall IsProcessorFeaturePresent(DWORD ProcessorFe
     return 0;
 }
 
+#define DUET32_UEF_SLOT_OFF 0x600u
+
 typedef long(__stdcall* PTOP_LEVEL_EXCEPTION_FILTER32)(void*);
 
 __declspec(dllexport) void* __stdcall SetUnhandledExceptionFilter(void* filter)
 {
-    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + DUET32_UEF_SLOT_OFF);
     unsigned prev = __atomic_exchange_n(slot, (unsigned)(unsigned long)filter, __ATOMIC_SEQ_CST);
     return (void*)(unsigned long)prev;
 }
 
 __declspec(dllexport) long __stdcall UnhandledExceptionFilter(void* info)
 {
-    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + DUET32_UEF_SLOT_OFF);
     unsigned cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (cur != 0u)
     {
@@ -858,6 +860,15 @@ typedef struct
     DWORD Type;
 } DUETOS_MBI32;
 
+_Static_assert(sizeof(DUETOS_MBI32) == 28u, "i386 MEMORY_BASIC_INFORMATION must be 28 bytes");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, BaseAddress) == 0u, "BaseAddress@0");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, AllocationBase) == 4u, "AllocationBase@4");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, AllocationProtect) == 8u, "AllocationProtect@8");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, RegionSize) == 12u, "RegionSize@12");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, State) == 16u, "State@16");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, Protect) == 20u, "Protect@20");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, Type) == 24u, "Type@24");
+
 /* 48-byte wire layout written by SYS_PROCESS_VM_QUERY (134). */
 typedef struct
 {
@@ -872,35 +883,97 @@ typedef struct
     DWORD _pad1;
 } DUETOS_MBI64_WIRE;
 
+_Static_assert(sizeof(DUETOS_MBI64_WIRE) == 48u, "SYS_PROCESS_VM_QUERY wire struct must be 48 bytes");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, BaseAddress) == 0u, "wire BaseAddress@0");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, AllocationBase) == 8u, "wire AllocationBase@8");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, AllocationProtect) == 16u, "wire AllocationProtect@16");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, RegionSize) == 24u, "wire RegionSize@24");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, State) == 32u, "wire State@32");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, Protect) == 36u, "wire Protect@36");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, Type) == 40u, "wire Type@40");
+
+#define DUET32_MEM_FREE 0x00010000u
+#define DUET32_PAGE_NOACCESS 0x00000001u
+#define DUET32_VM_USER_LIMIT 0x80000000u
+#define DUET32_VQ_COALESCE_COMMIT_PAGES 64u
+#define DUET32_VQ_COALESCE_FREE_PAGES 16u
+
+static void k32_32_zero_mbi_wire(DUETOS_MBI64_WIRE* wire)
+{
+    unsigned char* z = (unsigned char*)wire;
+    for (unsigned i = 0; i < sizeof(*wire); ++i)
+        z[i] = 0;
+}
+
 /* VirtualQuery — query the calling process's real page-table mapping
  * state via SYS_PROCESS_VM_QUERY (134) with the self pseudo-handle
  * (0xFFFFFFFF), unpacking the 48-byte kernel wire struct into the
- * 28-byte i386 MEMORY_BASIC_INFORMATION. */
+ * 28-byte i386 MEMORY_BASIC_INFORMATION, normalising MEM_FREE fields
+ * per Win32 contract, and coalescing contiguous identically-attributed
+ * pages forward within a bounded probe cap. */
 __declspec(dllexport) unsigned __stdcall VirtualQuery(const void* lpAddress, DUETOS_MBI32* lpBuffer, unsigned dwLength)
 {
     if (lpBuffer == (DUETOS_MBI32*)0 || dwLength < sizeof(*lpBuffer))
     {
-        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
     DUETOS_MBI64_WIRE wire;
-    unsigned char* z = (unsigned char*)&wire;
-    for (unsigned i = 0; i < sizeof(wire); ++i)
-        z[i] = 0;
+    k32_32_zero_mbi_wire(&wire);
     const int st = duet_syscall3(134 /* SYS_PROCESS_VM_QUERY */, 0xFFFFFFFFu, (unsigned)(unsigned long)lpAddress,
                                  (unsigned)(unsigned long)&wire);
     if (st != 0)
     {
-        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        SetLastError(((unsigned)st == 0xC0000005u) ? 998u /* ERROR_NOACCESS */ : 87u /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
-    lpBuffer->BaseAddress = (void*)(unsigned long)(unsigned int)wire.BaseAddress;
-    lpBuffer->AllocationBase = (void*)(unsigned long)(unsigned int)wire.AllocationBase;
-    lpBuffer->AllocationProtect = wire.AllocationProtect;
-    lpBuffer->RegionSize = (unsigned)(wire.RegionSize > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (unsigned int)wire.RegionSize);
-    lpBuffer->State = wire.State;
-    lpBuffer->Protect = wire.Protect;
-    lpBuffer->Type = wire.Type;
+
+    const unsigned base_va = (unsigned)wire.BaseAddress;
+    unsigned region_size = (wire.RegionSize > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)wire.RegionSize;
+    const DWORD state = wire.State;
+    const DWORD prot = (state == DUET32_MEM_FREE) ? DUET32_PAGE_NOACCESS : wire.Protect;
+    const DWORD alloc_prot = (state == DUET32_MEM_FREE) ? 0u : wire.AllocationProtect;
+    const DWORD type = (state == DUET32_MEM_FREE) ? 0u : wire.Type;
+
+    /* Coalesce contiguous forward pages with matching (State, Protect, Type)
+     * so multi-page VirtualAlloc regions report their full contiguous span. */
+    const unsigned max_extra_pages =
+        (state == DUET32_MEM_FREE) ? DUET32_VQ_COALESCE_FREE_PAGES : DUET32_VQ_COALESCE_COMMIT_PAGES;
+    if (region_size != 0u && base_va < DUET32_VM_USER_LIMIT)
+    {
+        unsigned probed = 1u;
+        while (probed < max_extra_pages)
+        {
+            const unsigned next_va = base_va + region_size;
+            if (next_va <= base_va || next_va >= DUET32_VM_USER_LIMIT)
+                break;
+            DUETOS_MBI64_WIRE next_wire;
+            k32_32_zero_mbi_wire(&next_wire);
+            if (duet_syscall3(134 /* SYS_PROCESS_VM_QUERY */, 0xFFFFFFFFu, next_va,
+                              (unsigned)(unsigned long)&next_wire) != 0)
+                break;
+            const DWORD next_state = next_wire.State;
+            const DWORD next_prot = (next_state == DUET32_MEM_FREE) ? DUET32_PAGE_NOACCESS : next_wire.Protect;
+            const DWORD next_type = (next_state == DUET32_MEM_FREE) ? 0u : next_wire.Type;
+            const unsigned next_sz =
+                (next_wire.RegionSize > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)next_wire.RegionSize;
+            if (next_state != state || next_prot != prot || next_type != type || next_sz == 0u)
+                break;
+            if (next_sz > DUET32_VM_USER_LIMIT - next_va)
+                break;
+            region_size += next_sz;
+            ++probed;
+        }
+    }
+
+    lpBuffer->BaseAddress = (void*)(unsigned long)base_va;
+    lpBuffer->AllocationBase =
+        (state == DUET32_MEM_FREE) ? (void*)0 : (void*)(unsigned long)(unsigned)wire.AllocationBase;
+    lpBuffer->AllocationProtect = alloc_prot;
+    lpBuffer->RegionSize = region_size;
+    lpBuffer->State = state;
+    lpBuffer->Protect = prot;
+    lpBuffer->Type = type;
     return sizeof(*lpBuffer);
 }
 

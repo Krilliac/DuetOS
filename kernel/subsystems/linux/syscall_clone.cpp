@@ -29,6 +29,7 @@
  * from clone"); the parent sees the new task's TID in rax.
  */
 
+#include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
@@ -229,6 +230,8 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
         configured_child_limit == 0xFFFFFFFFFFFFFFFFull ? Process::kLinuxChildRelationCap : configured_child_limit;
     if (child_limit == 0)
         return kEAGAIN;
+    if (!LinuxCgroupCheckForkAllowed(static_cast<u32>(parent->pid)))
+        return kEAGAIN;
     sched::Task* current = sched::CurrentTask();
     arch::TrapFrame* parent_tf = sched::SchedFindUserTrapFrame(current);
     if (parent_tf == nullptr || !LinuxIsCanonicalUserVa(parent_tf->rip) || !LinuxIsCanonicalUserVa(parent_tf->rsp))
@@ -423,8 +426,16 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     // the child's reference and Process Private teardown atomically removes
     // this Live row, advances the event sequence, wakes waiters, and releases
     // the child's strong parent identity edge.
+    if (!LinuxCgroupAttachChildOnFork(static_cast<u32>(parent->pid), static_cast<u32>(child->pid)))
+    {
+        mm::KFree(desc);
+        core::ProcessRelease(child);
+        return kEAGAIN;
+    }
+
     if (!core::ProcessRegisterLinuxChildRelation(parent, child, child_limit))
     {
+        LinuxCgroupOnProcessExit(static_cast<u32>(child->pid));
         mm::KFree(desc);
         core::ProcessRelease(child);
         return kEAGAIN;
@@ -435,6 +446,7 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     const sched::TaskCreateResult result = sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, child);
     if (!result.created)
     {
+        LinuxCgroupOnProcessExit(static_cast<u32>(child_pid));
         mm::KFree(desc);
         return kENOMEM;
     }

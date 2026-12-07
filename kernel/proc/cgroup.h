@@ -192,6 +192,7 @@ CgroupStatus CgroupTableSetCpuWeight(CgroupTable* table, u32 cgroup_id, u32 weig
 CgroupStatus CgroupTableSetCpuMax(CgroupTable* table, u32 cgroup_id, u64 quota_us, u64 period_us, u64 burst_us = 0u);
 
 CgroupStatus CgroupTableAttachPid(CgroupTable* table, u32 cgroup_id, u32 pid);
+bool CgroupTableCanForkPid(const CgroupTable* table, u32 parent_pid);
 CgroupStatus CgroupTableForkPid(CgroupTable* table, u32 parent_pid, u32 child_pid);
 CgroupStatus CgroupTableDetachPid(CgroupTable* table, u32 pid);
 CgroupStatus CgroupTableMigratePid(CgroupTable* table, u32 pid, u32 dst_cgroup_id);
@@ -226,6 +227,7 @@ CgroupStatus CgroupSetCpuWeight(u32 cgroup_id, u32 weight);
 CgroupStatus CgroupSetCpuMax(u32 cgroup_id, u64 quota_us, u64 period_us, u64 burst_us = 0u);
 
 CgroupStatus CgroupAttachPid(u32 cgroup_id, u32 pid);
+bool CgroupCanForkPid(u32 parent_pid);
 CgroupStatus CgroupForkPid(u32 parent_pid, u32 child_pid);
 CgroupStatus CgroupDetachPid(u32 pid);
 CgroupStatus CgroupMigratePid(u32 pid, u32 dst_cgroup_id);
@@ -243,6 +245,17 @@ u32 CgroupEffectiveCpuSharePpm(u32 cgroup_id);
 
 bool CgroupGetNodeSnapshot(u32 cgroup_id, CgroupNodeSnapshot* out);
 CgroupStats CgroupGetStats();
+
+/// Canonical pointer identity of the unified global kernel cgroup table
+/// (for sidecar metadata keying only; callers must never dereference without
+/// holding the global cgroup lock via `CgroupWithDefaultTableLocked`).
+const CgroupTable* CgroupDefaultTableIdentity();
+
+/// Execute `fn` against the single unified global kernel cgroup table while
+/// holding the global cgroup spinlock (auto-initializing the table on first
+/// use). `fn` must never block, allocate, log, or touch user memory.
+using CgroupTableVisitorFn = i64 (*)(CgroupTable* table, void* ctx);
+i64 CgroupWithDefaultTableLocked(CgroupTableVisitorFn fn, void* ctx);
 
 // ===========================================================================
 // Combined Wave 20 Boot & Host Self-Test

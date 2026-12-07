@@ -253,7 +253,10 @@ live path.
   (`\1`..`\15`), Unicode property escapes (`\p{...}`/`\P{...}`), catchable
   `TypeError`/`RangeError`, `Symbol.toPrimitive`, ASI before postfix `++`/`--`,
   string-to-number coercion, and an iterative arena-backed deep-recursion VM
-  (`tests/host/test_web_js_wave12.cpp`). A backtrack/input-overflow safety valve
+  (`tests/host/test_web_js_wave12.cpp`), and Wave 22 further extended JS
+  type conversion/parser/interpreter semantics and CSS block/flex/grid/table
+  layout fidelity (`kernel/web/js/{convert,interp,parser}.cpp`,
+  `kernel/web/layout.cpp`, `tests/host/test_web_js_layout_wave22.cpp`). A backtrack/input-overflow safety valve
   (up to 16 MiB) may miss a match rather than hang.
   `Math` transcendentals carry soft-float (not double) precision;
   `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports

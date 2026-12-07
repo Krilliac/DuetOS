@@ -8,8 +8,93 @@ typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
 #define SYS_DLL_BASE_BY_NAME 172
+#define SYS_WIN_CONTROLS_DISPATCH 236
 #define COMCTL_WS_CHILD 0x40000000u
 #define COMCTL_WS_VISIBLE 0x10000000u
+
+#define CC_WIN_CTRL_ABI_VERSION 1u
+#define CC_WIN_CTRL_OP_SET_SCROLL_INFO 15u
+#define CC_WIN_CTRL_OP_GET_SCROLL_INFO 16u
+
+struct comctl_win_controls_req
+{
+    unsigned int abi_version;
+    unsigned int flags;
+    unsigned long long handle;
+    unsigned long long hwnd;
+    unsigned long long aux_handle;
+    unsigned long long lparam;
+    unsigned int tid;
+    unsigned int tid2;
+    unsigned int item_id;
+    unsigned int msg;
+    unsigned int msg_max;
+    unsigned int sub_op;
+    unsigned char mouse_button;
+    unsigned char modifiers;
+    unsigned short vkey;
+    int x;
+    int y;
+    int w;
+    int h;
+    int param_a;
+    int param_b;
+    int param_c;
+    int param_d;
+    unsigned int _pad0;
+    char label[48];
+    unsigned short popup_keys[8];
+    unsigned char popup_mods[8];
+
+    unsigned long long out_handle;
+    unsigned long long out_wparam;
+    unsigned long long out_lparam;
+    unsigned int out_u32_0;
+    unsigned int out_u32_1;
+    unsigned int out_u32_2;
+    unsigned int out_u32_3;
+    int out_rect_x;
+    int out_rect_y;
+    int out_rect_w;
+    int out_rect_h;
+    int out_i32_0;
+    int out_i32_1;
+    int out_i32_2;
+    int out_i32_3;
+    unsigned long long _reserved_out;
+};
+
+typedef char comctl_win_controls_req_sz[(sizeof(struct comctl_win_controls_req) == 256) ? 1 : -1];
+
+struct comctl_scrollinfo
+{
+    unsigned int cbSize;
+    unsigned int fMask;
+    int nMin;
+    int nMax;
+    unsigned int nPage;
+    int nPos;
+    int nTrackPos;
+};
+
+static void cc_zero_mem(void* dst, unsigned int len)
+{
+    volatile unsigned char* p = (volatile unsigned char*)dst;
+    for (unsigned int i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
+static long long cc_controls_syscall(unsigned int op, struct comctl_win_controls_req* req)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_CONTROLS_DISPATCH), /* SYS_WIN_CONTROLS_DISPATCH */
+                       "D"((long long)(unsigned long long)op), "S"((long long)(unsigned long long)req),
+                       "d"((long long)sizeof(*req))
+                     : "rcx", "r11", "memory");
+    return rv;
+}
 
 typedef HANDLE (*cc_create_win_a_fn)(DWORD, const char*, const char*, DWORD, int, int, int, int, HANDLE, HANDLE, HANDLE,
                                      void*);
@@ -529,25 +614,107 @@ __declspec(dllexport) BOOL ImageList_DragMove(int x, int y)
 
 __declspec(dllexport) BOOL FlatSB_GetScrollInfo(HANDLE wnd, int bar, void* si)
 {
-    (void)wnd;
-    (void)bar;
-    (void)si;
-    return 0;
+    struct comctl_scrollinfo* dst = (struct comctl_scrollinfo*)si;
+    if (!wnd || !dst || dst->cbSize < (unsigned int)sizeof(*dst) || bar < 0 || bar > 2)
+        return 0;
+    struct comctl_win_controls_req req;
+    cc_zero_mem(&req, (unsigned int)sizeof(req));
+    req.abi_version = CC_WIN_CTRL_ABI_VERSION;
+    req.hwnd = (unsigned long long)wnd;
+    req.item_id = (unsigned int)bar;
+    if (cc_controls_syscall(CC_WIN_CTRL_OP_GET_SCROLL_INFO, &req) != 0LL)
+        return 0;
+    if (dst->fMask & 0x01u /* SIF_RANGE */)
+    {
+        dst->nMin = (int)req.out_u32_2;
+        dst->nMax = (int)req.out_u32_3;
+    }
+    if (dst->fMask & 0x02u /* SIF_PAGE */)
+        dst->nPage = req.out_u32_1;
+    if (dst->fMask & 0x04u /* SIF_POS */)
+        dst->nPos = (int)req.out_u32_0;
+    if (dst->fMask & 0x10u /* SIF_TRACKPOS */)
+        dst->nTrackPos = (int)req.out_u32_0;
+    return 1;
 }
 
 __declspec(dllexport) int FlatSB_SetScrollInfo(HANDLE wnd, int bar, void* si, BOOL redraw)
 {
-    (void)wnd;
-    (void)bar;
-    (void)si;
     (void)redraw;
-    return 0;
+    const struct comctl_scrollinfo* src = (const struct comctl_scrollinfo*)si;
+    if (!wnd || !src || src->cbSize < (unsigned int)sizeof(*src) || bar < 0 || bar > 2)
+        return 0;
+    struct comctl_scrollinfo cur;
+    cur.cbSize = (unsigned int)sizeof(cur);
+    cur.fMask = 0x17u; /* SIF_ALL */
+    cur.nMin = 0;
+    cur.nMax = 100;
+    cur.nPage = 0u;
+    cur.nPos = 0;
+    cur.nTrackPos = 0;
+    (void)FlatSB_GetScrollInfo(wnd, bar, &cur);
+    if (src->fMask & 0x01u /* SIF_RANGE */)
+    {
+        cur.nMin = src->nMin;
+        cur.nMax = src->nMax;
+    }
+    if (src->fMask & 0x02u /* SIF_PAGE */)
+        cur.nPage = src->nPage;
+    if (src->fMask & 0x04u /* SIF_POS */)
+        cur.nPos = src->nPos;
+
+    struct comctl_win_controls_req req;
+    cc_zero_mem(&req, (unsigned int)sizeof(req));
+    req.abi_version = CC_WIN_CTRL_ABI_VERSION;
+    req.hwnd = (unsigned long long)wnd;
+    req.item_id = (unsigned int)bar;
+    req.x = cur.nMin;
+    req.y = cur.nMax;
+    req.w = (int)cur.nPage;
+    req.h = cur.nPos;
+    req.param_a = 1;
+    req.param_b = 16;
+    req.param_c = (bar == 0) ? 200 : 16;
+    req.param_d = (bar == 0) ? 16 : 200;
+    if (cc_controls_syscall(CC_WIN_CTRL_OP_SET_SCROLL_INFO, &req) != 0LL)
+        return 0;
+    return (int)req.out_u32_0;
+}
+
+__declspec(dllexport) int FlatSB_SetScrollPos(HANDLE wnd, int bar, int pos, BOOL redraw)
+{
+    if (!wnd || bar < 0 || bar > 2)
+        return 0;
+    struct comctl_scrollinfo cur;
+    cc_zero_mem(&cur, (unsigned int)sizeof(cur));
+    cur.cbSize = (unsigned int)sizeof(cur);
+    cur.fMask = 0x04u; /* SIF_POS */
+    int prev = 0;
+    if (FlatSB_GetScrollInfo(wnd, bar, &cur))
+        prev = cur.nPos;
+    cur.fMask = 0x04u;
+    cur.nPos = pos;
+    (void)FlatSB_SetScrollInfo(wnd, bar, &cur, redraw);
+    return prev;
+}
+
+__declspec(dllexport) BOOL FlatSB_SetScrollRange(HANDLE wnd, int bar, int min_pos, int max_pos, BOOL redraw)
+{
+    if (!wnd || bar < 0 || bar > 2)
+        return 0;
+    struct comctl_scrollinfo si;
+    cc_zero_mem(&si, (unsigned int)sizeof(si));
+    si.cbSize = (unsigned int)sizeof(si);
+    si.fMask = 0x01u; /* SIF_RANGE */
+    si.nMin = min_pos;
+    si.nMax = max_pos;
+    (void)FlatSB_SetScrollInfo(wnd, bar, &si, redraw);
+    return 1;
 }
 
 __declspec(dllexport) BOOL InitializeFlatSB(HANDLE wnd)
 {
-    (void)wnd;
-    return 0;
+    return wnd ? 1 : 0;
 }
 
 __declspec(dllexport) HRESULT UninitializeFlatSB(HANDLE wnd)

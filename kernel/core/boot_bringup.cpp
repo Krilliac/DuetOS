@@ -130,6 +130,7 @@
 #include "net/ipp.h"
 #include "net/print_spooler.h"
 #include "net/net_adv_selftest.h"
+#include "net/ipv6_wire.h"
 #include "net/nfs.h"
 #include "net/nfs_transport.h"
 #include "net/bluetooth/hci.h"
@@ -196,6 +197,7 @@
 #include "net/wireguard.h"
 #include "subsystems/graphics/d2d_dwrite.h"
 #include "subsystems/graphics/d2d_bridge.h"
+#include "subsystems/graphics/d2d_syscall.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
 #include "drivers/storage/ahci.h"
@@ -216,6 +218,7 @@
 #include "fs/quota_bridge.h"
 #include "fs/updater.h"
 #include "fs/pkg_manager.h"
+#include "fs/pkg_vfs_store.h"
 #include "apps/calculator.h"
 #include "apps/about.h"
 #include "apps/browser.h"
@@ -263,6 +266,7 @@
 #include "accessibility/screen_reader.h"
 #include "accessibility/a11y_compositor.h"
 #include "i18n/ime_input_bridge.h"
+#include "i18n/live_ui_hooks.h"
 #include "drivers/tty/pty.h"
 #include "drivers/tty/devpts.h"
 #include "drivers/video/console.h"
@@ -308,6 +312,7 @@
 #include "mm/zone.h"
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
+#include "subsystems/win32/iocp_syscall.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -379,6 +384,7 @@
 #include "core/init.h"
 #include "core/livepatch.h"
 #include "core/livepatch_elf.h"
+#include "core/sys_checkpoint_livepatch.h"
 #include "core/menu_dispatch.h"
 #include "core/panic.h"
 #include "core/serial_input.h"
@@ -404,6 +410,8 @@
 #include "diag/runtime_checker.h"
 #include "diag/ubsan.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/ring3_smoke.h"
 #include "subsystems/linux/syscall.h"
 #include "subsystems/win32/apc_selftest.h"
@@ -419,6 +427,7 @@
 #include "subsystems/win32/token_syscall.h"
 #include "subsystems/win32/win32_controls.h"
 #include "subsystems/win32/controls_dispatch.h"
+#include "subsystems/win32/controls_syscall.h"
 #include "subsystems/win32/window_syscall.h"
 #include "loader/apiset_static.h"
 #include "loader/sxs_dll.h"
@@ -833,6 +842,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::RtCgroupSelfTest());
     duetos::proc::cgroup::CgroupFsInit();
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::CgroupFsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::CgroupLinuxSelfTest());
 
     SerialWrite("[boot] Exercising PE app-compat sidecar parser.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::compat::SelfTest());
@@ -1466,6 +1476,7 @@ void BootBringupMemPaging()
         }
         DUETOS_BOOT_SELFTEST(duetos::core::livepatch::KcfiLivePatchSelfTest());
         DUETOS_BOOT_SELFTEST(duetos::core::livepatch::LivepatchElfSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::core::CheckpointLivepatchSyscallSelfTest());
     }
 
 #ifdef DUETOS_GDB_DEMO
@@ -1558,6 +1569,9 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // online by here; parses ramfs-mib= from the cmdline and builds
     // the /run, /run/lock, /tmp directory skeleton.
     duetos::fs::RamVolInit(multiboot_info);
+    // Flush the early-boot sealed auth database (created in BootBringupDesktop
+    // before RamVol was ready) onto writable RamVol at `/system/secrets/auth.duet`.
+    (void)duetos::core::AuthSavePersisted();
     // Make the volume reachable from the path namespace at /run and /tmp so
     // the shell, file_route, and Linux/Win32 apps have a writable hierarchical
     // RAM tier (64 MiB quota). Mount-failure is non-fatal: the direct
@@ -2777,9 +2791,12 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::spirv::SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dDwriteSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dVkDepthSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dSyscallSelfTest());
     duetos::subsystems::win32::GdiInit();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::Win32ControlsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::ControlsDispatchSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::ControlsSyscallSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::IocpSyscallSelfTest());
 
     SerialWrite("[boot] Bringing up block device layer.\n");
     duetos::drivers::storage::BlockLayerInit();
@@ -2844,6 +2861,10 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::fs::RamVolSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::quota::QuotaSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::quota::QuotaBridgeSelfTest());
+    // Wave 22 transactional PkgVfsStore + CRC-32 DB persistence + RDP ops
+    // bridge self-test. Lives here after RamVolInit + RamVolSelfTest so the
+    // RamVol-backed /var/pkg store is online.
+    DUETOS_BOOT_SELFTEST(duetos::fs::pkg::PkgRdpOpsSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
     duetos::fs::gpt::GptProbeAllBlockDevices();
@@ -2922,6 +2943,7 @@ void BootBringupDevices(bool force_net_smoke)
     // and asserts Content-Length + chunked decode, redirect chains,
     // the Set-Cookie hook, and hostile-input rejection.
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::ipv6::NetIpv6WireSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::smb2::Smb2SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::nfs::NfsSelfTest());
@@ -4582,6 +4604,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthLazyMigrationSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::AuthPersistSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::AuthBruteForceProbe());
 
     // Role-based access control: seed the built-in role table and
@@ -4620,10 +4643,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::ConsoleSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::PtySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::DevPtsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has

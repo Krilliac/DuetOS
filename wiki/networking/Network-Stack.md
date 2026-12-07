@@ -317,15 +317,21 @@ throughput display.
 
 ## Known Limits / GAPs
 
-- **IPv6 dual-stack & extension headers.** `kernel/net/ipv6.cpp` +
-  `kernel/net/socket.{h,cpp}` support real `AF_INET6` sockets (Linux
-  `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1` loopback
-  UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP TX/RX,
-  ICMPv6 echo + minimal Neighbor Discovery (NS → NA), and bounded RFC 8200
-  extension header parsing (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest
-  Options, Routing with RH0/non-zero `Segments Left` rejection, Fragment
-  header drop/accounting). Full ND (RS/RA, DAD, redirect), SLAAC, MLD,
-  reassembly, and wire IPv6 TCP demux remain deferred.
+- **IPv6 dual-stack, extension headers, wire NDP/TCP demux & HTTP/1.1 trailer hardening.**
+  `kernel/net/ipv6.cpp` + `kernel/net/socket.{h,cpp}` support real `AF_INET6`
+  sockets (Linux `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1`
+  loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP
+  TX/RX, ICMPv6 echo, and bounded RFC 8200 extension header parsing
+  (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest Options, Routing with
+  RH0/non-zero `Segments Left` rejection, Fragment header drop/accounting).
+  Wave 22 adds `kernel/net/ipv6_wire.{h,cpp}` (link-local EUI-64, RFC 4861
+  NS/NA Neighbor Cache wired into `Ipv6HandleIncoming`, wire IPv6 TCP/UDP
+  pseudo-header demux, `[net-ipv6-wire-selftest] PASS`) and HTTP/1.1 chunked
+  trailer + redirect/NUL hardening (`kernel/net/http.{h,cpp}`,
+  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). SLAAC
+  (RS/RA/PIO), full IPv6 wire TCP TCB state, HTTP/1.1 persistent keep-alive
+  pooling / RFC 7234 response caching, MLD multicast, and IPv6 fragment
+  reassembly remain deferred.
 - **`WSAEventSelect` / `WSAEnumNetworkEvents` /
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)

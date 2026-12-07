@@ -8900,6 +8900,185 @@
         "enabled": true,
         "profile": "buffer"
       }
+    },
+    {
+      "name": "SYS_WIN_CONTROLS_DISPATCH",
+      "number": 236,
+      "summary": "SYS_WIN_CONTROLS_DISPATCH — dispatch a multiplexed Win32 controls, menu, dialog, or flat scrollbar call into ControlsDispatchRegistry.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "WinControlsOp opcode (1..22)"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_pointer",
+          "description": "user pointer to fixed-layout WinControlsRequest struct"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte length of request buffer, must equal sizeof(WinControlsRequest)"
+        }
+      ],
+      "returns": "0 on success or a negative errno value on failure",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/subsystems/win32/controls_syscall.cpp",
+        "rationale": "Per-PID menu/dialog/scrollbar ops are open to the owning process while input/global opcodes (TrackPopupMenu, DialogInput, ScrollAction, AttachThreadInput, QueryStats) enforce kCapInput."
+      },
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Control handles belong to ControlsDispatchRegistry keyed strictly by CurrentProcess()->pid.",
+        "rights": []
+      },
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      }
+    },
+    {
+      "name": "SYS_D2D_CALL",
+      "number": 237,
+      "summary": "SYS_D2D_CALL — execute a bounded Direct2D / DirectWrite graphics operation via kernel rasterization and shaping.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "D2dSyscallOp opcode (1..6)"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_pointer",
+          "description": "user pointer to operation-specific request struct"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte length of operation-specific request struct"
+        }
+      ],
+      "returns": "0 on success or a negative kD2dSyscallErr* status code on failure",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/subsystems/graphics/d2d_syscall.cpp",
+        "rationale": "D2D/DirectWrite target handles are isolated per calling PID inside the bounded D2dSyscall backend."
+      },
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "D2D handles live in a per-PID tagged kernel pool rather than the HandleTable.",
+        "rights": []
+      },
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      }
+    },
+    {
+      "name": "SYS_CHECKPOINT_OP",
+      "number": 238,
+      "summary": "SYS_CHECKPOINT_OP — save, restore, list, verify, or remove process checkpoint snapshots backed by CheckpointSessionRegistry.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "CheckpointOp opcode"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_pointer",
+          "description": "user pointer to CheckpointOpRequest struct"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte length of request buffer, must equal sizeof(CheckpointOpRequest)"
+        }
+      ],
+      "returns": "0 on success or a negative kSysErrno* error code on failure",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/core/sys_checkpoint_livepatch.cpp",
+        "rationale": "Self-PID checkpoint operations are permitted for the owning process; cross-PID or system ops enforce kCapServiceControl dynamically."
+      },
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Checkpoint sessions are referenced by slot/generation and checked against PID/kCapServiceControl inside DoCheckpointOp.",
+        "rights": []
+      },
+      "trace": {
+        "category": "process",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      }
+    },
+    {
+      "name": "SYS_LIVEPATCH_OP",
+      "number": 239,
+      "summary": "SYS_LIVEPATCH_OP — verify, stage, commit, revert, or inspect Ed25519-signed kernel livepatch bundles.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "LivepatchOp opcode"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_pointer",
+          "description": "user pointer to LivepatchOpRequest struct"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte length of request buffer, must equal sizeof(LivepatchOpRequest)"
+        }
+      ],
+      "returns": "0 on success or a negative kSysErrno* error code on failure",
+      "authorization": {
+        "mode": "static",
+        "capabilities": [
+          "kCapDiag",
+          "kCapServiceControl"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires both kCapDiag and kCapServiceControl; DoLivepatchOp re-checks both as belt-and-braces."
+      },
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Livepatch bundles target the kernel KpatchCodeArena rather than a HandleTable object.",
+        "rights": []
+      },
+      "trace": {
+        "category": "system",
+        "sensitive": true
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      }
     }
   ]
 }

@@ -188,11 +188,16 @@ that is its own slice (see the vDSO GAP above).
 ## Known Limits / GAPs / STUBs
 
 - **Mount-aware file routing** — `syscall_file.cpp:104` carries a
-  `GAP:` marker: opens currently target FAT32 volume 0 only.
-  `fs::routing::OpenForProcess` returns a Win32 handle that doesn't
-  fit the Linux fd shape, so a Linux-side routing helper that shares
-  the mount-table walk but returns a Linux fd is deferred to a
-  larger slice.
+  `GAP:` marker: regular file opens still default to FAT32 volume 0,
+  while Wave 22 wired `/dev/ptmx` + `/dev/pts/<N>` PTY syscalls
+  (`kernel/subsystems/linux/devpts_linux.{h,cpp}`,
+  `[devpts-linux-selftest] PASS`, `tests/host/test_linux_devpts_wave22.cpp`)
+  and `/sys/fs/cgroup` v2 pseudo-FS + Linux `SCHED_FIFO`/`SCHED_RR`
+  `sched_*` syscalls (`kernel/subsystems/linux/cgroup_linux.{h,cpp}`,
+  `syscall_sched.cpp`, `[cgroup-linux-selftest] PASS`,
+  `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
+  FD layer. Full mount-table routing for arbitrary disk filesystems
+  remains a follow-on.
 - **vDSO is not yet a real ELF `.so`** — no PHT, no dynamic symbol
   table, no `AT_SYSINFO_EHDR` in the auxv (see the vDSO section).
 - **Dynamic linking** — no `ld.so` path yet; only static binaries

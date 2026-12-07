@@ -149,14 +149,15 @@ typedef struct
 
 /* Drain (callback_va, value) pairs from the kernel via SYS_FLS_FREE (221) and
  * invoke each non-null callback in ring 3 with its non-null lpFlsData.
- * For drain-only selectors (fiber/thread teardown), loops while the kernel
- * returns a full batch (`rv == K32_FLS_MAX_DRAIN_PAIRS`) so a thread with >64
- * pending FLS pairs drains every callback before teardown. Returns the total
- * drained count (>= 0 on success, < 0 on failure). */
+ * Loops for BOTH drain-only selectors (fiber/thread teardown) AND FlsFree(slot)
+ * while the kernel returns a full batch (`rv == K32_FLS_MAX_DRAIN_PAIRS`),
+ * because `DoFlsFree` keeps the FLS slot live until all tasks/fibers have been
+ * drained and frees it only on the final partial/zero batch (`rv < cap`).
+ * Bounded at 64 rounds (4096 callbacks) for safety. Returns total drained count
+ * (>= 0 on success, < 0 on failure). */
 static long long k32_fls_drain_and_invoke(unsigned long long selector)
 {
     K32FlsCallbackPair pairs[K32_FLS_MAX_DRAIN_PAIRS];
-    const int is_drain_only = (selector >= K32_FLS_DRAIN_FIBER_BASE);
     long long total = 0;
 
     for (unsigned int round = 0; round < 64u; ++round)
@@ -183,7 +184,7 @@ static long long k32_fls_drain_and_invoke(unsigned long long selector)
             }
         }
         total += (long long)count;
-        if (!is_drain_only || rv < (long long)K32_FLS_MAX_DRAIN_PAIRS)
+        if (rv < (long long)K32_FLS_MAX_DRAIN_PAIRS)
             break;
     }
     return total;

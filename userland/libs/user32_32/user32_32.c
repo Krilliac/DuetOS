@@ -150,7 +150,7 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src)
  * CreateWindowEx class-name argument can both be resolved against. */
 static ATOM user32_class_register(const char* name, WNDPROC proc, int cb_wnd_extra)
 {
-    if (!name || !name[0])
+    if (!name || !name[0] || cb_wnd_extra < 0)
         return 0;
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
@@ -294,12 +294,25 @@ static BOOL user32_class_unregister(const char* name)
 {
     if (!name)
         return 0;
+    const unsigned raw = (unsigned)(unsigned long)name;
+    if (raw < 0x10000u)
+    {
+        const unsigned idx = raw - 1u;
+        if (raw == 0 || idx >= USER32_CLASS_CAP || !s_classes[idx].in_use)
+            return 0;
+        s_classes[idx].in_use = 0;
+        s_classes[idx].wndproc = 0;
+        s_classes[idx].cb_wnd_extra = 0;
+        s_classes[idx].name[0] = '\0';
+        return 1;
+    }
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, USER32_CLASS_NAME_MAX))
         {
             s_classes[i].in_use = 0;
             s_classes[i].wndproc = 0;
+            s_classes[i].cb_wnd_extra = 0;
             s_classes[i].name[0] = '\0';
             return 1;
         }
@@ -316,6 +329,9 @@ __declspec(dllexport) BOOL __stdcall UnregisterClassA(const char* name, HINSTANC
 __declspec(dllexport) BOOL __stdcall UnregisterClassW(const wchar_t16* name, HINSTANCE inst)
 {
     (void)inst;
+    const unsigned raw = (unsigned)(unsigned long)name;
+    if (raw != 0u && raw < 0x10000u)
+        return user32_class_unregister((const char*)name);
     char flat[USER32_CLASS_NAME_MAX];
     user32_w_to_ascii(name, flat, USER32_CLASS_NAME_MAX);
     return user32_class_unregister(flat);
@@ -345,11 +361,83 @@ static HWND user32_create_core(int x, int y, int w, int h, const char* title)
  * makes GetDlgItem a real lookup. */
 #define WS_CHILD 0x40000000u
 
+#define USER32_CTRL_ID_CAP 32
+
+struct user32_ctrl_id_override
+{
+    HWND hwnd;
+    int ctrl_id;
+    int in_use;
+};
+static struct user32_ctrl_id_override s_ctrl_id_overrides[USER32_CTRL_ID_CAP];
+
+static void user32_clear_ctrl_id_override(HWND hwnd)
+{
+    if (!hwnd)
+        return;
+    for (unsigned i = 0; i < USER32_CTRL_ID_CAP; ++i)
+    {
+        if (s_ctrl_id_overrides[i].in_use && s_ctrl_id_overrides[i].hwnd == hwnd)
+        {
+            s_ctrl_id_overrides[i].in_use = 0;
+            s_ctrl_id_overrides[i].hwnd = 0;
+            s_ctrl_id_overrides[i].ctrl_id = 0;
+            return;
+        }
+    }
+}
+
+static int user32_get_ctrl_id(HWND hwnd)
+{
+    if (!hwnd)
+        return 0;
+    for (unsigned i = 0; i < USER32_CTRL_ID_CAP; ++i)
+    {
+        if (s_ctrl_id_overrides[i].in_use && s_ctrl_id_overrides[i].hwnd == hwnd)
+            return s_ctrl_id_overrides[i].ctrl_id;
+    }
+    return user32_record_ctrl_id(hwnd);
+}
+
+static int user32_set_ctrl_id(HWND hwnd, int new_id, int* out_prev)
+{
+    if (!hwnd)
+        return 0;
+    for (unsigned i = 0; i < USER32_CTRL_ID_CAP; ++i)
+    {
+        if (s_ctrl_id_overrides[i].in_use && s_ctrl_id_overrides[i].hwnd == hwnd)
+        {
+            if (out_prev)
+                *out_prev = s_ctrl_id_overrides[i].ctrl_id;
+            s_ctrl_id_overrides[i].ctrl_id = new_id;
+            return 1;
+        }
+    }
+    struct user32_rect probe = {0, 0, 0, 0};
+    if (!duet_syscall3(SYS_WIN_GET_RECT, (unsigned)(unsigned long)hwnd, 0, (unsigned)(unsigned long)&probe))
+        return 0;
+    const int prev = user32_record_ctrl_id(hwnd);
+    for (unsigned i = 0; i < USER32_CTRL_ID_CAP; ++i)
+    {
+        if (!s_ctrl_id_overrides[i].in_use)
+        {
+            s_ctrl_id_overrides[i].hwnd = hwnd;
+            s_ctrl_id_overrides[i].ctrl_id = new_id;
+            s_ctrl_id_overrides[i].in_use = 1;
+            if (out_prev)
+                *out_prev = prev;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void user32_install_create_state(HWND hwnd, const char* cls, const char* title, DWORD style, DWORD ex,
                                         HWND parent, HMENU menu)
 {
     if (!hwnd)
         return;
+    user32_clear_ctrl_id_override(hwnd);
     const struct user32_wndclass_entry* ce = user32_class_find(cls);
     WNDPROC proc = ce ? ce->wndproc : 0;
     const int cb_wnd_extra = ce ? ce->cb_wnd_extra : 0;
@@ -429,6 +517,7 @@ __declspec(dllexport) BOOL __stdcall DestroyWindow(HWND h)
         if (proc)
             (void)proc(h, WM_NCDESTROY, 0, 0);
         user32_dialog_on_destroy(h);
+        user32_clear_ctrl_id_override(h);
         user32_record_destroy(h);
     }
     s_destroying_window = previous_destroy;
@@ -612,10 +701,19 @@ __declspec(dllexport) LRESULT __stdcall DefWindowProcW(HWND h, UINT msg, WPARAM 
  * Window long slots
  * ------------------------------------------------------------------ */
 
+static void user32_set_last_error(DWORD err)
+{
+    (void)duet_syscall1(10 /* SYS_SETLASTERROR */, err);
+}
+
 /* Win32 addresses style / ex-style / WNDPROC / USERDATA with negative
- * indices (mapped onto the kernel's 4 long slots). Non-negative byte
- * offsets address the window's per-window `cbWndExtra` byte buffer
- * (up to USER32_WND_EXTRA_MAX = 256 bytes, supporting cbWndExtra > 4). */
+ * indices (mapped onto the kernel's 4 long slots), GWL_HWNDPARENT (-8)
+ * via SYS_WIN_{GET,SET}_PARENT, and GWL_ID (-12) via the per-window
+ * record. Non-negative byte offsets address the window's per-window
+ * `cbWndExtra` byte buffer (up to USER32_WND_EXTRA_MAX = 256 bytes,
+ * supporting cbWndExtra > 4). Out-of-bounds indices fail closed with
+ * ERROR_INVALID_INDEX (1413) so callers can distinguish a valid stored
+ * zero from an error via SetLastError(0) / GetLastError(). */
 static int user32_long_slot(int index)
 {
     switch (index)
@@ -636,19 +734,28 @@ static int user32_long_slot(int index)
 __declspec(dllexport) LONG __stdcall GetWindowLongA(HWND h, int index)
 {
     if (!h)
+    {
+        user32_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return 0;
+    }
     if (index >= 0)
     {
         unsigned val = 0u;
         if (user32_record_get_extra_long(h, index, &val))
             return (LONG)val;
+        user32_set_last_error(1413u /* ERROR_INVALID_INDEX */);
         return 0;
     }
+    if (index == -8) /* GWL_HWNDPARENT */
+        return (LONG)(unsigned)duet_syscall1(SYS_WIN_GET_PARENT, (unsigned)(unsigned long)h);
     if (index == -12) /* GWL_ID */
-        return (LONG)user32_record_ctrl_id(h);
+        return (LONG)user32_get_ctrl_id(h);
     const int slot = user32_long_slot(index);
     if (slot < 0)
+    {
+        user32_set_last_error(1413u /* ERROR_INVALID_INDEX */);
         return 0;
+    }
     return (LONG)user32_get_long(h, slot);
 }
 
@@ -660,17 +767,34 @@ __declspec(dllexport) LONG __stdcall GetWindowLongW(HWND h, int index)
 __declspec(dllexport) LONG __stdcall SetWindowLongA(HWND h, int index, LONG value)
 {
     if (!h)
+    {
+        user32_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return 0;
+    }
     if (index >= 0)
     {
         unsigned prev = 0u;
         if (user32_record_set_extra_long(h, index, (unsigned)value, &prev))
             return (LONG)prev;
+        user32_set_last_error(1413u /* ERROR_INVALID_INDEX */);
+        return 0;
+    }
+    if (index == -8) /* GWL_HWNDPARENT */
+        return (LONG)(unsigned)duet_syscall2(SYS_WIN_SET_PARENT, (unsigned)(unsigned long)h, (unsigned)value);
+    if (index == -12) /* GWL_ID */
+    {
+        int prev_id = 0;
+        if (user32_set_ctrl_id(h, (int)value, &prev_id))
+            return (LONG)prev_id;
+        user32_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return 0;
     }
     const int slot = user32_long_slot(index);
     if (slot < 0)
+    {
+        user32_set_last_error(1413u /* ERROR_INVALID_INDEX */);
         return 0;
+    }
     return (LONG)user32_set_long(h, slot, (unsigned)value);
 }
 

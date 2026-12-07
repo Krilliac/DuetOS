@@ -14,6 +14,8 @@
  * file doesn't depend on syscall.cpp's anon-namespace WriteMsr.
  */
 
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/linux_caps.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -1107,6 +1109,40 @@ i64 DoGetdents64(u64 fd, u64 user_buf, u64 count)
     // Linux distinguishes "bad fd" from "fd is valid but not a
     // directory": getdents64 on a regular file / pipe / socket
     // returns -ENOTDIR, not -EBADF.
+    if (acquired.snapshot.state == 2 && (LinuxDevPtsIsFd(acquired.snapshot) || LinuxCgroupIsFd(acquired.snapshot)))
+    {
+        core::LinuxFdIoGuard guard{};
+        if (!core::LinuxFdIoGuardEnter(&acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        core::Process::LinuxFd snap{};
+        if (!core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd), &acquired, &guard, &snap))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        u64 cursor = 0;
+        if (!core::LinuxFdIoGuardGetOffset(&guard, &cursor))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 got = LinuxDevPtsIsFd(snap) ? LinuxDevPtsGetdents64(snap, user_buf, count, &cursor)
+                                              : LinuxCgroupGetdents64(snap, user_buf, count, &cursor);
+        if (got > 0 && !core::LinuxFdIoGuardSetOffset(&guard, cursor))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        core::LinuxFdIoGuardExit(&guard);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return got;
+    }
     if (acquired.snapshot.state != 11)
     {
         core::LinuxFdAcquiredRelease(&acquired);

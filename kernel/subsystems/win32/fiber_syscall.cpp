@@ -215,7 +215,11 @@ void DoFiberDelete(arch::TrapFrame* frame)
 namespace
 {
 constexpr u32 kErrorSuccess = 0;
+constexpr u32 kErrorNotEnoughMemory = 8;
 constexpr u32 kErrorInvalidParameter = 87;
+// Keep per-chunk kernel stack staging strictly bounded (8 * 16 B = 128 B) so
+// DoFlsFree + DrainTaskFlsChunk / DrainFlsSlotChunk stays < 1.0 KiB total.
+constexpr u32 kFlsChunkPairs = 8;
 
 u64 AdvanceFlsGeneration(core::Process* process, u32 slot)
 {
@@ -227,7 +231,161 @@ u64 AdvanceFlsGeneration(core::Process* process, u32 slot)
     process->fls_slot_generation[slot] = next;
     return next;
 }
+
+u32 PackValidatedFlsPairs(const core::Process* proc, const sched::FlsDrainEntry* drained, u32 drained_count,
+                          FlsCallbackPair* out_pairs, u32 cap)
+{
+    if (proc == nullptr || drained == nullptr || out_pairs == nullptr || cap == 0)
+    {
+        return 0;
+    }
+    u32 written = 0;
+    for (u32 i = 0; i < drained_count && written < cap; ++i)
+    {
+        const u64 cb_va = drained[i].callback_va;
+        const u64 val = drained[i].value;
+        if (cb_va == 0 || val == 0)
+        {
+            continue;
+        }
+        if (!mm::IsUserAddressRangeForMode(cb_va, 1, proc->user_is_pe32))
+        {
+            KLOG_WARN_V("win32/fls", "PackValidatedFlsPairs: dropped non-user callback VA", cb_va);
+            continue;
+        }
+        out_pairs[written++] = FlsCallbackPair{cb_va, val};
+    }
+    return written;
+}
+
+[[gnu::noinline]] u32 DrainFlsSlotChunk(core::Process* proc, u32 slot, u64 generation, u64 cleanup_cb,
+                                        FlsCallbackPair* out_pairs, u32 max_chunk, bool* out_exhausted)
+{
+    if (proc == nullptr || slot >= core::Process::kWin32FlsCap)
+    {
+        if (out_exhausted != nullptr)
+        {
+            *out_exhausted = true;
+        }
+        return 0;
+    }
+    const bool wants_pairs = (out_pairs != nullptr && max_chunk != 0);
+    if (!wants_pairs)
+    {
+        (void)sched::SchedDrainFlsSlotForProcess(proc, slot, generation, 0, nullptr, 0);
+        if (out_exhausted != nullptr)
+        {
+            *out_exhausted = true;
+        }
+        return 0;
+    }
+    const u32 chunk = (max_chunk > kFlsChunkPairs) ? kFlsChunkPairs : max_chunk;
+    sched::FlsDrainEntry drained[kFlsChunkPairs]{};
+    const u32 raw_count = sched::SchedDrainFlsSlotForProcess(proc, slot, generation, cleanup_cb, drained, chunk);
+    if (out_exhausted != nullptr)
+    {
+        *out_exhausted = (raw_count < chunk);
+    }
+    if (raw_count == 0)
+    {
+        return 0;
+    }
+    return PackValidatedFlsPairs(proc, drained, raw_count, out_pairs, chunk);
+}
+
+[[gnu::noinline]] u32 DrainTaskFlsChunk(core::Process* proc, u32 sched_selector, FlsCallbackPair* out_pairs,
+                                        u32 max_chunk, bool* out_exhausted)
+{
+    if (proc == nullptr || out_pairs == nullptr || max_chunk == 0)
+    {
+        if (out_exhausted != nullptr)
+        {
+            *out_exhausted = true;
+        }
+        return 0;
+    }
+    const u32 chunk = (max_chunk > kFlsChunkPairs) ? kFlsChunkPairs : max_chunk;
+    u32 in_use_mask = 0;
+    u64 gens[sched::kFlsCap]{};
+    u64 cbs[sched::kFlsCap]{};
+    {
+        sync::SpinLockGuard guard(proc->fls_lock);
+        in_use_mask = proc->fls_slot_in_use;
+        for (u32 i = 0; i < sched::kFlsCap; ++i)
+        {
+            gens[i] = proc->fls_slot_generation[i];
+            cbs[i] = proc->fls_cleanup_callback[i];
+        }
+    }
+    sched::FlsDrainEntry drained[kFlsChunkPairs]{};
+    const u32 raw_count = sched::SchedDrainCurrentTaskFls(sched_selector, in_use_mask, gens, cbs, drained, chunk);
+    if (out_exhausted != nullptr)
+    {
+        *out_exhausted = (raw_count < chunk);
+    }
+    if (raw_count == 0)
+    {
+        return 0;
+    }
+    return PackValidatedFlsPairs(proc, drained, raw_count, out_pairs, chunk);
+}
 } // namespace
+
+// Forward declarations for Coordinator-optional header hooks (`fiber_syscall.h`).
+u32 CollectFlsCallbacksForFree(core::Process* proc, u32 slot, u64 old_generation, u64 cleanup_cb,
+                               FlsCallbackPair* out_pairs, u32 max_pairs);
+u32 CollectFlsCallbacksForTaskDrain(core::Process* proc, u32 sched_selector, FlsCallbackPair* out_pairs, u32 max_pairs);
+
+u32 CollectFlsCallbacksForFree(core::Process* proc, u32 slot, u64 old_generation, u64 cleanup_cb,
+                               FlsCallbackPair* out_pairs, u32 max_pairs)
+{
+    if (proc == nullptr || slot >= core::Process::kWin32FlsCap)
+    {
+        return 0;
+    }
+    const bool wants_pairs = (out_pairs != nullptr && max_pairs != 0);
+    if (!wants_pairs)
+    {
+        bool exhausted = false;
+        (void)DrainFlsSlotChunk(proc, slot, old_generation, 0, nullptr, 0, &exhausted);
+        return 0;
+    }
+    const u32 cap = (max_pairs > kFlsMaxDrainPairs) ? kFlsMaxDrainPairs : max_pairs;
+    u32 total = 0;
+    while (total < cap)
+    {
+        bool exhausted = false;
+        const u32 n =
+            DrainFlsSlotChunk(proc, slot, old_generation, cleanup_cb, out_pairs + total, cap - total, &exhausted);
+        total += n;
+        if (exhausted)
+        {
+            break;
+        }
+    }
+    return total;
+}
+
+u32 CollectFlsCallbacksForTaskDrain(core::Process* proc, u32 sched_selector, FlsCallbackPair* out_pairs, u32 max_pairs)
+{
+    if (proc == nullptr || out_pairs == nullptr || max_pairs == 0)
+    {
+        return 0;
+    }
+    const u32 cap = (max_pairs > kFlsMaxDrainPairs) ? kFlsMaxDrainPairs : max_pairs;
+    u32 total = 0;
+    while (total < cap)
+    {
+        bool exhausted = false;
+        const u32 n = DrainTaskFlsChunk(proc, sched_selector, out_pairs + total, cap - total, &exhausted);
+        total += n;
+        if (exhausted)
+        {
+            break;
+        }
+    }
+    return total;
+}
 
 void DoFlsAlloc(arch::TrapFrame* frame)
 {
@@ -235,11 +393,19 @@ void DoFlsAlloc(arch::TrapFrame* frame)
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
+        sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
         frame->rax = static_cast<u64>(-1);
         return;
     }
 
     const u64 cleanup_cb = frame->rdi; // callback VA (0 = none)
+    if (cleanup_cb != 0 && !mm::IsUserAddressRangeForMode(cleanup_cb, 1, proc->user_is_pe32))
+    {
+        KLOG_WARN_V("win32/fls", "DoFlsAlloc: invalid user cleanup callback", cleanup_cb);
+        sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
 
     u64 slot = core::Process::kWin32FlsCap;
     u64 generation = 0;
@@ -263,6 +429,7 @@ void DoFlsAlloc(arch::TrapFrame* frame)
     if (slot == core::Process::kWin32FlsCap)
     {
         KLOG_WARN("win32/fls", "DoFlsAlloc: all slots in use");
+        sched::SetCurrentTaskWin32LastError(kErrorNotEnoughMemory);
         frame->rax = static_cast<u64>(-1);
         return;
     }
@@ -290,6 +457,10 @@ void DoFlsFree(arch::TrapFrame* frame)
     const u64 user_pairs = frame->rsi;
     const u64 user_cap = frame->rdx;
 
+    // Single small chunk staging buffer (8 * 16 B = 128 B) shared across both
+    // drain-only and slot-free paths so kernel stack usage stays < 1.0 KiB.
+    FlsCallbackPair chunk_pairs[kFlsChunkPairs]{};
+
     // Extended drain-only selectors (DeleteFiber / ConvertFiberToThread / ExitThread):
     // drain non-zero (callback_va, value) pairs from the calling task without freeing
     // process-wide FLS slot indices.
@@ -312,18 +483,6 @@ void DoFlsFree(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        u32 in_use_mask = 0;
-        u64 gens[sched::kFlsCap]{};
-        u64 cbs[sched::kFlsCap]{};
-        {
-            sync::SpinLockGuard guard(proc->fls_lock);
-            in_use_mask = proc->fls_slot_in_use;
-            for (u32 i = 0; i < sched::kFlsCap; ++i)
-            {
-                gens[i] = proc->fls_slot_generation[i];
-                cbs[i] = proc->fls_cleanup_callback[i];
-            }
-        }
         u32 sched_sel = sched::kFiberDrainThread;
         if (is_drain_active)
         {
@@ -333,24 +492,29 @@ void DoFlsFree(arch::TrapFrame* frame)
         {
             sched_sel = static_cast<u32>(selector - kFlsDrainFiberBase);
         }
-        sched::FlsDrainEntry drained[kFlsMaxDrainPairs]{};
-        const u32 count = sched::SchedDrainCurrentTaskFls(sched_sel, in_use_mask, gens, cbs, drained, cap);
-        if (count > 0)
+        u32 total_copied = 0;
+        while (total_copied < cap)
         {
-            FlsCallbackPair out_pairs[kFlsMaxDrainPairs]{};
-            for (u32 i = 0; i < count; ++i)
+            bool exhausted = false;
+            const u32 n = DrainTaskFlsChunk(proc, sched_sel, chunk_pairs, cap - total_copied, &exhausted);
+            if (n > 0)
             {
-                out_pairs[i] = FlsCallbackPair{drained[i].callback_va, drained[i].value};
+                const u64 dst_va = user_pairs + static_cast<u64>(total_copied) * sizeof(FlsCallbackPair);
+                if (!mm::CopyToUser(reinterpret_cast<void*>(dst_va), chunk_pairs,
+                                    static_cast<u64>(n) * sizeof(FlsCallbackPair)))
+                {
+                    sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+                    frame->rax = static_cast<u64>(-1);
+                    return;
+                }
+                total_copied += n;
             }
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_pairs), out_pairs,
-                                static_cast<u64>(count) * sizeof(FlsCallbackPair)))
+            if (exhausted)
             {
-                sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
-                frame->rax = static_cast<u64>(-1);
-                return;
+                break;
             }
         }
-        frame->rax = static_cast<u64>(count);
+        frame->rax = static_cast<u64>(total_copied);
         return;
     }
 
@@ -372,19 +536,52 @@ void DoFlsFree(arch::TrapFrame* frame)
         return;
     }
 
+    // Legacy 1-arg callers (`rsi == 0`): free slot immediately and zero all
+    // process-wide values in one pass without copying callback pairs.
+    if (!wants_pairs)
+    {
+        bool was_in_use = false;
+        u64 old_generation = 0;
+        {
+            sync::SpinLockGuard guard(proc->fls_lock);
+            was_in_use = (proc->fls_slot_in_use & (1u << idx)) != 0;
+            if (was_in_use)
+            {
+                old_generation = proc->fls_slot_generation[idx];
+                proc->fls_slot_in_use &= ~(1u << idx);
+                AdvanceFlsGeneration(proc, static_cast<u32>(idx));
+                proc->fls_cleanup_callback[idx] = 0;
+            }
+        }
+        if (!was_in_use)
+        {
+            sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        bool exhausted = false;
+        (void)DrainFlsSlotChunk(proc, static_cast<u32>(idx), old_generation, 0, nullptr, 0, &exhausted);
+        frame->rax = 0;
+        return;
+    }
+
+    // Extended callback-draining callers (`user_pairs != 0 && user_cap != 0`):
+    // snapshot `(cleanup_cb, cur_generation)` WITHOUT clearing `fls_slot_in_use`
+    // or advancing generation yet. If more than `cap` non-zero fiber/thread
+    // values exist, we return `cap` with the slot still live so ring 3 invokes
+    // the batch and loops `SYS_FLS_FREE(idx)` until every callback is drained;
+    // only once `all_drained` is observed do we clear `fls_slot_in_use` and
+    // advance `fls_slot_generation[idx]`.
     bool was_in_use = false;
     u64 cleanup_cb = 0;
-    u64 old_generation = 0;
+    u64 cur_generation = 0;
     {
         sync::SpinLockGuard guard(proc->fls_lock);
         was_in_use = (proc->fls_slot_in_use & (1u << idx)) != 0;
         if (was_in_use)
         {
             cleanup_cb = proc->fls_cleanup_callback[idx];
-            old_generation = proc->fls_slot_generation[idx];
-            proc->fls_slot_in_use &= ~(1u << idx);
-            AdvanceFlsGeneration(proc, static_cast<u32>(idx));
-            proc->fls_cleanup_callback[idx] = 0;
+            cur_generation = proc->fls_slot_generation[idx];
         }
     }
     if (!was_in_use)
@@ -394,35 +591,53 @@ void DoFlsFree(arch::TrapFrame* frame)
         return;
     }
 
-    // Drain and zero every matching FLS value across the process's tasks/fibers
-    // so callbacks execute at most once (never re-fired on later DeleteFiber /
-    // ConvertFiberToThread / ExitThread). Legacy 1-arg callers (rsi == 0) still
-    // get the exact 0 return value; extended callers receive drained pairs for
-    // ring-3 callback dispatch.
-    sched::FlsDrainEntry drained[kFlsMaxDrainPairs]{};
-    const u32 count = sched::SchedDrainFlsSlotForProcess(proc, static_cast<u32>(idx), old_generation, cleanup_cb,
-                                                         wants_pairs ? drained : nullptr, cap);
-    if (!wants_pairs)
+    u32 total_copied = 0;
+    bool all_drained = false;
+    while (total_copied < cap)
     {
-        frame->rax = 0;
-        return;
-    }
-    if (count > 0)
-    {
-        FlsCallbackPair out_pairs[kFlsMaxDrainPairs]{};
-        for (u32 i = 0; i < count; ++i)
+        bool exhausted = false;
+        const u32 n = DrainFlsSlotChunk(proc, static_cast<u32>(idx), cur_generation, cleanup_cb, chunk_pairs,
+                                        cap - total_copied, &exhausted);
+        if (n > 0)
         {
-            out_pairs[i] = FlsCallbackPair{drained[i].callback_va, drained[i].value};
+            const u64 dst_va = user_pairs + static_cast<u64>(total_copied) * sizeof(FlsCallbackPair);
+            if (!mm::CopyToUser(reinterpret_cast<void*>(dst_va), chunk_pairs,
+                                static_cast<u64>(n) * sizeof(FlsCallbackPair)))
+            {
+                sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            total_copied += n;
         }
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_pairs), out_pairs,
-                            static_cast<u64>(count) * sizeof(FlsCallbackPair)))
+        if (exhausted)
         {
-            sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
-            frame->rax = static_cast<u64>(-1);
-            return;
+            all_drained = true;
+            break;
         }
     }
-    frame->rax = static_cast<u64>(count);
+
+    if (all_drained)
+    {
+        bool freed_now = false;
+        {
+            sync::SpinLockGuard guard(proc->fls_lock);
+            if ((proc->fls_slot_in_use & (1u << idx)) != 0 && proc->fls_slot_generation[idx] == cur_generation)
+            {
+                proc->fls_slot_in_use &= ~(1u << idx);
+                AdvanceFlsGeneration(proc, static_cast<u32>(idx));
+                proc->fls_cleanup_callback[idx] = 0;
+                freed_now = true;
+            }
+        }
+        if (freed_now)
+        {
+            // Zero any concurrent FlsSetValue that raced before lock reacquire.
+            bool final_exhausted = false;
+            (void)DrainFlsSlotChunk(proc, static_cast<u32>(idx), cur_generation, 0, nullptr, 0, &final_exhausted);
+        }
+    }
+    frame->rax = static_cast<u64>(total_copied);
 }
 
 void DoFlsGet(arch::TrapFrame* frame)
@@ -444,11 +659,22 @@ void DoFlsGet(arch::TrapFrame* frame)
         return;
     }
 
-    // Snapshot the generation under the lock.
+    // Snapshot allocation state and generation under the lock.
+    bool in_use = false;
     u64 generation = 0;
     {
         sync::SpinLockGuard guard(proc->fls_lock);
-        generation = proc->fls_slot_generation[idx];
+        in_use = (proc->fls_slot_in_use & (1u << idx)) != 0;
+        if (in_use)
+        {
+            generation = proc->fls_slot_generation[idx];
+        }
+    }
+    if (!in_use)
+    {
+        sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+        frame->rax = 0;
+        return;
     }
 
     // Read from the active fiber (or plain-thread fallback) under g_sched_lock.
@@ -475,10 +701,21 @@ void DoFlsSet(arch::TrapFrame* frame)
         return;
     }
 
+    bool in_use = false;
     u64 generation = 0;
     {
         sync::SpinLockGuard guard(proc->fls_lock);
-        generation = proc->fls_slot_generation[idx];
+        in_use = (proc->fls_slot_in_use & (1u << idx)) != 0;
+        if (in_use)
+        {
+            generation = proc->fls_slot_generation[idx];
+        }
+    }
+    if (!in_use)
+    {
+        sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+        frame->rax = static_cast<u64>(-1);
+        return;
     }
 
     // Write to the active fiber (or plain-thread fallback) under g_sched_lock.

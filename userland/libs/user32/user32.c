@@ -103,6 +103,135 @@ typedef void* HANDLE;
 #define SYS_WIN_CARET 99
 #define SYS_WIN_BEEP 100
 #define SYS_WIN_TRACK_POPUP 173
+#define SYS_WIN_CONTROLS_DISPATCH 236
+
+/* WinControlsOp opcodes for SYS_WIN_CONTROLS_DISPATCH (236) — must match
+ * kernel/subsystems/win32/controls_syscall.h. */
+#define WIN_CTRL_OP_CREATE_MENU 1u
+#define WIN_CTRL_OP_CREATE_POPUP_MENU 2u
+#define WIN_CTRL_OP_APPEND_MENU_ITEM 3u
+#define WIN_CTRL_OP_SET_MENU 4u
+#define WIN_CTRL_OP_DRAW_MENU_BAR 5u
+#define WIN_CTRL_OP_ENABLE_MENU_ITEM 6u
+#define WIN_CTRL_OP_CHECK_MENU_ITEM 7u
+#define WIN_CTRL_OP_TRACK_POPUP_MENU 8u
+#define WIN_CTRL_OP_QUERY_MENU_ITEM 9u
+#define WIN_CTRL_OP_BEGIN_MODAL_DIALOG 10u
+#define WIN_CTRL_OP_DIALOG_SEND_MSG 11u
+#define WIN_CTRL_OP_DIALOG_INPUT 12u
+#define WIN_CTRL_OP_END_DIALOG 13u
+#define WIN_CTRL_OP_QUERY_DIALOG 14u
+#define WIN_CTRL_OP_SET_SCROLL_INFO 15u
+#define WIN_CTRL_OP_GET_SCROLL_INFO 16u
+#define WIN_CTRL_OP_SCROLL_ACTION 17u
+#define WIN_CTRL_OP_REGISTER_GUI_THREAD 18u
+#define WIN_CTRL_OP_POST_THREAD_MSG 19u
+#define WIN_CTRL_OP_PEEK_THREAD_MSG 20u
+#define WIN_CTRL_OP_ATTACH_THREAD_INPUT 21u
+#define WIN_CTRL_OP_QUERY_STATS 22u
+#define WIN_CTRL_OP_DESTROY_MENU 23u
+
+#define WIN_CTRL_ABI_VERSION 1u
+#define WIN_CTRL_POPUP_MODE_CANCEL 0u
+#define WIN_CTRL_POPUP_MODE_CMD_ID 3u
+#define WIN_CTRL_BM_SETCHECK 0x00F1u
+#define WIN_CTRL_DLG_KIND_BUTTON 0u
+#define WIN_CTRL_DLG_KIND_CHECKBOX 1u
+#define WIN_CTRL_DLG_KIND_RADIO 2u
+#define WIN_CTRL_DLG_KIND_EDIT 3u
+#define WIN_CTRL_DLG_KIND_LABEL 4u
+#define WIN_CTRL_DLG_KIND_LISTBOX 5u
+#define WIN_CTRL_DLG_FLAG_VISIBLE 0x0001u
+#define WIN_CTRL_DLG_FLAG_ENABLED 0x0002u
+#define WIN_CTRL_DLG_FLAG_TABSTOP 0x0004u
+#define WIN_CTRL_DLG_FLAG_GROUP 0x0008u
+#define WIN_CTRL_DLG_FLAG_DEFAULT 0x0010u
+
+struct user32_win_controls_dlg_ctrl
+{
+    unsigned int ctrl_id;
+    unsigned char kind;
+    unsigned char _pad0[3];
+    int x;
+    int y;
+    int w;
+    int h;
+    unsigned int flags;
+    unsigned int list_item_count;
+    int list_selected;
+    unsigned int _pad1;
+    char text[24];
+};
+
+struct user32_win_controls_req
+{
+    unsigned int abi_version;
+    unsigned int flags;
+    unsigned long long handle;
+    unsigned long long hwnd;
+    unsigned long long aux_handle;
+    unsigned long long lparam;
+    unsigned int tid;
+    unsigned int tid2;
+    unsigned int item_id;
+    unsigned int msg;
+    unsigned int msg_max;
+    unsigned int sub_op;
+    unsigned char mouse_button;
+    unsigned char modifiers;
+    unsigned short vkey;
+    int x;
+    int y;
+    int w;
+    int h;
+    int param_a;
+    int param_b;
+    int param_c;
+    int param_d;
+    unsigned int _pad0;
+    char label[48];
+    unsigned short popup_keys[8];
+    unsigned char popup_mods[8];
+
+    unsigned long long out_handle;
+    unsigned long long out_wparam;
+    unsigned long long out_lparam;
+    unsigned int out_u32_0;
+    unsigned int out_u32_1;
+    unsigned int out_u32_2;
+    unsigned int out_u32_3;
+    int out_rect_x;
+    int out_rect_y;
+    int out_rect_w;
+    int out_rect_h;
+    int out_i32_0;
+    int out_i32_1;
+    int out_i32_2;
+    int out_i32_3;
+    unsigned long long _reserved_out;
+};
+
+typedef char user32_win_controls_dlg_ctrl_sz[(sizeof(struct user32_win_controls_dlg_ctrl) == 64) ? 1 : -1];
+typedef char user32_win_controls_req_sz[(sizeof(struct user32_win_controls_req) == 256) ? 1 : -1];
+
+static void user32_zero_mem(void* dst, unsigned int len)
+{
+    volatile unsigned char* p = (volatile unsigned char*)dst;
+    for (unsigned int i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
+static long long user32_controls_syscall(unsigned int op, struct user32_win_controls_req* req)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_CONTROLS_DISPATCH), /* SYS_WIN_CONTROLS_DISPATCH */
+                       "D"((long long)(unsigned long long)op), "S"((long long)(unsigned long long)req),
+                       "d"((long long)sizeof(*req))
+                     : "rcx", "r11", "memory");
+    return rv;
+}
 
 /* WNDCLASS storage indices for SYS_WIN_SET/GET_LONG. */
 #define GWLP_WNDPROC 0
@@ -2384,6 +2513,7 @@ struct dlg_state
     int ended;   /* set by EndDialog */
     UINT def_id; /* DM_SETDEFID / DM_GETDEFID */
     int in_use;
+    unsigned long long k_dlg_handle; /* kernel controls_dispatch modal dialog handle */
 };
 static struct dlg_state s_dlg_states[4];
 
@@ -2397,6 +2527,7 @@ static struct dlg_state* dlg_state_alloc(void)
             s_dlg_states[i].ended = 0;
             s_dlg_states[i].result = 0;
             s_dlg_states[i].def_id = 0;
+            s_dlg_states[i].k_dlg_handle = 0ULL;
             return &s_dlg_states[i];
         }
     }
@@ -2410,6 +2541,7 @@ static void dlg_state_free(struct dlg_state* s)
         s->in_use = 0;
         s->hwnd = (HANDLE)0;
         s->dlgproc = 0;
+        s->k_dlg_handle = 0ULL;
     }
 }
 
@@ -3327,6 +3459,83 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         }
     }
 
+    /* Sync modal dialog control model into kernel controls_dispatch (best-effort). */
+    if (modal)
+    {
+        struct user32_win_controls_dlg_ctrl wctrls[DLG_CHILD_MAX];
+        unsigned int wcount = 0u;
+        for (int ci = 0; ci < USER32_CHILD_MAX && wcount < DLG_CHILD_MAX; ++ci)
+        {
+            const struct user32_child_ctrl* c = &s_child_ctrls[ci];
+            if (!c->in_use || c->parent != dlg_hwnd)
+                continue;
+            struct user32_win_controls_dlg_ctrl* wc = &wctrls[wcount];
+            user32_zero_mem(wc, (unsigned int)sizeof(*wc));
+            wc->ctrl_id = (unsigned int)c->ctrl_id;
+            wc->x = c->x;
+            wc->y = c->y;
+            wc->w = c->w;
+            wc->h = c->h;
+            wc->list_selected = -1;
+            wc->flags = WIN_CTRL_DLG_FLAG_VISIBLE | WIN_CTRL_DLG_FLAG_ENABLED;
+            if (c->style & 0x00010000u /* WS_TABSTOP */)
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+            if (c->style & 0x00020000u /* WS_GROUP */)
+                wc->flags |= WIN_CTRL_DLG_FLAG_GROUP;
+            if (c->kind == USER32_CHILD_KIND_BUTTON)
+            {
+                DWORD btype = c->style & 0x0Fu;
+                if (btype == 2u || btype == 3u)
+                {
+                    wc->kind = WIN_CTRL_DLG_KIND_CHECKBOX;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+                }
+                else if (btype == 4u || btype == 9u)
+                {
+                    wc->kind = WIN_CTRL_DLG_KIND_RADIO;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+                }
+                else
+                {
+                    wc->kind = WIN_CTRL_DLG_KIND_BUTTON;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+                    if (btype == 1u /* BS_DEFPUSHBUTTON */ || c->ctrl_id == IDOK)
+                        wc->flags |= WIN_CTRL_DLG_FLAG_DEFAULT;
+                }
+            }
+            else if (c->kind == USER32_CHILD_KIND_EDIT)
+            {
+                wc->kind = WIN_CTRL_DLG_KIND_EDIT;
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+            }
+            else if (c->kind == USER32_CHILD_KIND_LISTVIEW || c->kind == USER32_CHILD_KIND_COMBO)
+            {
+                wc->kind = WIN_CTRL_DLG_KIND_LISTBOX;
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+            }
+            else
+            {
+                wc->kind = WIN_CTRL_DLG_KIND_LABEL;
+            }
+            unsigned int ti = 0u;
+            for (; ti + 1u < 24u && c->text[ti] != '\0'; ++ti)
+                wc->text[ti] = c->text[ti];
+            wc->text[ti] = '\0';
+            ++wcount;
+        }
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)(hParent ? hParent : dlg_hwnd);
+        creq.handle = (unsigned long long)dlg_hwnd;
+        creq.aux_handle = (wcount > 0u) ? (unsigned long long)&wctrls[0] : 0ULL;
+        creq.msg_max = wcount;
+        creq.item_id = ds->def_id;
+        creq.lparam = (unsigned long long)initParam;
+        if (user32_controls_syscall(WIN_CTRL_OP_BEGIN_MODAL_DIALOG, &creq) == 0LL)
+            ds->k_dlg_handle = creq.out_handle;
+    }
+
     /* Show the dialog. */
     ShowWindow(dlg_hwnd, 1 /* SW_SHOW */);
 
@@ -3497,6 +3706,17 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     }
 
     INT_PTR result = ds->result;
+    /* Clean up kernel dialog slot if loop exited without EndDialog. */
+    if (ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.x = (int)result;
+        (void)user32_controls_syscall(WIN_CTRL_OP_END_DIALOG, &creq);
+        ds->k_dlg_handle = 0ULL;
+    }
     /* Clean up. */
     dlg_children_cleanup(dlg_hwnd);
     dlg_state_free(ds);
@@ -3562,6 +3782,16 @@ __declspec(dllexport) BOOL EndDialog(HANDLE hDlg, INT_PTR nResult)
         return 0;
     ds->result = nResult;
     ds->ended = 1;
+    if (ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.x = (int)nResult;
+        (void)user32_controls_syscall(WIN_CTRL_OP_END_DIALOG, &creq);
+        ds->k_dlg_handle = 0ULL;
+    }
     /* Post WM_CLOSE to break the modal pump the next iteration. */
     PostMessageA(hDlg, WM_CLOSE, 0, 0);
     return 1;
@@ -5584,6 +5814,7 @@ struct user32_menu
     unsigned magic;    /* USER32_MENU_MAGIC when in use */
     unsigned is_popup; /* 1 if CreatePopupMenu, 0 if CreateMenu */
     unsigned count;
+    unsigned long long k_handle; /* kernel controls_dispatch menu handle */
     struct user32_menu_item items[USER32_MENU_ITEM_CAP];
 };
 
@@ -5602,6 +5833,39 @@ static struct user32_menu* user32_menu_resolve(HANDLE h)
     return m;
 }
 
+static void user32_menu_sync_append_kernel(struct user32_menu* m, UINT flags, unsigned long long item_id,
+                                           const char* text)
+{
+    if (!m || m->k_handle == 0ULL)
+        return;
+    struct user32_win_controls_req creq;
+    user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+    creq.abi_version = WIN_CTRL_ABI_VERSION;
+    creq.handle = m->k_handle;
+    creq.flags =
+        flags & (USER32_MF_GRAYED | USER32_MF_DISABLED | USER32_MF_CHECKED | USER32_MF_POPUP | USER32_MF_SEPARATOR);
+    if ((flags & USER32_MF_POPUP) != 0u)
+    {
+        struct user32_menu* sub = user32_menu_resolve((HANDLE)item_id);
+        if (!sub || sub->k_handle == 0ULL)
+            return;
+        creq.aux_handle = sub->k_handle;
+        if (text)
+            user32_strcpy_ascii(creq.label, 48u, text);
+        if (user32_controls_syscall(WIN_CTRL_OP_APPEND_MENU_ITEM, &creq) == 0LL && creq.out_handle != 0ULL)
+        {
+            /* Track the newly migrated kernel submenu handle so subsequent
+             * AppendMenu*(sub, ...) and TrackPopupMenu(sub, ...) target the submenu. */
+            sub->k_handle = creq.out_handle;
+        }
+        return;
+    }
+    creq.aux_handle = (unsigned long long)(item_id & 0xFFFFFFFFULL);
+    if (text && (flags & USER32_MF_SEPARATOR) == 0u)
+        user32_strcpy_ascii(creq.label, 48u, text);
+    (void)user32_controls_syscall(WIN_CTRL_OP_APPEND_MENU_ITEM, &creq);
+}
+
 static HANDLE user32_menu_alloc(unsigned is_popup)
 {
     for (unsigned i = 0; i < USER32_MENU_CAP; ++i)
@@ -5611,6 +5875,7 @@ static HANDLE user32_menu_alloc(unsigned is_popup)
             s_menus[i].magic = USER32_MENU_MAGIC;
             s_menus[i].is_popup = is_popup;
             s_menus[i].count = 0;
+            s_menus[i].k_handle = 0ULL;
             for (unsigned j = 0; j < USER32_MENU_ITEM_CAP; ++j)
             {
                 s_menus[i].items[j].action_id = 0;
@@ -5618,6 +5883,12 @@ static HANDLE user32_menu_alloc(unsigned is_popup)
                 s_menus[i].items[j].label[0] = '\0';
                 s_menus[i].items[j].submenu = (HANDLE)0;
             }
+            struct user32_win_controls_req creq;
+            user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+            creq.abi_version = WIN_CTRL_ABI_VERSION;
+            const unsigned int op = is_popup ? WIN_CTRL_OP_CREATE_POPUP_MENU : WIN_CTRL_OP_CREATE_MENU;
+            if (user32_controls_syscall(op, &creq) == 0LL)
+                s_menus[i].k_handle = creq.out_handle;
             return (HANDLE)(unsigned long long)(i + 1);
         }
     }
@@ -5887,12 +6158,20 @@ __declspec(dllexport) BOOL DestroyMenu(HANDLE menu)
         if (m->items[i].submenu)
             DestroyMenu(m->items[i].submenu);
     }
+    if (m->k_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = m->k_handle;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DESTROY_MENU, &creq);
+    }
     m->magic = 0;
     m->count = 0;
+    m->k_handle = 0ULL;
     return 1;
 }
-/* Menubar association — userland data-model round-trip. The kernel
- * compositor does not yet paint the menubar band (see DrawMenuBar). */
+/* Menubar association — userland data-model + kernel controls_dispatch sync. */
 __declspec(dllexport) HANDLE GetMenu(HANDLE hwnd)
 {
     struct user32_window_menu* slot = user32_window_menu_slot(hwnd, 0);
@@ -5908,6 +6187,18 @@ __declspec(dllexport) BOOL SetMenu(HANDLE hwnd, HANDLE menu)
     if (!slot)
         return menu ? 0 : 1; /* table full only matters when storing */
     slot->menu = menu;
+    {
+        struct user32_menu* m = menu ? user32_menu_resolve(menu) : 0;
+        if (!menu || (m && m->k_handle != 0ULL))
+        {
+            struct user32_win_controls_req creq;
+            user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+            creq.abi_version = WIN_CTRL_ABI_VERSION;
+            creq.hwnd = (unsigned long long)hwnd;
+            creq.handle = m ? m->k_handle : 0ULL;
+            (void)user32_controls_syscall(WIN_CTRL_OP_SET_MENU, &creq);
+        }
+    }
     return 1;
 }
 __declspec(dllexport) HANDLE GetSubMenu(HANDLE menu, int pos)
@@ -5981,6 +6272,7 @@ __declspec(dllexport) BOOL AppendMenuA(HANDLE menu, UINT flags, unsigned long lo
             user32_strcpy_ascii(it->label, USER32_MENU_LABEL_CAP, text);
     }
     ++m->count;
+    user32_menu_sync_append_kernel(m, flags, item_id, text);
     return 1;
 }
 __declspec(dllexport) BOOL AppendMenuW(HANDLE menu, UINT flags, unsigned long long item_id, const wchar_t16* text)
@@ -6151,6 +6443,16 @@ __declspec(dllexport) BOOL EnableMenuItem(HANDLE menu, UINT id, UINT flags)
                 m->items[i].flags |= USER32_KMENU_FLAG_DISABLED;
             else
                 m->items[i].flags &= ~USER32_KMENU_FLAG_DISABLED;
+            if (m->k_handle != 0ULL && m->items[i].action_id != 0u)
+            {
+                struct user32_win_controls_req creq;
+                user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+                creq.abi_version = WIN_CTRL_ABI_VERSION;
+                creq.handle = m->k_handle;
+                creq.item_id = m->items[i].action_id;
+                creq.flags = want_disabled ? USER32_MF_GRAYED : 0u;
+                (void)user32_controls_syscall(WIN_CTRL_OP_ENABLE_MENU_ITEM, &creq);
+            }
             return prev;
         }
     }
@@ -6173,6 +6475,16 @@ __declspec(dllexport) DWORD CheckMenuItem(HANDLE menu, UINT id, UINT flags)
                 m->items[i].flags |= USER32_KMENU_FLAG_CHECKED;
             else
                 m->items[i].flags &= ~USER32_KMENU_FLAG_CHECKED;
+            if (m->k_handle != 0ULL && m->items[i].action_id != 0u)
+            {
+                struct user32_win_controls_req creq;
+                user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+                creq.abi_version = WIN_CTRL_ABI_VERSION;
+                creq.handle = m->k_handle;
+                creq.item_id = m->items[i].action_id;
+                creq.flags = want_checked ? USER32_MF_CHECKED : 0u;
+                (void)user32_controls_syscall(WIN_CTRL_OP_CHECK_MENU_ITEM, &creq);
+            }
             return prev;
         }
     }
@@ -6346,6 +6658,20 @@ __declspec(dllexport) BOOL TrackPopupMenu(HANDLE menu, UINT flags, int x, int y,
                      : "a"((long long)SYS_WIN_TRACK_POPUP), "D"((long long)(unsigned long long)&req),
                        "S"((long long)USER32_TP_MAX_ITEMS)
                      : "memory");
+    if (m->k_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = m->k_handle;
+        creq.hwnd = (unsigned long long)hwnd;
+        creq.flags = (flags & 0x01FFu) | USER32_TPM_NONOTIFY;
+        creq.x = x;
+        creq.y = y;
+        creq.sub_op = (rv != 0LL) ? WIN_CTRL_POPUP_MODE_CMD_ID : WIN_CTRL_POPUP_MODE_CANCEL;
+        creq.item_id = (unsigned int)(unsigned long long)rv;
+        (void)user32_controls_syscall(WIN_CTRL_OP_TRACK_POPUP_MENU, &creq);
+    }
     return (BOOL)(unsigned long)rv;
 }
 __declspec(dllexport) BOOL TrackPopupMenuEx(HANDLE menu, UINT flags, int x, int y, HANDLE hwnd, void* params)
@@ -6356,15 +6682,14 @@ __declspec(dllexport) BOOL TrackPopupMenuEx(HANDLE menu, UINT flags, int x, int 
 }
 __declspec(dllexport) BOOL DrawMenuBar(HANDLE hwnd)
 {
-    /* GAP: the kernel compositor does not yet paint menu-bar item
-     * glyphs — only the HWND->HMENU data model (SetMenu/GetMenu) and
-     * this redraw trigger are wired. Revisit when the compositor
-     * grows a non-client menu band. For now, request a window
-     * invalidate so a PE that calls DrawMenuBar after mutating its
-     * menu still gets a WM_PAINT, matching the observable Win32
-     * contract that the bar is refreshed. */
     if (hwnd)
     {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DRAW_MENU_BAR, &creq);
+
         long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
@@ -7267,27 +7592,105 @@ __declspec(dllexport) BOOL GetMonitorInfoA(void* m, void* info)
     return 1;
 }
 
+#define USER32_DLG_BTN_CHECK_CAP 64
+struct user32_dlg_btn_check
+{
+    HANDLE hdlg;
+    int ctrl_id;
+    UINT state;
+    int in_use;
+};
+static struct user32_dlg_btn_check s_dlg_btn_checks[USER32_DLG_BTN_CHECK_CAP];
+
+static struct user32_dlg_btn_check* user32_dlg_btn_slot(HANDLE hdlg, int ctrl_id, int create)
+{
+    int empty = -1;
+    for (int i = 0; i < USER32_DLG_BTN_CHECK_CAP; ++i)
+    {
+        if (s_dlg_btn_checks[i].in_use && s_dlg_btn_checks[i].hdlg == hdlg && s_dlg_btn_checks[i].ctrl_id == ctrl_id)
+            return &s_dlg_btn_checks[i];
+        if (empty < 0 && !s_dlg_btn_checks[i].in_use)
+            empty = i;
+    }
+    if (!create || empty < 0)
+        return (struct user32_dlg_btn_check*)0;
+    s_dlg_btn_checks[empty].in_use = 1;
+    s_dlg_btn_checks[empty].hdlg = hdlg;
+    s_dlg_btn_checks[empty].ctrl_id = ctrl_id;
+    s_dlg_btn_checks[empty].state = 0u;
+    return &s_dlg_btn_checks[empty];
+}
+
 __declspec(dllexport) BOOL CheckDlgButton(HANDLE hDlg, int nIDButton, UINT uCheck)
 {
-    (void)hDlg;
-    (void)nIDButton;
-    (void)uCheck;
+    if (!hDlg)
+        return 0;
+    struct user32_dlg_btn_check* slot = user32_dlg_btn_slot(hDlg, nIDButton, 1);
+    if (slot)
+        slot->state = uCheck ? 1u : 0u;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    if (ds && ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.msg = WIN_CTRL_BM_SETCHECK;
+        creq.item_id = (unsigned int)nIDButton;
+        creq.aux_handle = uCheck ? 1ULL : 0ULL;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DIALOG_SEND_MSG, &creq);
+    }
     return 1;
 }
 
 __declspec(dllexport) UINT IsDlgButtonChecked(HANDLE hDlg, int nIDButton)
 {
-    (void)hDlg;
-    (void)nIDButton;
-    return 0;
+    if (!hDlg)
+        return 0;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    /* Only query kernel per-control state for positive IDs; item_id == 0
+     * queries dialog-level state (def_id_word) and must not alias button 0. */
+    if (ds && ds->k_dlg_handle != 0ULL && nIDButton > 0)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.item_id = (unsigned int)nIDButton;
+        if (user32_controls_syscall(WIN_CTRL_OP_QUERY_DIALOG, &creq) == 0LL && (creq.out_u32_2 & 0x200u) != 0u)
+            return (creq.out_u32_2 & 0x100u) ? 1u : 0u;
+    }
+    struct user32_dlg_btn_check* slot = user32_dlg_btn_slot(hDlg, nIDButton, 0);
+    return slot ? slot->state : 0u;
 }
 
 __declspec(dllexport) BOOL CheckRadioButton(HANDLE hDlg, int nIDFirstButton, int nIDLastButton, int nIDCheckButton)
 {
-    (void)hDlg;
-    (void)nIDFirstButton;
-    (void)nIDLastButton;
-    (void)nIDCheckButton;
+    if (!hDlg)
+        return 0;
+    for (int i = 0; i < USER32_DLG_BTN_CHECK_CAP; ++i)
+    {
+        if (s_dlg_btn_checks[i].in_use && s_dlg_btn_checks[i].hdlg == hDlg &&
+            s_dlg_btn_checks[i].ctrl_id >= nIDFirstButton && s_dlg_btn_checks[i].ctrl_id <= nIDLastButton)
+        {
+            s_dlg_btn_checks[i].state = (s_dlg_btn_checks[i].ctrl_id == nIDCheckButton) ? 1u : 0u;
+        }
+    }
+    struct user32_dlg_btn_check* sel = user32_dlg_btn_slot(hDlg, nIDCheckButton, 1);
+    if (sel)
+        sel->state = 1u;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    if (ds && ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.msg = WIN_CTRL_BM_SETCHECK;
+        creq.item_id = (unsigned int)nIDCheckButton;
+        creq.aux_handle = 1ULL;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DIALOG_SEND_MSG, &creq);
+    }
     return 1;
 }
 
@@ -7499,6 +7902,21 @@ __declspec(dllexport) BOOL InsertMenuItemW(HANDLE hmenu, UINT item, BOOL fByPosi
         m->items[j] = m->items[j - 1];
     ++m->count;
     user32_menu_apply_mii(hmenu, &m->items[pos], mii, 1);
+    {
+        const struct user32_menu_item* it = &m->items[pos];
+        UINT mf = 0u;
+        if (it->flags & USER32_KMENU_FLAG_SEPARATOR)
+            mf |= USER32_MF_SEPARATOR;
+        if (it->flags & USER32_KMENU_FLAG_DISABLED)
+            mf |= USER32_MF_GRAYED;
+        if (it->flags & USER32_KMENU_FLAG_CHECKED)
+            mf |= USER32_MF_CHECKED;
+        if (it->submenu)
+            mf |= USER32_MF_POPUP;
+        const unsigned long long id_or_sub =
+            it->submenu ? (unsigned long long)it->submenu : (unsigned long long)it->action_id;
+        user32_menu_sync_append_kernel(m, mf, id_or_sub, it->label);
+    }
     return 1;
 }
 
@@ -7970,6 +8388,29 @@ __declspec(dllexport) BOOL GetScrollInfo(HANDLE hwnd, int nBar, void* lpsi)
     struct user32_scrollinfo* dst = (struct user32_scrollinfo*)lpsi;
     if (!hwnd || !dst || dst->cbSize < sizeof(*dst))
         return 0;
+    if (nBar >= 0 && nBar <= 2)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        creq.item_id = (unsigned int)nBar;
+        if (user32_controls_syscall(WIN_CTRL_OP_GET_SCROLL_INFO, &creq) == 0LL)
+        {
+            if (dst->fMask & 0x01u /* SIF_RANGE */)
+            {
+                dst->nMin = (int)creq.out_u32_2;
+                dst->nMax = (int)creq.out_u32_3;
+            }
+            if (dst->fMask & 0x02u /* SIF_PAGE */)
+                dst->nPage = creq.out_u32_1;
+            if (dst->fMask & 0x04u /* SIF_POS */)
+                dst->nPos = (int)creq.out_u32_0;
+            if (dst->fMask & 0x10u /* SIF_TRACKPOS */)
+                dst->nTrackPos = (int)creq.out_u32_0;
+            return 1;
+        }
+    }
     const struct user32_scroll_rec* rec = user32_scroll_slot(hwnd, nBar, 0);
     struct user32_scrollinfo fallback = {(UINT)sizeof(fallback), 0, 0, 100, 0, 0, 0};
     const struct user32_scrollinfo* src = rec ? &rec->si : &fallback;
@@ -8009,6 +8450,27 @@ __declspec(dllexport) int SetScrollInfo(HANDLE hwnd, int nBar, const void* lpsi,
     if (rec->si.nPos > rec->si.nMax)
         rec->si.nPos = rec->si.nMax;
     rec->si.nTrackPos = rec->si.nPos;
+    if (nBar >= 0 && nBar <= 2)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        creq.item_id = (unsigned int)nBar;
+        creq.x = rec->si.nMin;
+        creq.y = rec->si.nMax;
+        creq.w = (int)rec->si.nPage;
+        creq.h = rec->si.nPos;
+        creq.param_a = 1;
+        creq.param_b = 16;
+        creq.param_c = (nBar == 0) ? 200 : 16;
+        creq.param_d = (nBar == 0) ? 16 : 200;
+        if (user32_controls_syscall(WIN_CTRL_OP_SET_SCROLL_INFO, &creq) == 0LL)
+        {
+            rec->si.nPos = (int)creq.out_u32_0;
+            rec->si.nTrackPos = rec->si.nPos;
+        }
+    }
     if (redraw)
         (void)InvalidateRect(hwnd, 0, 0);
     return rec->si.nPos;
@@ -8836,30 +9298,93 @@ __declspec(dllexport) HANDLE RemovePropW(HANDLE hwnd, const wchar_t16* lpString)
     return 0;
 }
 
+struct user32_scrollbarinfo
+{
+    DWORD cbSize;
+    int rcLeft;
+    int rcTop;
+    int rcRight;
+    int rcBottom;
+    int dxyLineButton;
+    int xyThumbTop;
+    int xyThumbBottom;
+    int reserved;
+    DWORD rgstate[6];
+};
+
 __declspec(dllexport) int SetScrollPos(HANDLE hWnd, int nBar, int nPos, BOOL bRedraw)
 {
-    (void)hWnd;
-    (void)nBar;
-    (void)bRedraw;
-    return nPos;
+    if (!hWnd)
+        return 0;
+    struct user32_scrollinfo cur;
+    user32_zero_mem(&cur, (unsigned int)sizeof(cur));
+    cur.cbSize = (UINT)sizeof(cur);
+    cur.fMask = 0x04u; /* SIF_POS */
+    int prev = 0;
+    if (GetScrollInfo(hWnd, nBar, &cur))
+        prev = cur.nPos;
+    cur.fMask = 0x04u; /* SIF_POS */
+    cur.nPos = nPos;
+    (void)SetScrollInfo(hWnd, nBar, &cur, bRedraw);
+    return prev;
 }
 
 __declspec(dllexport) BOOL SetScrollRange(HANDLE hWnd, int nBar, int nMinPos, int nMaxPos, BOOL bRedraw)
 {
-    (void)hWnd;
-    (void)nBar;
-    (void)nMinPos;
-    (void)nMaxPos;
-    (void)bRedraw;
+    if (!hWnd)
+        return 0;
+    struct user32_scrollinfo si;
+    user32_zero_mem(&si, (unsigned int)sizeof(si));
+    si.cbSize = (UINT)sizeof(si);
+    si.fMask = 0x01u; /* SIF_RANGE */
+    si.nMin = nMinPos;
+    si.nMax = nMaxPos;
+    (void)SetScrollInfo(hWnd, nBar, &si, bRedraw);
     return 1;
 }
 
 __declspec(dllexport) BOOL GetScrollBarInfo(HANDLE hwnd, long idObject, void* psbi)
 {
-    (void)hwnd;
-    (void)idObject;
-    if (!psbi)
+    if (!hwnd || !psbi)
         return 0;
+    struct user32_scrollbarinfo* sbi = (struct user32_scrollbarinfo*)psbi;
+    if (sbi->cbSize != 0u && sbi->cbSize < (DWORD)sizeof(*sbi))
+        return 0;
+    unsigned int bar = 1u; /* SB_VERT default */
+    if (idObject == -6L /* OBJID_HSCROLL */)
+        bar = 0u;
+    else if (idObject == -4L /* OBJID_CLIENT */)
+        bar = 2u;
+    struct user32_win_controls_req creq;
+    user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+    creq.abi_version = WIN_CTRL_ABI_VERSION;
+    creq.hwnd = (unsigned long long)hwnd;
+    creq.item_id = bar;
+    sbi->dxyLineButton = 16;
+    sbi->reserved = 0;
+    for (int i = 0; i < 6; ++i)
+        sbi->rgstate[i] = 0u;
+    if (user32_controls_syscall(WIN_CTRL_OP_GET_SCROLL_INFO, &creq) == 0LL)
+    {
+        /* out_rect_* holds the full scrollbar track bounds; out_i32_0..1 hold thumb offset & size. */
+        sbi->rcLeft = creq.out_rect_x;
+        sbi->rcTop = creq.out_rect_y;
+        sbi->rcRight = creq.out_rect_x + creq.out_rect_w;
+        sbi->rcBottom = creq.out_rect_y + creq.out_rect_h;
+        sbi->xyThumbTop = creq.out_i32_0;
+        sbi->xyThumbBottom = creq.out_i32_0 + creq.out_i32_1;
+        if (creq.out_i32_3 == 0)
+            sbi->rgstate[0] = 0x00000001u; /* STATE_SYSTEM_UNAVAILABLE */
+    }
+    else
+    {
+        sbi->rcLeft = 0;
+        sbi->rcTop = 0;
+        sbi->rcRight = (bar == 0u) ? 200 : 16;
+        sbi->rcBottom = (bar == 0u) ? 16 : 200;
+        sbi->xyThumbTop = 0;
+        sbi->xyThumbBottom = 16;
+    }
     return 1;
 }
 

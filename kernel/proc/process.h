@@ -626,6 +626,8 @@ struct Process
     static constexpr u8 kLinuxFdBackingExt4 = 6;
     static constexpr u8 kLinuxFdBackingNtfs = 7;
     static constexpr u8 kLinuxFdBackingExfat = 8;
+    static constexpr u8 kLinuxFdBackingDevPts = 9;
+    static constexpr u8 kLinuxFdBackingCgroup = 10;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
     static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
@@ -2775,6 +2777,7 @@ struct LinuxFdAcquired
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
+    bool owns_devpts_ref;
 };
 
 struct LinuxFdTransfer
@@ -2783,6 +2786,7 @@ struct LinuxFdTransfer
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
+    bool owns_devpts_ref;
 };
 
 struct LinuxFdDetached

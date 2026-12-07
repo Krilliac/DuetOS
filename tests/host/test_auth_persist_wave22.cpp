@@ -1,0 +1,810 @@
+// test_auth_persist_wave22.cpp — Hosted ASan+UBSan + MSVC /W4 /WX unit tests
+// for Wave 22 sealed account-table persistence (`/system/secrets/auth.duet`,
+// Argon2id KEK + ChaCha20-Poly1305 AEAD, "DAUT" v1 payload).
+//
+// Covers kernel TU: kernel/security/auth.cpp (+ persistence.cpp, password_hash.cpp).
+
+#include "host_test_helper.h"
+
+#include "crypto_host_shims.h"
+#include "log/klog.h"
+#include "mm/kheap.h"
+#include "security/auth.h"
+#include "security/event_ring.h"
+#include "security/password_hash.h"
+#include "security/persistence.h"
+#include "sync/spinlock.h"
+#include "time/timekeeper.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+std::mutex g_prng_mu;
+duetos::u64 g_prng_state = 0x9E3779B97F4A7C15ULL;
+std::atomic<duetos::u64> g_mono_ns{10'000'000'000ULL};
+thread_local int g_spinlock_depth = 0;
+std::mutex g_host_lock_mu;
+std::atomic<duetos::u64> g_lock_contract_violations{0};
+
+using KMallocHookFn = void (*)(void*);
+KMallocHookFn g_kmalloc_hook = nullptr;
+void* g_kmalloc_hook_ctx = nullptr;
+
+duetos::u64 NextRand64()
+{
+    std::lock_guard<std::mutex> lock(g_prng_mu);
+    g_prng_state += 0x9E3779B97F4A7C15ULL;
+    duetos::u64 z = g_prng_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+} // namespace
+
+namespace duetos::arch
+{
+bool IsEmulator()
+{
+    return true;
+}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+
+void RandomFillBytes(void* buf, u64 len)
+{
+    if (buf == nullptr)
+    {
+        return;
+    }
+    auto* p = static_cast<u8*>(buf);
+    for (u64 i = 0; i < len; ++i)
+    {
+        p[i] = static_cast<u8>(NextRand64() >> 8);
+    }
+}
+
+void Log(LogLevel, const char*, const char*, const char*, u32)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+} // namespace duetos::core
+
+namespace duetos::sync
+{
+
+IrqFlags SpinLockAcquire(SpinLock& lock)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    g_host_lock_mu.lock();
+    const u32 cur = lock.next_ticket;
+    lock.next_ticket = cur + 1u;
+    lock.owner_cpu = 0u;
+    ++g_spinlock_depth;
+    return IrqFlags{0x200u};
+}
+
+void SpinLockRelease(SpinLock& lock, IrqFlags)
+{
+    --g_spinlock_depth;
+    lock.owner_cpu = 0xFFFFFFFFu;
+    const u32 cur = lock.now_serving;
+    lock.now_serving = cur + 1u;
+    g_host_lock_mu.unlock();
+}
+
+} // namespace duetos::sync
+
+namespace duetos::mm
+{
+
+void* KMalloc(u64 bytes)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (g_kmalloc_hook != nullptr)
+    {
+        KMallocHookFn fn = g_kmalloc_hook;
+        void* ctx = g_kmalloc_hook_ctx;
+        g_kmalloc_hook = nullptr;
+        g_kmalloc_hook_ctx = nullptr;
+        fn(ctx);
+    }
+    if (bytes == 0u)
+    {
+        return nullptr;
+    }
+    return std::malloc(static_cast<std::size_t>(bytes));
+}
+
+void KFree(void* ptr)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    std::free(ptr);
+}
+
+} // namespace duetos::mm
+
+namespace duetos::time
+{
+
+u64 MonotonicNs()
+{
+    return g_mono_ns.fetch_add(1000ULL, std::memory_order_relaxed) + 1000ULL;
+}
+
+} // namespace duetos::time
+
+namespace duetos::sched
+{
+
+void SchedYield() {}
+
+} // namespace duetos::sched
+
+namespace duetos::security
+{
+
+void EventRingPublishKind(EventKind, u32, u64, u64, const char*)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+} // namespace duetos::security
+
+namespace
+{
+
+using duetos::u32;
+using duetos::u64;
+using duetos::u8;
+
+constexpr u32 kSubHdrBytes = 24u;
+constexpr u32 kAccountRecBytes = 148u;
+
+void StoreLE32(u8* p, u32 v)
+{
+    p[0] = static_cast<u8>(v);
+    p[1] = static_cast<u8>(v >> 8);
+    p[2] = static_cast<u8>(v >> 16);
+    p[3] = static_cast<u8>(v >> 24);
+}
+
+struct MockAuthStore
+{
+    std::vector<u8> blob;
+    std::string last_read_path;
+    std::string last_write_path;
+    u32 read_calls = 0u;
+    u32 write_calls = 0u;
+    bool fail_writes = false;
+    std::atomic<u32> in_flight_writes{0u};
+    std::atomic<u32> max_concurrent_writes{0u};
+    const char* key = "wave22-auth-seal-key-v1";
+};
+
+bool MockAuthRead(const char* path, u8* out, u32 cap, u32* out_len, void* ctx)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    auto* store = static_cast<MockAuthStore*>(ctx);
+    ++store->read_calls;
+    if (path != nullptr)
+    {
+        store->last_read_path = path;
+    }
+    if (store->blob.empty() || store->blob.size() > cap)
+    {
+        return false;
+    }
+    std::memcpy(out, store->blob.data(), store->blob.size());
+    *out_len = static_cast<u32>(store->blob.size());
+    return true;
+}
+
+bool MockAuthWrite(const char* path, const u8* data, u32 len, void* ctx)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    auto* store = static_cast<MockAuthStore*>(ctx);
+    const u32 active = store->in_flight_writes.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    u32 prev_max = store->max_concurrent_writes.load(std::memory_order_relaxed);
+    while (active > prev_max &&
+           !store->max_concurrent_writes.compare_exchange_weak(prev_max, active, std::memory_order_relaxed))
+    {
+    }
+    ++store->write_calls;
+    if (path != nullptr)
+    {
+        store->last_write_path = path;
+    }
+    if (store->fail_writes)
+    {
+        store->in_flight_writes.fetch_sub(1u, std::memory_order_acq_rel);
+        return false;
+    }
+    store->blob.assign(data, data + len);
+    store->in_flight_writes.fetch_sub(1u, std::memory_order_acq_rel);
+    return true;
+}
+
+const char* MockAuthSealKey(void* ctx)
+{
+    if (g_spinlock_depth != 0)
+    {
+        g_lock_contract_violations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return static_cast<MockAuthStore*>(ctx)->key;
+}
+
+void ResetCleanAuth()
+{
+    duetos::core::AuthSetPersistenceBackend(nullptr);
+    duetos::core::AuthClearPersistedForTest();
+    duetos::core::AuthInit();
+}
+
+void TestSnapshotExportImportAndTamper()
+{
+    using namespace duetos::core;
+
+    ResetCleanAuth();
+    EXPECT_EQ(AuthAccountCount(), 2u);
+    EXPECT_TRUE(AuthAddUser("alice", "alice-pw-42", AuthRole::User));
+    EXPECT_TRUE(AuthVerify("alice", "alice-pw-42"));
+
+    AccountView pre_alice{};
+    EXPECT_TRUE(AuthAccountByName("alice", &pre_alice));
+    EXPECT_EQ(pre_alice.total_logins, 1u);
+    EXPECT_TRUE(pre_alice.created_ns > 0u);
+    EXPECT_TRUE(pre_alice.last_login_ns > 0u);
+
+    const u32 enc_size = AuthSnapshotEncodedSize();
+    EXPECT_TRUE(enc_size > duetos::security::kPersistenceHeaderBytes + duetos::security::kPersistenceMacBytes);
+
+    std::vector<u8> env(enc_size, 0u);
+    u32 written = 0u;
+    AuthSnapshotParams params{16u, 1u, 1u};
+    EXPECT_TRUE(AuthExportSnapshot("seal-pass-1", params, env.data(), static_cast<u32>(env.size()), &written));
+    EXPECT_EQ(written, enc_size);
+    EXPECT_EQ(env[0], static_cast<u8>('D'));
+    EXPECT_EQ(env[1], static_cast<u8>('S'));
+    EXPECT_EQ(env[2], static_cast<u8>('E'));
+    EXPECT_EQ(env[3], static_cast<u8>('C'));
+
+    // Mutate live table + establish an active session.
+    EXPECT_TRUE(AuthDeleteUser("alice"));
+    EXPECT_TRUE(AuthAddUser("bob", "bob-pw", AuthRole::User));
+    EXPECT_TRUE(AuthLogin("admin", "admin"));
+    EXPECT_TRUE(AuthIsAuthenticated());
+
+    AccountView v{};
+    EXPECT_FALSE(AuthAccountByName("alice", &v));
+    EXPECT_TRUE(AuthAccountByName("bob", &v));
+
+    // Wrong password rejects without mutating live table.
+    EXPECT_FALSE(AuthImportSnapshot("wrong-pass", env.data(), written));
+    EXPECT_TRUE(AuthAccountByName("bob", &v));
+    EXPECT_TRUE(AuthIsAuthenticated());
+
+    // Tampered MAC rejects.
+    {
+        std::vector<u8> bad = env;
+        bad[written - 1u] ^= 0x01u;
+        EXPECT_FALSE(AuthImportSnapshot("seal-pass-1", bad.data(), written));
+        EXPECT_TRUE(AuthAccountByName("bob", &v));
+    }
+
+    // Tampered ciphertext rejects.
+    {
+        std::vector<u8> bad = env;
+        bad[duetos::security::kPersistenceHeaderBytes + 8u] ^= 0x40u;
+        EXPECT_FALSE(AuthImportSnapshot("seal-pass-1", bad.data(), written));
+        EXPECT_TRUE(AuthAccountByName("bob", &v));
+    }
+
+    // Tampered cleartext header (covered by AEAD AD) rejects.
+    {
+        std::vector<u8> bad = env;
+        bad[44u] ^= 0x01u;
+        EXPECT_FALSE(AuthImportSnapshot("seal-pass-1", bad.data(), written));
+        EXPECT_TRUE(AuthAccountByName("bob", &v));
+    }
+
+    // Truncated envelope rejects.
+    EXPECT_FALSE(AuthImportSnapshot("seal-pass-1", env.data(), written - 1u));
+    EXPECT_FALSE(AuthImportSnapshot("seal-pass-1", env.data(), 16u));
+
+    // Valid import restores alice + metadata, reverts bob, and clears live session.
+    EXPECT_TRUE(AuthImportSnapshot("seal-pass-1", env.data(), written));
+    EXPECT_FALSE(AuthIsAuthenticated());
+    EXPECT_FALSE(AuthAccountByName("bob", &v));
+    EXPECT_TRUE(AuthAccountByName("alice", &v));
+    EXPECT_EQ(v.role, AuthRole::User);
+    EXPECT_TRUE(v.has_password);
+    EXPECT_EQ(v.created_ns, pre_alice.created_ns);
+    EXPECT_EQ(v.last_login_ns, pre_alice.last_login_ns);
+    EXPECT_EQ(v.total_logins, pre_alice.total_logins);
+    EXPECT_TRUE(AuthVerify("alice", "alice-pw-42"));
+    EXPECT_FALSE(AuthVerify("alice", "wrong"));
+    EXPECT_TRUE(AuthVerify("admin", "admin"));
+    EXPECT_TRUE(AuthVerify("guest", ""));
+}
+
+void WriteValidAccountRow(u8* dst, const char* name, duetos::core::AuthRole role, bool has_pw)
+{
+    std::memset(dst, 0, kAccountRecBytes);
+    std::memcpy(dst, name, std::strlen(name));
+    dst[duetos::core::kAuthNameMax + 0u] = static_cast<u8>(role);
+    dst[duetos::core::kAuthNameMax + 1u] = has_pw ? 1u : 0u;
+    if (has_pw)
+    {
+        u32 off = duetos::core::kAuthNameMax + 4u;
+        StoreLE32(dst + off, duetos::security::kPasswordRecordV2Version);
+        StoreLE32(dst + off + 4u, static_cast<u32>(duetos::security::PasswordAlgorithm::Argon2id));
+    }
+}
+
+bool SealAndImportRawPayload(const std::vector<u8>& payload)
+{
+    using namespace duetos::security;
+    const u32 env_cap = PersistenceEncodedSize(1u, static_cast<u32>(payload.size()));
+    std::vector<u8> env(env_cap, 0u);
+    u32 written = 0u;
+    PersistenceParams pp{16u, 1u, 1u};
+    const bool encoded = PersistenceEncode(payload.data(), 1u, static_cast<u32>(payload.size()), "craft-pw", 8u, pp,
+                                           env.data(), env_cap, &written);
+    EXPECT_TRUE(encoded);
+    return duetos::core::AuthImportSnapshot("craft-pw", env.data(), written);
+}
+
+void TestCraftedDautPayloadRejection()
+{
+    using namespace duetos::core;
+
+    ResetCleanAuth();
+    auto make_header = [](std::vector<u8>& buf, const char* magic, u32 ver, u32 count, u32 rec_size)
+    {
+        buf[0] = static_cast<u8>(magic[0]);
+        buf[1] = static_cast<u8>(magic[1]);
+        buf[2] = static_cast<u8>(magic[2]);
+        buf[3] = static_cast<u8>(magic[3]);
+        StoreLE32(buf.data() + 4u, ver);
+        StoreLE32(buf.data() + 8u, count);
+        StoreLE32(buf.data() + 12u, rec_size);
+    };
+
+    // 1. Bad magic.
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "NOPE", 1u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 2. Bad format version.
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 2u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 3. Zero accounts.
+    {
+        std::vector<u8> p(kSubHdrBytes, 0u);
+        make_header(p, "DAUT", 1u, 0u, kAccountRecBytes);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 4. Exceeds kAuthMaxAccounts (17 > 16).
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, kAuthMaxAccounts + 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 5. Wrong record size.
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 1u, kAccountRecBytes - 4u);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 6. Invalid role enum value.
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        p[kSubHdrBytes + kAuthNameMax] = 99u;
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 7. Invalid username (contains space).
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "bad name", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 8. Duplicate usernames.
+    {
+        std::vector<u8> p(kSubHdrBytes + 2u * kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 2u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+        WriteValidAccountRow(p.data() + kSubHdrBytes + kAccountRecBytes, "admin", AuthRole::Admin, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 9. Zero admin accounts (only Guest/User).
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "guest", AuthRole::Guest, false);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // 10. has_password=1 with invalid password algorithm tag.
+    {
+        std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
+        make_header(p, "DAUT", 1u, 1u, kAccountRecBytes);
+        WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, true);
+        StoreLE32(p.data() + kSubHdrBytes + kAuthNameMax + 8u, 99u);
+        EXPECT_FALSE(SealAndImportRawPayload(p));
+    }
+
+    // Live defaults must remain completely untouched after every rejection.
+    EXPECT_EQ(AuthAccountCount(), 2u);
+    EXPECT_TRUE(AuthVerify("admin", "admin"));
+}
+
+void TestPersistRoundTripAcrossReboot()
+{
+    using namespace duetos::core;
+
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+
+    // 1. Clean first boot on empty backend -> seeds defaults and persists to /system/secrets/auth.duet.
+    AuthInit();
+    EXPECT_EQ(AuthAccountCount(), 2u);
+    EXPECT_TRUE(store.write_calls >= 1u);
+    EXPECT_FALSE(store.blob.empty());
+    EXPECT_STREQ(store.last_write_path.c_str(), kAuthPersistedPath);
+
+    // 2. Runtime mutations: add user, promote role, rotate password -> auto-persisted outside lock.
+    const u32 writes_after_init = store.write_calls;
+    EXPECT_TRUE(AuthAddUser("carol", "carol-init-pw", AuthRole::User));
+    EXPECT_EQ(store.write_calls, writes_after_init + 1u);
+
+    EXPECT_TRUE(AuthSetRole("carol", AuthRole::Admin));
+    EXPECT_EQ(store.write_calls, writes_after_init + 2u);
+
+    EXPECT_TRUE(AuthChangePassword("carol", "carol-init-pw", "carol-new-pw"));
+    EXPECT_EQ(store.write_calls, writes_after_init + 3u);
+
+    const std::vector<u8> saved_blob = store.blob;
+    EXPECT_TRUE(saved_blob.size() > 100u);
+
+    // 3. Wipe live state via clean default boot to prove in-memory table is truly cleared.
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+    AuthInit();
+    AccountView v{};
+    EXPECT_FALSE(AuthAccountByName("carol", &v));
+    EXPECT_EQ(AuthAccountCount(), 2u);
+
+    // 4. Simulated reboot with persisted backend attached -> AuthInit() adopts sealed snapshot.
+    store.blob = saved_blob;
+    AuthSetPersistenceBackend(&backend);
+    AuthInit();
+    EXPECT_STREQ(store.last_read_path.c_str(), kAuthPersistedPath);
+    EXPECT_EQ(AuthAccountCount(), 3u);
+    EXPECT_TRUE(AuthAccountByName("carol", &v));
+    EXPECT_EQ(v.role, AuthRole::Admin);
+    EXPECT_TRUE(v.has_password);
+    EXPECT_FALSE(AuthVerify("carol", "carol-init-pw"));
+    EXPECT_TRUE(AuthVerify("carol", "carol-new-pw"));
+    EXPECT_TRUE(AuthVerify("admin", "admin"));
+    EXPECT_TRUE(AuthVerify("guest", ""));
+
+    // 5. Wrong seal key -> AuthLoadPersisted() fails closed without touching live state.
+    store.key = "wrong-seal-key";
+    EXPECT_FALSE(AuthLoadPersisted());
+    EXPECT_TRUE(AuthAccountByName("carol", &v));
+
+    // 6. Tampered ciphertext -> AuthLoadPersisted() rejects, and AuthInit() fails closed to defaults.
+    store.key = "wave22-auth-seal-key-v1";
+    store.blob = saved_blob;
+    store.blob[store.blob.size() - 24u] ^= 0x80u;
+    EXPECT_FALSE(AuthLoadPersisted());
+    EXPECT_TRUE(AuthAccountByName("carol", &v));
+
+    AuthInit();
+    EXPECT_EQ(AuthAccountCount(), 2u);
+    EXPECT_FALSE(AuthAccountByName("carol", &v));
+    EXPECT_TRUE(AuthVerify("admin", "admin"));
+    EXPECT_TRUE(AuthVerify("guest", ""));
+
+    // 7. Deletion persists across simulated reboot.
+    store.blob = saved_blob;
+    AuthInit();
+    EXPECT_TRUE(AuthAccountByName("carol", &v));
+    EXPECT_TRUE(AuthDeleteUser("carol"));
+    EXPECT_FALSE(AuthAccountByName("carol", &v));
+    AuthInit();
+    EXPECT_FALSE(AuthAccountByName("carol", &v));
+    EXPECT_EQ(AuthAccountCount(), 2u);
+
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
+void TestAccountLimitsAndBadInputBounds()
+{
+    using namespace duetos::core;
+
+    ResetCleanAuth();
+
+    // Bad username/password/role validation.
+    EXPECT_FALSE(AuthAddUser(nullptr, "pw", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("", "pw", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("bad user", "pw", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("bad\tuser", "pw", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("01234567890123456789012345678901", "pw", AuthRole::User)); // 32 chars >= kAuthNameMax
+    EXPECT_FALSE(AuthAddUser("okuser", nullptr, AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("okuser", "bad pw", AuthRole::User));
+    std::string pw64(64u, 'x');
+    EXPECT_FALSE(AuthAddUser("okuser", pw64.c_str(), AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("admin", "dup", AuthRole::User));
+    EXPECT_FALSE(AuthAddUser("badrole", "pw", static_cast<AuthRole>(99u)));
+    EXPECT_FALSE(AuthSetRole("admin", static_cast<AuthRole>(99u)));
+    EXPECT_FALSE(AuthSetRole("nonexistent", AuthRole::User));
+    EXPECT_FALSE(AuthSetRole(nullptr, AuthRole::User));
+
+    // Last-admin guard on both AuthDeleteUser and AuthSetRole.
+    EXPECT_FALSE(AuthDeleteUser("admin"));
+    EXPECT_FALSE(AuthSetRole("admin", AuthRole::User));
+    EXPECT_FALSE(AuthSetRole("admin", AuthRole::Guest));
+
+    // Fill to exact kAuthMaxAccounts (2 seeded + 14 added = 16).
+    for (u32 i = 0u; i < kAuthMaxAccounts - 2u; ++i)
+    {
+        char uname[16] = {};
+        std::snprintf(uname, sizeof(uname), "user%02u", i);
+        EXPECT_TRUE(AuthAddUser(uname, "slot-pw", AuthRole::User));
+    }
+    EXPECT_EQ(AuthAccountCount(), kAuthMaxAccounts);
+    EXPECT_FALSE(AuthAddUser("overflow", "slot-pw", AuthRole::User));
+
+    // Full 16-account table seals and reloads cleanly across simulated reboot.
+    EXPECT_TRUE(AuthSyncPersisted());
+    AuthInit();
+    EXPECT_EQ(AuthAccountCount(), kAuthMaxAccounts);
+    EXPECT_TRUE(AuthVerify("user13", "slot-pw"));
+    EXPECT_FALSE(AuthVerify("user13", "wrong-pw"));
+
+    // Snapshot API bad-input bounds.
+    u8 tiny[16] = {};
+    u32 out_len = 0u;
+    AuthSnapshotParams ok_p{16u, 1u, 1u};
+    AuthSnapshotParams bad_p{2048u, 1u, 1u};
+    EXPECT_FALSE(AuthExportSnapshot(nullptr, ok_p, tiny, sizeof(tiny), &out_len));
+    EXPECT_FALSE(AuthExportSnapshot("", ok_p, tiny, sizeof(tiny), &out_len));
+    EXPECT_FALSE(AuthExportSnapshot("pw", ok_p, nullptr, 4096u, &out_len));
+    EXPECT_FALSE(AuthExportSnapshot("pw", ok_p, tiny, sizeof(tiny), &out_len));
+    std::vector<u8> big(4096u, 0u);
+    EXPECT_FALSE(AuthExportSnapshot("pw", bad_p, big.data(), static_cast<u32>(big.size()), &out_len));
+    EXPECT_FALSE(AuthImportSnapshot(nullptr, big.data(), 128u));
+    EXPECT_FALSE(AuthImportSnapshot("", big.data(), 128u));
+    EXPECT_FALSE(AuthImportSnapshot("pw", nullptr, 128u));
+    EXPECT_FALSE(AuthImportSnapshot("pw", big.data(), 0u));
+}
+
+void TestLazyMigrationDoesNotRevertConcurrentPasswordRotation()
+{
+    using namespace duetos::core;
+    namespace sec = duetos::security;
+
+    ResetCleanAuth();
+
+    // Build a valid DAUT v1 snapshot with admin + a legacy PBKDF2 account ("raceuser").
+    const char* old_pw = "old-legacy-pw";
+    const char* new_pw = "new-rotated-pw";
+    const u32 old_pw_len = static_cast<u32>(std::strlen(old_pw));
+    const u32 iters = sec::PasswordDefaultIterations();
+    u8 salt[sec::kPasswordSaltBytes] = {};
+    for (u32 i = 0u; i < sec::kPasswordSaltBytes; ++i)
+    {
+        salt[i] = static_cast<u8>(0xA5u ^ i);
+    }
+    sec::PasswordHashRecord v1{};
+    sec::PasswordHashCreateExplicit(old_pw, old_pw_len, salt, iters, &v1);
+
+    std::vector<u8> payload(kSubHdrBytes + 2u * kAccountRecBytes, 0u);
+    payload[0] = static_cast<u8>('D');
+    payload[1] = static_cast<u8>('A');
+    payload[2] = static_cast<u8>('U');
+    payload[3] = static_cast<u8>('T');
+    StoreLE32(payload.data() + 4u, 1u);
+    StoreLE32(payload.data() + 8u, 2u);
+    StoreLE32(payload.data() + 12u, kAccountRecBytes);
+
+    WriteValidAccountRow(payload.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
+
+    u8* row = payload.data() + kSubHdrBytes + kAccountRecBytes;
+    WriteValidAccountRow(row, "raceuser", AuthRole::User, true);
+    u32 off = kAuthNameMax + 4u;
+    StoreLE32(row + off, sec::kPasswordRecordV2Version);
+    StoreLE32(row + off + 4u, static_cast<u32>(sec::PasswordAlgorithm::Pbkdf2HmacSha256));
+    std::memcpy(row + off + 8u, v1.salt, sec::kPasswordSaltBytes);
+    std::memcpy(row + off + 8u + sec::kPasswordSaltBytes, v1.hash, sec::kPasswordHashBytes);
+    StoreLE32(row + off + 8u + sec::kPasswordSaltBytes + sec::kPasswordHashBytes, iters);
+
+    EXPECT_TRUE(SealAndImportRawPayload(payload));
+
+    // Arm a one-shot KMalloc hook that runs right when AuthVerify's unlocked
+    // Argon2id lazy-migration allocates scratch blocks. The hook rotates
+    // raceuser's password via AuthChangePassword (bumping password_gen).
+    struct RaceHookCtx
+    {
+        bool fired = false;
+        bool rotation_ok = false;
+        const char* rotated_pw = nullptr;
+    } hook_ctx{};
+    hook_ctx.rotated_pw = new_pw;
+
+    g_kmalloc_hook_ctx = &hook_ctx;
+    g_kmalloc_hook = [](void* raw_ctx)
+    {
+        auto* ctx = static_cast<RaceHookCtx*>(raw_ctx);
+        ctx->fired = true;
+        ctx->rotation_ok = duetos::core::AuthChangePassword("raceuser", nullptr, ctx->rotated_pw);
+    };
+
+    // AuthVerify succeeds on the pre-rotation PBKDF2 record, triggers the
+    // unlocked Argon2id upgrade + concurrent password rotation, and MUST detect
+    // the password_gen mismatch so it skips overwriting the newly rotated hash.
+    EXPECT_TRUE(AuthVerify("raceuser", old_pw));
+    g_kmalloc_hook = nullptr;
+    g_kmalloc_hook_ctx = nullptr;
+
+    EXPECT_TRUE(hook_ctx.fired);
+    EXPECT_TRUE(hook_ctx.rotation_ok);
+
+    // Rotated password MUST remain active; old password MUST be rejected.
+    EXPECT_TRUE(AuthVerify("raceuser", new_pw));
+    EXPECT_FALSE(AuthVerify("raceuser", old_pw));
+}
+
+void TestWriteFailurePropagationAndConcurrentSaveSerialization()
+{
+    using namespace duetos::core;
+
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+    AuthInit();
+    EXPECT_TRUE(AuthAddUser("dave", "dave-pw", AuthRole::User));
+    const std::vector<u8> baseline_blob = store.blob;
+    EXPECT_FALSE(baseline_blob.empty());
+
+    // 1. Backend write failure MUST propagate false from AuthSavePersisted / AuthSyncPersisted
+    //    without corrupting the previously persisted sealed blob.
+    store.fail_writes = true;
+    EXPECT_FALSE(AuthSavePersisted());
+    EXPECT_FALSE(AuthSyncPersisted());
+    EXPECT_EQ(store.blob.size(), baseline_blob.size());
+    EXPECT_EQ(std::memcmp(store.blob.data(), baseline_blob.data(), baseline_blob.size()), 0);
+
+    // 2. Null write callback MUST also return false cleanly.
+    AuthPersistenceBackend ro_backend{&MockAuthRead, nullptr, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&ro_backend);
+    EXPECT_FALSE(AuthSavePersisted());
+    EXPECT_FALSE(AuthSyncPersisted());
+
+    // 3. Concurrent AuthSavePersisted calls MUST be strictly serialized by
+    //    g_auth_persist_mutex (max_concurrent_writes == 1).
+    store.fail_writes = false;
+    store.max_concurrent_writes.store(0u, std::memory_order_relaxed);
+    AuthSetPersistenceBackend(&backend);
+    std::atomic<bool> all_ok{true};
+    auto worker = [&]()
+    {
+        for (u32 i = 0u; i < 4u; ++i)
+        {
+            if (!AuthSavePersisted())
+            {
+                all_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::thread t1(worker);
+    std::thread t2(worker);
+    t1.join();
+    t2.join();
+
+    EXPECT_TRUE(all_ok.load(std::memory_order_relaxed));
+    EXPECT_EQ(store.max_concurrent_writes.load(std::memory_order_relaxed), 1u);
+    EXPECT_TRUE(AuthLoadPersisted());
+    EXPECT_TRUE(AuthVerify("dave", "dave-pw"));
+
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
+void TestSelfTestsAndLockContract()
+{
+    using namespace duetos::core;
+
+    ResetCleanAuth();
+    g_crypto_serial.clear();
+
+    AuthPersistSelfTest();
+    EXPECT_NE(g_crypto_serial.find("[auth-persist-selftest] PASS ("), std::string::npos);
+    EXPECT_EQ(g_crypto_serial.find("[auth-persist-selftest] FAIL"), std::string::npos);
+
+    // Existing auth self-tests must continue passing cleanly after persistence wiring.
+    AuthSelfTest();
+    AuthSnapshotSelfTest();
+    AuthLazyMigrationSelfTest();
+
+    // Verify ZERO lock-contract violations (no alloc/IO/log/event/re-entry under g_auth_lock).
+    EXPECT_EQ(g_lock_contract_violations.load(std::memory_order_relaxed), 0ULL);
+}
+
+} // namespace
+
+int main()
+{
+    TestSnapshotExportImportAndTamper();
+    TestCraftedDautPayloadRejection();
+    TestPersistRoundTripAcrossReboot();
+    TestAccountLimitsAndBadInputBounds();
+    TestLazyMigrationDoesNotRevertConcurrentPasswordRotation();
+    TestWriteFailurePropagationAndConcurrentSaveSerialization();
+    TestSelfTestsAndLockContract();
+    return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
+}

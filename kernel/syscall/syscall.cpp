@@ -109,6 +109,9 @@
 #include "subsystems/win32/named_pipe_syscall.h"
 #include "subsystems/win32/pipe_syscall.h"
 #include "subsystems/win32/semaphore_syscall.h"
+#include "core/sys_checkpoint_livepatch.h"
+#include "subsystems/graphics/d2d_syscall.h"
+#include "subsystems/win32/controls_syscall.h"
 #include "subsystems/win32/dir_syscall.h"
 #include "subsystems/win32/iocp_syscall.h"
 #include "subsystems/win32/sock_iocp.h"
@@ -6110,6 +6113,22 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
     }
+
+    case SYS_WIN_CONTROLS_DISPATCH:
+        subsystems::win32::controls::DoWinControlsDispatch(frame);
+        return;
+
+    case SYS_D2D_CALL:
+        frame->rax = subsystems::graphics::d2d::D2dSyscallDispatch(frame->rdi, frame->rsi, frame->rdx);
+        return;
+
+    case SYS_CHECKPOINT_OP:
+        DoCheckpointOp(frame);
+        return;
+
+    case SYS_LIVEPATCH_OP:
+        DoLivepatchOp(frame);
+        return;
 
     default:
     {

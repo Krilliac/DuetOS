@@ -650,8 +650,8 @@ and `kernel/drivers/npu/npu.cpp:50,66`).
 
 ### Windowing — modal dialogs, common controls
 
-- **Landed (Waves 20–21 — kernel controls + dispatch):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`, `tests/host/test_controls_dispatch_wave21.cpp`).
-- **Residual:** bind user-mode `user32` / `comctl32` resource/syscall thunks (adding a `SYS_WIN_CONTROLS_DISPATCH` syscall entry over `ControlsDispatchRegistry`) and add `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation filtering. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
+- **Landed (Waves 20–22 — kernel controls + ring-3 syscall + DLL thunks):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`), and wired end-to-end across ring 3 in Wave 22 via `SYS_WIN_CONTROLS_DISPATCH = 236` (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/user32/user32.c`, `userland/libs/comctl32/comctl32.c`, `[controls-syscall-selftest] PASS`, `tests/host/test_win32_controls_syscall_wave22.cpp`).
+- **Residual:** expand common-control visual rendering richness and `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation filtering. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
@@ -1063,17 +1063,21 @@ rather than inherit the launch path's extension guess. See
 
 ### Terminal emulator (windowed userland shell)
 
-- **Today (Waves 19–21):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
+- **Today (Waves 19–22):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
   gives `Shell` isolated per-session channels (`ShellActiveSession`/
   `ShellSwitchSession`/`ShellExecuteInSession`), `Terminal` hosts up to
-  `4` interactive ring-0 sessions/tabs (Wave 19), `kernel/drivers/tty/pty.{h,cpp}`
+  `4` interactive sessions/tabs (Wave 19), `kernel/drivers/tty/pty.{h,cpp}`
   adds POSIX PTY master/slave pairs (`/dev/pts/<id>`, `PtyTermios` `ICANON`/`ECHO`/
   `ISIG`/`ICRNL`/`ONLCR`, `TIOCSWINSZ`/`SIGWINCH`, and `ConsoleMux` bridge;
-  `[pty-selftest] PASS`, `tests/host/test_pty_terminal_wave20.cpp`, Wave 20), and
-  Wave 21 adds `/dev/ptmx` + `/dev/pts/<N>` generation-tagged FD/ioctl bridging and
-  `ConsoleMux` session lifecycle (`kernel/drivers/tty/devpts.{h,cpp}`,
-  `[devpts-selftest] PASS`, `tests/host/test_devpts_wave21.cpp`).
-- **Remaining (`Owner: userland/shell/`):** bind Linux `open`/`ioctl` syscalls to `devpts` and launch a ring-3 windowed terminal host.
+  `[pty-selftest] PASS`, Wave 20), Wave 21 adds `/dev/ptmx` + `/dev/pts/<N>`
+  generation-tagged FD/ioctl bridging (`kernel/drivers/tty/devpts.{h,cpp}`,
+  `[devpts-selftest] PASS`), and Wave 22 wires Linux `openat`/`read`/`write`/`ioctl`/
+  `stat`/`getdents64`/`dup`/`close` syscalls onto `devpts` (`kernel/subsystems/linux/devpts_linux.{h,cpp}`,
+  `[devpts-linux-selftest] PASS`, `tests/host/test_linux_devpts_wave22.cpp`) plus PTY tab
+  integration in `kernel/apps/terminal.{h,cpp}` and CRLF/CSI/UTF-8 line-editing
+  improvements in `userland/shell/shell.c`
+  (`tests/host/test_apps_i18n_terminal_wave22.cpp`).
+- **Remaining (`Owner: userland/shell/`):** full interactive VT100/xterm ring-3 graphical terminal client.
 
 ### PNG / JPEG / PDF / video viewers
 
@@ -1088,13 +1092,13 @@ rather than inherit the launch path's extension guess. See
 
 ### IME / non-Latin input
 
-- **Landed (Waves 20–21 — engine + overlay bridge):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, `tests/host/test_i18n_ime_a11y_wave20.cpp`), and Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`, `tests/host/test_i18n_a11y_bridge_wave21.cpp`).
-- **Residual:** wire live PS/2 + xHCI HID key events and compositor candidate popup UI into `ImeInputBridge`.
+- **Landed (Waves 20–22 — engine + overlay bridge + live keyboard hooks):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 wires live PS/2 + xHCI keyboard events and compositor candidate overlay geometry via `kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, and `kernel/core/boot_tasks.cpp` (`[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
+- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering.
 
 ### Locale / language switching
 
-- **Landed (Waves 20–21 — string catalog + live switcher):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (`tests/host/test_i18n_ime_a11y_wave20.cpp`), and Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`, `tests/host/test_i18n_a11y_bridge_wave21.cpp`).
-- **Residual:** migrate remaining hardcoded C++ UI literals in `kernel/apps/*.cpp` onto `i18n::LookupString`.
+- **Landed (Waves 20–22 — string catalog + live switcher + app migration):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (Wave 20), Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`), and Wave 22 migrates core desktop apps (`notes.cpp`, `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`, `tests/host/test_apps_i18n_terminal_wave22.cpp`) onto `i18n::LookupString`.
+- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping.
 
 ### Disk installer — real-hardware boot verification
 
@@ -1118,8 +1122,8 @@ rather than inherit the launch path's extension guess. See
 
 ### Accessibility — screen reader + on-screen keyboard
 
-- **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), and Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`).
-- **Residual:** live widget focus hooks and TTS audio output backend.
+- **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
+- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
 
 ---
 
@@ -1422,7 +1426,7 @@ done, it is merely written.
       bounding box.
 15. **D3D9.** Large back catalogue; simpler than 11/12.
 16. **D3D11 completeness** and **D3D12** beyond the current thunk layer.
-17. **DirectWrite / Direct2D** — freestanding fixed-point 2D Bezier/polygon/gradient/clip software rasterizer + DirectWrite shaping/line-break/hit-testing core landed (`kernel/subsystems/graphics/d2d_dwrite.{h,cpp}`, `[d2d-dwrite-selftest] PASS`, `tests/host/test_d2d_dwrite_wave20.cpp`, Wave 20), extended in Wave 21 with `D2dCommandList` + blit bridge and per-RT Vulkan depth pool / multi-format conversion (`kernel/subsystems/graphics/{d2d_bridge,vk_depth_rt}.{h,cpp}`, `[d2d-vk-depth-selftest] PASS`, `tests/host/test_d2d_vk_depth_wave21.cpp`); user-mode `d2d1.dll`/`dwrite.dll` COM surfaces remain pending. [dep: 13]
+17. **DirectWrite / Direct2D** — freestanding fixed-point 2D Bezier/polygon/gradient/clip software rasterizer + DirectWrite shaping/line-break/hit-testing core landed (`kernel/subsystems/graphics/d2d_dwrite.{h,cpp}`, `[d2d-dwrite-selftest] PASS`, Wave 20), extended in Wave 21 with `D2dCommandList` + blit bridge and per-RT Vulkan depth pool / multi-format conversion (`kernel/subsystems/graphics/{d2d_bridge,vk_depth_rt}.{h,cpp}`, `[d2d-vk-depth-selftest] PASS`), and wired across ring 3 in Wave 22 via `SYS_D2D_CALL = 237` (`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`, `userland/libs/d2d1/d2d1.c`, `userland/libs/dwrite/dwrite.c`, `[d2d-syscall-selftest] PASS`, `tests/host/test_d2d_dwrite_syscall_wave22.cpp`); outline TrueType glyph rasterization and GPU-accelerated D2D layers remain follow-on. [dep: 13]
 18. **Vulkan ICD completeness (HW/real-GPU gap)** — per-RT 16-bit depth,
     multi-format 0..7 raster/clear/copy/blit, SPIR-V compute workgroup
     barriers/atomics, and 2×2-quad derivatives landed in Wave 13; real GPU
@@ -1594,7 +1598,7 @@ done, it is merely written.
     early-data key schedule & anti-replay filter, freestanding CRL + OCSP
     BasicResponse revocation & TLS 1.3 OCSP stapling, and NIST P-521
     (`secp521r1`) ECDSA-SHA512 (`tests/host/test_crypto_tls_wave12.cpp`).
-46. ~~**IPv6 dual-stack.**~~ **LANDED (Wave 10 — core sockets + extension headers):** Real `AF_INET6` sockets (Linux `10`, Win32 `23`, `sockaddr_in6`), `::1` loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` + `IPV6_V6ONLY`, wire IPv6 UDP TX/RX, and bounded RFC 8200 extension header parsing (`Ipv6ParseExtensionHeaders` with RH0/Segments-Left rejection and Fragment drop). Full ND/SLAAC/MLD/reassembly and wire IPv6 TCP demux remain deferred.
+46. ~~**IPv6 dual-stack.**~~ **LANDED (Waves 10 & 22 — sockets, extension headers, wire NDP & TCP/UDP demux):** Real `AF_INET6` sockets (Linux `10`, Win32 `23`, `sockaddr_in6`), `::1` loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` + `IPV6_V6ONLY`, wire IPv6 UDP TX/RX, bounded RFC 8200 extension header parsing (`Ipv6ParseExtensionHeaders`), plus Wave 22 link-local EUI-64, RFC 4861 NS/NA Neighbor Cache (wired into `Ipv6HandleIncoming`), wire IPv6 TCP/UDP demux, and HTTP/1.1 chunked trailer/redirect hardening (`kernel/net/ipv6_wire.{h,cpp}`, `kernel/net/ipv6.cpp`, `kernel/net/http.{h,cpp}`, `kernel/shell/shell_network.cpp`, `[net-ipv6-wire-selftest] PASS`, `tests/host/test_net_ipv6_http_wave22.cpp`). SLAAC (RS/RA/PIO), full wire IPv6 TCP TCBs, HTTP/1.1 keep-alive pooling / RFC 7234 caching, MLD multicast, and IPv6 fragment reassembly remain deferred.
 47. **Firewall / packet filter**, **NAT + bridging**.
 48. ~~**WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.~~ **LANDED (Waves 16–18):** WireGuard (`Noise_IKpsk2`, ChaCha20-Poly1305/BLAKE2s/X25519, `wireguard.{h,cpp}`), QUIC v1 + HTTP/3 + QPACK static table (`quic.{h,cpp}`), mDNS `.local` responder + pointer-loop guard (`mdns.{h,cpp}`), and DoH RFC 8484 GET/POST (`doh.{h,cpp}`, `NetAdvSelfTest`, `test_net_quic_doh_mdns_wave18.cpp`) live.
 49. **Wi-Fi depth** — WPA3, roaming, iwlwifi.
@@ -1614,9 +1618,9 @@ done, it is merely written.
     matrix & distance-weighted scheduler load balancer landed; huge pages and
     memory compression remain).
 54. ~~**io_uring-style async I/O.**~~ **LANDED (Wave 16):** SQ/CQ ring engine (`kernel/fs/io_uring.{h,cpp}`, `test_iouring_b2_wave16.cpp`).
-55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 `pids.max`/`memory.high`/`.max`/`cpu.weight`/`.max` controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`) + Wave 21 `/sys/fs/cgroup` v2 control-file engine & Linux RT scheduler policy adapter (`kernel/proc/cgroup_fs.{h,cpp}`, `[cgroup-fs-selftest] PASS`) landed; full `sched.cpp`/`syscall_sched.cpp` hookup remains follow-on.
-56. **Checkpoint / restore** — Wave 20 deterministic CRC32 binary image codec for regs/VMAs/FDs/memory chunks (`kernel/proc/checkpoint.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) + Wave 21 A/B-slot CRC32-verified VFS stream controller (`kernel/proc/checkpoint_io.{h,cpp}`, `[checkpoint-perf-selftest] PASS`) landed; live process freeze/rehydrate syscall hookup remains follow-on.
-57. **Kernel live patching** — Wave 20 atomic staging/quiescence/rel32/KCFI + rollback ledger (`kernel/core/livepatch.{h,cpp}`, `[kcfi-livepatch-selftest] PASS`) + Wave 21 signed Ed25519+SHA-256 ELF64 `.kpatch` relocator (`kernel/core/livepatch_elf.{h,cpp}`, `[livepatch-elf-selftest] PASS`) landed alongside `hot_patch.{h,cpp}`; live `.kpatch` syscall loader remains follow-on.
+55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`), Wave 21 `/sys/fs/cgroup` v2 control-file engine (`kernel/proc/cgroup_fs.{h,cpp}`, `[cgroup-fs-selftest] PASS`), and Wave 22 Linux `/sys/fs/cgroup` syscall bridge + `sched_setscheduler`/`sched_getscheduler`/`sched_setparam`/`sched_getparam`/`sched_get_priority_{min,max}`/`sched_rr_get_interval` (`kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_sched.cpp}`, `[cgroup-linux-selftest] PASS`, `tests/host/test_linux_cgroup_rt_wave22.cpp`) landed; full RT runqueue preemption inside `sched.cpp` remains follow-on.
+56. **Checkpoint / restore** — Wave 20 deterministic CRC32 binary image codec (`kernel/proc/checkpoint.{h,cpp}`), Wave 21 A/B-slot CRC32-verified VFS stream controller (`kernel/proc/checkpoint_io.{h,cpp}`), and Wave 22 `SYS_CHECKPOINT_OP = 238` syscall & `CheckpointSessionRegistry` (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `[chkpt-livepatch-sys-selftest] PASS`, `tests/host/test_checkpoint_livepatch_syscall_wave22.cpp`) landed; live multi-thread process freeze/rehydrate remains follow-on.
+57. **Kernel live patching** — Wave 20 atomic staging/quiescence/rel32/KCFI + rollback ledger (`kernel/core/livepatch.{h,cpp}`), Wave 21 signed Ed25519+SHA-256 ELF64 `.kpatch` relocator (`kernel/core/livepatch_elf.{h,cpp}`), and Wave 22 `SYS_LIVEPATCH_OP = 239` cap-gated syscall + `live-update` shell integration (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `kernel/shell/shell_live_update.cpp`, `[chkpt-livepatch-sys-selftest] PASS`, `fuzz_kpatch`) landed.
 58. **Crash reporting with symbolisation; sampling profiler** — Wave 20 multi-frame callstack sampling profiler + hotspot fold/report formatter (`kernel/diag/profiler.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) + Wave 21 folded flamegraph/top-K/heartbeat perf reporter (`kernel/diag/perf_report.{h,cpp}`, `heartbeat.cpp`, `[checkpoint-perf-selftest] PASS`) landed alongside `perf_profile.{h,cpp}`; live PMU NMI hook remains follow-on.
 
 ### Tier 7 — the differentiator
@@ -1635,7 +1639,7 @@ done, it is merely written.
     `smoke=linux`, and `test_pe_elf_interop_contract` (including 3-stage
     concurrent `ELF->PE->ELF` / `PE->ELF->PE` and `EPIPE` cascade).
 60. **Hypervisor & AArch64 core** — Waves 20–21 land freestanding Intel VT-x VMCS + AMD-V VMCB validation/exit decoding + 4-level EPT/NPT mapper (`kernel/virt/{vmx_svm,ept_npt}.{h,cpp}`, `[hypervisor-selftest] PASS`), `/dev/kvm`-style `VmmManager` + flat x86-64 guest execution (`kernel/virt/vmm_device.{h,cpp}`, `[vmm-device-selftest] PASS`), AArch64 GICv3/VMSAv8-64 MMU/Generic Timer (`kernel/arch/aarch64/{gicv3,mmu_arm64,timer_arm64}.{h,cpp}`, `[aarch64-core-selftest] PASS`), and Wave 21 PL011 UART, PSCI v1.0 / SMCCC virt SMP & exception/IRQ dispatch (`kernel/arch/aarch64/{pl011_uart,psci_virt,exc_dispatch}.{h,cpp}`, `[aarch64-platform-selftest] PASS`); live `VMXON`/`VMRUN` ring-0 execution and ARM64 boot bring-up remain follow-ons. [dep: 23]
-61. **Package manager / multi-user / remote desktop / accessibility / i18n** — Waves 20–21 land freestanding multi-user session switching (`kernel/security/session_switch.{h,cpp}`), `duet-pkg` HMAC-verified index + transactional SHA-256 package DB (`kernel/fs/{pkg_index,pkg_manager}.{h,cpp}`), authenticated fail-closed RDP server (`kernel/net/{rdp_proto,rdp_server}.{h,cpp}`, `[multiuser-pkg-rdp-selftest] PASS`, `[multiuser-pkg-rdp-srv-selftest] PASS`, `fuzz_rdp`), AT-SPI screen reader + compositor bridge (`kernel/accessibility/{screen_reader,a11y_compositor}.{h,cpp}`), IME + overlay router (`kernel/drivers/input/ime.{h,cpp}`, `kernel/i18n/ime_input_bridge.{h,cpp}`), and 5-locale catalog + live switcher (`kernel/i18n/locale_table.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, `[i18n-a11y-bridge-selftest] PASS`); live userland daemon/network/compositor wiring remains follow-on.
+61. **Package manager / multi-user / remote desktop / accessibility / i18n** — Waves 20–22 land multi-user session switching (`session_switch.{h,cpp}`), `duet-pkg` HMAC-verified index + transactional SHA-256 package DB + RamVol-backed `PkgVfsStore` + CRC-32 `/var/pkg/installed.db` + `pkg`/`rdp` shell commands (`pkg_index.{h,cpp}`, `pkg_manager.{h,cpp}`, `pkg_vfs_store.{h,cpp}`, `shell_pkg_rdp.{h,cpp}`, `[pkg-rdp-ops-selftest] PASS`), authenticated fail-closed RDP server (`rdp_proto.{h,cpp}`, `rdp_server.{h,cpp}`, `fuzz_rdp`), AT-SPI screen reader + compositor bridge + live widget/keyboard hooks (`screen_reader.{h,cpp}`, `a11y_compositor.{h,cpp}`, `live_ui_hooks.{h,cpp}`, `[ime-a11y-hooks-selftest] PASS`), IME + overlay router, and 5-locale catalog + localized desktop apps; live network RDP transport and external package repo fetch remain follow-on.
 
 ### Standing rules for this backlog
 

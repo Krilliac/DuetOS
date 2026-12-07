@@ -259,8 +259,14 @@ bool SchedThreadExistsByTid(u64 target_tid);
 
 /// Authorize a TID-scoped operation against an owning process without
 /// letting a scheduler-owned Task* escape the lifetime lock. Returns
-/// false for missing, dead, kernel-only, or foreign-process tasks.
+/// false for missing, dead, or foreign-process tasks.
 bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process);
+
+/// Apply a Linux scheduling policy (`SCHED_OTHER=0`, `SCHED_FIFO=1`,
+/// `SCHED_RR=2`, `SCHED_BATCH=3`, `SCHED_IDLE=5`) onto a live task's real
+/// MLFQ scheduler dispatch band under `g_sched_lock`. Returns false if `tid`
+/// does not match a live non-Dead task.
+bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority);
 
 /// True only when the current Task is the sole scheduler-visible member of
 /// `process`. Dead-but-not-reaped Tasks deliberately block exec: their owned
@@ -842,6 +848,17 @@ PercpuFastpathStats SchedPercpuFastpathStats();
 /// Non-panicking; emits `[sched-b2-steps3b4-selftest] PASS` or `FAIL`
 /// (+ a `kBootSelftestFail` probe on failure).
 void SchedB2Steps3b4SelfTest();
+
+/// Boot self-test for Wave 22 deferred-zombie reaper race hardening.
+/// Validates `b2::EvaluateDyingSlotPublish` / `EvaluateDyingSlotDrain` /
+/// `CtxswZombieHandoffCheck` invariants and spawns concurrent churn tasks
+/// (`SchedCreate` + wake/yield/sleep/exit across both trampoline return and
+/// direct `SchedExit`) to stress `SchedExitTerminal` ->
+/// `SchedFinishTaskSwitch` -> `ReaperMain` under SMP. Requires idle + reaper
+/// online (`Phase::Sched`). Non-panicking; emits a single-line
+/// `[sched-reaper-race-selftest] PASS (...)` or `FAIL` (+ a
+/// `kBootSelftestFail` probe with value `0x2201u`).
+void SchedReaperRaceSelfTest();
 
 /// Boot self-test for OnApTimerTick. Runs the per-CPU tick with
 /// interrupts off and asserts the per-CPU + global tick counters

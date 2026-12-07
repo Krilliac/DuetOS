@@ -16,6 +16,8 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -919,6 +921,12 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
         return static_cast<i64>(avail);
     }
 
+    case core::Process::kLinuxFdBackingCgroup:
+        return LinuxCgroupReadKernel(snap, offset, kernel_dst, len);
+
+    case core::Process::kLinuxFdBackingDevPts:
+        return kENODEV;
+
     case core::Process::kLinuxFdBackingRamVol:
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snap.path))
@@ -1096,6 +1104,10 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
         case core::Process::kLinuxFdBackingExfat:
             FillStatRaw(out_stat_144, snap.first_cluster, 0x8124u, snap.size, 0, 8);
             return true;
+        case core::Process::kLinuxFdBackingDevPts:
+            return LinuxDevPtsFstatRaw(snap.vfs_subkind, LinuxDevPtsDecodeHandle(snap), out_stat_144) == 0;
+        case core::Process::kLinuxFdBackingCgroup:
+            return LinuxCgroupFstatToBuf(snap, out_stat_144) == 0;
         case core::Process::kLinuxFdBackingFat32:
         default:
         {
@@ -1199,8 +1211,21 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     }
     if (MatchVirtualDir(p, canon))
     {
+        if (LinuxDevPtsIsPath(canon))
+            return LinuxDevPtsStatRaw(canon, out_stat_144);
         FillStatRaw(out_stat_144, 0x280ull, 0x41EDu /* S_IFDIR | 0755 */, 0, 0, 2);
         return 0;
+    }
+    if (LinuxDevPtsIsPath(canon))
+        return LinuxDevPtsStatRaw(canon, out_stat_144);
+    if (LinuxCgroupIsPath(canon))
+    {
+        if (!core::ProcessHasCap(p, core::kCapFsRead) && !core::ProcessHasCap(p, core::kCapServiceControl))
+        {
+            core::RecordSandboxDenial(core::kCapFsRead);
+            return kEACCES;
+        }
+        return LinuxCgroupStatToBuf(canon, out_stat_144);
     }
 
     // All real filesystem paths require kCapFsRead.
@@ -1389,6 +1414,11 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
         CopyCStringBounded(payload.path, sizeof(payload.path), canon);
         return BindSimpleRegularFd(p, payload, flags);
     }
+
+    if (LinuxDevPtsIsPath(canon))
+        return LinuxDevPtsOpen(p, canon, flags);
+    if (LinuxCgroupIsPath(canon))
+        return LinuxCgroupOpen(p, canon, flags);
 
     // 4. All real filesystem paths require kCapFsRead.
     if (!RequireFsRead(p))

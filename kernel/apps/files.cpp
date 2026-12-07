@@ -308,16 +308,17 @@ enum class Mode : u8
     DuetFs = 3, // the native DuetFS "main drive", browsable + nested
 };
 
-// Pending two-step prompt. The X-then-Y convention generalises
+// Pending two-step prompt. The Delete-then-Y convention generalises
 // across "delete" (in disk view), "permanent delete" (in trash
-// view), and "empty trash". Each arms a different verb on the
-// same state slot.
+// view), "empty trash", and "delete ramfs file" (in writable /scratch).
+// Each arms a different verb on the same state slot.
 enum class Pending : u8
 {
     None = 0,
-    DeleteToTrash = 1,       // disk: X arms; Y -> TrashMove
-    PermDeleteFromTrash = 2, // trash: X arms; Y -> TrashPermDelete
-    EmptyTrash = 3,          // trash: E arms; Y -> TrashEmpty
+    DeleteToTrash = 1,       // disk: Del/ctx 32 arms; Y -> TrashMove
+    PermDeleteFromTrash = 2, // trash: Del/ctx 46 arms; Y -> TrashPermDelete
+    EmptyTrash = 3,          // trash: F5 arms; Y -> TrashEmpty
+    DeleteRamfs = 4,         // ramfs (/scratch): Del/ctx 47 arms; Y -> RamfsUnlink
 };
 
 // Sort orders for the FAT32 + Trash listings. Cycled with 's' /
@@ -408,9 +409,12 @@ struct State
 
     // Pending two-step prompt. `pending_idx` records the row the
     // arm targeted so a subsequent navigate / mode-switch can
-    // disarm cleanly.
+    // disarm cleanly. `pending_ramfs_name` captures the snapshotted
+    // basename for writable `/scratch` deletion so concurrent SMP
+    // compaction between arm and Y-confirm cannot unlink a shifted row.
     Pending pending;
     u32 pending_idx;
+    char pending_ramfs_name[duetos::fs::kRamfsDynamicNameMax];
 
     // Type-ahead prefix buffer. Accumulates alphanumeric key presses
     // and resets after kTypeaheadTimeoutTicks idle ticks. Each append
@@ -439,6 +443,17 @@ struct State
 };
 
 constinit State g_state = {};
+
+// Module-static snapshot scratch used by ArmDeleteRamfsRaw so stack frames
+// stay well below 2 KiB when snapshotting writable `/scratch`.
+constinit duetos::fs::RamfsDirEntrySnapshot g_ramfs_delete_snap[duetos::fs::kRamfsDynamicCap] = {};
+
+void ClearPending()
+{
+    g_state.pending = Pending::None;
+    g_state.pending_idx = 0;
+    g_state.pending_ramfs_name[0] = '\0';
+}
 
 // ---- Pass D chrome: AppToolbar header + 6 mode/action buttons +
 // AppLabel footer hint. The list rows themselves remain raw paint
@@ -1280,6 +1295,7 @@ void SwitchToRam()
     if (g_state.mode != Mode::Ramfs)
     {
         g_state.mode = Mode::Ramfs;
+        ClearPending();
         TypeaheadReset();
         g_state.filter.Clear();
         g_state.hover_row_1 = 0;
@@ -1297,6 +1313,7 @@ void SwitchToDisk()
         g_state.fat_depth = 0;
         g_state.fat_hist_len = 0;
         g_state.fat_hist_pos = 0;
+        ClearPending();
         TypeaheadReset();
         g_state.filter.Clear();
         g_state.hover_row_1 = 0;
@@ -1312,6 +1329,7 @@ void SwitchToTrash()
     {
         g_state.mode = Mode::Trash;
         g_state.trash_selection = 0;
+        ClearPending();
         TypeaheadReset();
         g_state.filter.Clear();
         g_state.hover_row_1 = 0;
@@ -1328,6 +1346,7 @@ void SwitchToDrive()
         g_state.mode = Mode::DuetFs;
         g_state.duet_selection = 0;
         g_state.duet_depth = 0;
+        ClearPending();
         TypeaheadReset();
         g_state.filter.Clear();
         g_state.hover_row_1 = 0;
@@ -2123,6 +2142,12 @@ void RefreshFooterText()
     {
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "EMPTY ALL? Y:CONFIRM ANY:CANCEL");
     }
+    else if (g_state.pending == Pending::DeleteRamfs && g_state.pending_ramfs_name[0] != '\0')
+    {
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "DELETE RAMFS: ");
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, g_state.pending_ramfs_name);
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, " ? Y:CONFIRM ANY:CANCEL");
+    }
     else if (g_state.filter.focused || FilterIsFiltering())
     {
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "FILTER \"");
@@ -2142,7 +2167,8 @@ void RefreshFooterText()
         // (navigation, Enter, Backspace, '/' live filter); view switches
         // use the toolbar buttons. Letters / digits do type-ahead;
         // Del = delete/trash; F5 = empty trash.
-        const char* hint = "UP/DN ENTER:OPEN BKSP:BACK  /:FILTER  TYPE:JUMP";
+        const char* hint = IsWritableRamfsDir(RamfsCur()) ? "ENTER:OPEN DEL:DELETE BKSP:BACK  /:FILTER"
+                                                          : "UP/DN ENTER:OPEN BKSP:BACK  /:FILTER  TYPE:JUMP";
         if (g_state.mode == Mode::Fat32)
         {
             if (g_state.fat_count == 0)
@@ -2347,7 +2373,7 @@ bool ComputeCrumbSegmentRects(const CrumbGeom& g, const char* path_str)
 bool NavigateToCrumbDepth(u32 target_depth)
 {
     TypeaheadReset();
-    g_state.pending = Pending::None;
+    ClearPending();
     g_state.hover_row_1 = 0;
     g_state.crumb_hover_1 = 0;
 
@@ -3324,6 +3350,224 @@ void EmptyTrashAll()
     g_state.trash_selection = 0;
 }
 
+// Build canonical absolute path for a child `name` under the current ramfs
+// directory (e.g. "/scratch/foo.txt") for security-wall evaluation. Fails
+// closed on null/empty name, embedded separators, or buffer overflow.
+bool BuildRamfsEntryPath(const char* name, char* out, u32 out_cap)
+{
+    if (name == nullptr || name[0] == '\0' || out == nullptr || out_cap < 3u)
+        return false;
+    for (u32 i = 0; name[i] != '\0'; ++i)
+    {
+        if (name[i] == '/' || name[i] == '\\')
+            return false;
+    }
+    u32 o = 0;
+    out[o++] = '/';
+    for (u32 d = 1; d < g_state.ramfs_depth; ++d)
+    {
+        const duetos::fs::RamfsNode* node = g_state.ramfs_stack[d];
+        if (node == nullptr || node->name == nullptr || node->name[0] == '\0')
+            continue;
+        for (u32 j = 0; node->name[j] != '\0'; ++j)
+        {
+            if (o + 2u >= out_cap)
+            {
+                out[0] = '\0';
+                return false;
+            }
+            out[o++] = node->name[j];
+        }
+        if (o + 2u >= out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[o++] = '/';
+    }
+    for (u32 j = 0; name[j] != '\0'; ++j)
+    {
+        if (o + 1u >= out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[o++] = name[j];
+    }
+    out[o] = '\0';
+    return true;
+}
+
+// Evaluate canary and persistence-policy walls before arming or executing a
+// writable ramfs unlink. Returns true if deletion MUST be blocked.
+bool RamfsDeleteBlockedBySecurity(const char* full_path, const char** out_reason)
+{
+    if (full_path == nullptr || full_path[0] == '\0')
+    {
+        if (out_reason != nullptr)
+            *out_reason = "delete blocked (invalid path)";
+        return true;
+    }
+    if (duetos::security::CanaryMatchesPath(full_path) || duetos::security::CanaryMatchesSuspiciousExtension(full_path))
+    {
+        if (out_reason != nullptr)
+            *out_reason = "delete blocked (canary/protected)";
+        return true;
+    }
+    if (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny &&
+        duetos::security::PersistenceMatchesPath(full_path))
+    {
+        if (out_reason != nullptr)
+            *out_reason = "delete blocked (persistence policy)";
+        return true;
+    }
+    return false;
+}
+
+// Arm two-step Y-confirmation for deleting a writable ramfs entry (`/scratch`).
+// Enforces read-only directory checks, canary/persistence walls, and live node
+// mutability before arming `Pending::DeleteRamfs`.
+bool ArmDeleteRamfsRaw(u32 raw_idx)
+{
+    if (g_state.mode != Mode::Ramfs)
+        return false;
+    const duetos::fs::RamfsNode* cur = RamfsCur();
+    if (cur == nullptr)
+        return false;
+    if (!IsWritableRamfsDir(cur))
+    {
+        duetos::drivers::video::NotifyShowKind("protected system entry (read-only)",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] ramfs delete refused: read-only directory\n");
+        return false;
+    }
+
+    u32 snap_n = 0;
+    if (!duetos::fs::RamfsSnapshotWritableDir(g_ramfs_delete_snap, duetos::fs::kRamfsDynamicCap, &snap_n))
+        return false;
+    if (raw_idx >= snap_n || g_ramfs_delete_snap[raw_idx].name[0] == '\0')
+        return false;
+
+    const char* name = g_ramfs_delete_snap[raw_idx].name;
+    char full_path[128] = {};
+    if (!BuildRamfsEntryPath(name, full_path, sizeof(full_path)))
+    {
+        duetos::drivers::video::NotifyShowKind("delete blocked (invalid path)",
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    const char* block_reason = nullptr;
+    if (RamfsDeleteBlockedBySecurity(full_path, &block_reason))
+    {
+        duetos::drivers::video::NotifyShowKind(block_reason, duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] ramfs delete blocked: ");
+        duetos::arch::SerialWrite(full_path);
+        duetos::arch::SerialWrite("\n");
+        return false;
+    }
+
+    u64 nlen = 0;
+    while (nlen < duetos::fs::kRamfsDynamicNameMax && name[nlen] != '\0')
+        ++nlen;
+    const duetos::fs::RamfsNode* wsel = duetos::fs::RamfsFindWritableChild(name, nlen);
+    if (wsel == nullptr)
+    {
+        duetos::drivers::video::NotifyShowKind("entry not found", duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
+    if (!duetos::fs::RamfsIsNodeMutable(wsel))
+    {
+        duetos::drivers::video::NotifyShowKind("protected system entry (read-only)",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    g_state.pending = Pending::DeleteRamfs;
+    g_state.pending_idx = raw_idx;
+    u32 k = 0;
+    for (; k + 1u < sizeof(g_state.pending_ramfs_name) && name[k] != '\0'; ++k)
+        g_state.pending_ramfs_name[k] = name[k];
+    g_state.pending_ramfs_name[k] = '\0';
+    duetos::drivers::video::NotifyShow("press Y to delete ramfs file");
+    duetos::arch::SerialWrite("[files] ramfs delete armed: ");
+    duetos::arch::SerialWrite(full_path);
+    duetos::arch::SerialWrite("\n");
+    return true;
+}
+
+// Execute a previously armed `Pending::DeleteRamfs` after Y-confirmation.
+// Re-validates writable dir, security guards, and live mutability before unlink.
+bool ConfirmDeleteRamfs()
+{
+    char target_name[duetos::fs::kRamfsDynamicNameMax] = {};
+    u32 k = 0;
+    for (; k + 1u < sizeof(target_name) && g_state.pending_ramfs_name[k] != '\0'; ++k)
+        target_name[k] = g_state.pending_ramfs_name[k];
+    target_name[k] = '\0';
+    g_state.pending_ramfs_name[0] = '\0';
+
+    if (g_state.mode != Mode::Ramfs || target_name[0] == '\0')
+        return false;
+    const duetos::fs::RamfsNode* cur = RamfsCur();
+    if (!IsWritableRamfsDir(cur))
+    {
+        duetos::drivers::video::NotifyShowKind("protected system entry (read-only)",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    char full_path[128] = {};
+    const char* block_reason = nullptr;
+    if (!BuildRamfsEntryPath(target_name, full_path, sizeof(full_path)) ||
+        RamfsDeleteBlockedBySecurity(full_path, &block_reason))
+    {
+        duetos::drivers::video::NotifyShowKind(block_reason ? block_reason : "delete blocked",
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    const duetos::fs::RamfsNode* wsel = duetos::fs::RamfsFindWritableChild(target_name, k);
+    if (wsel != nullptr && !duetos::fs::RamfsIsNodeMutable(wsel))
+    {
+        duetos::drivers::video::NotifyShowKind("protected system entry (read-only)",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    const duetos::fs::RamfsStatus st = duetos::fs::RamfsUnlink(cur, target_name);
+    if (st == duetos::fs::RamfsStatus::Ok)
+    {
+        InvalidateQuickLookCache();
+        g_state.ramfs_selection = ux::ClampSelection(g_state.ramfs_selection, ModeCount());
+        duetos::drivers::video::NotifyShow("deleted");
+        duetos::arch::SerialWrite("[files] ramfs unlink OK\n");
+        return true;
+    }
+    if (st == duetos::fs::RamfsStatus::ReadOnly)
+    {
+        duetos::drivers::video::NotifyShowKind("protected system entry (read-only)",
+                                               duetos::drivers::video::NotifyKind::Warning);
+    }
+    else if (st == duetos::fs::RamfsStatus::NotEmpty)
+    {
+        duetos::drivers::video::NotifyShowKind("directory not empty", duetos::drivers::video::NotifyKind::Warning);
+    }
+    else
+    {
+        duetos::drivers::video::NotifyShowKind("delete failed", duetos::drivers::video::NotifyKind::Error);
+    }
+    duetos::drivers::video::SoundCueError();
+    return false;
+}
+
 // ---- Pass D toolbar click trampolines (forward-declared above
 // the constinit g_files). Each calls the mode-switch / action
 // helper directly so the click path remains independent of the
@@ -3718,7 +3962,7 @@ bool StartRenameForRawRow(u32 raw_idx)
 
 bool FilesRenameSelected()
 {
-    g_state.pending = Pending::None;
+    ClearPending();
     TypeaheadReset();
     if (ModeCount() == 0)
         return false;
@@ -3743,7 +3987,7 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
     g_state.fat_hist_pos = 0;
     g_state.trash_count = 0;
     g_state.trash_selection = 0;
-    g_state.pending = Pending::None;
+    ClearPending();
     const duetos::fs::RamfsNode* root = duetos::fs::RamfsTrustedRoot();
     if (root != nullptr)
     {
@@ -3829,7 +4073,7 @@ void FilesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
     if (dz == 0)
         return;
-    g_state.pending = Pending::None;
+    ClearPending();
     TypeaheadReset();
     const u32 n = ModeCount();
     if (n == 0)
@@ -3864,7 +4108,7 @@ bool FilesFeedArrow(bool up)
     // type-ahead buffer — keeps every confirmation flow strictly
     // modal at the caret and avoids a stale prefix after the user
     // manually repositions with the arrow keys.
-    g_state.pending = Pending::None;
+    ClearPending();
     TypeaheadReset();
     const u32 n = ModeCount();
     if (n == 0)
@@ -3924,7 +4168,7 @@ u32 FilesListVisibleRows()
 //            Kept off letters for the same reason as Delete.
 bool FilesFeedListKey(duetos::u16 code)
 {
-    g_state.pending = Pending::None;
+    ClearPending();
     TypeaheadReset();
 
     // Delete — mode-sensitive destructive action (no navigation).
@@ -3955,6 +4199,10 @@ bool FilesFeedListKey(duetos::u16 code)
                 g_state.pending_idx = raw_idx;
                 duetos::drivers::video::NotifyShow("press Y to perm-delete");
             }
+        }
+        else if (g_state.mode == Mode::Ramfs && g_state.ramfs_selection < ModeCount())
+        {
+            ArmDeleteRamfsRaw(FilteredToRaw(g_state.ramfs_selection));
         }
         return true;
     }
@@ -4005,7 +4253,7 @@ bool FilesFeedListKey(duetos::u16 code)
 void FilesFocusSearch()
 {
     TypeaheadReset();
-    g_state.pending = Pending::None;
+    ClearPending();
     g_state.filter.active = true;
     g_state.filter.focused = true;
 }
@@ -4055,7 +4303,7 @@ bool FilesFeedKey(duetos::u16 code)
             return true;
         if (g_state.pending != Pending::None)
         {
-            g_state.pending = Pending::None;
+            ClearPending();
             duetos::drivers::video::NotifyShow("cancelled");
             return true;
         }
@@ -4101,12 +4349,16 @@ bool FilesFeedChar(char c)
             case Pending::EmptyTrash:
                 EmptyTrashAll();
                 break;
+            case Pending::DeleteRamfs:
+                ConfirmDeleteRamfs();
+                break;
             default:
                 break;
             }
         }
         else
         {
+            g_state.pending_ramfs_name[0] = '\0';
             duetos::drivers::video::NotifyShow("cancelled");
         }
         return true;
@@ -4404,6 +4656,18 @@ bool FilesFeedChar(char c)
 void FilesSelfTest()
 {
     using duetos::arch::SerialWrite;
+    // Mute PC-speaker error cues while driving deliberate refusal/error paths
+    // inside the pre-clock boot self-test (each 150 ms pre-HPET PcSpeakerBeep
+    // burns ~30 s of busy-wait spin under QEMU TCG).
+    struct ScopedMuteSoundCues
+    {
+        bool prev;
+        ScopedMuteSoundCues() : prev(duetos::drivers::video::SoundCueIsEnabled())
+        {
+            duetos::drivers::video::SoundCueSetEnabled(false);
+        }
+        ~ScopedMuteSoundCues() { duetos::drivers::video::SoundCueSetEnabled(prev); }
+    } mute_cues;
     const duetos::fs::RamfsNode* root = duetos::fs::RamfsTrustedRoot();
     const u32 root_n = CountChildren(root);
     bool pass = (root != nullptr && root_n > 0);
@@ -4548,9 +4812,14 @@ void FilesSelfTest()
     if (g_state.mode != Mode::Ramfs)
         pass = false;
 
-    // Writable ramfs unlink self-test: verify protected constinit entries
-    // refuse deletion, while a transient writable file under /scratch is
-    // created, unlinked cleanly via context action 47, and selection clamped.
+    // Writable ramfs delete self-test:
+    //   1. Protected constinit entries (`/etc`) refuse RamfsUnlink, action 47,
+    //      and `kKeyDelete` without arming `Pending::DeleteRamfs`.
+    //   2. Canary/suspicious-extension entries under `/scratch` refuse to arm
+    //      deletion fail-closed.
+    //   3. A transient writable file under `/scratch` arms `Pending::DeleteRamfs`
+    //      on action 47, survives a non-Y cancel, re-arms on `kKeyDelete` with
+    //      a footer confirmation prompt, and unlinks cleanly on `'y'`.
     {
         const duetos::fs::RamfsNode* scratch = duetos::fs::RamfsWritableDir();
         if (scratch == nullptr ||
@@ -4560,51 +4829,95 @@ void FilesSelfTest()
         }
         else
         {
+            const u32 prev_depth = g_state.ramfs_depth;
+            const duetos::fs::RamfsNode* prev_stack1 = g_state.ramfs_stack[1];
+            const u32 prev_sel = g_state.ramfs_selection;
+
+            // Verify read-only trusted root refuses action 47 and kKeyDelete.
+            ClearPending();
+            g_state.ramfs_depth = 1;
+            g_state.ramfs_selection = 0;
+            FilesDispatchContextAction(47, 0);
+            if (g_state.pending != Pending::None)
+                pass = false;
+            FilesFeedListKey(duetos::drivers::input::kKeyDelete);
+            if (g_state.pending != Pending::None)
+                pass = false;
+
             const char tmp_payload[] = "tmp";
             const auto cr = duetos::fs::RamfsCreateFile(scratch, "selftest_del.txt", tmp_payload, 3);
-            if (cr != duetos::fs::RamfsStatus::Ok)
+            const auto canary_cr = duetos::fs::RamfsCreateFile(scratch, "selftest_bait.encrypted", tmp_payload, 3);
+            if (cr != duetos::fs::RamfsStatus::Ok || canary_cr != duetos::fs::RamfsStatus::Ok)
             {
+                (void)duetos::fs::RamfsUnlink(scratch, "selftest_del.txt");
+                (void)duetos::fs::RamfsUnlink(scratch, "selftest_bait.encrypted");
                 pass = false;
             }
             else
             {
-                duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
                 u32 before_n = 0;
                 const bool snap_ok =
-                    duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &before_n);
-                const u32 prev_depth = g_state.ramfs_depth;
-                const duetos::fs::RamfsNode* prev_stack1 = g_state.ramfs_stack[1];
-                const u32 prev_sel = g_state.ramfs_selection;
+                    duetos::fs::RamfsSnapshotWritableDir(g_ramfs_delete_snap, duetos::fs::kRamfsDynamicCap, &before_n);
                 g_state.ramfs_stack[1] = scratch;
                 g_state.ramfs_depth = 2;
-                g_state.ramfs_selection = before_n > 0 ? before_n - 1 : 0;
                 u32 target_row = before_n;
+                u32 canary_row = before_n;
                 if (snap_ok)
                 {
                     for (u32 i = 0; i < before_n; ++i)
                     {
-                        if (snap[i].name[0] == 's' && snap[i].name[1] == 'e')
+                        if (ux::StrEqCi(g_ramfs_delete_snap[i].name, "selftest_del.txt",
+                                        duetos::fs::kRamfsDynamicNameMax))
                         {
                             target_row = i;
-                            break;
+                        }
+                        else if (ux::StrEqCi(g_ramfs_delete_snap[i].name, "selftest_bait.encrypted",
+                                             duetos::fs::kRamfsDynamicNameMax))
+                        {
+                            canary_row = i;
                         }
                     }
                 }
-                if (!snap_ok || target_row >= before_n)
+                if (!snap_ok || target_row >= before_n || canary_row >= before_n)
                 {
                     (void)duetos::fs::RamfsUnlink(scratch, "selftest_del.txt");
+                    (void)duetos::fs::RamfsUnlink(scratch, "selftest_bait.encrypted");
                     pass = false;
                 }
                 else
                 {
-                    FilesDispatchContextAction(47, target_row);
-                    if (CountChildren(scratch) + 1 != before_n)
+                    // Canary-guarded file must fail closed without arming.
+                    FilesDispatchContextAction(47, canary_row);
+                    if (g_state.pending != Pending::None)
                         pass = false;
+
+                    // Writable user file: action 47 arms confirmation, 'n' cancels.
+                    FilesDispatchContextAction(47, target_row);
+                    if (g_state.pending != Pending::DeleteRamfs || CountChildren(scratch) != before_n)
+                        pass = false;
+                    FilesFeedChar('n');
+                    if (g_state.pending != Pending::None || CountChildren(scratch) != before_n)
+                        pass = false;
+
+                    // Keyboard Delete arms confirmation + footer prompt, 'y' unlinks.
+                    g_state.ramfs_selection = target_row;
+                    FilesFeedListKey(duetos::drivers::input::kKeyDelete);
+                    if (g_state.pending != Pending::DeleteRamfs)
+                        pass = false;
+                    RefreshFooterText();
+                    if (g_footer_text[0] != 'D') // "DELETE RAMFS: ..."
+                        pass = false;
+                    FilesFeedChar('y');
+                    if (g_state.pending != Pending::None || CountChildren(scratch) + 1 != before_n)
+                        pass = false;
+
+                    // Clean up the canary test fixture directly.
+                    (void)duetos::fs::RamfsUnlink(scratch, "selftest_bait.encrypted");
                 }
-                g_state.ramfs_stack[1] = prev_stack1;
-                g_state.ramfs_depth = prev_depth;
-                g_state.ramfs_selection = prev_sel;
             }
+            g_state.ramfs_stack[1] = prev_stack1;
+            g_state.ramfs_depth = prev_depth;
+            g_state.ramfs_selection = prev_sel;
         }
     }
 
@@ -4640,6 +4953,12 @@ void FilesSelfTest()
     FilesFeedArrow(true);
     if (g_state.pending != Pending::None)
         pass = false;
+    g_state.pending = Pending::DeleteRamfs;
+    g_state.pending_ramfs_name[0] = 'x';
+    g_state.pending_ramfs_name[1] = '\0';
+    FilesFeedArrow(false);
+    if (g_state.pending != Pending::None || g_state.pending_ramfs_name[0] != '\0')
+        pass = false;
 
     // F4 Restore key: in Trash mode with no entries it must be a
     // no-op (no crash / pending change). In Fat32 mode it must
@@ -4648,7 +4967,7 @@ void FilesSelfTest()
     g_state.mode = Mode::Trash;
     g_state.trash_count = 0;
     g_state.trash_selection = 0;
-    g_state.pending = Pending::None;
+    ClearPending();
     FilesFeedListKey(duetos::drivers::input::kKeyF4); // no-op: empty bin
     if (g_state.pending != Pending::None)
         pass = false;
@@ -5065,10 +5384,9 @@ constinit duetos::drivers::video::MenuItem kFilesTrashMenuItems[] = {
 };
 constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / sizeof(kFilesTrashMenuItems[0]);
 
-// Ramfs view: OPEN / DELETE / PROPERTIES / REFRESH. DELETE routes
-// action 47 through `fs::RamfsUnlink`, removing writable ramfs entries
-// (e.g. under `/scratch`) and clamping selection while refusing
-// protected boot-critical constinit system entries fail-closed.
+// Ramfs view (writable `/scratch`): OPEN / DELETE / PROPERTIES / REFRESH.
+// DELETE routes action 47 through the shared Y-confirmation + security-wall
+// path before invoking `fs::RamfsUnlink`.
 constinit duetos::drivers::video::MenuItem kFilesRamfsMenuItems[] = {
     {"OPEN", 37, 0, nullptr, 0},
     {"DELETE", 47, 0, nullptr, 0},
@@ -5076,6 +5394,18 @@ constinit duetos::drivers::video::MenuItem kFilesRamfsMenuItems[] = {
     {"REFRESH", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesRamfsMenuItemsN = sizeof(kFilesRamfsMenuItems) / sizeof(kFilesRamfsMenuItems[0]);
+
+// Ramfs view (read-only constinit trees): DELETE is visibly disabled so
+// operators see the read-only boundary up front; direct dispatch still
+// enforces read-only refusal fail-closed.
+constinit duetos::drivers::video::MenuItem kFilesRamfsReadOnlyMenuItems[] = {
+    {"OPEN", 37, 0, nullptr, 0},
+    {"DELETE", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
+    {"PROPERTIES", 38, 0, nullptr, 0},
+    {"REFRESH", 39, 0, nullptr, 0},
+};
+constexpr duetos::u32 kFilesRamfsReadOnlyMenuItemsN =
+    sizeof(kFilesRamfsReadOnlyMenuItems) / sizeof(kFilesRamfsReadOnlyMenuItems[0]);
 
 } // namespace
 
@@ -5194,8 +5524,9 @@ bool FilesOnRightClick(duetos::u32 sx, duetos::u32 sy)
     // Non-FAT views each get a menu tuned to what the backing
     // store actually supports:
     //   DuetFS — read-only browse mount: OPEN/PROPERTIES/REFRESH.
-    //   Ramfs  — read-only constinit: OPEN/(DELETE disabled)/
-    //            PROPERTIES/REFRESH.
+    //   Ramfs  — writable `/scratch` enables DELETE (Y-confirmed +
+    //            security-guarded RamfsUnlink); read-only constinit
+    //            system trees show DELETE disabled.
     //   Trash  — full lifecycle: OPEN/RESTORE/DELETE FOREVER/
     //            PROPERTIES/REFRESH.
     // FilesRowAt is mode-agnostic; empty space falls back to the
@@ -5214,8 +5545,9 @@ bool FilesOnRightClick(duetos::u32 sx, duetos::u32 sy)
         }
         else if (g_state.mode == Mode::Ramfs)
         {
-            items = kFilesRamfsMenuItems;
-            count = kFilesRamfsMenuItemsN;
+            const bool writable_dir = IsWritableRamfsDir(RamfsCur());
+            items = writable_dir ? kFilesRamfsMenuItems : kFilesRamfsReadOnlyMenuItems;
+            count = writable_dir ? kFilesRamfsMenuItemsN : kFilesRamfsReadOnlyMenuItemsN;
         }
         duetos::drivers::video::MenuOpen(items, count, sx, sy, gctx);
         duetos::arch::SerialWrite("[files] generic context menu opened mode=");
@@ -5292,68 +5624,17 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         duetos::arch::SerialWrite("[files] trash perm-delete armed via context menu\n");
         return;
     }
-    // Ramfs DELETE (47): unlink writable ramfs entries via RamfsUnlink
-    // and refresh UI/selection; protected constinit system entries return
-    // RamfsStatus::ReadOnly and surface a clear status notification.
-    // On `/scratch`, snapshot under `g_ramfs_mut_lock` via
-    // `fs::RamfsSnapshotWritableDir` so we never read `cur->children[ctx]->name`
-    // unlocked across SMP cores.
+    // Ramfs DELETE (47): arm Y-confirmed unlink for writable `/scratch`
+    // entries via `ArmDeleteRamfsRaw` (enforcing read-only checks, canary
+    // and persistence walls, and live node mutability under `g_ramfs_mut_lock`).
     if (action == 47)
     {
         if (g_state.mode != Mode::Ramfs)
             return;
-        const duetos::fs::RamfsNode* cur = RamfsCur();
-        if (cur == nullptr)
-            return;
-        char target_name[duetos::fs::kRamfsDynamicNameMax] = {};
-        if (IsWritableRamfsDir(cur))
-        {
-            duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
-            u32 snap_n = 0;
-            if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n))
-                return;
-            if (ctx >= snap_n || snap[ctx].name[0] == '\0')
-                return;
-            u32 k = 0;
-            for (; k + 1 < sizeof(target_name) && snap[ctx].name[k] != '\0'; ++k)
-                target_name[k] = snap[ctx].name[k];
-            target_name[k] = '\0';
-        }
-        else
-        {
-            if (cur->children == nullptr)
-                return;
-            const u32 raw_n = CountChildren(cur);
-            if (ctx >= raw_n || cur->children[ctx] == nullptr || cur->children[ctx]->name == nullptr)
-                return;
-            u32 k = 0;
-            for (; k + 1 < sizeof(target_name) && cur->children[ctx]->name[k] != '\0'; ++k)
-                target_name[k] = cur->children[ctx]->name[k];
-            target_name[k] = '\0';
-        }
-        const duetos::fs::RamfsStatus st = duetos::fs::RamfsUnlink(cur, target_name);
-        if (st == duetos::fs::RamfsStatus::Ok)
-        {
-            const u32 c = ModeCount();
-            if (c == 0)
-                g_state.ramfs_selection = 0;
-            else if (g_state.ramfs_selection >= c)
-                g_state.ramfs_selection = c - 1;
-            duetos::drivers::video::NotifyShow("deleted");
-            duetos::arch::SerialWrite("[files] ramfs unlink OK\n");
-        }
-        else if (st == duetos::fs::RamfsStatus::ReadOnly)
-        {
-            duetos::drivers::video::NotifyShow("protected system entry (read-only)");
-        }
-        else if (st == duetos::fs::RamfsStatus::NotEmpty)
-        {
-            duetos::drivers::video::NotifyShow("directory not empty");
-        }
-        else
-        {
-            duetos::drivers::video::NotifyShow("delete failed");
-        }
+        duetos::u32 vis_idx = 0;
+        if (RawToFiltered(ctx, &vis_idx))
+            g_state.ramfs_selection = vis_idx;
+        ArmDeleteRamfsRaw(ctx);
         return;
     }
     // Generic non-FAT context actions (37 OPEN / 38 PROPERTIES /

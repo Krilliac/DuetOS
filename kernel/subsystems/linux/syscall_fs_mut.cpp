@@ -15,6 +15,7 @@
  *   - faccessat / faccessat2 / fchmodat / fchmodat2 / fchownat / futimesat
  */
 
+#include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "fs/duetfs.h"
@@ -227,6 +228,9 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
 
 i64 MkdirCanonical(core::Process* p, const char* canon)
 {
+    if (LinuxCgroupIsPath(canon))
+        return LinuxCgroupMkdir(p, canon);
+
     if (!RequireFsWrite(p))
         return kEACCES;
 
@@ -291,6 +295,9 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
 
 i64 RmdirCanonical(core::Process* p, const char* canon)
 {
+    if (LinuxCgroupIsPath(canon))
+        return LinuxCgroupRmdir(p, canon);
+
     if (!RequireFsWrite(p))
         return kEACCES;
 

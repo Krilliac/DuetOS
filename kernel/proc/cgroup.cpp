@@ -858,6 +858,47 @@ CgroupStatus CgroupTableAttachPid(CgroupTable* table, u32 cgroup_id, u32 pid)
     return CgroupStatus::Ok;
 }
 
+bool CgroupTableCanForkPid(const CgroupTable* table, u32 parent_pid)
+{
+    if (table == nullptr || !table->initialized || parent_pid == 0u)
+    {
+        return true;
+    }
+    const u32 parent_slot = FindPidSlot(table, parent_pid);
+    if (parent_slot == kCgroupMaxPids)
+    {
+        return true; // unattached parent is not constrained by a cgroup pids.max
+    }
+    if (table->stats.active_pids >= kCgroupMaxPids)
+    {
+        return false;
+    }
+
+    u32 cur = table->pids[parent_slot].cgroup_id;
+    if (!IsValidActiveNode(table, cur))
+    {
+        return true;
+    }
+    for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+    {
+        const CgroupNode& anc = table->nodes[cur];
+        if (anc.pids_current == kMaxU32)
+        {
+            return false;
+        }
+        if (anc.pids_max != kCgroupUnlimitedPids && anc.pids_current >= anc.pids_max)
+        {
+            return false;
+        }
+        if (cur == kCgroupRootId || anc.parent_id == kCgroupInvalidId)
+        {
+            break;
+        }
+        cur = anc.parent_id;
+    }
+    return true;
+}
+
 CgroupStatus CgroupTableForkPid(CgroupTable* table, u32 parent_pid, u32 child_pid)
 {
     if (table == nullptr || !table->initialized || parent_pid == 0u || child_pid == 0u)
@@ -1449,6 +1490,13 @@ CgroupStatus CgroupAttachPid(u32 cgroup_id, u32 pid)
     return CgroupTableAttachPid(&g_cgroup_table, cgroup_id, pid);
 }
 
+bool CgroupCanForkPid(u32 parent_pid)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTableCanForkPid(&g_cgroup_table, parent_pid);
+}
+
 CgroupStatus CgroupForkPid(u32 parent_pid, u32 child_pid)
 {
     CgroupLockGuard guard(g_cgroup_lock);
@@ -1545,6 +1593,22 @@ CgroupStats CgroupGetStats()
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
     return CgroupTableGetStats(&g_cgroup_table);
+}
+
+const CgroupTable* CgroupDefaultTableIdentity()
+{
+    return &g_cgroup_table;
+}
+
+i64 CgroupWithDefaultTableLocked(CgroupTableVisitorFn fn, void* ctx)
+{
+    if (fn == nullptr)
+    {
+        return -22; // -EINVAL
+    }
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return fn(&g_cgroup_table, ctx);
 }
 
 // ===========================================================================

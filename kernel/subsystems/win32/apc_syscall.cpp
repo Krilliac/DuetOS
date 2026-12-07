@@ -25,10 +25,12 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "syscall/syscall.h"
+#include "util/nospec.h"
 
 namespace duetos::subsystems::win32
 {
@@ -59,7 +61,96 @@ bool TidIsSelfSentinel(u64 tid)
     return false;
 }
 
+// Resolve a user-supplied Win32 thread target in `caller`:
+//   - self pseudo-handles (0, -1, -2, 0xFFFFFFFF, 0xFFFFFFFE) -> calling task
+//   - local CreateThread handle (`kWin32ThreadBase..+kWin32ThreadCap`) ->
+//     live, open, non-creating, non-exited thread's scheduler TID
+//   - raw same-process scheduler TID -> verified live & owned by `caller`
+// Rejects closed/exited handles, foreign-process TIDs, kernel tasks, and ~0ULL.
+bool ResolveSameProcessTargetTid(core::Process* caller, u64 raw_target, u64 self_tid, u64* out_tid)
+{
+    using ::duetos::core::Process;
+
+    if (caller == nullptr || out_tid == nullptr || self_tid == ~u64(0))
+    {
+        return false;
+    }
+    if (TidIsSelfSentinel(raw_target))
+    {
+        *out_tid = self_tid;
+        return true;
+    }
+    if (raw_target >= Process::kWin32ThreadBase && raw_target < Process::kWin32ThreadBase + Process::kWin32ThreadCap)
+    {
+        const u64 slot = util::MaskedIndex(raw_target - Process::kWin32ThreadBase, Process::kWin32ThreadCap);
+        bool slot_in_use = false;
+        bool slot_usable = false;
+        u64 resolved_tid = 0;
+        {
+            sync::SpinLockGuard guard(caller->win32_thread_lock);
+            const auto& h = caller->win32_threads[slot];
+            slot_in_use = h.in_use;
+            slot_usable = h.in_use && h.handle_open && !h.creating && !h.exited;
+            if (slot_usable)
+            {
+                resolved_tid = h.tid;
+            }
+        }
+        if (slot_in_use)
+        {
+            if (!slot_usable || resolved_tid == 0 || resolved_tid == ~u64(0))
+            {
+                return false;
+            }
+            if (resolved_tid != self_tid && !sched::SchedTaskBelongsToProcessByTid(resolved_tid, caller))
+            {
+                return false;
+            }
+            *out_tid = resolved_tid;
+            return true;
+        }
+        // Slot not occupied: fall through to raw TID check only if a live
+        // same-process scheduler TID legitimately falls in this numeric band.
+    }
+    if (raw_target == self_tid)
+    {
+        *out_tid = self_tid;
+        return true;
+    }
+    if (raw_target == ~u64(0) || !sched::SchedTaskBelongsToProcessByTid(raw_target, caller))
+    {
+        return false;
+    }
+    *out_tid = raw_target;
+    return true;
+}
+
+// Pack all live APC slots to the front `[0 .. live_count - 1]` preserving their
+// exact enqueue order, and zero vacated tail slots. Guarantees strict FIFO
+// ordering across interleaved multi-thread enqueues and drains without needing
+// extra ring pointers on `core::Process`. Caller MUST hold `ApcLockFor(proc)`.
+u32 CompactApcSlotsLocked(core::Process* proc)
+{
+    u32 write_idx = 0;
+    for (u32 read_idx = 0; read_idx < core::Process::kApcSlotCap; ++read_idx)
+    {
+        if (proc->apc_slots[read_idx].in_use != 0)
+        {
+            if (write_idx != read_idx)
+            {
+                proc->apc_slots[write_idx] = proc->apc_slots[read_idx];
+                proc->apc_slots[read_idx] = core::Process::ApcSlot{};
+            }
+            ++write_idx;
+        }
+    }
+    return write_idx;
+}
+
 } // namespace
+
+// Forward declaration for Coordinator-optional header hook (`apc_syscall.h`).
+u32 CountPendingUserApcsForCurrentTask();
 
 void DoQueueUserApc(arch::TrapFrame* frame)
 {
@@ -79,7 +170,7 @@ void DoQueueUserApc(arch::TrapFrame* frame)
         return;
     }
 
-    u64 target_tid = frame->rdi;
+    const u64 raw_target = frame->rdi;
     const u64 pfn = frame->rsi;
     const u64 data = frame->rdx;
     // Nt-style three-arg APC payload — SystemArgument1 / SystemArgument2.
@@ -90,48 +181,41 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     const u64 arg1 = frame->r10;
     const u64 arg2 = frame->r8;
 
-    if (pfn == 0)
+    if (pfn == 0 || !mm::IsUserAddressRangeForMode(pfn, 1, caller->user_is_pe32))
     {
         frame->rax = kBadResult;
         return;
     }
 
-    if (TidIsSelfSentinel(target_tid))
-        target_tid = ::duetos::sched::CurrentTaskId();
-
-    // Resolve the target tid to a live task and verify same-process.
-    // Cross-process is GAP — drop with -1 so the caller's fallback
-    // path (synchronous polling) runs.
-    if (target_tid != ::duetos::sched::CurrentTaskId())
+    const u64 self_tid = ::duetos::sched::CurrentTaskId();
+    u64 target_tid = 0;
+    if (!ResolveSameProcessTargetTid(caller, raw_target, self_tid, &target_tid))
     {
-        if (!::duetos::sched::SchedTaskBelongsToProcessByTid(target_tid, caller))
+        // Closed/dead handle, foreign-process TID, or kernel-only task — refuse.
+        frame->rax = kBadResult;
+        return;
+    }
+
+    // Compact any holes left by earlier drains and append at the tail so
+    // per-thread delivery order is strictly FIFO even across interleaved
+    // multi-thread enqueues and drains.
+    {
+        ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
+        const u32 tail = CompactApcSlotsLocked(caller);
+        if (tail < Process::kApcSlotCap)
         {
-            // Cross-process or kernel-only task — refuse.
-            frame->rax = kBadResult;
+            caller->apc_slots[tail].target_tid = target_tid;
+            caller->apc_slots[tail].pfn = pfn;
+            caller->apc_slots[tail].data = data;
+            caller->apc_slots[tail].arg1 = arg1;
+            caller->apc_slots[tail].arg2 = arg2;
+            caller->apc_slots[tail].in_use = 1;
+            frame->rax = 0;
             return;
         }
     }
 
-    // Find a free slot in the target process's queue.
-    {
-        ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
-        for (u32 i = 0; i < Process::kApcSlotCap; ++i)
-        {
-            if (caller->apc_slots[i].in_use == 0)
-            {
-                caller->apc_slots[i].target_tid = target_tid;
-                caller->apc_slots[i].pfn = pfn;
-                caller->apc_slots[i].data = data;
-                caller->apc_slots[i].arg1 = arg1;
-                caller->apc_slots[i].arg2 = arg2;
-                caller->apc_slots[i].in_use = 1;
-                frame->rax = 0;
-                return;
-            }
-        }
-    }
-
-    // Queue full. The user-space queue acts as overflow buffer.
+    // Queue full. The user-space queue acts as overflow buffer for self-APCs.
     frame->rax = kBadResult;
 }
 
@@ -162,14 +246,33 @@ void DoDrainUserApc(arch::TrapFrame* frame)
     }
 
     const u64 self_tid = ::duetos::sched::CurrentTaskId();
+    if (self_tid == ~u64(0))
+    {
+        frame->rax = kBadResult;
+        return;
+    }
+
+    // Fail-fast probe of every non-null user destination BEFORE destructively
+    // popping a queued APC so bad/unmapped pointers never drop pending APCs.
+    if (!::duetos::mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_pfn_out), sizeof(u64)) ||
+        !::duetos::mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_data_out), sizeof(u64)) ||
+        (user_arg1_out != 0 &&
+         !::duetos::mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_arg1_out), sizeof(u64))) ||
+        (user_arg2_out != 0 &&
+         !::duetos::mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_arg2_out), sizeof(u64))))
+    {
+        frame->rax = kBadResult;
+        return;
+    }
 
     bool found = false;
     u64 pfn = 0;
     u64 data = 0;
     u64 arg1 = 0;
     u64 arg2 = 0;
-    // Pop in registration order under the APC spinlock, then drop the lock
-    // before CopyToUser so a page fault never runs with a spinlock held.
+    // Pop oldest matching entry (strict FIFO) and shift subsequent entries left
+    // under the APC spinlock, then drop the lock before CopyToUser so a page
+    // fault never runs with a spinlock held.
     {
         ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
         for (u32 i = 0; i < Process::kApcSlotCap; ++i)
@@ -180,12 +283,11 @@ void DoDrainUserApc(arch::TrapFrame* frame)
                 data = caller->apc_slots[i].data;
                 arg1 = caller->apc_slots[i].arg1;
                 arg2 = caller->apc_slots[i].arg2;
-                caller->apc_slots[i].in_use = 0;
-                caller->apc_slots[i].pfn = 0;
-                caller->apc_slots[i].data = 0;
-                caller->apc_slots[i].arg1 = 0;
-                caller->apc_slots[i].arg2 = 0;
-                caller->apc_slots[i].target_tid = 0;
+                for (u32 j = i + 1; j < Process::kApcSlotCap; ++j)
+                {
+                    caller->apc_slots[j - 1] = caller->apc_slots[j];
+                }
+                caller->apc_slots[Process::kApcSlotCap - 1] = Process::ApcSlot{};
                 found = true;
                 break;
             }
@@ -224,25 +326,35 @@ void DoDrainUserApc(arch::TrapFrame* frame)
     frame->rax = 0;
 }
 
-bool HasPendingUserApcForCurrentTask()
+u32 CountPendingUserApcsForCurrentTask()
 {
     using ::duetos::core::Process;
 
     Process* caller = ::duetos::core::CurrentProcess();
     if (caller == nullptr)
     {
-        return false;
+        return 0;
     }
     const u64 self_tid = ::duetos::sched::CurrentTaskId();
+    if (self_tid == ~u64(0))
+    {
+        return 0;
+    }
+    u32 pending = 0;
     ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
     for (u32 i = 0; i < Process::kApcSlotCap; ++i)
     {
         if (caller->apc_slots[i].in_use != 0 && caller->apc_slots[i].target_tid == self_tid)
         {
-            return true;
+            ++pending;
         }
     }
-    return false;
+    return pending;
+}
+
+bool HasPendingUserApcForCurrentTask()
+{
+    return CountPendingUserApcsForCurrentTask() != 0;
 }
 
 } // namespace duetos::subsystems::win32

@@ -3,6 +3,7 @@
 #include "util/types.h"
 #include "fs/exfat.h"
 #include "fs/fat32.h"
+#include "fs/path_limits.h"
 #include "fs/ramfs.h"
 
 /*
@@ -218,7 +219,7 @@ u64 VfsNodeSize(const VfsNode& n);
 
 /// Standard POSIX `NAME_MAX`: maximum length in bytes of a single VFS path
 /// component (excluding the terminating NUL).
-inline constexpr u32 kVfsNameMax = 255;
+inline constexpr u32 kVfsNameMax = kVfsMaxComponentLen;
 
 /// Backend-neutral directory entry returned by `VfsListDir`.
 struct VfsDirEntry

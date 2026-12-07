@@ -389,4 +389,154 @@ constexpr FastpathDecision EvaluateLocalFastpath(const LocalFastpathInput& in)
     return FastpathDecision::EligibleLocalFastpath;
 }
 
+// ---------------------------------------------------------------------------
+// SMP-safe deferred-zombie handoff invariants (Wave 22 reaper-race fix)
+// ---------------------------------------------------------------------------
+//
+// `SchedExitTerminal` publishes the outgoing Dead task into the per-CPU
+// `ctxsw_dying_task_to_zombie` slot under `g_sched_lock` + `IF=0` and enters
+// `ScheduleLockedHandoff` without releasing `g_sched_lock`.
+//
+// `SchedFinishTaskSwitch` releases any inner handed-off locks
+// (`0 .. lock_count - 2`, keeping `IF=0`), then BEFORE releasing the outermost
+// `g_sched_lock` (`locks_lifo[lock_count - 1]`), atomically drains
+// `ctxsw_dying_task_to_zombie` under `IF=0` + `g_sched_lock`, marks
+// `zombie_queued = true`, enqueues onto `g_zombies`, wakes `g_reaper_wq`, and
+// ONLY THEN releases `g_sched_lock` (restoring `resumed_lock_rflags`).
+//
+// Closing the unlocked `IF=1` gap between lock release and slot drain prevents
+// a timer IRQ preemption from double-draining the same `Task*` and feeding a
+// freed, `0xDE`-poisoned `Task*` to `ReaperMain`.
+
+enum class DyingSlotPublishVerdict : u8
+{
+    AllowPublish = 0,
+    MissingSchedLock = 1,
+    IrqNotMasked = 2,
+    SlotAlreadyOccupied = 3,
+    TaskNotDead = 4,
+    AlreadyZombieQueued = 5,
+};
+
+struct DyingSlotPublishInput
+{
+    bool holds_global_sched;
+    bool irq_masked;
+    bool slot_occupied;
+    bool task_is_dead;
+    bool already_zombie_queued;
+};
+
+/// Validate `SchedExitTerminal`'s publication of a dying task into the per-CPU
+/// `ctxsw_dying_task_to_zombie` slot prior to `ScheduleLockedHandoff`.
+constexpr DyingSlotPublishVerdict EvaluateDyingSlotPublish(const DyingSlotPublishInput& in)
+{
+    if (!in.holds_global_sched)
+    {
+        return DyingSlotPublishVerdict::MissingSchedLock;
+    }
+    if (!in.irq_masked)
+    {
+        return DyingSlotPublishVerdict::IrqNotMasked;
+    }
+    if (in.slot_occupied)
+    {
+        return DyingSlotPublishVerdict::SlotAlreadyOccupied;
+    }
+    if (!in.task_is_dead)
+    {
+        return DyingSlotPublishVerdict::TaskNotDead;
+    }
+    if (in.already_zombie_queued)
+    {
+        return DyingSlotPublishVerdict::AlreadyZombieQueued;
+    }
+    return DyingSlotPublishVerdict::AllowPublish;
+}
+
+enum class DyingSlotDrainVerdict : u8
+{
+    EmptyNoOp = 0,
+    DrainAndQueue = 1,
+    MissingSchedLock = 2,
+    InnerLockStillHeld = 3,
+    IrqNotMasked = 4,
+    DyingStillCurrent = 5,
+    TaskNotDead = 6,
+    DuplicateZombieQueued = 7,
+};
+
+struct DyingSlotDrainInput
+{
+    bool slot_occupied;
+    bool holds_global_sched;
+    bool inner_lock_held;
+    bool irq_masked;
+    bool dying_is_dead;
+    bool already_zombie_queued;
+    bool dying_is_current;
+};
+
+/// Validate `SchedFinishTaskSwitch`'s drain of `ctxsw_dying_task_to_zombie`.
+/// Must execute after inner locks (`0 .. lock_count - 2`) are released and
+/// BEFORE releasing the outermost `g_sched_lock`, with `IF=0` still masked.
+constexpr DyingSlotDrainVerdict EvaluateDyingSlotDrain(const DyingSlotDrainInput& in)
+{
+    if (!in.holds_global_sched)
+    {
+        return DyingSlotDrainVerdict::MissingSchedLock;
+    }
+    if (in.inner_lock_held)
+    {
+        return DyingSlotDrainVerdict::InnerLockStillHeld;
+    }
+    if (!in.irq_masked)
+    {
+        return DyingSlotDrainVerdict::IrqNotMasked;
+    }
+    if (!in.slot_occupied)
+    {
+        return DyingSlotDrainVerdict::EmptyNoOp;
+    }
+    if (in.dying_is_current)
+    {
+        return DyingSlotDrainVerdict::DyingStillCurrent;
+    }
+    if (!in.dying_is_dead)
+    {
+        return DyingSlotDrainVerdict::TaskNotDead;
+    }
+    if (in.already_zombie_queued)
+    {
+        return DyingSlotDrainVerdict::DuplicateZombieQueued;
+    }
+    return DyingSlotDrainVerdict::DrainAndQueue;
+}
+
+struct ReaperTeardownInput
+{
+    bool task_is_dead;
+    bool zombie_queued;
+    bool owned_internal_mutexes_zero;
+    bool still_in_dying_slot;
+    bool still_current_or_on_runq;
+};
+
+/// Validate the complete 3-stage zombie handoff contract across
+/// `SchedExitTerminal` -> `SchedFinishTaskSwitch` -> `ReaperMain`.
+constexpr bool CtxswZombieHandoffCheck(const DyingSlotPublishInput& publish_in, const DyingSlotDrainInput& drain_in,
+                                       const ReaperTeardownInput& reaper_in)
+{
+    if (EvaluateDyingSlotPublish(publish_in) != DyingSlotPublishVerdict::AllowPublish)
+    {
+        return false;
+    }
+    if (EvaluateDyingSlotDrain(drain_in) != DyingSlotDrainVerdict::DrainAndQueue)
+    {
+        return false;
+    }
+    return reaper_in.task_is_dead && reaper_in.zombie_queued && reaper_in.owned_internal_mutexes_zero &&
+           !reaper_in.still_in_dying_slot && !reaper_in.still_current_or_on_runq;
+}
+
 } // namespace duetos::sched::b2

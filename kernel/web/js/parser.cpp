@@ -126,6 +126,7 @@ struct ParseRecurseGuard
 // when the coarse depth backstop is exceeded. Callers MUST bail to nullptr.
 bool ParseStackExhausted(Parser& p)
 {
+#if defined(__clang__) || defined(__GNUC__)
     const u64 fr = reinterpret_cast<u64>(__builtin_frame_address(0));
     if (fr >= mm::kKernelStackArenaBase && fr < mm::kKernelStackArenaBase + mm::kKernelStackArenaBytes)
     {
@@ -137,12 +138,21 @@ bool ParseStackExhausted(Parser& p)
             return true;
         }
     }
+#endif
     if (p.parseDepth >= kMaxParseDepth)
     {
         p.Fail("parse nesting too deep");
         return true;
     }
     return false;
+}
+
+// ES5+ IdentifierName: ordinary identifier or any keyword token, valid as a
+// property name after `.` or as an object-literal property / method key.
+bool IsIdentName(Tok k)
+{
+    return k == Tok::Ident ||
+           (static_cast<u8>(k) >= static_cast<u8>(Tok::KwVar) && static_cast<u8>(k) <= static_cast<u8>(Tok::KwThrow));
 }
 
 // Forward decls.
@@ -314,6 +324,7 @@ AstNode* ParseObjectLit(Parser& p)
         keys[c] = nullptr;
         keyLens[c] = 0;
         keyExprs[c] = nullptr;
+        bool isPlainIdentKey = false;
         if (p.Is(Tok::LBracket))
         {
             p.Adv(); // '['
@@ -330,8 +341,9 @@ AstNode* ParseObjectLit(Parser& p)
             keyLens[c] = p.Cur().strLen;
             p.Adv();
         }
-        else if (p.Is(Tok::Ident))
+        else if (IsIdentName(p.Kind()))
         {
+            isPlainIdentKey = p.Is(Tok::Ident);
             keys[c] = p.Cur().start;
             keyLens[c] = p.Cur().len;
             p.Adv();
@@ -366,6 +378,16 @@ AstNode* ParseObjectLit(Parser& p)
             if (!p.ok)
                 return nullptr;
             vals[c] = fn;
+        }
+        else if (isPlainIdentKey && (p.Is(Tok::Comma) || p.Is(Tok::RBrace)))
+        {
+            // ES6 property shorthand: `{ x, y }` => `{ x: x, y: y }`.
+            AstNode* id = p.Node(Ast::Ident);
+            if (!id)
+                return nullptr;
+            id->str = keys[c];
+            id->strLen = keyLens[c];
+            vals[c] = id;
         }
         else
         {
@@ -407,9 +429,10 @@ AstNode* ParseObjectLit(Parser& p)
 }
 
 // Detect an arrow function: `( params ) =>` or `ident =>`.
+// ES2023 §15.3 enforces `[no LineTerminator here]` before `=>`.
 bool LooksLikeArrow(Parser& p)
 {
-    if (p.Is(Tok::Ident) && p.Peek(1).kind == Tok::Arrow)
+    if (p.Is(Tok::Ident) && p.Peek(1).kind == Tok::Arrow && !p.Peek(1).newlineBefore)
         return true;
     if (!p.Is(Tok::LParen))
         return false;
@@ -424,7 +447,10 @@ bool LooksLikeArrow(Parser& p)
         {
             depth--;
             if (depth == 0)
-                return p.t[i + 1 < p.n ? i + 1 : i].kind == Tok::Arrow;
+            {
+                const Token& next = p.t[i + 1 < p.n ? i + 1 : i];
+                return next.kind == Tok::Arrow && !next.newlineBefore;
+            }
         }
         else if (k == Tok::Eof)
             return false;
@@ -729,7 +755,7 @@ AstNode* ParseNewExpr(Parser& p)
         if (p.Is(Tok::Dot))
         {
             p.Adv();
-            if (!p.Is(Tok::Ident))
+            if (!IsIdentName(p.Kind()))
             {
                 p.Fail("expected property name after '.'");
                 return nullptr;
@@ -782,7 +808,7 @@ AstNode* ParsePostfix(Parser& p)
         if (p.Is(Tok::Dot))
         {
             p.Adv();
-            if (!p.Is(Tok::Ident))
+            if (!IsIdentName(p.Kind()))
             {
                 p.Fail("expected property name after '.'");
                 return nullptr;

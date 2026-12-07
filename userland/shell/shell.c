@@ -159,10 +159,19 @@ static int split_pipeline_stages(char* buf, char** stages, int max_stages, int* 
 
 static int is_builtin_stage(const char* stage)
 {
-    if (strcmp(stage, "help") == 0 || strcmp(stage, "pid") == 0 || strcmp(stage, "exit") == 0)
+    if (strcmp(stage, "help") == 0 || strcmp(stage, "pid") == 0 || strcmp(stage, "exit") == 0 ||
+        strcmp(stage, "tty") == 0 || strcmp(stage, "pwd") == 0 || strcmp(stage, "whoami") == 0 ||
+        strcmp(stage, "clear") == 0)
+    {
         return 1;
+    }
     if (stage[0] == 'e' && stage[1] == 'c' && stage[2] == 'h' && stage[3] == 'o' &&
         (stage[4] == ' ' || stage[4] == '\t' || stage[4] == '\0'))
+    {
+        return 1;
+    }
+    if (stage[0] == 'u' && stage[1] == 'n' && stage[2] == 'a' && stage[3] == 'm' && stage[4] == 'e' &&
+        (stage[5] == ' ' || stage[5] == '\t' || stage[5] == '\0'))
     {
         return 1;
     }
@@ -173,13 +182,71 @@ static int run_builtin_stage(const char* stage, unsigned long out_handle, int in
 {
     if (strcmp(stage, "help") == 0)
     {
-        put_str_to(out_handle, "commands: help, pid, echo <args>, exit, <path> [args...] [| <cmd> ...]\n");
+        put_str_to(out_handle,
+                   "commands: help, pid, echo <args>, exit, tty, pwd, whoami, uname [-a|-s|-r|-m|-n], clear, "
+                   "<path> [args...] [| <cmd> ...]\n");
         return 0;
     }
     if (strcmp(stage, "pid") == 0)
     {
         put_int_to(out_handle, getpid());
         put_str_to(out_handle, "\n");
+        return 0;
+    }
+    if (strcmp(stage, "tty") == 0)
+    {
+        unsigned long stdin_h = duet_get_inherited_std(STDIN_FILENO);
+        if (stdin_h == 0)
+        {
+            put_str_to(out_handle, "/dev/tty\n");
+        }
+        else
+        {
+            /* Inherited PTY slave handles are non-zero and attach across the
+             * interactive std streams (shared handle or all 3 std streams).
+             * A pipeline-redirected stdin has stdin_h != stdout_h and stderr_h == 0. */
+            unsigned long stdout_h = duet_get_inherited_std(STDOUT_FILENO);
+            unsigned long stderr_h = duet_get_inherited_std(STDERR_FILENO);
+            if (stdin_h == stdout_h || (stdout_h != 0 && stderr_h != 0))
+                put_str_to(out_handle, "/dev/pts/0\n");
+            else
+                put_str_to(out_handle, "not a tty\n");
+        }
+        return 0;
+    }
+    if (strcmp(stage, "pwd") == 0)
+    {
+        put_str_to(out_handle, "/\n");
+        return 0;
+    }
+    if (strcmp(stage, "whoami") == 0)
+    {
+        put_str_to(out_handle, "root\n");
+        return 0;
+    }
+    if (strcmp(stage, "clear") == 0)
+    {
+        put_str_to(out_handle, "\x1b[2J\x1b[H");
+        return 0;
+    }
+    if (stage[0] == 'u' && stage[1] == 'n' && stage[2] == 'a' && stage[3] == 'm' && stage[4] == 'e' &&
+        (stage[5] == ' ' || stage[5] == '\t' || stage[5] == '\0'))
+    {
+        const char* opt = &stage[5];
+        while (*opt == ' ' || *opt == '\t')
+            ++opt;
+        if (*opt == '\0' || strcmp(opt, "-s") == 0)
+            put_str_to(out_handle, "DuetOS\n");
+        else if (strcmp(opt, "-n") == 0)
+            put_str_to(out_handle, "duetos\n");
+        else if (strcmp(opt, "-r") == 0)
+            put_str_to(out_handle, "0.1.0\n");
+        else if (strcmp(opt, "-m") == 0)
+            put_str_to(out_handle, "x86_64\n");
+        else if (strcmp(opt, "-a") == 0)
+            put_str_to(out_handle, "DuetOS duetos 0.1.0 x86_64\n");
+        else
+            put_str_to(out_handle, "usage: uname [-a|-s|-r|-m|-n]\n");
         return 0;
     }
     if (stage[0] == 'e' && stage[1] == 'c' && stage[2] == 'h' && stage[3] == 'o' &&
@@ -519,6 +586,12 @@ static int dispatch(const char* raw_line)
     return 0;
 }
 
+static int is_valid_utf8_byte(unsigned char uc)
+{
+    /* RFC 3629: continuation bytes 0x80..0xBF, lead bytes 0xC2..0xF4. */
+    return (uc >= 0x80u && uc <= 0xBFu) || (uc >= 0xC2u && uc <= 0xF4u);
+}
+
 int main(void)
 {
     put_str("DuetOS userland shell v0\n");
@@ -535,6 +608,9 @@ int main(void)
      * echo so the prompt redraw is visible to the user. */
     char line[256];
     size_t pos = 0;
+    int prev_cr = 0;
+    /* ANSI escape state: 0=ground, 1=saw ESC, 2=inside CSI (`ESC [`), 3=inside SS3 (`ESC O`). */
+    int esc_state = 0;
     put_str("duet$ ");
     for (;;)
     {
@@ -551,8 +627,53 @@ int main(void)
         for (ssize_t i = 0; i < n; ++i)
         {
             const char c = chunk[i];
+            const unsigned char uc = (unsigned char)c;
+
+            if (esc_state != 0 && c != '\x03')
+            {
+                prev_cr = 0;
+                if (esc_state == 1)
+                {
+                    if (c == '[')
+                        esc_state = 2;
+                    else if (c == 'O')
+                        esc_state = 3;
+                    else
+                        esc_state = 0;
+                }
+                else if (esc_state == 2)
+                {
+                    if (uc >= 0x40u && uc <= 0x7Eu)
+                        esc_state = 0;
+                    else if (uc == 0x1Bu)
+                        esc_state = 1;
+                    else if (!(uc >= 0x20u && uc <= 0x3Fu))
+                        esc_state = 0;
+                }
+                else
+                {
+                    esc_state = 0;
+                }
+                continue;
+            }
+            if (uc == 0x1Bu)
+            {
+                prev_cr = 0;
+                esc_state = 1;
+                continue;
+            }
+            if (c == '\x03')
+                esc_state = 0;
+
+            if (c == '\n' && prev_cr)
+            {
+                /* Absorb LF immediately following CR from CRLF PTY/serial input. */
+                prev_cr = 0;
+                continue;
+            }
             if (c == '\n' || c == '\r')
             {
+                prev_cr = (c == '\r') ? 1 : 0;
                 /* Echo the newline so the next prompt starts
                  * on a fresh line, then dispatch + reprompt. */
                 put_str("\n");
@@ -565,22 +686,86 @@ int main(void)
             }
             else if (c == '\x7F' || c == '\b')
             {
+                prev_cr = 0;
                 if (pos > 0)
                 {
+                    /* Pop full UTF-8 codepoint (continuation bytes 0x80..0xBF + lead byte). */
+                    while (pos > 1 && (((unsigned char)line[pos - 1]) & 0xC0u) == 0x80u)
+                        --pos;
                     --pos;
                     /* Visual erase: backspace, space, backspace. */
                     put_str("\b \b");
                 }
             }
-            else if (pos + 1 < sizeof(line))
+            else if (c == '\x15')
             {
-                line[pos++] = c;
-                /* Echo the character locally — the kbd-reader's
-                 * COM1 mirror happens kernel-side before SYS_
-                 * STDIN_READ delivers, but the userland-visible
-                 * stdout still needs the echo. */
-                char buf[2] = {c, '\0'};
-                put_str(buf);
+                /* Ctrl-U (VKILL): erase entire current input line. */
+                prev_cr = 0;
+                while (pos > 0)
+                {
+                    --pos;
+                    put_str("\b \b");
+                }
+            }
+            else if (c == '\x17')
+            {
+                /* Ctrl-W (VWERASE): erase trailing whitespace then previous word. */
+                prev_cr = 0;
+                while (pos > 0 && (line[pos - 1] == ' ' || line[pos - 1] == '\t'))
+                {
+                    --pos;
+                    put_str("\b \b");
+                }
+                while (pos > 0 && line[pos - 1] != ' ' && line[pos - 1] != '\t')
+                {
+                    --pos;
+                    put_str("\b \b");
+                }
+            }
+            else if (c == '\x03')
+            {
+                /* Ctrl-C (VINTR): cancel current line and show a fresh prompt. */
+                prev_cr = 0;
+                pos = 0;
+                put_str("^C\n");
+                put_str("duet$ ");
+            }
+            else if (c == '\x04')
+            {
+                /* Ctrl-D (VEOF): exit cleanly when pressed on an empty line. */
+                prev_cr = 0;
+                if (pos == 0)
+                {
+                    put_str("\n");
+                    return getpid();
+                }
+            }
+            else if (c == '\x0C')
+            {
+                /* Ctrl-L: clear screen and redraw prompt + current line buffer. */
+                prev_cr = 0;
+                put_str("\x1b[2J\x1b[H");
+                put_str("duet$ ");
+                if (pos > 0)
+                    write_sink(0, line, pos);
+            }
+            else if ((uc >= 0x20u && uc < 0x7Fu) || c == '\t' || is_valid_utf8_byte(uc))
+            {
+                prev_cr = 0;
+                if (pos + 1 < sizeof(line))
+                {
+                    line[pos++] = c;
+                    /* Echo the character locally — the kbd-reader's
+                     * COM1 mirror happens kernel-side before SYS_
+                     * STDIN_READ delivers, but the userland-visible
+                     * stdout still needs the echo. */
+                    write_sink(0, &c, 1);
+                }
+            }
+            else
+            {
+                /* Ignore stray non-printable control bytes. */
+                prev_cr = 0;
             }
             /* Buffer full — drop the byte silently. A real shell
              * would beep; we don't have an audible alert tier. */

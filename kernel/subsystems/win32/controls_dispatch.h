@@ -162,6 +162,8 @@ struct BeginDialogParams
     u32 control_count = 0u;
     u32 default_ctrl_id = 0u;
     u64 init_lparam = 0u;
+    bool pid_scoped_hwnd = false;
+    u32 max_dialogs_for_pid = 0u;
 };
 
 enum class DialogInputKind : u8
@@ -233,16 +235,22 @@ class ControlsDispatchRegistry
     void Reset() noexcept;
 
     // 1. Menubar & Popup Dispatch
-    u64 CreateMenuForCaller(u64 owner_pid) noexcept;
-    u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu = kInvalidControlHandle) noexcept;
+    u64 CreateMenuForCaller(u64 owner_pid, u32 max_menus_for_pid = 0u) noexcept;
+    u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu = kInvalidControlHandle,
+                                 u32 max_menus_for_pid = 0u) noexcept;
+    bool DestroyMenuForCaller(u64 owner_pid, u64 menu_handle) noexcept;
     bool AppendMenuItemForCaller(u64 owner_pid, u64 menu_handle, u64 cmd_or_submenu, const char* label,
-                                 u32 flags = kMfEnabled, u32* out_item_index = nullptr) noexcept;
-    bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid = kTidInvalid) noexcept;
+                                 u32 flags = kMfEnabled, u32* out_item_index = nullptr,
+                                 u64* out_submenu_handle = nullptr) noexcept;
+    bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid = kTidInvalid,
+                        bool pid_scoped_hwnd = false) noexcept;
     bool DrawMenuBarForHwnd(u64 owner_pid, u64 hwnd, const MenuMetrics* metrics_opt = nullptr,
                             MenuBarLayoutSnapshot* out_snapshot = nullptr) noexcept;
     bool EnableMenuItemForCaller(u64 owner_pid, u64 menu_handle, u32 cmd_id, bool enabled) noexcept;
     bool CheckMenuItemForCaller(u64 owner_pid, u64 menu_handle, u32 cmd_id, bool checked) noexcept;
     bool AddMenuAcceleratorForCaller(u64 owner_pid, u64 menu_handle, u8 modifiers, u16 vkey, u32 cmd_id) noexcept;
+    [[nodiscard]] bool ValidatePopupMenuForCaller(u64 owner_pid, u64 popup_menu,
+                                                  u32 target_tid = kTidInvalid) const noexcept;
     u32 TrackPopupMenuForCaller(u64 owner_pid, u64 popup_menu, const TrackPopupParams& params) noexcept;
     MenuNavResult MenuMouseClickForHwnd(u64 owner_pid, u64 hwnd, i32 px, i32 py) noexcept;
     MenuNavResult MenuKeyDownForHwnd(u64 owner_pid, u64 hwnd, u16 vkey, u8 modifiers) noexcept;
@@ -257,6 +265,10 @@ class ControlsDispatchRegistry
                               u64* out_result = nullptr) noexcept;
     bool DialogToggleCheckBox(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool* out_checked = nullptr) noexcept;
     bool DialogSelectRadio(u64 owner_pid, u64 dialog_handle, u32 ctrl_id) noexcept;
+    bool DialogSetCheckStateForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool want_checked,
+                                      bool* out_checked = nullptr) noexcept;
+    bool DialogClickButtonForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id,
+                                    bool* out_checked = nullptr) noexcept;
     DialogEventResult DialogDispatchInput(u64 owner_pid, u64 dialog_handle, const DialogInputEvent& ev) noexcept;
     bool EndDialogForCaller(u64 owner_pid, u64 dialog_handle, i32 result, i32* out_result = nullptr) noexcept;
     [[nodiscard]] bool QueryDialogStateForCaller(u64 owner_pid, u64 dialog_handle,
@@ -266,7 +278,8 @@ class ControlsDispatchRegistry
 
     // 3. Per-Window Scrollbar Dispatch (SB_HORZ / SB_VERT / SB_CTL)
     bool SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, const ScrollBarInfo& info,
-                              u32 target_tid = kTidInvalid, ScrollThumbGeometry* out_geom = nullptr) noexcept;
+                              u32 target_tid = kTidInvalid, ScrollThumbGeometry* out_geom = nullptr,
+                              bool pid_scoped_hwnd = false, u32 max_scrollbars_for_pid = 0u) noexcept;
     [[nodiscard]] bool GetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, ScrollBarInfo* out_info,
                                             ScrollThumbGeometry* out_geom = nullptr) const noexcept;
     bool DispatchScrollActionForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, u32 sb_code, i32 thumb_arg = 0,
@@ -278,7 +291,7 @@ class ControlsDispatchRegistry
                               ScrollActionResult* out_result = nullptr) noexcept;
 
     // 4. ThreadQueueRouter per-PID Wrappers
-    bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept;
+    bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid, u32 max_threads_for_pid = 0u) noexcept;
     bool UnregisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept;
     bool PostThreadMessageForCaller(u64 owner_pid, u32 target_tid, u64 hwnd, u32 msg, u64 wparam, u64 lparam) noexcept;
     bool PeekThreadMessageForCaller(u64 owner_pid, u32 tid, QueuedMsg* out_msg, u64 hwnd_filter = 0u, u32 msg_min = 0u,
@@ -293,6 +306,7 @@ class ControlsDispatchRegistry
     // 5. Process Exit Teardown & Telemetry
     u32 CleanupProcess(u64 pid, ControlsCleanupSummary* out_summary = nullptr) noexcept;
     [[nodiscard]] ControlsRegistryStats Stats() const noexcept;
+    [[nodiscard]] ControlsRegistryStats StatsForPid(u64 owner_pid) const noexcept;
 
   private:
     struct MenuBarSlot
@@ -353,6 +367,7 @@ class ControlsDispatchRegistry
     [[nodiscard]] ModalDialogSlot* ResolveDialogSlotMut(u64 owner_pid, u64 dialog_handle) noexcept;
     [[nodiscard]] const ModalDialogSlot* ResolveDialogSlot(u64 owner_pid, u64 dialog_handle) const noexcept;
     [[nodiscard]] bool HasDialogForOwnerHwnd(u64 owner_hwnd) const noexcept;
+    [[nodiscard]] bool HasDialogForPidOwnerHwnd(u64 owner_pid, u64 owner_hwnd) const noexcept;
     void ReleaseDialogSlot(ModalDialogSlot& slot) noexcept;
 
     [[nodiscard]] ScrollBarSlot* FindScrollBarSlotMut(u64 owner_pid, u64 hwnd, u32 bar_kind) noexcept;
@@ -372,16 +387,21 @@ class ControlsDispatchRegistry
 // Global Spinlock-Guarded Kernel Dispatch Entry Points
 // ---------------------------------------------------------------------------
 
-u64 CreateMenuForCaller(u64 owner_pid) noexcept;
-u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu = kInvalidControlHandle) noexcept;
+u64 CreateMenuForCaller(u64 owner_pid, u32 max_menus_for_pid = 0u) noexcept;
+u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu = kInvalidControlHandle,
+                             u32 max_menus_for_pid = 0u) noexcept;
+bool DestroyMenuForCaller(u64 owner_pid, u64 menu_handle) noexcept;
 bool AppendMenuItemForCaller(u64 owner_pid, u64 menu_handle, u64 cmd_or_submenu, const char* label,
-                             u32 flags = kMfEnabled, u32* out_item_index = nullptr) noexcept;
-bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid = kTidInvalid) noexcept;
+                             u32 flags = kMfEnabled, u32* out_item_index = nullptr,
+                             u64* out_submenu_handle = nullptr) noexcept;
+bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid = kTidInvalid,
+                    bool pid_scoped_hwnd = false) noexcept;
 bool DrawMenuBarForHwnd(u64 owner_pid, u64 hwnd, const MenuMetrics* metrics_opt = nullptr,
                         MenuBarLayoutSnapshot* out_snapshot = nullptr) noexcept;
 bool EnableMenuItemForCaller(u64 owner_pid, u64 menu_handle, u32 cmd_id, bool enabled) noexcept;
 bool CheckMenuItemForCaller(u64 owner_pid, u64 menu_handle, u32 cmd_id, bool checked) noexcept;
 bool AddMenuAcceleratorForCaller(u64 owner_pid, u64 menu_handle, u8 modifiers, u16 vkey, u32 cmd_id) noexcept;
+[[nodiscard]] bool ValidatePopupMenuForCaller(u64 owner_pid, u64 popup_menu, u32 target_tid = kTidInvalid) noexcept;
 u32 TrackPopupMenuForCaller(u64 owner_pid, u64 popup_menu, const TrackPopupParams& params) noexcept;
 MenuNavResult MenuMouseClickForHwnd(u64 owner_pid, u64 hwnd, i32 px, i32 py) noexcept;
 MenuNavResult MenuKeyDownForHwnd(u64 owner_pid, u64 hwnd, u16 vkey, u8 modifiers) noexcept;
@@ -395,6 +415,9 @@ bool DialogSendControlMsg(u64 owner_pid, u64 dialog_handle, u32 msg, u64 wparam,
                           u64* out_result = nullptr) noexcept;
 bool DialogToggleCheckBox(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool* out_checked = nullptr) noexcept;
 bool DialogSelectRadio(u64 owner_pid, u64 dialog_handle, u32 ctrl_id) noexcept;
+bool DialogSetCheckStateForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool want_checked,
+                                  bool* out_checked = nullptr) noexcept;
+bool DialogClickButtonForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool* out_checked = nullptr) noexcept;
 DialogEventResult DialogDispatchInput(u64 owner_pid, u64 dialog_handle, const DialogInputEvent& ev) noexcept;
 bool EndDialogForCaller(u64 owner_pid, u64 dialog_handle, i32 result, i32* out_result = nullptr) noexcept;
 [[nodiscard]] bool QueryDialogStateForCaller(u64 owner_pid, u64 dialog_handle, DialogStateSnapshot* out_state) noexcept;
@@ -402,7 +425,8 @@ bool EndDialogForCaller(u64 owner_pid, u64 dialog_handle, i32 result, i32* out_r
                                                DialogControlSnapshot* out_ctrl) noexcept;
 
 bool SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, const ScrollBarInfo& info,
-                          u32 target_tid = kTidInvalid, ScrollThumbGeometry* out_geom = nullptr) noexcept;
+                          u32 target_tid = kTidInvalid, ScrollThumbGeometry* out_geom = nullptr,
+                          bool pid_scoped_hwnd = false, u32 max_scrollbars_for_pid = 0u) noexcept;
 [[nodiscard]] bool GetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, ScrollBarInfo* out_info,
                                         ScrollThumbGeometry* out_geom = nullptr) noexcept;
 bool DispatchScrollActionForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, u32 sb_code, i32 thumb_arg = 0,
@@ -413,7 +437,7 @@ bool UpdateScrollDragForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, i32 pointer_
 bool EndScrollDragForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, i32 pointer_axis_px,
                           ScrollActionResult* out_result = nullptr) noexcept;
 
-bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept;
+bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid, u32 max_threads_for_pid = 0u) noexcept;
 bool UnregisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept;
 bool PostThreadMessageForCaller(u64 owner_pid, u32 target_tid, u64 hwnd, u32 msg, u64 wparam, u64 lparam) noexcept;
 bool PeekThreadMessageForCaller(u64 owner_pid, u32 tid, QueuedMsg* out_msg, u64 hwnd_filter = 0u, u32 msg_min = 0u,
@@ -428,6 +452,7 @@ bool SetFocusWindowForCaller(u64 owner_pid, u32 tid, u64 hwnd) noexcept;
 u32 ControlsCleanupProcess(u64 pid, ControlsCleanupSummary* out_summary = nullptr) noexcept;
 void ControlsDispatchReset() noexcept;
 [[nodiscard]] ControlsRegistryStats ControlsDispatchStats() noexcept;
+[[nodiscard]] ControlsRegistryStats ControlsDispatchStatsForPid(u64 owner_pid) noexcept;
 
 // Boot-time self-test entry point.
 void ControlsDispatchSelfTest();

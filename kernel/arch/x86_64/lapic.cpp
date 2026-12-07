@@ -176,19 +176,39 @@ void LapicSendIcr(u32 dest, u32 icr_low)
         }
         return;
     }
-    // xAPIC: program destination (bits 31:24), then the command,
-    // then spin on the delivery-status bit. Bounded + klog-free so
-    // the panic / NMI-broadcast callers stay re-entrancy-safe.
+    // xAPIC: program destination (bits 31:24), then the command, then spin on
+    // the delivery-status bit. Mask local IRQs across the split ICR_HIGH +
+    // ICR_LOW MMIO pair so a timer/resched IRQ cannot clobber ICR_HIGH between
+    // the two writes and misroute this IPI. Bounded + klog-free so panic /
+    // NMI-broadcast callers stay re-entrancy-safe.
+#if !defined(DUETOS_HOST_TEST)
+    const u64 saved_rflags = ReadRflags();
+    Cli();
+#endif
+    for (u64 spin = 0; spin < 1'000'000; ++spin)
+    {
+        if ((g_lapic_mmio[kLapicRegIcrLow / sizeof(u32)] & kIcrDeliveryPending) == 0)
+        {
+            break;
+        }
+        CpuPause();
+    }
     g_lapic_mmio[kLapicRegIcrHigh / sizeof(u32)] = dest << 24;
     g_lapic_mmio[kLapicRegIcrLow / sizeof(u32)] = icr_low;
     for (u64 spin = 0; spin < 1'000'000; ++spin)
     {
         if ((g_lapic_mmio[kLapicRegIcrLow / sizeof(u32)] & kIcrDeliveryPending) == 0)
         {
-            return;
+            break;
         }
         CpuPause();
     }
+#if !defined(DUETOS_HOST_TEST)
+    if ((saved_rflags & 0x200ULL) != 0)
+    {
+        Sti();
+    }
+#endif
 }
 
 u32 LapicCurrentId()

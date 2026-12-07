@@ -178,6 +178,12 @@ __declspec(dllexport) struct _msvcrt_iobuf* __iob_func(void)
 
 /* ------------------------------------------------------------------
  * Wide formatting — _vsnwprintf
+ *
+ * Note: per-DLL / EXE `_initterm` and `_initterm_e` table walks live
+ * in sibling TU `msvcrt_32.c`, and `_XcptFilter` (reading the shared
+ * `SetUnhandledExceptionFilter` slot at `0x65000600`) lives in
+ * `msvcrt_32_crt.c`; narrow `%f/%e/%g` formatting lives in
+ * `msvcrt_32_ext.c`, sharing `msvcrt_32_float_fmt.h` with this TU.
  * ------------------------------------------------------------------ */
 
 typedef __builtin_va_list msvcrt32_va_list;
@@ -205,21 +211,34 @@ static int msvcrt32_fmt_uint(char* tmp, unsigned v, int base, int upper)
     return n;
 }
 
+static int msvcrt32_is_nonfinite_text(const char* s, unsigned int n)
+{
+    unsigned int i = 0u;
+    if (i < n && (s[i] == '-' || s[i] == '+' || s[i] == ' '))
+        ++i;
+    if (i >= n)
+        return 0;
+    return (s[i] == 'i' || s[i] == 'I' || s[i] == 'n' || s[i] == 'N');
+}
+
+#define MSVCRT32_FMT_WIDTH_CAP 100000
+
 /* _vsnwprintf(buf, cap, fmt, ap) — MSVC semantics: writes at most
  * `cap` code units, NUL-terminates only if the result fits strictly
- * inside `cap`, and returns -1 when it does not.
+ * inside `cap`, and returns -1 when it does not (or the needed count
+ * when `buf == NULL && cap == 0`).
  *
  * Supports %s (wide by default in the wide printf family), %S, %ls, %hs,
  * %c, %d/%i, %u, %x/%X, %p, %f/%F/%e/%E/%g/%G (with .precision via the
  * pure-integer IEEE-754 formatter in msvcrt_32_float_fmt.h), and %%,
- * with width, precision, and '-', '+', ' ', '#', '0' flags.
+ * with dynamic `*` width/precision and '-', '+', ' ', '#', '0' flags.
  */
 __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t16* fmt, msvcrt32_va_list ap)
 {
     if (fmt == (const wchar_t16*)0)
         return -1;
     size_t pos = 0;
-    char tmp[64];
+    char tmp[128];
 
     for (size_t fi = 0; fmt[fi] != 0; ++fi)
     {
@@ -253,15 +272,58 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
                 break;
         }
         int width = 0;
-        while (fmt[fi] >= '0' && fmt[fi] <= '9')
-            width = width * 10 + (int)(fmt[fi++] - '0');
+        if (fmt[fi] == '*')
+        {
+            ++fi;
+            const int w_arg = __builtin_va_arg(ap, int);
+            if (w_arg < 0)
+            {
+                left = 1;
+                /* INT_MIN-safe negation without signed-overflow UB or huge pad loop. */
+                const unsigned mag = (unsigned)(-(w_arg + 1)) + 1u;
+                width = (mag > (unsigned)MSVCRT32_FMT_WIDTH_CAP) ? MSVCRT32_FMT_WIDTH_CAP : (int)mag;
+            }
+            else
+            {
+                width = (w_arg > MSVCRT32_FMT_WIDTH_CAP) ? MSVCRT32_FMT_WIDTH_CAP : w_arg;
+            }
+        }
+        else
+        {
+            while (fmt[fi] >= '0' && fmt[fi] <= '9')
+            {
+                const int d = (int)(fmt[fi++] - '0');
+                if (width < MSVCRT32_FMT_WIDTH_CAP)
+                    width = width * 10 + d;
+                if (width > MSVCRT32_FMT_WIDTH_CAP)
+                    width = MSVCRT32_FMT_WIDTH_CAP;
+            }
+        }
         int prec = -1;
         if (fmt[fi] == '.')
         {
             ++fi;
-            prec = 0;
-            while (fmt[fi] >= '0' && fmt[fi] <= '9')
-                prec = prec * 10 + (int)(fmt[fi++] - '0');
+            if (fmt[fi] == '*')
+            {
+                ++fi;
+                const int p_arg = __builtin_va_arg(ap, int);
+                if (p_arg < 0)
+                    prec = -1;
+                else
+                    prec = (p_arg > MSVCRT32_FMT_WIDTH_CAP) ? MSVCRT32_FMT_WIDTH_CAP : p_arg;
+            }
+            else
+            {
+                prec = 0;
+                while (fmt[fi] >= '0' && fmt[fi] <= '9')
+                {
+                    const int d = (int)(fmt[fi++] - '0');
+                    if (prec < MSVCRT32_FMT_WIDTH_CAP)
+                        prec = prec * 10 + d;
+                    if (prec > MSVCRT32_FMT_WIDTH_CAP)
+                        prec = MSVCRT32_FMT_WIDTH_CAP;
+                }
+            }
         }
         /* Length modifiers: l / h / ll / I64 all map onto the single
          * 32-bit integer slot the i386 ABI passes, except ll/I64 which
@@ -293,6 +355,8 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             else
                 break;
         }
+        if (fmt[fi] == 0)
+            break;
 
         /* Each conversion resolves to ONE of: a wide source string, a
          * narrow source string, or `field[0..flen)`. Resolving before
@@ -302,8 +366,12 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
         const wchar_t16 spec = fmt[fi];
         const wchar_t16* wsrc = (const wchar_t16*)0;
         const char* asrc = (const char*)0;
-        wchar_t16 field[64];
+        wchar_t16 field[128];
+        const size_t field_cap = sizeof(field) / sizeof(field[0]);
         size_t flen = 0;
+        size_t prefix_len = 0;
+        size_t prec_zeros = 0;
+        int is_numeric = 0;
 
         switch (spec)
         {
@@ -317,9 +385,15 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             {
                 wsrc = __builtin_va_arg(ap, const wchar_t16*);
                 if (wsrc == (const wchar_t16*)0)
+                {
                     asrc = "(null)";
+                }
                 else
-                    flen = wcslen(wsrc);
+                {
+                    flen = 0;
+                    while (wsrc[flen] != 0 && (prec < 0 || flen < (size_t)prec))
+                        ++flen;
+                }
             }
             else
             {
@@ -330,7 +404,7 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             if (asrc != (const char*)0)
             {
                 flen = 0;
-                while (asrc[flen] != 0)
+                while (asrc[flen] != 0 && (prec < 0 || flen < (size_t)prec))
                     ++flen;
             }
             break;
@@ -344,17 +418,38 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             const int v = __builtin_va_arg(ap, int);
             if (longlong)
                 (void)__builtin_va_arg(ap, int); /* discard the high half */
+            is_numeric = 1;
+            if (prec >= 0)
+                zero_pad = 0;
             unsigned mag;
             if (v < 0)
             {
                 field[flen++] = '-';
+                prefix_len = 1;
                 mag = (unsigned)(-(v + 1)) + 1u; /* INT_MIN-safe negation */
             }
             else
+            {
+                if (force_sign)
+                {
+                    field[flen++] = '+';
+                    prefix_len = 1;
+                }
+                else if (space_sign)
+                {
+                    field[flen++] = ' ';
+                    prefix_len = 1;
+                }
                 mag = (unsigned)v;
-            const int n = msvcrt32_fmt_uint(tmp, mag, 10, 0);
-            for (int i = n - 1; i >= 0; --i)
-                field[flen++] = (wchar_t16)(unsigned char)tmp[i];
+            }
+            if (!(prec == 0 && mag == 0u))
+            {
+                const int n = msvcrt32_fmt_uint(tmp, mag, 10, 0);
+                if (prec > n)
+                    prec_zeros = (size_t)(prec - n);
+                for (int i = n - 1; i >= 0 && flen < field_cap; --i)
+                    field[flen++] = (wchar_t16)(unsigned char)tmp[i];
+            }
             break;
         }
         case 'u':
@@ -364,14 +459,29 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             const unsigned v = __builtin_va_arg(ap, unsigned);
             if (longlong)
                 (void)__builtin_va_arg(ap, unsigned);
-            const int n = msvcrt32_fmt_uint(tmp, v, spec == 'u' ? 10 : 16, spec == 'X');
-            for (int i = n - 1; i >= 0; --i)
-                field[flen++] = (wchar_t16)(unsigned char)tmp[i];
+            is_numeric = 1;
+            if (prec >= 0)
+                zero_pad = 0;
+            if (alt_form && v != 0u && (spec == 'x' || spec == 'X'))
+            {
+                field[flen++] = '0';
+                field[flen++] = spec;
+                prefix_len = 2;
+            }
+            if (!(prec == 0 && v == 0u))
+            {
+                const int n = msvcrt32_fmt_uint(tmp, v, spec == 'u' ? 10 : 16, spec == 'X');
+                if (prec > n)
+                    prec_zeros = (size_t)(prec - n);
+                for (int i = n - 1; i >= 0 && flen < field_cap; --i)
+                    field[flen++] = (wchar_t16)(unsigned char)tmp[i];
+            }
             break;
         }
         case 'p':
         {
             const unsigned v = (unsigned)(unsigned long)__builtin_va_arg(ap, void*);
+            is_numeric = 1;
             const int n = msvcrt32_fmt_uint(tmp, v, 16, 1);
             for (int i = 8 - n; i > 0; --i)
                 field[flen++] = '0'; /* Win32 %p is a fixed 8 hex digits on i386 */
@@ -389,8 +499,11 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
             const double d = __builtin_va_arg(ap, double);
             const unsigned int n = msvcrt32_format_double(d, (char)spec, prec, alt_form, force_sign, space_sign, tmp,
                                                           (unsigned int)sizeof(tmp));
-            for (unsigned int i = 0; i < n && flen < sizeof(field) / sizeof(field[0]); ++i)
+            is_numeric = !msvcrt32_is_nonfinite_text(tmp, n);
+            for (unsigned int i = 0; i < n && flen < field_cap; ++i)
                 field[flen++] = (wchar_t16)(unsigned char)tmp[i];
+            if (is_numeric && flen > 0 && (field[0] == '-' || field[0] == '+' || field[0] == ' '))
+                prefix_len = 1;
             break;
         }
         case '%':
@@ -403,30 +516,50 @@ __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t1
         }
 
         /* Right-justified: pad first. Zero-padding only applies to a
-         * right-justified numeric-looking field, which is what MSVC
-         * does with '0' plus '-' (the '-' wins). */
-        if (!left)
+         * right-justified finite numeric field, keeping any leading sign
+         * or 0x/0X prefix ahead of the zero pad ('-' flag always wins).
+         * Integer precision leading zeros (`prec_zeros`) stream directly
+         * after the prefix so prec >= 128 never truncates digits. */
+        const size_t total_len = flen + prec_zeros;
+        const int use_zero = (!left && zero_pad && is_numeric);
+        if (!left && !use_zero)
         {
-            const wchar_t16 pad = zero_pad ? '0' : ' ';
-            for (size_t i = flen; i < (size_t)width; ++i)
-                msvcrt32_wemit(buf, cap, &pos, pad);
+            for (size_t i = total_len; i < (size_t)width; ++i)
+                msvcrt32_wemit(buf, cap, &pos, ' ');
         }
-        for (size_t i = 0; i < flen; ++i)
+        if (asrc != (const char*)0)
         {
-            if (asrc != (const char*)0)
+            for (size_t i = 0; i < flen; ++i)
                 msvcrt32_wemit(buf, cap, &pos, (wchar_t16)(unsigned char)asrc[i]);
-            else if (wsrc != (const wchar_t16*)0)
+        }
+        else if (wsrc != (const wchar_t16*)0)
+        {
+            for (size_t i = 0; i < flen; ++i)
                 msvcrt32_wemit(buf, cap, &pos, wsrc[i]);
-            else
+        }
+        else
+        {
+            for (size_t i = 0; i < prefix_len && i < flen; ++i)
+                msvcrt32_wemit(buf, cap, &pos, field[i]);
+            if (!left && use_zero)
+            {
+                for (size_t i = total_len; i < (size_t)width; ++i)
+                    msvcrt32_wemit(buf, cap, &pos, '0');
+            }
+            for (size_t i = 0; i < prec_zeros; ++i)
+                msvcrt32_wemit(buf, cap, &pos, '0');
+            for (size_t i = prefix_len; i < flen; ++i)
                 msvcrt32_wemit(buf, cap, &pos, field[i]);
         }
         if (left)
         {
-            for (size_t i = flen; i < (size_t)width; ++i)
+            for (size_t i = total_len; i < (size_t)width; ++i)
                 msvcrt32_wemit(buf, cap, &pos, ' ');
         }
     }
 
+    if (buf == (wchar_t16*)0 && cap == 0)
+        return (int)pos;
     if (buf == (wchar_t16*)0 || cap == 0)
         return -1;
     if (pos >= cap)

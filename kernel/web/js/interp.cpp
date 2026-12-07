@@ -403,6 +403,48 @@ Result<JsValue> EvalCompoundOp(Interp& I, Op assignOp, const JsValue& cur, const
     }
 }
 
+// Parse a canonical decimal non-negative array index strictly below
+// kMaxArrayIndex ("0", "1", "42", ...; rejects "", "01", "-1", ">= kMaxArrayIndex").
+bool ParseCanonicalArrayIndex(const char* s, u32 len, u32& outIdx)
+{
+    if (!s || len == 0 || len > 10)
+        return false;
+    if (len == 1)
+    {
+        if (s[0] < '0' || s[0] > '9')
+            return false;
+        outIdx = static_cast<u32>(s[0] - '0');
+        return true;
+    }
+    if (s[0] < '1' || s[0] > '9')
+        return false;
+    u64 v = 0;
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        v = v * 10u + static_cast<u64>(s[i] - '0');
+        if (v >= static_cast<u64>(kMaxArrayIndex))
+            return false;
+    }
+    outIdx = static_cast<u32>(v);
+    return true;
+}
+
+// ES2023 §7.1.19 ToPropertyKey: preserve Symbol keys and in-range dense int
+// indices; coerce everything else via ToJsStringResult once so side-effecting
+// [Symbol.toPrimitive] / toString() runs once on compound assign & ++/--.
+Result<JsValue> NormalizePropertyKey(Interp& I, const JsValue& idx)
+{
+    if (idx.type == JsType::Symbol)
+        return idx;
+    if (idx.IsNumber() && idx.as.num.isInt && idx.as.num.ival >= 0 &&
+        idx.as.num.ival < static_cast<i64>(kMaxArrayIndex))
+        return idx;
+    JS_TRY_ASSIGN(JsString * k, ToJsStringResult(I, idx));
+    return JsValue::Str(k);
+}
+
 Result<JsValue> ReadIndex(Interp& I, const JsValue& obj, const JsValue& idx)
 {
     if (obj.type == JsType::Null)
@@ -413,15 +455,52 @@ Result<JsValue> ReadIndex(Interp& I, const JsValue& obj, const JsValue& idx)
         return GetSymbolMember(I, obj, idx.as.sym->id);
     // SEC-002: mirror the write-path bound so an index >= kMaxArrayIndex
     // (stored under a string key) reads back via the string-key path.
-    if (obj.type == JsType::Object && obj.as.obj->isArray && idx.IsNumber() && idx.as.num.isInt &&
-        idx.as.num.ival >= 0 && idx.as.num.ival < static_cast<i64>(kMaxArrayIndex))
+    if (idx.IsNumber() && idx.as.num.isInt && idx.as.num.ival >= 0 &&
+        idx.as.num.ival < static_cast<i64>(kMaxArrayIndex))
     {
-        JsValue out;
-        if (ArrGet(obj.as.obj, static_cast<u32>(idx.as.num.ival), out))
-            return out;
-        return JsValue::Undefined();
+        const u32 uIdx = static_cast<u32>(idx.as.num.ival);
+        if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->isArray)
+        {
+            JsValue out;
+            if (ArrGet(obj.as.obj, uIdx, out))
+                return out;
+            return JsValue::Undefined();
+        }
+        if (obj.type == JsType::String && obj.as.str)
+        {
+            if (uIdx < obj.as.str->len)
+            {
+                JsString* ch = MakeString(I.arena, obj.as.str->data + uIdx, 1);
+                if (!ch)
+                    return Err{ErrorCode::OutOfMemory};
+                return JsValue::Str(ch);
+            }
+            return JsValue::Undefined();
+        }
     }
     JS_TRY_ASSIGN(JsString * k, ToJsStringResult(I, idx));
+    u32 uIdx = 0;
+    if (ParseCanonicalArrayIndex(k->data, k->len, uIdx))
+    {
+        if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->isArray)
+        {
+            JsValue out;
+            if (ArrGet(obj.as.obj, uIdx, out))
+                return out;
+            return JsValue::Undefined();
+        }
+        if (obj.type == JsType::String && obj.as.str)
+        {
+            if (uIdx < obj.as.str->len)
+            {
+                JsString* ch = MakeString(I.arena, obj.as.str->data + uIdx, 1);
+                if (!ch)
+                    return Err{ErrorCode::OutOfMemory};
+                return JsValue::Str(ch);
+            }
+            return JsValue::Undefined();
+        }
+    }
     return GetMember(I, obj, k->data, k->len);
 }
 
@@ -454,7 +533,7 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
             if (Sf32IsNaN(f) || Sf32IsInf(f) || (Sf32IsNegative(f) && !Sf32IsZero(f)))
                 return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
             const Sf32 fl = Sf32Floor(f);
-            if (!Sf32Equal(f, fl))
+            if (!Sf32Equal(f, fl) || !Sf32LessThan(fl, Sf32FromU32(kMaxArrayIndex)))
                 return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
             newLen = static_cast<i64>(Sf32ToU32(fl));
         }
@@ -492,6 +571,13 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
         return val;
     }
     JS_TRY_ASSIGN(JsString * k, ToJsStringResult(I, idx));
+    u32 uIdx = 0;
+    if (obj.as.obj->isArray && ParseCanonicalArrayIndex(k->data, k->len, uIdx))
+    {
+        if (!ArrSet(obj.as.obj, I.arena, uIdx, val))
+            return Err{ErrorCode::OutOfMemory};
+        return val;
+    }
     return WriteMember(I, obj, k->data, k->len, val);
 }
 
@@ -1204,8 +1290,16 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 1)
             {
-                f.valA = result; // computed key value
-                f.phase = 3;     // wait for value (computed key)
+                // ES2023 §13.2.5.5: coerce computed property key via ToPropertyKey
+                // BEFORE evaluating the property value expression.
+                Result<JsValue> pk = NormalizePropertyKey(I, result);
+                if (!pk)
+                {
+                    failWith(pk.error());
+                    break;
+                }
+                f.valA = pk.value(); // normalized computed key
+                f.phase = 3;         // wait for value (computed key)
                 pushChildExpr(n->kids[f.idx], env);
             }
             else if (f.phase == 2)
@@ -1496,8 +1590,31 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 3) // Index: got idx
             {
+                JsValue keyVal = result;
+                if (n->op != Op::AssignPlain)
+                {
+                    if (f.valA.type == JsType::Null)
+                    {
+                        Result<JsValue> te = ThrowTypeError(I, "Cannot read properties of null");
+                        failWith(te.error());
+                        break;
+                    }
+                    if (f.valA.type == JsType::Undefined)
+                    {
+                        Result<JsValue> te = ThrowTypeError(I, "Cannot read properties of undefined");
+                        failWith(te.error());
+                        break;
+                    }
+                    Result<JsValue> pk = NormalizePropertyKey(I, result);
+                    if (!pk)
+                    {
+                        failWith(pk.error());
+                        break;
+                    }
+                    keyVal = pk.value();
+                }
                 f.argBase = I.argTop;
-                Result<void> pa = PushArg(I, result);
+                Result<void> pa = PushArg(I, keyVal);
                 if (!pa)
                 {
                     failWith(pa.error());
@@ -1505,7 +1622,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 if (n->op != Op::AssignPlain)
                 {
-                    Result<JsValue> cur = ReadIndex(I, f.valA, result);
+                    Result<JsValue> cur = ReadIndex(I, f.valA, keyVal);
                     if (!cur)
                     {
                         failWith(cur.error());
@@ -1633,7 +1750,26 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else // phase == 3: Index: got idx
             {
-                Result<JsValue> cur = ReadIndex(I, f.valA, result);
+                if (f.valA.type == JsType::Null)
+                {
+                    Result<JsValue> te = ThrowTypeError(I, "Cannot read properties of null");
+                    failWith(te.error());
+                    break;
+                }
+                if (f.valA.type == JsType::Undefined)
+                {
+                    Result<JsValue> te = ThrowTypeError(I, "Cannot read properties of undefined");
+                    failWith(te.error());
+                    break;
+                }
+                Result<JsValue> pk = NormalizePropertyKey(I, result);
+                if (!pk)
+                {
+                    failWith(pk.error());
+                    break;
+                }
+                const JsValue keyVal = pk.value();
+                Result<JsValue> cur = ReadIndex(I, f.valA, keyVal);
                 if (!cur)
                 {
                     failWith(cur.error());
@@ -1647,7 +1783,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 const JsValue one = JsValue::Int(1);
                 const JsValue res = (n->op == Op::Sub) ? NumSub(oldNum.value(), one) : NumAdd(oldNum.value(), one);
-                Result<JsValue> wr = WriteIndex(I, f.valA, result, res);
+                Result<JsValue> wr = WriteIndex(I, f.valA, keyVal, res);
                 if (!wr)
                     failWith(wr.error());
                 else
@@ -1687,12 +1823,6 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 f.valB = m.value();
-                if (!f.valB.IsCallable())
-                {
-                    Result<JsValue> te = ThrowTypeError(I, "Value is not a function");
-                    failWith(te.error());
-                    break;
-                }
                 f.phase = 5;
                 f.idx = 0;
                 f.argBase = I.argTop;
@@ -1713,12 +1843,6 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 f.valB = m.value();
-                if (!f.valB.IsCallable())
-                {
-                    Result<JsValue> te = ThrowTypeError(I, "Value is not a function");
-                    failWith(te.error());
-                    break;
-                }
                 f.phase = 5;
                 f.idx = 0;
                 f.argBase = I.argTop;
@@ -1728,12 +1852,6 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             {
                 f.valA = JsValue::Undefined();
                 f.valB = result;
-                if (!f.valB.IsCallable())
-                {
-                    Result<JsValue> te = ThrowTypeError(I, "Value is not a function");
-                    failWith(te.error());
-                    break;
-                }
                 f.phase = 5;
                 f.idx = 0;
                 f.argBase = I.argTop;
@@ -1749,9 +1867,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 else
                 {
+                    if (!f.valB.IsCallable())
+                    {
+                        I.argTop = f.argBase;
+                        Result<JsValue> te =
+                            ThrowTypeError(I, n->boolVal ? "Value is not a constructor" : "Value is not a function");
+                        failWith(te.error());
+                        break;
+                    }
                     JsFunction* fn = f.valB.as.fn;
                     if (fn->nativeId != 0)
                     {
+                        if (n->boolVal && fn->nativeId == kSymbolCtor)
+                        {
+                            I.argTop = f.argBase;
+                            Result<JsValue> te = ThrowTypeError(I, "Symbol is not a constructor");
+                            failWith(te.error());
+                            break;
+                        }
                         Result<JsValue> nr = InvokeNativeFromArgStack(I, fn, f.valA, f.argBase, argc);
                         if (!nr)
                             failWith(nr.error());
@@ -1761,6 +1894,15 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     else
                     {
                         // JS closure call: execute iteratively on the arena frame stack!
+                        const AstNode* fnode = fn->node;
+                        const bool isConstruct = n->boolVal;
+                        if (isConstruct && fnode->kind == Ast::Arrow)
+                        {
+                            I.argTop = f.argBase;
+                            Result<JsValue> te = ThrowTypeError(I, "Value is not a constructor");
+                            failWith(te.error());
+                            break;
+                        }
                         if (I.depth >= I.maxDepth)
                         {
                             I.argTop = f.argBase;
@@ -1769,6 +1911,17 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                             failWith(re.error());
                             break;
                         }
+                        if (isConstruct)
+                        {
+                            JsObject* inst = NewPlainObject(I);
+                            if (!inst)
+                            {
+                                I.argTop = f.argBase;
+                                failWith(ErrorCode::OutOfMemory);
+                                break;
+                            }
+                            f.valA = JsValue::Obj(inst);
+                        }
                         Env* callEnv = EnvNew(I.arena, fn->closure);
                         if (!callEnv)
                         {
@@ -1776,7 +1929,6 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                             failWith(ErrorCode::OutOfMemory);
                             break;
                         }
-                        const AstNode* fnode = fn->node;
                         for (u32 i = 0; i < fnode->kidCount; ++i)
                         {
                             const AstNode* p = fnode->kids[i];
@@ -1790,9 +1942,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         }
                         if (hasErr)
                             break;
-                        // Bind `this` on method calls (only for regular functions, not arrows,
-                        // and only when recv is non-undefined to avoid allocating a PropChunk
-                        // for 0-param recursive functions).
+                        // Bind `this` on method / constructor calls (only for regular functions,
+                        // not arrows, and only when recv is non-undefined to avoid allocating a
+                        // PropChunk for 0-param recursive functions).
                         if (fnode->kind == Ast::Function && f.valA.type != JsType::Undefined)
                         {
                             if (!EnvDefine(callEnv, I.arena, "this", 4, f.valA))
@@ -1809,6 +1961,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         f.kind = FrameKind::JsCall;
                         f.node = fnode;
                         f.env = callEnv;
+                        f.flag = isConstruct;
                         f.savedFlow = I.flow;
                         I.flow = Flow::Normal;
                         f.phase = 1;
@@ -1836,6 +1989,8 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             JsValue ret = JsValue::Undefined();
             if (I.flow == Flow::Return)
                 ret = I.returnValue;
+            if (f.flag && ret.type != JsType::Object && ret.type != JsType::Function)
+                ret = f.valA;
             I.flow = f.savedFlow;
             I.depth--;
             completeWith(ret);

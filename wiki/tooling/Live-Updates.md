@@ -2,7 +2,12 @@
 
 > **Audience:** Developers iterating on DuetOS with a long-running QEMU instance
 >
-> **Maturity:** v0 — host-side classifier; in-kernel reload not implemented
+> **Maturity:** Host-side classifier (`tools/dev/live-update.sh`) +
+> in-kernel `live-update` shell commands + Wave 22 cap-gated syscalls
+> `SYS_CHECKPOINT_OP = 238` and `SYS_LIVEPATCH_OP = 239`
+> (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`,
+> `kernel/shell/shell_live_update.cpp`, `[chkpt-livepatch-sys-selftest] PASS`,
+> `fuzz_kpatch`).
 
 `tools/dev/live-update.sh` pulls changes from the project repo and tells
 you whether the change you just fetched can keep using your current QEMU

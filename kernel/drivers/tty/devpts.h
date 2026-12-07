@@ -37,6 +37,7 @@ namespace duetos::drivers::tty
 {
 
 inline constexpr u32 kMaxDevPtsHandles = 64u;
+inline constexpr u32 kMaxPtysPerPid = 4u;
 inline constexpr u32 kInvalidDevPtsSlot = 0xFFFFFFFFu;
 
 // POSIX-compatible negative error return codes.
@@ -56,11 +57,19 @@ inline constexpr i64 kDevPtsErrNospc = -28; // -ENOSPC
 // Linux x86_64 ABI TTY/PTY ioctl request codes.
 inline constexpr u32 kIoctlTcgets = 0x5401u;
 inline constexpr u32 kIoctlTcsets = 0x5402u;
+inline constexpr u32 kIoctlTcsetsw = 0x5403u;
+inline constexpr u32 kIoctlTcsetsf = 0x5404u;
 inline constexpr u32 kIoctlTiocgwinsz = 0x5413u;
 inline constexpr u32 kIoctlTiocswinsz = 0x5414u;
 inline constexpr u32 kIoctlFionread = 0x541Bu;
 inline constexpr u32 kIoctlTiocgptn = 0x80045430u;
 inline constexpr u32 kIoctlTiocsptlck = 0x40045431u;
+
+// Linux-compatible readiness mask bits returned by `DevPtsPollEvents`.
+inline constexpr u32 kDevPtsPollIn = 0x0001u;
+inline constexpr u32 kDevPtsPollOut = 0x0004u;
+inline constexpr u32 kDevPtsPollErr = 0x0008u;
+inline constexpr u32 kDevPtsPollHup = 0x0010u;
 
 // Linux 8-byte `struct winsize` ABI payload for TIOCGWINSZ / TIOCSWINSZ.
 struct DevPtsWinsize
@@ -108,13 +117,15 @@ void DevPtsResetAll();
 
 /// Open `/dev/ptmx`: allocates a fresh PTY pair via `PtyOpen` with its slave
 /// node initially LOCKED (`pts_locked = true`) until unlocked via
-/// `kIoctlTiocsptlck` (`0`). Returns `kDevPtsOk` (`0`) or negative error.
-i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd);
+/// `kIoctlTiocsptlck` (`0`). Non-privileged callers are capped at
+/// `kMaxPtysPerPid` active master pairs (`kDevPtsErrNfile`).
+i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd, bool privileged = false);
 
 /// Open `/dev/pts/<pts_idx>`: rejects locked (`kDevPtsErrAcces`), nonexistent
-/// (`kDevPtsErrNoent`), or hungup/master-closed (`kDevPtsErrIo`) pairs. Opens
-/// an additional slave reference via `PtyOpenSlave`.
-i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd);
+/// (`kDevPtsErrNoent`), hungup/master-closed (`kDevPtsErrIo`), and unauthorized
+/// foreign-PID opens (`!privileged && meta.owner_pid != 0 && owner_pid !=
+/// meta.owner_pid` -> `kDevPtsErrAcces`). Opens a slave ref via `PtyOpenSlave`.
+i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd, bool privileged = false);
 
 /// Parse `/dev/pts`, `/dev/pts/`, `/dev/pts/<N>`, or mount-relative subpaths
 /// (`""`, `"/"`, `"<N>"`, `"/<N>"`). Enforces strict unsigned decimal `<N>`:
@@ -138,6 +149,19 @@ i64 DevPtsDupHandle(DevPtsHandle handle, DevPtsHandle* out_dup = nullptr);
 /// terminal session on master close, and invokes `PtyCloseMaster` /
 /// `PtyCloseSlave`. Rejects invalid or stale handles with `kDevPtsErrBadf`.
 i64 DevPtsCloseHandle(DevPtsHandle handle);
+
+/// Atomically pin a live handle by incrementing its refcount under
+/// `g_devpts_lock`. Returns false for invalid, stale-generation, or saturated
+/// handles. Must be balanced by `DevPtsReleaseRef`.
+bool DevPtsAddRef(DevPtsHandle handle);
+
+/// Atomically drop one pinned reference on `handle`, performing full teardown
+/// and generation bump only when refcount reaches zero.
+void DevPtsReleaseRef(DevPtsHandle handle);
+
+/// Query Linux-compatible poll readiness (`kDevPtsPollIn`/`Out`/`Err`/`Hup`)
+/// while holding a refcount pin so concurrent `close` cannot recycle `pty_id`.
+u32 DevPtsPollEvents(DevPtsHandle handle);
 
 /// Read from a master or slave handle (`PtyMasterRead` / `PtySlaveRead`).
 /// Rejects stale/invalid handles with `kDevPtsErrBadf`.

@@ -1217,9 +1217,18 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   OLE/IDataObject COM marshalling for Win32 PE source apps
   (`userland/libs/ole32/ole32.c` ships the loader-resolvable
   surface but `DoDragDrop` is a stub).
-- **Audio feedback / system sounds**: gated on HDA codec
-  programming (Roadmap.md). PC speaker exists but is not
-  wired to any UI event.
+- **Audio feedback / system sounds**: PC-speaker tone cues (`SoundCue*`)
+  are wired into UI error/click events and Wave 22's screen-reader
+  narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
+  `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
+  self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+- **IME / Accessibility / App i18n (Wave 22)**: live PS/2 + xHCI
+  keyboard events feed `ImeInputBridge`, widget/window focus updates
+  `A11yCompositorBridge` (`live_ui_hooks.{h,cpp}`, `hid_keyboard.cpp`,
+  `widget.cpp`, `boot_tasks.cpp`), core desktop apps (`notes.cpp`,
+  `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`) consume
+  `i18n::LookupString`, and `Files` (`files.cpp`) enforces protected-root
+  and canary/suspicious-extension delete blocking on writable ramfs.
 - **Settings GUI**: shipped as a unified windowed app
   (`kernel/apps/settings.{h,cpp}`) with sub-panels for General
   (theme + active-window opacity + clock + version banner), Display,

@@ -82,6 +82,11 @@
 #include "util/string.h"
 #include "util/compiler.h"
 
+namespace duetos::subsystems::linux
+{
+void LinuxSchedOnTaskExit(u64 tid);
+} // namespace duetos::subsystems::linux
+
 namespace duetos::sched
 {
 
@@ -182,6 +187,11 @@ struct Task
     // acquire/release atomics so `MlfqChargeRunningTick` reads it lock-free on
     // the owning CPU). `pi_boost_band` starts at `pi::kPiNoBoost`.
     u8 pi_boost_band;
+    // Per-task Linux sched_setscheduler band override: 0 = inherit process
+    // band; (band + 1) in [1..kSchedBands] pins MLFQ base_band directly.
+    // `linux_rt_no_decay` suppresses CPU-hog MLFQ demotion for SCHED_FIFO/RR.
+    u8 linux_policy_band_plus1;
+    bool linux_rt_no_decay;
     Mutex* pi_waiting_mutex;
     Mutex* pi_owned_head;
 
@@ -274,6 +284,14 @@ struct Task
     // the contribution; SchedFinishTaskSwitch transfers or clears it
     // when the representative exits.
     bool stats_process_counted;
+
+    // True once `SchedFinishTaskSwitch` has atomically drained this
+    // Dead task from `PerCpu::ctxsw_dying_task_to_zombie` under
+    // `g_sched_lock` + `IF=0` and pushed it onto `g_zombies`. Asserted
+    // false at exit/drain and true on `ReaperMain` teardown so a
+    // double-zombie push cannot reach the reaper silently. Zeroed at
+    // Task allocation/init.
+    bool zombie_queued;
 
     // First-run flag. True from SchedCreate until SchedFinishTaskSwitch
     // runs for the first time on this task — i.e. true while the
@@ -703,6 +721,18 @@ u8 SchedBandForProcess(const core::Process* p)
     }
 }
 
+u8 SchedBandForTask(const Task* t)
+{
+    if (t != nullptr)
+    {
+        const u8 encoded = __atomic_load_n(&t->linux_policy_band_plus1, __ATOMIC_ACQUIRE);
+        if (encoded > 0 && encoded <= cpu::kSchedBands)
+            return static_cast<u8>(encoded - 1u);
+        return SchedBandForProcess(t->process);
+    }
+    return kSchedBandNormal;
+}
+
 constinit Task* g_sleep_head = nullptr; // sorted by wake_tick (ascending)
 constinit u64 g_tick_now = 0;
 // Non-wrapping ID dispenser. SchedCreateInternal assigns before taking
@@ -1077,15 +1107,16 @@ inline void MlfqChargeRunningTick(Task* cur)
     {
         return;
     }
-    const u8 base_band = SchedBandForProcess(cur->process);
+    const u8 base_band = SchedBandForTask(cur);
     const bool base_changed = mlfq::SyncBaseBand(cur->mlfq, base_band);
     const u8 pi_boost = TaskPiBoostLoad(cur);
-    // While PI-boosted above `cur->mlfq.effective_band`, suppress CPU-hog MLFQ
-    // decay so a boosted lock holder finishes its critical section at the
-    // waiter's band without suffering spurious demotion; once unlocked, normal
-    // MLFQ band & decay resume immediately.
-    const bool demoted =
-        pi::ShouldSuppressMlfqDecay(cur->mlfq.effective_band, pi_boost) ? false : mlfq::OnTickRunning(cur->mlfq);
+    const bool rt_no_decay = __atomic_load_n(&cur->linux_rt_no_decay, __ATOMIC_ACQUIRE);
+    // While PI-boosted above `cur->mlfq.effective_band` (or pinned by Linux
+    // SCHED_FIFO/SCHED_RR), suppress CPU-hog MLFQ decay so the task stays at
+    // its target dispatch band without spurious demotion.
+    const bool demoted = (rt_no_decay || pi::ShouldSuppressMlfqDecay(cur->mlfq.effective_band, pi_boost))
+                             ? false
+                             : mlfq::OnTickRunning(cur->mlfq);
     cur->band = pi::EffectiveDispatchBand(cur->mlfq.effective_band, pi_boost);
     if (demoted || base_changed)
     {
@@ -1104,7 +1135,7 @@ inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
     {
         return;
     }
-    (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForProcess(t->process));
+    (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForTask(t));
     (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
     if (t->pi_owned_head != nullptr)
     {
@@ -1230,7 +1261,7 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false
     // across preemptive re-enqueues and yields. Idle tasks bypass banding.
     if (!is_idle)
     {
-        const u8 base_band = SchedBandForProcess(t->process);
+        const u8 base_band = SchedBandForTask(t);
         const bool base_changed = mlfq::SyncBaseBand(t->mlfq, base_band);
         if (t->pi_owned_head != nullptr)
         {
@@ -1987,9 +2018,9 @@ u32 AgeRunqueueBandsOn(cpu::PerCpu* p, u64 now_tick)
             // SetPriorityClass while queued, reconcile immediately so aging
             // never promotes above the new base class (or leaves a raised
             // class stuck below its new base).
-            if (t->process != nullptr)
+            if (t->process != nullptr || __atomic_load_n(&t->linux_policy_band_plus1, __ATOMIC_ACQUIRE) != 0)
             {
-                const u8 live_base = SchedBandForProcess(t->process);
+                const u8 live_base = SchedBandForTask(t);
                 if (live_base != t->mlfq.base_band)
                 {
                     (void)mlfq::SyncBaseBand(t->mlfq, live_base);
@@ -2990,8 +3021,13 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
         // BEFORE returning, mark current_task (if any) as past first-
         // run so the proactive rbx-slot validator never false-fires on
         // the idle task's second switch-in. Idempotent on resume.
-        if (pcpu != nullptr && pcpu->current_task != nullptr)
-            pcpu->current_task->first_run = false;
+        if (pcpu != nullptr)
+        {
+            KASSERT(pcpu->ctxsw_dying_task_to_zombie == nullptr, "sched",
+                    "fresh-AP SchedFinishTaskSwitch observed pending dying task");
+            if (pcpu->current_task != nullptr)
+                pcpu->current_task->first_run = false;
+        }
         return;
     }
 
@@ -3058,40 +3094,63 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
             self->first_run = false;
     }
 
-    // Release all handed-off locks in strict LIFO order. Inner releases
-    // (`g_runq_locks[cpu]`) MUST keep IF masked while the outer `g_sched_lock`
-    // is still held; the outermost release restores `resumed_lock_rflags`
-    // unless `hard_irq_depth != 0` (preserving the F-050 nested-IRQ guard).
+    KASSERT(lock_count > 0u, "sched", "SchedFinishTaskSwitch popped zero handed-off locks");
+    KASSERT(locks_lifo[lock_count - 1u] == &g_sched_lock, "sched",
+            "SchedFinishTaskSwitch outermost handed-off lock must be g_sched_lock");
+
+    // Release inner handed-off locks (`0 .. lock_count - 2`, e.g.
+    // `g_runq_locks[cpu]`) in strict LIFO order while keeping IF masked and
+    // the outermost `g_sched_lock` (`locks_lifo[lock_count - 1]`) still held.
     const u32 hard_irq_depth = arch::HardIrqNestDepthRaw();
-    for (u32 i = 0; i < lock_count; ++i)
+    for (u32 i = 0; i + 1u < lock_count; ++i)
     {
         const u64 rel_rflags = b2::EffectiveReleaseRflags(resumed_lock_rflags, i, lock_count, hard_irq_depth);
         sync::SpinLockRelease(*locks_lifo[i], sync::IrqFlags{.rflags = rel_rflags});
     }
 
-    // SMP-safe zombie handoff. If the task we just switched AWAY
-    // from called `SchedExit`, it deferred its zombie-push to here
-    // — by now `ContextSwitch` has fully committed the rsp swap
-    // and the dying task is provably off-CPU on every peer, so the
-    // reaper can safely `FreeKernelStack` its pages. See
-    // `SchedExit`'s comment for the race this closes (SMP=8
-    // saturation UAF at RIP=0xdedede...).
+    // SMP-safe, IRQ-atomic zombie handoff. If the task we just switched AWAY
+    // from called `SchedExitTerminal`, it published `self` into
+    // `pcpu->ctxsw_dying_task_to_zombie` under `g_sched_lock` + `IF=0` and
+    // handed `g_sched_lock` across `ContextSwitch`. By now `ContextSwitch` has
+    // fully committed the rsp swap, every inner runqueue lock has been
+    // released, and BOTH `g_sched_lock` and `IF=0` remain continuously held.
     //
-    // Acquire `g_sched_lock` for the list mutation + waitqueue
-    // wake — same lock the rest of the scheduler holds for these
-    // operations. The lock was released a few lines up via
-    // `SpinLockRelease`, so we're not nested; this re-acquire is
-    // legal.
+    // Drain the per-CPU slot, mark `zombie_queued`, push onto `g_zombies`, and
+    // wake the reaper BEFORE releasing `g_sched_lock` (which may restore
+    // `IF=1`). Draining after lock release allowed a timer IRQ between reading
+    // and clearing `ctxsw_dying_task_to_zombie` to double-push the same Task*
+    // after the reaper freed and 0xDE-poisoned it (`ReaperMain` `0xDEDEDEDE`
+    // race).
     Task* dying = static_cast<Task*>(pcpu->ctxsw_dying_task_to_zombie);
     if (dying != nullptr)
     {
+        const b2::DyingSlotDrainVerdict drain_verdict = b2::EvaluateDyingSlotDrain(b2::DyingSlotDrainInput{
+            .slot_occupied = true,
+            .holds_global_sched = (locks_lifo[lock_count - 1u] == &g_sched_lock),
+            .inner_lock_held = false,
+            .irq_masked = ((arch::ReadRflags() & b2::kRflagsIfBit) == 0u),
+            .dying_is_dead = (dying->state == TaskState::Dead),
+            .already_zombie_queued = dying->zombie_queued,
+            .dying_is_current = (dying == pcpu->current_task),
+        });
+        KASSERT_WITH_VALUE(drain_verdict == b2::DyingSlotDrainVerdict::DrainAndQueue, "sched",
+                           "SchedFinishTaskSwitch dying-slot invariant violation", static_cast<u64>(drain_verdict));
         pcpu->ctxsw_dying_task_to_zombie = nullptr;
-        sync::SpinLockGuard guard(g_sched_lock);
+        KASSERT(dying->state == TaskState::Dead && !dying->zombie_queued, "sched",
+                "SchedFinishTaskSwitch invalid dying task state or duplicate zombie_queued");
+        dying->zombie_queued = true;
         SchedStatsProcessRetiredLocked(dying);
         dying->next = g_zombies;
         g_zombies = dying;
         WaitQueueWakeOneLocked(&g_reaper_wq);
     }
+
+    // Finally release the outermost `g_sched_lock`, restoring
+    // `resumed_lock_rflags` unless `hard_irq_depth != 0` (preserving the
+    // F-050 nested-IRQ guard).
+    const u64 outer_rflags =
+        b2::EffectiveReleaseRflags(resumed_lock_rflags, lock_count - 1u, lock_count, hard_irq_depth);
+    sync::SpinLockRelease(*locks_lifo[lock_count - 1u], sync::IrqFlags{.rflags = outer_rflags});
 }
 
 namespace
@@ -3174,6 +3233,7 @@ void SchedInit()
     boot_task->owned_abandonable_head = nullptr;
     boot_task->hung_task_exempt = false;             // default: detector watches every task
     boot_task->published = true;                     // task 0 is live immediately
+    boot_task->zombie_queued = false;                // never queued onto g_zombies
     boot_task->suspend_count = 0;                    // boot/kernel tasks never get suspended
     boot_task->win32_last_error = 0;                 // ERROR_SUCCESS, per-thread Win32 slot
     boot_task->last_cpu = cpu::CurrentCpu()->cpu_id; // BSP pin — boot task only ever runs here
@@ -3530,6 +3590,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->hung_task_exempt = false; // default: detector watches every task
     t->published = false;
     t->stats_process_counted = false;
+    t->zombie_queued = false;
     t->ticks_run = 0;
     t->schedin_tick = 0;
     t->win32_last_error = 0; // ERROR_SUCCESS, per-thread Win32 slot
@@ -5181,6 +5242,7 @@ namespace
     // Recovery Class C extension point — ring-3 process kill will grow
     // this to tear down address space / fds / caps / ipc.
     core::OnTaskExited();
+    ::duetos::subsystems::linux::LinuxSchedOnTaskExit(self->id);
 
     // SMP-safe handoff to the reaper: stash `self` into the per-CPU
     // `ctxsw_dying_task_to_zombie` slot instead of pushing to
@@ -5204,16 +5266,34 @@ namespace
     // from the same CPU (here at exit, `SchedFinishTaskSwitch` on
     // any subsequent switch), so no cross-CPU race on the slot
     // itself.
+    sync::IrqFlags exit_flags = sync::SpinLockAcquire(g_sched_lock);
     cpu::PerCpu* pcpu = cpu::CurrentCpu();
+    KASSERT(pcpu != nullptr && pcpu->ctxsw_dying_task_to_zombie == nullptr, "sched",
+            "SchedExitTerminal found null PerCpu or occupied ctxsw_dying_task_to_zombie slot");
+    const b2::DyingSlotPublishVerdict pub_verdict = b2::EvaluateDyingSlotPublish(b2::DyingSlotPublishInput{
+        .holds_global_sched = true,
+        .irq_masked = ((arch::ReadRflags() & b2::kRflagsIfBit) == 0u),
+        .slot_occupied = (pcpu->ctxsw_dying_task_to_zombie != nullptr),
+        .task_is_dead = (self->state == TaskState::Dead),
+        .already_zombie_queued = self->zombie_queued,
+    });
+    KASSERT_WITH_VALUE(pub_verdict == b2::DyingSlotPublishVerdict::AllowPublish, "sched",
+                       "SchedExitTerminal dying-slot publish invariant violation", static_cast<u64>(pub_verdict));
     pcpu->ctxsw_dying_task_to_zombie = self;
 
-    // Schedule() will not re-enqueue a Dead task, so this is a one-way
-    // switch. If the runqueue is empty we'll loop here, still on the
-    // dying task's stack — but by then the boot task (idle) should be
-    // runnable; if not, we have bigger problems than the reaper.
+    // ScheduleLockedHandoff keeps g_sched_lock held continuously from slot
+    // publication through ContextSwitch into SchedFinishTaskSwitch (which
+    // atomically drains the slot and pushes `self` onto `g_zombies` before
+    // releasing g_sched_lock) and never re-enqueues a Dead task.
+    ScheduleLockedHandoff(exit_flags);
+
+    // Structurally unreachable: a Dead task is never re-enqueued and never
+    // returns from ScheduleLockedHandoff. Halt with IRQs masked as a
+    // belt-and-braces noreturn backstop.
     for (;;)
     {
-        Schedule();
+        arch::Cli();
+        arch::Halt();
     }
 }
 
@@ -9197,6 +9277,67 @@ ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSib
     return ForkQuiesceStatus::TimedOut;
 }
 
+bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority)
+{
+    if (!cpu::BspInstalled())
+        return false;
+    u8 band_plus1 = 0u;
+    bool rt_no_decay = false;
+    // Linux policy constants: SCHED_OTHER=0, SCHED_FIFO=1, SCHED_RR=2, SCHED_BATCH=3, SCHED_IDLE=5
+    if (linux_policy == 1u || linux_policy == 2u)
+    {
+        if (rt_priority < 1 || rt_priority > 99)
+            return false;
+        band_plus1 = static_cast<u8>(kSchedBandHigh + 1u);
+        rt_no_decay = true;
+    }
+    else if (linux_policy == 3u || linux_policy == 5u)
+    {
+        band_plus1 = static_cast<u8>(kSchedBandLow + 1u);
+        rt_no_decay = false;
+    }
+    else if (linux_policy == 0u)
+    {
+        band_plus1 = 0u;
+        rt_no_decay = false;
+    }
+    else
+    {
+        return false;
+    }
+
+    sync::SpinLockGuard guard(g_sched_lock);
+    Task* target = FindTaskByTidLocked(tid);
+    if (target == nullptr || target->state == TaskState::Dead || target->priority == TaskPriority::Idle)
+        return false;
+
+    __atomic_store_n(&target->linux_policy_band_plus1, band_plus1, __ATOMIC_RELEASE);
+    __atomic_store_n(&target->linux_rt_no_decay, rt_no_decay, __ATOMIC_RELEASE);
+    if (target->state != TaskState::Ready)
+    {
+        (void)mlfq::SyncBaseBand(target->mlfq, SchedBandForTask(target));
+        if (target->pi_owned_head != nullptr)
+            TaskPiBoostStore(target, ComputeTaskPiBoostBandLocked(target));
+        target->band = TaskDispatchBand(target);
+        if (target == Current())
+            NeedResched() = true;
+    }
+    else
+    {
+        const u32 lim = arch::SmpCpuIdLimit();
+        const u64 now_tick = __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED);
+        for (u32 cpu_id = 0; cpu_id < lim; ++cpu_id)
+        {
+            cpu::PerCpu* pcpu = arch::SmpGetPercpu(cpu_id);
+            if (pcpu == nullptr)
+                continue;
+            sync::SpinLockGuard rq(RunqLockFor(pcpu));
+            (void)AgeRunqueueBandsOn(pcpu, now_tick);
+        }
+    }
+    return true;
+}
+
 void SchedResumeForkSiblings(ForkSiblingQuiesceSet* set)
 {
     if (set == nullptr || !set->active)
@@ -9440,6 +9581,10 @@ bool DriveServiceRuntimeMaintenance()
             Task* dead = drained;
             drained = dead->next;
             dead->next = nullptr;
+            KASSERT(dead->zombie_queued, "sched/reaper",
+                    "reaper received Task not marked zombie_queued (stale or unqueued pointer)");
+            KASSERT(dead->state == TaskState::Dead, "sched/reaper",
+                    "reaper received Task not in TaskState::Dead (poisoned or live pointer?)");
             KASSERT_WITH_VALUE(dead->owned_internal_mutex_count == 0, "sched/reaper",
                                "reaper received Task that still owns internal sched::Mutex instances",
                                dead->owned_internal_mutex_count);
@@ -9485,11 +9630,16 @@ bool DriveServiceRuntimeMaintenance()
                 for (u32 i = 0; i < lim; ++i)
                 {
                     cpu::PerCpu* p = arch::SmpGetPercpu(i);
-                    if (p != nullptr && p->current_task == dead)
+                    if (p != nullptr)
                     {
-                        is_current = true;
-                        current_cpu = i;
-                        break;
+                        KASSERT(p->ctxsw_dying_task_to_zombie != dead, "sched/reaper",
+                                "reaper tearing down Task still present in a CPU dying slot");
+                        if (p->current_task == dead)
+                        {
+                            is_current = true;
+                            current_cpu = i;
+                            break;
+                        }
                     }
                 }
                 if (!on_runq && !is_current)
@@ -9935,6 +10085,7 @@ Task* CreateApBootSentinel(u32 cpu_id)
     // SMP double-run behind the intermittent MUTEX-NONOWNER / sched
     // spinlock self-deadlock.
     t->no_requeue = true;
+    t->zombie_queued = false;
     t->rsp = 0;              // populated by ContextSwitch's first store
     t->stack_base = nullptr; // sentinel is on the trampoline stack — never inspected
     t->stack_size = 0;
@@ -10000,6 +10151,7 @@ void PrepareApResumeSentinel(Task* t, u32 cpu_id)
     t->id = 0;
     t->state = TaskState::Running;
     t->no_requeue = true;
+    t->zombie_queued = false;
     t->rsp = 0;
     t->stack_base = nullptr;
     t->stack_size = 0;
@@ -12353,6 +12505,310 @@ void SchedB2Steps3b4SelfTest()
         const u64 fail_mask = (policy_ok ? 0u : 0x1u) | (ctxsw_stack_ok ? 0u : 0x2u) | (try_lock_ok ? 0u : 0x4u) |
                               (fastpath_gate_ok ? 0u : 0x8u);
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_mask);
+    }
+}
+
+namespace
+{
+
+constexpr u32 kReaperRaceWorkersPerWave = 8u;
+constexpr u32 kReaperRaceWaves = 4u;
+constexpr u64 kReaperRaceTimeoutTicks = 1000u;
+
+struct ReaperRaceChurnState;
+
+struct ReaperRaceWorkerSlot
+{
+    ReaperRaceChurnState* state;
+    u32 worker_idx;
+    u32 _pad;
+};
+
+struct ReaperRaceChurnState
+{
+    Mutex mu;
+    Condvar go_cv;
+    Condvar driver_cv;
+    u32 ready_count;
+    u32 exiting_count;
+    bool go;
+    u8 _pad[7];
+    ReaperRaceWorkerSlot slots[kReaperRaceWorkersPerWave];
+};
+
+constinit ReaperRaceChurnState g_reaper_race_state{};
+
+void ReaperRaceChurnWorker(void* arg)
+{
+    auto* slot = static_cast<ReaperRaceWorkerSlot*>(arg);
+    if (slot == nullptr || slot->state == nullptr)
+    {
+        SchedExit();
+    }
+    ReaperRaceChurnState* s = slot->state;
+    const u32 idx = slot->worker_idx;
+
+    MutexLock(&s->mu);
+    ++s->ready_count;
+    CondvarSignal(&s->driver_cv);
+    while (!s->go)
+    {
+        CondvarWait(&s->go_cv, &s->mu);
+    }
+    MutexUnlock(&s->mu);
+
+    // Mix tick-timed sleeps with tight voluntary yields so workers fan out
+    // across SMP CPUs and overlap timer-IRQ preemptions with exit handoffs.
+    if ((idx & 1u) != 0u)
+    {
+        SchedSleepTicks(1u);
+    }
+    const u32 yields = (idx & 3u) + 1u;
+    for (u32 y = 0; y < yields; ++y)
+    {
+        SchedYield();
+    }
+
+    MutexLock(&s->mu);
+    ++s->exiting_count;
+    CondvarSignal(&s->driver_cv);
+    MutexUnlock(&s->mu);
+
+    // Exercise both terminal exit routes: direct `SchedExit()` and trampoline
+    // return (`SchedExitFromTrampoline` -> `SchedExitTerminal`).
+    if ((idx & 2u) != 0u)
+    {
+        SchedExit();
+    }
+}
+
+} // namespace
+
+void SchedReaperRaceSelfTest()
+{
+    bool policy_ok = true;
+    bool env_ok = true;
+    bool churn_ok = true;
+    bool reap_ok = true;
+    bool slots_clean_ok = true;
+
+    // 1. Verify freestanding dying-slot publish / drain / reaper invariants.
+    {
+        const b2::DyingSlotPublishInput valid_pub{
+            .holds_global_sched = true,
+            .irq_masked = true,
+            .slot_occupied = false,
+            .task_is_dead = true,
+            .already_zombie_queued = false,
+        };
+        const b2::DyingSlotDrainInput valid_drain{
+            .slot_occupied = true,
+            .holds_global_sched = true,
+            .inner_lock_held = false,
+            .irq_masked = true,
+            .dying_is_dead = true,
+            .already_zombie_queued = false,
+            .dying_is_current = false,
+        };
+        const b2::ReaperTeardownInput valid_reap{
+            .task_is_dead = true,
+            .zombie_queued = true,
+            .owned_internal_mutexes_zero = true,
+            .still_in_dying_slot = false,
+            .still_current_or_on_runq = false,
+        };
+        if (!b2::CtxswZombieHandoffCheck(valid_pub, valid_drain, valid_reap))
+        {
+            policy_ok = false;
+        }
+
+        // Reject unlocked / IF=1 drain (the exact pre-fix 0xDEDEDEDE race).
+        b2::DyingSlotDrainInput bad_unlocked = valid_drain;
+        bad_unlocked.holds_global_sched = false;
+        b2::DyingSlotDrainInput bad_if = valid_drain;
+        bad_if.irq_masked = false;
+        b2::DyingSlotDrainInput bad_dup = valid_drain;
+        bad_dup.already_zombie_queued = true;
+        b2::DyingSlotDrainInput empty_ok = valid_drain;
+        empty_ok.slot_occupied = false;
+        b2::DyingSlotPublishInput bad_occupied = valid_pub;
+        bad_occupied.slot_occupied = true;
+
+        if (b2::EvaluateDyingSlotDrain(bad_unlocked) != b2::DyingSlotDrainVerdict::MissingSchedLock ||
+            b2::EvaluateDyingSlotDrain(bad_if) != b2::DyingSlotDrainVerdict::IrqNotMasked ||
+            b2::EvaluateDyingSlotDrain(bad_dup) != b2::DyingSlotDrainVerdict::DuplicateZombieQueued ||
+            b2::EvaluateDyingSlotDrain(empty_ok) != b2::DyingSlotDrainVerdict::EmptyNoOp ||
+            b2::EvaluateDyingSlotPublish(bad_occupied) != b2::DyingSlotPublishVerdict::SlotAlreadyOccupied)
+        {
+            policy_ok = false;
+        }
+    }
+
+    // 2. Verify scheduler environment has idle online before spawning churn.
+    cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+    if (self_cpu == nullptr || self_cpu->idle_task == nullptr)
+    {
+        env_ok = false;
+    }
+
+    // 3. Live SMP churn: spawn/wake/sleep/yield/exit waves through
+    //    `SchedExitTerminal` -> `SchedFinishTaskSwitch` -> `ReaperMain`.
+    // Drain any pre-existing reaper backlog (e.g. from SmpSyncStressSelfTest)
+    // before snapshotting baseline counters so prior zombies cannot satisfy
+    // per-wave reap targets before this wave's workers actually exit.
+    if (env_ok)
+    {
+        const u64 drain_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+        while (true)
+        {
+            const SchedStats st = SchedStatsRead();
+            if (st.tasks_reaped >= st.tasks_exited)
+            {
+                break;
+            }
+            if (static_cast<i64>(SchedNowTicks() - drain_deadline) >= 0)
+            {
+                reap_ok = false;
+                break;
+            }
+            SchedSleepTicks(1u);
+        }
+    }
+
+    u64 total_spawned = 0u;
+    const SchedStats baseline = SchedStatsRead();
+    const u64 exited_before = baseline.tasks_exited;
+    const u64 reaped_before = baseline.tasks_reaped;
+
+    if (env_ok && reap_ok)
+    {
+        for (u32 wave = 0; wave < kReaperRaceWaves; ++wave)
+        {
+            MutexLock(&g_reaper_race_state.mu);
+            g_reaper_race_state.ready_count = 0u;
+            g_reaper_race_state.exiting_count = 0u;
+            g_reaper_race_state.go = false;
+            MutexUnlock(&g_reaper_race_state.mu);
+
+            u32 spawned = 0u;
+            for (u32 i = 0; i < kReaperRaceWorkersPerWave; ++i)
+            {
+                g_reaper_race_state.slots[i].state = &g_reaper_race_state;
+                g_reaper_race_state.slots[i].worker_idx = i;
+                g_reaper_race_state.slots[i]._pad = 0u;
+                const TaskCreateResult res =
+                    SchedCreate(&ReaperRaceChurnWorker, &g_reaper_race_state.slots[i], "reaper-race-w");
+                if (!res.created)
+                {
+                    churn_ok = false;
+                    break;
+                }
+                ++spawned;
+            }
+            total_spawned += spawned;
+
+            // Barrier: wait until every worker in the wave is live, then
+            // release all of them simultaneously into the churn/exit burst.
+            MutexLock(&g_reaper_race_state.mu);
+            const u64 ready_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+            while (g_reaper_race_state.ready_count < spawned)
+            {
+                if (static_cast<i64>(SchedNowTicks() - ready_deadline) >= 0)
+                {
+                    churn_ok = false;
+                    break;
+                }
+                (void)CondvarWaitTimeout(&g_reaper_race_state.driver_cv, &g_reaper_race_state.mu, 25u);
+            }
+            g_reaper_race_state.go = true;
+            CondvarBroadcast(&g_reaper_race_state.go_cv);
+
+            const u64 exit_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+            while (g_reaper_race_state.exiting_count < spawned)
+            {
+                if (static_cast<i64>(SchedNowTicks() - exit_deadline) >= 0)
+                {
+                    churn_ok = false;
+                    break;
+                }
+                (void)CondvarWaitTimeout(&g_reaper_race_state.driver_cv, &g_reaper_race_state.mu, 25u);
+            }
+            MutexUnlock(&g_reaper_race_state.mu);
+
+            // Wait for every worker in this wave to enter `SchedExitTerminal`
+            // and for `ReaperMain` to drain and reclaim them before starting
+            // the next wave (bounds concurrent kstack usage).
+            const u64 exited_target = exited_before + total_spawned;
+            const u64 reap_target = reaped_before + total_spawned;
+            const u64 reap_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+            while (true)
+            {
+                const SchedStats st = SchedStatsRead();
+                if (st.tasks_exited >= exited_target && st.tasks_reaped >= reap_target &&
+                    st.tasks_reaped >= st.tasks_exited)
+                {
+                    break;
+                }
+                if (static_cast<i64>(SchedNowTicks() - reap_deadline) >= 0)
+                {
+                    reap_ok = false;
+                    break;
+                }
+                SchedSleepTicks(1u);
+            }
+
+            if (!churn_ok || !reap_ok)
+            {
+                break;
+            }
+        }
+    }
+
+    const SchedStats after = SchedStatsRead();
+    const u64 expected_total = static_cast<u64>(kReaperRaceWaves) * static_cast<u64>(kReaperRaceWorkersPerWave);
+    if (total_spawned != expected_total || (after.tasks_exited - exited_before) < expected_total ||
+        (after.tasks_reaped - reaped_before) < expected_total)
+    {
+        reap_ok = false;
+    }
+
+    // 4. Holding `g_sched_lock`, every CPU's `ctxsw_dying_task_to_zombie` slot
+    //    MUST be null because exit-publish -> ContextSwitch -> drain holds
+    //    `g_sched_lock` continuously with no unlocked gap.
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        const u32 lim = arch::SmpCpuIdLimit();
+        for (u32 i = 0; i < lim; ++i)
+        {
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            if (p != nullptr && p->ctxsw_dying_task_to_zombie != nullptr)
+            {
+                slots_clean_ok = false;
+                break;
+            }
+        }
+    }
+
+    const bool all_ok = policy_ok && env_ok && churn_ok && reap_ok && slots_clean_ok;
+    if (all_ok)
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[sched-reaper-race-selftest] PASS "
+                          "(policy + 32-task-churn + atomic-dying-slot + reaper-drain)\n");
+    }
+    else
+    {
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[sched-reaper-race-selftest] FAIL");
+            arch::SerialWrite(policy_ok ? "" : " [policy]");
+            arch::SerialWrite(env_ok ? "" : " [env]");
+            arch::SerialWrite(churn_ok ? "" : " [churn]");
+            arch::SerialWrite(reap_ok ? "" : " [reap]");
+            arch::SerialWrite(slots_clean_ok ? "" : " [dying-slot]");
+            arch::SerialWrite("\n");
+        }
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2201u);
     }
 }
 

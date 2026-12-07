@@ -424,9 +424,9 @@ ControlsDispatchRegistry::MenuBarSlot* ControlsDispatchRegistry::FindMenuSlotByH
     }
     for (u32 i = 0u; i < kMaxAttachedMenuBars; ++i)
     {
-        if (menu_bars_[i].in_use && menu_bars_[i].bound_hwnd == hwnd)
+        if (menu_bars_[i].in_use && menu_bars_[i].owner_pid == owner_pid && menu_bars_[i].bound_hwnd == hwnd)
         {
-            return (menu_bars_[i].owner_pid == owner_pid) ? &menu_bars_[i] : nullptr;
+            return &menu_bars_[i];
         }
     }
     return nullptr;
@@ -519,6 +519,22 @@ bool ControlsDispatchRegistry::HasDialogForOwnerHwnd(u64 owner_hwnd) const noexc
     return false;
 }
 
+bool ControlsDispatchRegistry::HasDialogForPidOwnerHwnd(u64 owner_pid, u64 owner_hwnd) const noexcept
+{
+    if (owner_pid == kInvalidPid || owner_hwnd == kHwndInvalid)
+    {
+        return false;
+    }
+    for (u32 i = 0u; i < kMaxModalDialogs; ++i)
+    {
+        if (dialogs_[i].in_use && dialogs_[i].owner_pid == owner_pid && dialogs_[i].owner_hwnd == owner_hwnd)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ControlsDispatchRegistry::ReleaseDialogSlot(ModalDialogSlot& slot) noexcept
 {
     slot.in_use = false;
@@ -539,9 +555,10 @@ ControlsDispatchRegistry::ScrollBarSlot* ControlsDispatchRegistry::FindScrollBar
     }
     for (u32 i = 0u; i < kMaxScrollBars; ++i)
     {
-        if (scrollbars_[i].in_use && scrollbars_[i].hwnd == hwnd && scrollbars_[i].bar_kind == bar_kind)
+        if (scrollbars_[i].in_use && scrollbars_[i].owner_pid == owner_pid && scrollbars_[i].hwnd == hwnd &&
+            scrollbars_[i].bar_kind == bar_kind)
         {
-            return (scrollbars_[i].owner_pid == owner_pid) ? &scrollbars_[i] : nullptr;
+            return &scrollbars_[i];
         }
     }
     return nullptr;
@@ -556,9 +573,10 @@ const ControlsDispatchRegistry::ScrollBarSlot* ControlsDispatchRegistry::FindScr
     }
     for (u32 i = 0u; i < kMaxScrollBars; ++i)
     {
-        if (scrollbars_[i].in_use && scrollbars_[i].hwnd == hwnd && scrollbars_[i].bar_kind == bar_kind)
+        if (scrollbars_[i].in_use && scrollbars_[i].owner_pid == owner_pid && scrollbars_[i].hwnd == hwnd &&
+            scrollbars_[i].bar_kind == bar_kind)
         {
-            return (scrollbars_[i].owner_pid == owner_pid) ? &scrollbars_[i] : nullptr;
+            return &scrollbars_[i];
         }
     }
     return nullptr;
@@ -605,9 +623,13 @@ void ControlsDispatchRegistry::EmitScrollMessage(const ScrollBarSlot& slot, u32 
 // 1. Menubar & Popup Dispatch
 // ---------------------------------------------------------------------------
 
-u64 ControlsDispatchRegistry::CreateMenuForCaller(u64 owner_pid) noexcept
+u64 ControlsDispatchRegistry::CreateMenuForCaller(u64 owner_pid, u32 max_menus_for_pid) noexcept
 {
     if (owner_pid == kInvalidPid)
+    {
+        return kInvalidControlHandle;
+    }
+    if (max_menus_for_pid > 0u && StatsForPid(owner_pid).active_menus >= max_menus_for_pid)
     {
         return kInvalidControlHandle;
     }
@@ -634,7 +656,7 @@ u64 ControlsDispatchRegistry::CreateMenuForCaller(u64 owner_pid) noexcept
     return kInvalidControlHandle;
 }
 
-u64 ControlsDispatchRegistry::CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu) noexcept
+u64 ControlsDispatchRegistry::CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu, u32 max_menus_for_pid) noexcept
 {
     if (owner_pid == kInvalidPid)
     {
@@ -664,6 +686,11 @@ u64 ControlsDispatchRegistry::CreatePopupMenuForCaller(u64 owner_pid, u64 parent
             return kInvalidControlHandle;
         }
         return EncodeMenuHandle(slot_idx, popup_h, slot.generation);
+    }
+
+    if (max_menus_for_pid > 0u && StatsForPid(owner_pid).active_menus >= max_menus_for_pid)
+    {
+        return kInvalidControlHandle;
     }
 
     // Standalone popup menu: allocate a dedicated slot with an internal anchor
@@ -697,9 +724,32 @@ u64 ControlsDispatchRegistry::CreatePopupMenuForCaller(u64 owner_pid, u64 parent
     return kInvalidControlHandle;
 }
 
-bool ControlsDispatchRegistry::AppendMenuItemForCaller(u64 owner_pid, u64 menu_handle, u64 cmd_or_submenu,
-                                                       const char* label, u32 flags, u32* out_item_index) noexcept
+bool ControlsDispatchRegistry::DestroyMenuForCaller(u64 owner_pid, u64 menu_handle) noexcept
 {
+    u32 local_hmenu = kHmenuInvalid;
+    MenuBarSlot* slot = ResolveMenuSlotMut(owner_pid, menu_handle, &local_hmenu);
+    if (slot == nullptr)
+    {
+        return false;
+    }
+    // Releasing a root menubar or a standalone popup frees the entire slot.
+    // A child submenu inside a live menubar shares its parent's slot lifetime,
+    // so destroying the child handle is a safe no-op until the root is destroyed.
+    if (slot->is_standalone_popup || local_hmenu == slot->bar.RootHmenu())
+    {
+        ReleaseMenuSlot(*slot);
+    }
+    return true;
+}
+
+bool ControlsDispatchRegistry::AppendMenuItemForCaller(u64 owner_pid, u64 menu_handle, u64 cmd_or_submenu,
+                                                       const char* label, u32 flags, u32* out_item_index,
+                                                       u64* out_submenu_handle) noexcept
+{
+    if (out_submenu_handle != nullptr)
+    {
+        *out_submenu_handle = kInvalidControlHandle;
+    }
     u32 local_hmenu = kHmenuInvalid;
     MenuBarSlot* slot = ResolveMenuSlotMut(owner_pid, menu_handle, &local_hmenu);
     if (slot == nullptr)
@@ -722,7 +772,15 @@ bool ControlsDispatchRegistry::AppendMenuItemForCaller(u64 owner_pid, u64 menu_h
         }
         if (sub_slot == slot)
         {
-            return slot->bar.AppendSubmenu(local_hmenu, sub_local, label, flags, out_item_index);
+            if (!slot->bar.AppendSubmenu(local_hmenu, sub_local, label, flags, out_item_index))
+            {
+                return false;
+            }
+            if (out_submenu_handle != nullptr)
+            {
+                *out_submenu_handle = cmd_or_submenu;
+            }
+            return true;
         }
 
         // Cross-slot same-PID attachment of a standalone popup into a menubar:
@@ -784,7 +842,13 @@ bool ControlsDispatchRegistry::AppendMenuItemForCaller(u64 owner_pid, u64 menu_h
         {
             return false;
         }
+        const u32 parent_slot_idx = static_cast<u32>(slot - &menu_bars_[0]);
+        const u64 migrated_handle = EncodeMenuHandle(parent_slot_idx, migrated_sub, slot->generation);
         ReleaseMenuSlot(*sub_slot);
+        if (out_submenu_handle != nullptr)
+        {
+            *out_submenu_handle = migrated_handle;
+        }
         return true;
     }
 
@@ -795,13 +859,14 @@ bool ControlsDispatchRegistry::AppendMenuItemForCaller(u64 owner_pid, u64 menu_h
     return slot->bar.AppendItem(local_hmenu, static_cast<u32>(cmd_or_submenu), label, flags, out_item_index);
 }
 
-bool ControlsDispatchRegistry::SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid) noexcept
+bool ControlsDispatchRegistry::SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid,
+                                              bool pid_scoped_hwnd) noexcept
 {
     if (owner_pid == kInvalidPid || hwnd == kHwndInvalid)
     {
         return false;
     }
-    if (IsHwndMenuOwnedByOtherPid(owner_pid, hwnd))
+    if (!pid_scoped_hwnd && IsHwndMenuOwnedByOtherPid(owner_pid, hwnd))
     {
         return false;
     }
@@ -908,6 +973,22 @@ bool ControlsDispatchRegistry::AddMenuAcceleratorForCaller(u64 owner_pid, u64 me
         return false;
     }
     return slot->bar.AddAccelerator(modifiers, vkey, cmd_id);
+}
+
+bool ControlsDispatchRegistry::ValidatePopupMenuForCaller(u64 owner_pid, u64 popup_menu, u32 target_tid) const noexcept
+{
+    u32 local_hmenu = kHmenuInvalid;
+    const MenuBarSlot* slot = ResolveMenuSlot(owner_pid, popup_menu, &local_hmenu);
+    if (slot == nullptr)
+    {
+        return false;
+    }
+    if (target_tid != kTidInvalid && !IsThreadOwnedBy(owner_pid, target_tid))
+    {
+        return false;
+    }
+    const MenuContainer* mc = slot->bar.FindMenu(local_hmenu);
+    return mc != nullptr && mc->kind == MenuNodeKind::Submenu;
 }
 
 u32 ControlsDispatchRegistry::TrackPopupMenuForCaller(u64 owner_pid, u64 popup_menu,
@@ -1162,7 +1243,18 @@ u64 ControlsDispatchRegistry::BeginModalDialogForCaller(u64 owner_pid, const Beg
     {
         return kInvalidControlHandle;
     }
-    if (HasDialogForOwnerHwnd(params.owner_hwnd))
+    if (params.pid_scoped_hwnd)
+    {
+        if (HasDialogForPidOwnerHwnd(owner_pid, params.owner_hwnd))
+        {
+            return kInvalidControlHandle;
+        }
+    }
+    else if (HasDialogForOwnerHwnd(params.owner_hwnd))
+    {
+        return kInvalidControlHandle;
+    }
+    if (params.max_dialogs_for_pid > 0u && StatsForPid(owner_pid).active_dialogs >= params.max_dialogs_for_pid)
     {
         return kInvalidControlHandle;
     }
@@ -1292,6 +1384,86 @@ bool ControlsDispatchRegistry::DialogSelectRadio(u64 owner_pid, u64 dialog_handl
     return slot->state.SelectRadio(ctrl_id);
 }
 
+bool ControlsDispatchRegistry::DialogSetCheckStateForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id,
+                                                            bool want_checked, bool* out_checked) noexcept
+{
+    ModalDialogSlot* slot = ResolveDialogSlotMut(owner_pid, dialog_handle);
+    if (slot == nullptr || !slot->state.IsActive())
+    {
+        return false;
+    }
+    DialogControl* ctrl = slot->state.FindControlMut(ctrl_id);
+    if (ctrl == nullptr)
+    {
+        return false;
+    }
+    if (ctrl->kind == DialogControlKind::CheckBox)
+    {
+        if (ctrl->checked != want_checked && !slot->state.ToggleCheckBox(ctrl_id))
+        {
+            return false;
+        }
+        if (out_checked != nullptr)
+        {
+            *out_checked = ctrl->checked;
+        }
+        return true;
+    }
+    if (ctrl->kind == DialogControlKind::RadioButton)
+    {
+        if (want_checked && !slot->state.SelectRadio(ctrl_id))
+        {
+            return false;
+        }
+        if (out_checked != nullptr)
+        {
+            *out_checked = ctrl->checked;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ControlsDispatchRegistry::DialogClickButtonForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id,
+                                                          bool* out_checked) noexcept
+{
+    ModalDialogSlot* slot = ResolveDialogSlotMut(owner_pid, dialog_handle);
+    if (slot == nullptr || !slot->state.IsActive())
+    {
+        return false;
+    }
+    DialogControl* ctrl = slot->state.FindControlMut(ctrl_id);
+    if (ctrl == nullptr)
+    {
+        return false;
+    }
+    if (ctrl->kind == DialogControlKind::CheckBox)
+    {
+        if (!slot->state.ToggleCheckBox(ctrl_id))
+        {
+            return false;
+        }
+        if (out_checked != nullptr)
+        {
+            *out_checked = ctrl->checked;
+        }
+        return true;
+    }
+    if (ctrl->kind == DialogControlKind::RadioButton)
+    {
+        if (!slot->state.SelectRadio(ctrl_id))
+        {
+            return false;
+        }
+        if (out_checked != nullptr)
+        {
+            *out_checked = true;
+        }
+        return true;
+    }
+    return false;
+}
+
 DialogEventResult ControlsDispatchRegistry::DialogDispatchInput(u64 owner_pid, u64 dialog_handle,
                                                                 const DialogInputEvent& ev) noexcept
 {
@@ -1404,7 +1576,8 @@ bool ControlsDispatchRegistry::QueryDialogControlForCaller(u64 owner_pid, u64 di
 // ---------------------------------------------------------------------------
 
 bool ControlsDispatchRegistry::SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, const ScrollBarInfo& info,
-                                                    u32 target_tid, ScrollThumbGeometry* out_geom) noexcept
+                                                    u32 target_tid, ScrollThumbGeometry* out_geom, bool pid_scoped_hwnd,
+                                                    u32 max_scrollbars_for_pid) noexcept
 {
     if (owner_pid == kInvalidPid || hwnd == kHwndInvalid || !IsValidScrollBarKind(bar_kind))
     {
@@ -1414,7 +1587,7 @@ bool ControlsDispatchRegistry::SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32
     {
         return false;
     }
-    if (IsHwndScrollOwnedByOtherPid(owner_pid, hwnd))
+    if (!pid_scoped_hwnd && IsHwndScrollOwnedByOtherPid(owner_pid, hwnd))
     {
         return false;
     }
@@ -1422,6 +1595,10 @@ bool ControlsDispatchRegistry::SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32
     ScrollBarSlot* slot = FindScrollBarSlotMut(owner_pid, hwnd, bar_kind);
     if (slot == nullptr)
     {
+        if (max_scrollbars_for_pid > 0u && StatsForPid(owner_pid).active_scrollbars >= max_scrollbars_for_pid)
+        {
+            return false;
+        }
         for (u32 i = 0u; i < kMaxScrollBars; ++i)
         {
             if (!scrollbars_[i].in_use)
@@ -1552,9 +1729,13 @@ bool ControlsDispatchRegistry::EndScrollDragForHwnd(u64 owner_pid, u64 hwnd, u32
 // 4. ThreadQueueRouter per-PID Wrappers
 // ---------------------------------------------------------------------------
 
-bool ControlsDispatchRegistry::RegisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept
+bool ControlsDispatchRegistry::RegisterGuiThreadForCaller(u64 owner_pid, u32 tid, u32 max_threads_for_pid) noexcept
 {
     if (owner_pid == kInvalidPid || tid == kTidInvalid || IsThreadRegistered(tid))
+    {
+        return false;
+    }
+    if (max_threads_for_pid > 0u && StatsForPid(owner_pid).active_threads >= max_threads_for_pid)
     {
         return false;
     }
@@ -1778,34 +1959,78 @@ ControlsRegistryStats ControlsDispatchRegistry::Stats() const noexcept
     return s;
 }
 
+ControlsRegistryStats ControlsDispatchRegistry::StatsForPid(u64 owner_pid) const noexcept
+{
+    ControlsRegistryStats s{};
+    if (owner_pid == kInvalidPid)
+    {
+        return s;
+    }
+    for (u32 i = 0u; i < kMaxAttachedMenuBars; ++i)
+    {
+        if (menu_bars_[i].in_use && menu_bars_[i].owner_pid == owner_pid)
+        {
+            ++s.active_menus;
+        }
+    }
+    for (u32 i = 0u; i < kMaxModalDialogs; ++i)
+    {
+        if (dialogs_[i].in_use && dialogs_[i].owner_pid == owner_pid)
+        {
+            ++s.active_dialogs;
+        }
+    }
+    for (u32 i = 0u; i < kMaxScrollBars; ++i)
+    {
+        if (scrollbars_[i].in_use && scrollbars_[i].owner_pid == owner_pid)
+        {
+            ++s.active_scrollbars;
+        }
+    }
+    for (u32 i = 0u; i < kMaxGuiThreads; ++i)
+    {
+        if (thread_owners_[i].in_use && thread_owners_[i].owner_pid == owner_pid)
+        {
+            ++s.active_threads;
+        }
+    }
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // Global Spinlock-Guarded Kernel Wrappers
 // ---------------------------------------------------------------------------
 
-u64 CreateMenuForCaller(u64 owner_pid) noexcept
+u64 CreateMenuForCaller(u64 owner_pid, u32 max_menus_for_pid) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
-    return g_controls_registry.CreateMenuForCaller(owner_pid);
+    return g_controls_registry.CreateMenuForCaller(owner_pid, max_menus_for_pid);
 }
 
-u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu) noexcept
+u64 CreatePopupMenuForCaller(u64 owner_pid, u64 parent_menu, u32 max_menus_for_pid) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
-    return g_controls_registry.CreatePopupMenuForCaller(owner_pid, parent_menu);
+    return g_controls_registry.CreatePopupMenuForCaller(owner_pid, parent_menu, max_menus_for_pid);
+}
+
+bool DestroyMenuForCaller(u64 owner_pid, u64 menu_handle) noexcept
+{
+    ControlsLockGuard guard(g_controls_lock);
+    return g_controls_registry.DestroyMenuForCaller(owner_pid, menu_handle);
 }
 
 bool AppendMenuItemForCaller(u64 owner_pid, u64 menu_handle, u64 cmd_or_submenu, const char* label, u32 flags,
-                             u32* out_item_index) noexcept
+                             u32* out_item_index, u64* out_submenu_handle) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
     return g_controls_registry.AppendMenuItemForCaller(owner_pid, menu_handle, cmd_or_submenu, label, flags,
-                                                       out_item_index);
+                                                       out_item_index, out_submenu_handle);
 }
 
-bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid) noexcept
+bool SetMenuForHwnd(u64 owner_pid, u64 hwnd, u64 menu_handle, u32 target_tid, bool pid_scoped_hwnd) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
-    return g_controls_registry.SetMenuForHwnd(owner_pid, hwnd, menu_handle, target_tid);
+    return g_controls_registry.SetMenuForHwnd(owner_pid, hwnd, menu_handle, target_tid, pid_scoped_hwnd);
 }
 
 bool DrawMenuBarForHwnd(u64 owner_pid, u64 hwnd, const MenuMetrics* metrics_opt,
@@ -1831,6 +2056,12 @@ bool AddMenuAcceleratorForCaller(u64 owner_pid, u64 menu_handle, u8 modifiers, u
 {
     ControlsLockGuard guard(g_controls_lock);
     return g_controls_registry.AddMenuAcceleratorForCaller(owner_pid, menu_handle, modifiers, vkey, cmd_id);
+}
+
+bool ValidatePopupMenuForCaller(u64 owner_pid, u64 popup_menu, u32 target_tid) noexcept
+{
+    ControlsLockGuard guard(g_controls_lock);
+    return g_controls_registry.ValidatePopupMenuForCaller(owner_pid, popup_menu, target_tid);
 }
 
 u32 TrackPopupMenuForCaller(u64 owner_pid, u64 popup_menu, const TrackPopupParams& params) noexcept
@@ -1887,6 +2118,20 @@ bool DialogSelectRadio(u64 owner_pid, u64 dialog_handle, u32 ctrl_id) noexcept
     return g_controls_registry.DialogSelectRadio(owner_pid, dialog_handle, ctrl_id);
 }
 
+bool DialogSetCheckStateForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool want_checked,
+                                  bool* out_checked) noexcept
+{
+    ControlsLockGuard guard(g_controls_lock);
+    return g_controls_registry.DialogSetCheckStateForCaller(owner_pid, dialog_handle, ctrl_id, want_checked,
+                                                            out_checked);
+}
+
+bool DialogClickButtonForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id, bool* out_checked) noexcept
+{
+    ControlsLockGuard guard(g_controls_lock);
+    return g_controls_registry.DialogClickButtonForCaller(owner_pid, dialog_handle, ctrl_id, out_checked);
+}
+
 DialogEventResult DialogDispatchInput(u64 owner_pid, u64 dialog_handle, const DialogInputEvent& ev) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
@@ -1913,10 +2158,11 @@ bool QueryDialogControlForCaller(u64 owner_pid, u64 dialog_handle, u32 ctrl_id,
 }
 
 bool SetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, const ScrollBarInfo& info, u32 target_tid,
-                          ScrollThumbGeometry* out_geom) noexcept
+                          ScrollThumbGeometry* out_geom, bool pid_scoped_hwnd, u32 max_scrollbars_for_pid) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
-    return g_controls_registry.SetScrollInfoForHwnd(owner_pid, hwnd, bar_kind, info, target_tid, out_geom);
+    return g_controls_registry.SetScrollInfoForHwnd(owner_pid, hwnd, bar_kind, info, target_tid, out_geom,
+                                                    pid_scoped_hwnd, max_scrollbars_for_pid);
 }
 
 bool GetScrollInfoForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, ScrollBarInfo* out_info,
@@ -1953,10 +2199,10 @@ bool EndScrollDragForHwnd(u64 owner_pid, u64 hwnd, u32 bar_kind, i32 pointer_axi
     return g_controls_registry.EndScrollDragForHwnd(owner_pid, hwnd, bar_kind, pointer_axis_px, out_result);
 }
 
-bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept
+bool RegisterGuiThreadForCaller(u64 owner_pid, u32 tid, u32 max_threads_for_pid) noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
-    return g_controls_registry.RegisterGuiThreadForCaller(owner_pid, tid);
+    return g_controls_registry.RegisterGuiThreadForCaller(owner_pid, tid, max_threads_for_pid);
 }
 
 bool UnregisterGuiThreadForCaller(u64 owner_pid, u32 tid) noexcept
@@ -2026,6 +2272,12 @@ ControlsRegistryStats ControlsDispatchStats() noexcept
 {
     ControlsLockGuard guard(g_controls_lock);
     return g_controls_registry.Stats();
+}
+
+ControlsRegistryStats ControlsDispatchStatsForPid(u64 owner_pid) noexcept
+{
+    ControlsLockGuard guard(g_controls_lock);
+    return g_controls_registry.StatsForPid(owner_pid);
 }
 
 // ---------------------------------------------------------------------------

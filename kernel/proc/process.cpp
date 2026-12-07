@@ -2,6 +2,7 @@
 
 #include "core/service_exit_observer.h"
 #include "core/service_runtime.h"
+#include "core/sys_checkpoint_livepatch.h"
 #include "ipc/kfile.h"
 #include "ipc/kobject.h"
 #include "arch/x86_64/cpu.h"
@@ -25,7 +26,10 @@
 #include "proc/job.h"
 #include "util/string.h"
 #include "subsystems/audio/audio_backend.h"
+#include "subsystems/graphics/d2d_syscall.h"
 #include "subsystems/graphics/graphics.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/registry.h"
@@ -2385,6 +2389,9 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         (void)duetos::subsystems::win32::controls::ControlsCleanupProcess(p->pid);
         duetos::subsystems::win32::GdiReapByOwner(p->pid);
         (void)duetos::subsystems::graphics::VkReapByOwner(p->pid);
+        duetos::subsystems::graphics::d2d::D2dReapByOwner(p->pid);
+        duetos::core::CheckpointReapByOwner(p->pid);
+        ::duetos::subsystems::linux::LinuxCgroupOnProcessExit(static_cast<u32>(p->pid));
 
         arch::SerialLineGuard guard;
         arch::SerialWrite("[proc] destroy pid=");
@@ -5338,11 +5345,14 @@ OpenFileDescription* LinuxFdGuardDescriptionLocked(const LinuxFdIoGuard* guard)
     return &description;
 }
 
-bool LinuxFdReceiptValid(const Process::LinuxFd& snapshot, ::duetos::ipc::KObject* kfile_ref, bool owns_ofd_ref)
+bool LinuxFdReceiptValid(const Process::LinuxFd& snapshot, ::duetos::ipc::KObject* kfile_ref, bool owns_ofd_ref,
+                         bool owns_devpts_ref)
 {
     if (snapshot.state == 0 || snapshot.kf_handle != ::duetos::ipc::kHandleInvalid)
         return false;
     if ((snapshot.ofd != 0) != owns_ofd_ref)
+        return false;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snapshot) != owns_devpts_ref)
         return false;
     return kfile_ref == nullptr || kfile_ref->type == ::duetos::ipc::KObjectType::File;
 }
@@ -5352,6 +5362,7 @@ bool LinuxFdAcquiredShapeValid(const LinuxFdAcquired* acquired)
     return acquired != nullptr && acquired->snapshot.state != 0 && acquired->snapshot.generation != 0 &&
            acquired->snapshot.kf_handle == ::duetos::ipc::kHandleInvalid &&
            (acquired->snapshot.ofd != 0) == acquired->owns_ofd_ref &&
+           ::duetos::subsystems::linux::LinuxDevPtsIsFd(acquired->snapshot) == acquired->owns_devpts_ref &&
            (acquired->kfile_ref == nullptr || acquired->kfile_ref->type == ::duetos::ipc::KObjectType::File);
 }
 
@@ -5376,7 +5387,8 @@ bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared* prepared, LinuxFdAcqui
 {
     *acquired = {};
     LinuxFdClearSnapshot(&acquired->snapshot);
-    if (prepared == nullptr || !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref))
+    if (prepared == nullptr || !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref,
+                                                    ::duetos::subsystems::linux::LinuxDevPtsIsFd(prepared->snapshot)))
         return false;
 
     LinuxFdAcquired candidate{};
@@ -5395,6 +5407,16 @@ bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared* prepared, LinuxFdAcqui
         return false;
     }
     candidate.kfile_ref = prepared->kfile_ref;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(candidate.snapshot))
+    {
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            ::duetos::ipc::KObjectRelease(candidate.kfile_ref);
+            LinuxFdReleaseOfd(candidate.owns_ofd_ref ? candidate.snapshot.ofd : 0);
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
     *acquired = candidate;
     return true;
 }
@@ -5456,6 +5478,18 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
         candidate.snapshot.ofd = 0;
     }
 
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(candidate.snapshot))
+    {
+        // Leaf spinlock (g_devpts_lock) pin inside linux_fd_lock closes the
+        // concurrent close-vs-acquire/export/SCM_RIGHTS race completely.
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            *acquired = candidate;
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
+
     *acquired = candidate;
     return true;
 }
@@ -5501,6 +5535,7 @@ void LinuxFdConsumeTransfer(LinuxFdTransfer* transfer)
     LinuxFdClearSnapshot(&transfer->snapshot);
     transfer->kfile_ref = nullptr;
     transfer->owns_ofd_ref = false;
+    transfer->owns_devpts_ref = false;
 }
 
 bool LinuxFdPublishLocked(Process::LinuxFd& destination, const Process::LinuxFd& source,
@@ -5570,7 +5605,8 @@ i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexe
         LinuxFdClearSnapshot(&acquired_out->snapshot);
     }
     if (p == nullptr || prepared == nullptr ||
-        !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref))
+        !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(prepared->snapshot)))
         return -1;
 
     LinuxFdAcquired retained{};
@@ -5655,8 +5691,10 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
     }
     if (p == nullptr || first == nullptr || second == nullptr || first == second || first_fd == nullptr ||
         second_fd == nullptr || (first_acquired_out != nullptr && first_acquired_out == second_acquired_out) ||
-        !LinuxFdReceiptValid(first->snapshot, first->kfile_ref, first->owns_ofd_ref) ||
-        !LinuxFdReceiptValid(second->snapshot, second->kfile_ref, second->owns_ofd_ref))
+        !LinuxFdReceiptValid(first->snapshot, first->kfile_ref, first->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(first->snapshot)) ||
+        !LinuxFdReceiptValid(second->snapshot, second->kfile_ref, second->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(second->snapshot)))
         return false;
 
     LinuxFdAcquired retained[2]{};
@@ -5803,6 +5841,16 @@ bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_
         LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
         return false;
     }
+    if (source->owns_devpts_ref)
+    {
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            ::duetos::ipc::KObjectRelease(source->kfile_ref);
+            LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
     *clone_out = candidate;
     return true;
 }
@@ -5813,10 +5861,14 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
         return;
     ::duetos::ipc::KObject* object = acquired->kfile_ref;
     const u16 ofd = acquired->owns_ofd_ref ? acquired->snapshot.ofd : 0;
+    const bool release_devpts = acquired->owns_devpts_ref;
+    const Process::LinuxFd snap = acquired->snapshot;
     *acquired = {};
     LinuxFdClearSnapshot(&acquired->snapshot);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (release_devpts)
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 bool LinuxFdIoGuardEnter(const LinuxFdAcquired* acquired, LinuxFdIoGuard* guard)
@@ -6117,16 +6169,19 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
         return;
     const u32 source_fd = detached->source_fd;
     const u64 owner_pid = detached->owner_pid;
-    const u8 state = detached->snapshot.state;
-    const u32 pool_idx = detached->snapshot.first_cluster;
+    const Process::LinuxFd snap = detached->snapshot;
+    const u8 state = snap.state;
+    const u32 pool_idx = snap.first_cluster;
     ::duetos::ipc::KObject* object = detached->kfile_ref;
-    const u16 ofd = detached->owns_ofd_ref ? detached->snapshot.ofd : 0;
+    const u16 ofd = detached->owns_ofd_ref ? snap.ofd : 0;
     *detached = {};
     LinuxFdClearSnapshot(&detached->snapshot);
     if (state == 13 && owner_pid != 0)
         ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(owner_pid, source_fd, pool_idx);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snap))
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 bool LinuxFdExport(Process* source, u32 source_fd, LinuxFdTransfer* transfer)
@@ -6142,8 +6197,10 @@ bool LinuxFdExport(Process* source, u32 source_fd, LinuxFdTransfer* transfer)
     transfer->snapshot = acquired.snapshot;
     transfer->kfile_ref = acquired.kfile_ref;
     transfer->owns_ofd_ref = acquired.owns_ofd_ref;
+    transfer->owns_devpts_ref = acquired.owns_devpts_ref;
     acquired.kfile_ref = nullptr;
     acquired.owns_ofd_ref = false;
+    acquired.owns_devpts_ref = false;
     return true;
 }
 
@@ -6153,44 +6210,64 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
         return;
     ::duetos::ipc::KObject* object = transfer->kfile_ref;
     const u16 ofd = transfer->owns_ofd_ref ? transfer->snapshot.ofd : 0;
+    const bool release_devpts = transfer->owns_devpts_ref;
+    const Process::LinuxFd snap = transfer->snapshot;
     LinuxFdConsumeTransfer(transfer);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (release_devpts)
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 i32 LinuxFdImportLowest(Process* destination, u32 lo, LinuxFdTransfer* transfer, bool cloexec)
 {
     if (destination == nullptr || transfer == nullptr ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref,
+                             transfer->owns_devpts_ref) ||
         !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return -1;
 
-    sync::SpinLockGuard guard(destination->linux_fd_lock);
-    const i32 fd = LinuxFdFindLowestLocked(destination, lo);
-    if (fd < 0)
-        return -1;
-
-    ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
-    if (transfer->kfile_ref != nullptr)
+    i32 fd = -1;
     {
-        auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
-                                                         LinuxFdRightsForKFile(transfer->kfile_ref));
-        if (!inserted.has_value())
-            return -1;
-        handle = inserted.value();
-    }
-    if (!LinuxFdPublishLocked(destination->linux_fds[static_cast<u32>(fd)], transfer->snapshot, handle, cloexec))
-    {
-        if (handle != ::duetos::ipc::kHandleInvalid)
+        sync::SpinLockGuard guard(destination->linux_fd_lock);
+        fd = LinuxFdFindLowestLocked(destination, lo);
+        if (fd < 0)
         {
-            auto detached =
-                ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handle, ::duetos::ipc::KObjectType::File);
-            KASSERT(detached.has_value() && detached.value() == transfer->kfile_ref, "proc/linux-fd",
-                    "import generation rollback lost KFile ownership");
+            fd = -1;
         }
-        return -1;
+        else
+        {
+            ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
+            bool ok = true;
+            if (transfer->kfile_ref != nullptr)
+            {
+                auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                                 LinuxFdRightsForKFile(transfer->kfile_ref));
+                if (!inserted.has_value())
+                    ok = false;
+                else
+                    handle = inserted.value();
+            }
+            if (!ok || !LinuxFdPublishLocked(destination->linux_fds[static_cast<u32>(fd)], transfer->snapshot, handle,
+                                             cloexec))
+            {
+                if (handle != ::duetos::ipc::kHandleInvalid)
+                {
+                    auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handle,
+                                                                     ::duetos::ipc::KObjectType::File);
+                    KASSERT(detached.has_value() && detached.value() == transfer->kfile_ref, "proc/linux-fd",
+                            "import generation rollback lost KFile ownership");
+                }
+                fd = -1;
+            }
+            else
+            {
+                // Ownership of kfile_ref, OFD ref, and DevPts ref moves into the published slot.
+                LinuxFdConsumeTransfer(transfer);
+            }
+        }
     }
-    LinuxFdConsumeTransfer(transfer);
+
     return fd;
 }
 
@@ -6198,67 +6275,84 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 {
     if (destination == nullptr || transfer == nullptr || destination_fd >= kLinuxFdHardCap ||
         destination_fd >= LinuxFdEffectiveMaxLocal(destination) ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref,
+                             transfer->owns_devpts_ref) ||
         !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return false;
 
     ::duetos::ipc::KObject* displaced_object = nullptr;
     u16 displaced_ofd = 0;
-    u8 displaced_state = 0;
-    u32 displaced_pool_idx = 0;
+    Process::LinuxFd displaced_snap{};
+    LinuxFdClearSnapshot(&displaced_snap);
     bool success = false;
     {
         sync::SpinLockGuard guard(destination->linux_fd_lock);
         Process::LinuxFd& slot = destination->linux_fds[destination_fd];
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(slot.generation, &next_generation))
-            return false;
-        ::duetos::ipc::Handle replacement_handle = ::duetos::ipc::kHandleInvalid;
+            success = false;
+        else
+        {
+            ::duetos::ipc::Handle replacement_handle = ::duetos::ipc::kHandleInvalid;
+            bool handle_ok = true;
 
-        if (slot.kf_handle != ::duetos::ipc::kHandleInvalid && transfer->kfile_ref != nullptr)
-        {
-            auto replaced = ::duetos::ipc::HandleTableAdoptReplace(
-                destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
-                LinuxFdRightsForKFile(transfer->kfile_ref), ::duetos::ipc::KObjectType::File);
-            if (!replaced.has_value())
-                return false;
-            replacement_handle = replaced.value().handle;
-            displaced_object = replaced.value().displaced;
-        }
-        else if (slot.kf_handle != ::duetos::ipc::kHandleInvalid)
-        {
-            auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, slot.kf_handle,
-                                                             ::duetos::ipc::KObjectType::File);
-            if (!detached.has_value())
-                return false;
-            displaced_object = detached.value();
-        }
-        else if (transfer->kfile_ref != nullptr)
-        {
-            auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
-                                                             LinuxFdRightsForKFile(transfer->kfile_ref));
-            if (!inserted.has_value())
-                return false;
-            replacement_handle = inserted.value();
-        }
+            if (slot.kf_handle != ::duetos::ipc::kHandleInvalid && transfer->kfile_ref != nullptr)
+            {
+                auto replaced = ::duetos::ipc::HandleTableAdoptReplace(
+                    destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
+                    LinuxFdRightsForKFile(transfer->kfile_ref), ::duetos::ipc::KObjectType::File);
+                if (!replaced.has_value())
+                    handle_ok = false;
+                else
+                {
+                    replacement_handle = replaced.value().handle;
+                    displaced_object = replaced.value().displaced;
+                }
+            }
+            else if (slot.kf_handle != ::duetos::ipc::kHandleInvalid)
+            {
+                auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, slot.kf_handle,
+                                                                 ::duetos::ipc::KObjectType::File);
+                if (!detached.has_value())
+                    handle_ok = false;
+                else
+                    displaced_object = detached.value();
+            }
+            else if (transfer->kfile_ref != nullptr)
+            {
+                auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                                 LinuxFdRightsForKFile(transfer->kfile_ref));
+                if (!inserted.has_value())
+                    handle_ok = false;
+                else
+                    replacement_handle = inserted.value();
+            }
 
-        displaced_ofd = slot.ofd;
-        displaced_state = slot.state;
-        displaced_pool_idx = slot.first_cluster;
-        KASSERT(LinuxFdPublishLocked(slot, transfer->snapshot, replacement_handle, cloexec), "proc/linux-fd",
-                "validated exact-import slot became exhausted under lock");
-        LinuxFdConsumeTransfer(transfer);
-        success = true;
+            if (handle_ok)
+            {
+                displaced_ofd = slot.ofd;
+                displaced_snap = slot;
+                KASSERT(LinuxFdPublishLocked(slot, transfer->snapshot, replacement_handle, cloexec), "proc/linux-fd",
+                        "validated exact-import slot became exhausted under lock");
+                LinuxFdConsumeTransfer(transfer);
+                success = true;
+            }
+        }
     }
+
+    if (!success)
+        return false;
 
     // These may run pool callbacks/destructors, so they are deliberately after
     // both linux_fd_lock and HandleTable's internal lock have been released.
-    if (displaced_state == 13 && destination->pid != 0)
+    if (displaced_snap.state == 13 && destination->pid != 0)
         ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(destination->pid, destination_fd,
-                                                                       displaced_pool_idx);
+                                                                       displaced_snap.first_cluster);
     ::duetos::ipc::KObjectRelease(displaced_object);
     LinuxFdReleaseOfd(displaced_ofd);
-    return success;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(displaced_snap))
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(displaced_snap);
+    return true;
 }
 
 bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacity, u32* count_out)
@@ -6297,6 +6391,7 @@ bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacit
                 transfers[count].snapshot = acquired.snapshot;
                 transfers[count].kfile_ref = acquired.kfile_ref;
                 transfers[count].owns_ofd_ref = acquired.owns_ofd_ref;
+                transfers[count].owns_devpts_ref = acquired.owns_devpts_ref;
                 ++count;
                 failed = true;
                 break;
@@ -6306,6 +6401,7 @@ bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacit
             transfers[count].snapshot = acquired.snapshot;
             transfers[count].kfile_ref = acquired.kfile_ref;
             transfers[count].owns_ofd_ref = acquired.owns_ofd_ref;
+            transfers[count].owns_devpts_ref = acquired.owns_devpts_ref;
             ++count;
         }
     }
@@ -6330,72 +6426,103 @@ bool LinuxFdImportTable(Process* destination, LinuxFdTransfer* transfers, u32 co
     for (u32 i = 0; i < kLinuxFdHardCap; ++i)
         handles[i] = ::duetos::ipc::kHandleInvalid;
 
-    sync::SpinLockGuard guard(destination->linux_fd_lock);
-    // Fork imports into a private ProcessCreate table. Validate every row, not
-    // only rows present in the source snapshot, so a closed parent descriptor
-    // clears the child's default TTY row instead of silently resurrecting it.
-    for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
+    bool imported = false;
     {
-        const Process::LinuxFd& slot = destination->linux_fds[fd];
-        if (slot.kf_handle != ::duetos::ipc::kHandleInvalid || slot.ofd != 0 || (slot.state != 0 && slot.state != 1))
-            return false;
-    }
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 fd = transfers[i].source_fd;
-        if (fd >= kLinuxFdHardCap || fd >= LinuxFdEffectiveMaxLocal(destination) ||
-            !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref) ||
-            !LinuxFdKFileAllowedInProcess(transfers[i].kfile_ref, destination))
-            return false;
-        u32 next_generation = 0;
-        if (!LinuxFdNextGeneration(destination->linux_fds[fd].generation, &next_generation))
-            return false;
-        for (u32 prior = 0; prior < i; ++prior)
-            if (transfers[prior].source_fd == fd)
-                return false;
-        present[fd] = true;
-    }
-
-    u32 inserted_count = 0;
-    for (; inserted_count < count; ++inserted_count)
-    {
-        if (transfers[inserted_count].kfile_ref == nullptr)
-            continue;
-        auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfers[inserted_count].kfile_ref,
-                                                         LinuxFdRightsForKFile(transfers[inserted_count].kfile_ref));
-        if (!inserted.has_value())
-            break;
-        handles[inserted_count] = inserted.value();
-    }
-
-    if (inserted_count != count)
-    {
-        for (u32 i = 0; i < inserted_count; ++i)
+        sync::SpinLockGuard guard(destination->linux_fd_lock);
+        // Fork imports into a private ProcessCreate table. Validate every row, not
+        // only rows present in the source snapshot, so a closed parent descriptor
+        // clears the child's default TTY row instead of silently resurrecting it.
+        bool valid = true;
+        for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
         {
-            if (handles[i] == ::duetos::ipc::kHandleInvalid)
-                continue;
-            auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handles[i],
-                                                             ::duetos::ipc::KObjectType::File);
-            KASSERT(detached.has_value() && detached.value() == transfers[i].kfile_ref, "proc/linux-fd",
-                    "table-import rollback lost KFile ownership");
+            const Process::LinuxFd& slot = destination->linux_fds[fd];
+            if (slot.kf_handle != ::duetos::ipc::kHandleInvalid || slot.ofd != 0 ||
+                (slot.state != 0 && slot.state != 1))
+            {
+                valid = false;
+                break;
+            }
         }
-        return false;
+        for (u32 i = 0; valid && i < count; ++i)
+        {
+            const u32 fd = transfers[i].source_fd;
+            if (fd >= kLinuxFdHardCap || fd >= LinuxFdEffectiveMaxLocal(destination) ||
+                !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref,
+                                     transfers[i].owns_devpts_ref) ||
+                !LinuxFdKFileAllowedInProcess(transfers[i].kfile_ref, destination))
+            {
+                valid = false;
+                break;
+            }
+            u32 next_generation = 0;
+            if (!LinuxFdNextGeneration(destination->linux_fds[fd].generation, &next_generation))
+            {
+                valid = false;
+                break;
+            }
+            for (u32 prior = 0; prior < i; ++prior)
+            {
+                if (transfers[prior].source_fd == fd)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid)
+                break;
+            present[fd] = true;
+        }
+
+        if (valid)
+        {
+            u32 inserted_count = 0;
+            for (; inserted_count < count; ++inserted_count)
+            {
+                if (transfers[inserted_count].kfile_ref == nullptr)
+                    continue;
+                auto inserted =
+                    ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfers[inserted_count].kfile_ref,
+                                                     LinuxFdRightsForKFile(transfers[inserted_count].kfile_ref));
+                if (!inserted.has_value())
+                    break;
+                handles[inserted_count] = inserted.value();
+            }
+
+            if (inserted_count != count)
+            {
+                for (u32 i = 0; i < inserted_count; ++i)
+                {
+                    if (handles[i] == ::duetos::ipc::kHandleInvalid)
+                        continue;
+                    auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handles[i],
+                                                                     ::duetos::ipc::KObjectType::File);
+                    KASSERT(detached.has_value() && detached.value() == transfers[i].kfile_ref, "proc/linux-fd",
+                            "table-import rollback lost KFile ownership");
+                }
+            }
+            else
+            {
+                // Handle publication can no longer fail. First remove default child rows
+                // absent from the source snapshot, then publish every imported identity
+                // (adopting each transfer's KFile, OFD, and DevPts refs).
+                for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
+                    if (!present[fd] && destination->linux_fds[fd].state != 0)
+                        LinuxFdClearSlotLocked(destination->linux_fds[fd]);
+                for (u32 i = 0; i < count; ++i)
+                {
+                    const u32 fd = transfers[i].source_fd;
+                    const bool cloexec = (transfers[i].snapshot.flags & Process::kLinuxFdFlagCloexec) != 0;
+                    KASSERT(
+                        LinuxFdPublishLocked(destination->linux_fds[fd], transfers[i].snapshot, handles[i], cloexec),
+                        "proc/linux-fd", "validated table-import slot became exhausted under lock");
+                    LinuxFdConsumeTransfer(&transfers[i]);
+                }
+                imported = true;
+            }
+        }
     }
 
-    // Handle publication can no longer fail. First remove default child rows
-    // absent from the source snapshot, then publish every imported identity.
-    for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
-        if (!present[fd] && destination->linux_fds[fd].state != 0)
-            LinuxFdClearSlotLocked(destination->linux_fds[fd]);
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 fd = transfers[i].source_fd;
-        const bool cloexec = (transfers[i].snapshot.flags & Process::kLinuxFdFlagCloexec) != 0;
-        KASSERT(LinuxFdPublishLocked(destination->linux_fds[fd], transfers[i].snapshot, handles[i], cloexec),
-                "proc/linux-fd", "validated table-import slot became exhausted under lock");
-        LinuxFdConsumeTransfer(&transfers[i]);
-    }
-    return true;
+    return imported;
 }
 
 i32 LinuxFdDuplicateLowest(Process* p, u32 oldfd, u32 lo, bool cloexec)

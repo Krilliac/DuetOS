@@ -299,7 +299,7 @@ void IpiCallVectorHandler()
 // While waiting, service our own mailbox (ServiceOwnMailboxIfSafe) so
 // two CPUs cross-calling with IF=0 cannot deadlock waiting on each
 // other's vector handler.
-void SpinForCompletion(volatile u32* done, const char* tag)
+void SpinForCompletion(u32 target_cpu_id, volatile u32* done, const char* tag)
 {
     u64 spins = 0;
     while (__atomic_load_n(done, __ATOMIC_ACQUIRE) == 0u)
@@ -312,6 +312,11 @@ void SpinForCompletion(volatile u32* done, const char* tag)
             __atomic_fetch_add(&g_wait_timeout_count, 1, __ATOMIC_RELAXED);
             KLOG_WARN("cpu/ipi-call", "wait-completion spin exceeded soft cap");
             (void)tag;
+            SendIpiToCpu(target_cpu_id);
+        }
+        else if (spins > kWaitSpinSoftCap && (spins % kWaitSpinSoftCap) == 0u)
+        {
+            SendIpiToCpu(target_cpu_id);
         }
     }
     // Track the deepest observed wait, monotonic.
@@ -403,7 +408,7 @@ bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait)
             return false;
         }
         SendIpiToCpu(cpu_id);
-        SpinForCompletion(&done, "one");
+        SpinForCompletion(cpu_id, &done, "one");
         return true;
     }
 
@@ -474,7 +479,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
             {
                 continue;
             }
-            SpinForCompletion(&completions[id], "each");
+            SpinForCompletion(id, &completions[id], "each");
         }
     }
 

@@ -8882,6 +8882,185 @@
         "category": "audio",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "WinControlsOp opcode (1..22)",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "user pointer to fixed-layout WinControlsRequest struct",
+          "kind": "user_pointer",
+          "register": "rsi"
+        },
+        {
+          "description": "byte length of request buffer, must equal sizeof(WinControlsRequest)",
+          "kind": "size",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/win32/controls_syscall.cpp",
+        "rationale": "Per-PID menu/dialog/scrollbar ops are open to the owning process while input/global opcodes (TrackPopupMenu, DialogInput, ScrollAction, AttachThreadInput, QueryStats) enforce kCapInput."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      },
+      "name": "SYS_WIN_CONTROLS_DISPATCH",
+      "number": 236,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Control handles belong to ControlsDispatchRegistry keyed strictly by CurrentProcess()->pid.",
+        "rights": []
+      },
+      "returns": "0 on success or a negative errno value on failure",
+      "status": "implemented",
+      "summary": "SYS_WIN_CONTROLS_DISPATCH — dispatch a multiplexed Win32 controls, menu, dialog, or flat scrollbar call into ControlsDispatchRegistry.",
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      }
+    },
+    {
+      "arguments": [
+        {
+          "description": "D2dSyscallOp opcode (1..6)",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "user pointer to operation-specific request struct",
+          "kind": "user_pointer",
+          "register": "rsi"
+        },
+        {
+          "description": "byte length of operation-specific request struct",
+          "kind": "size",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/graphics/d2d_syscall.cpp",
+        "rationale": "D2D/DirectWrite target handles are isolated per calling PID inside the bounded D2dSyscall backend."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      },
+      "name": "SYS_D2D_CALL",
+      "number": 237,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "D2D handles live in a per-PID tagged kernel pool rather than the HandleTable.",
+        "rights": []
+      },
+      "returns": "0 on success or a negative kD2dSyscallErr* status code on failure",
+      "status": "implemented",
+      "summary": "SYS_D2D_CALL — execute a bounded Direct2D / DirectWrite graphics operation via kernel rasterization and shaping.",
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      }
+    },
+    {
+      "arguments": [
+        {
+          "description": "CheckpointOp opcode",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "user pointer to CheckpointOpRequest struct",
+          "kind": "user_pointer",
+          "register": "rsi"
+        },
+        {
+          "description": "byte length of request buffer, must equal sizeof(CheckpointOpRequest)",
+          "kind": "size",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/core/sys_checkpoint_livepatch.cpp",
+        "rationale": "Self-PID checkpoint operations are permitted for the owning process; cross-PID or system ops enforce kCapServiceControl dynamically."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      },
+      "name": "SYS_CHECKPOINT_OP",
+      "number": 238,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Checkpoint sessions are referenced by slot/generation and checked against PID/kCapServiceControl inside DoCheckpointOp.",
+        "rights": []
+      },
+      "returns": "0 on success or a negative kSysErrno* error code on failure",
+      "status": "implemented",
+      "summary": "SYS_CHECKPOINT_OP — save, restore, list, verify, or remove process checkpoint snapshots backed by CheckpointSessionRegistry.",
+      "trace": {
+        "category": "process",
+        "sensitive": false
+      }
+    },
+    {
+      "arguments": [
+        {
+          "description": "LivepatchOp opcode",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "user pointer to LivepatchOpRequest struct",
+          "kind": "user_pointer",
+          "register": "rsi"
+        },
+        {
+          "description": "byte length of request buffer, must equal sizeof(LivepatchOpRequest)",
+          "kind": "size",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [
+          "kCapDiag",
+          "kCapServiceControl"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires both kCapDiag and kCapServiceControl; DoLivepatchOp re-checks both as belt-and-braces."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      },
+      "name": "SYS_LIVEPATCH_OP",
+      "number": 239,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Livepatch bundles target the kernel KpatchCodeArena rather than a HandleTable object.",
+        "rights": []
+      },
+      "returns": "0 on success or a negative kSysErrno* error code on failure",
+      "status": "implemented",
+      "summary": "SYS_LIVEPATCH_OP — verify, stage, commit, revert, or inspect Ed25519-signed kernel livepatch bundles.",
+      "trace": {
+        "category": "system",
+        "sensitive": true
+      }
     }
   ]
 }

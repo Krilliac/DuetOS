@@ -165,18 +165,51 @@ DevPtsHandleSlot* LookupLiveSlotLocked(DevPtsHandle handle)
     return &slot;
 }
 
-bool ResolveHandle(DevPtsHandle handle, DevPtsHandleKind* out_kind, PtyId* out_pty_id)
+bool PinHandle(DevPtsHandle handle, DevPtsHandleKind* out_kind, PtyId* out_pty_id)
 {
     DevPtsLockGuard guard(g_devpts_lock);
-    const DevPtsHandleSlot* slot = LookupLiveSlotLocked(handle);
-    if (slot == nullptr || slot->pty_id >= kMaxPtyPairs)
+    DevPtsHandleSlot* slot = LookupLiveSlotLocked(handle);
+    if (slot == nullptr || slot->pty_id >= kMaxPtyPairs || slot->refcount == 0xFFFFFFFFu)
     {
         return false;
     }
+    ++slot->refcount;
     *out_kind = slot->kind;
     *out_pty_id = slot->pty_id;
     return true;
 }
+
+u32 CountActivePtysForPidLocked(u32 owner_pid)
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < kMaxPtyPairs; ++i)
+    {
+        const DevPtsPairMeta& meta = g_pts_meta[i];
+        if (meta.active && meta.master_open && meta.owner_pid == owner_pid)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+class ScopedDevPtsPin
+{
+  public:
+    explicit ScopedDevPtsPin(DevPtsHandle handle) : m_handle(handle) {}
+    ~ScopedDevPtsPin()
+    {
+        if (m_handle.IsValid())
+        {
+            DevPtsReleaseRef(m_handle);
+        }
+    }
+    ScopedDevPtsPin(const ScopedDevPtsPin&) = delete;
+    ScopedDevPtsPin& operator=(const ScopedDevPtsPin&) = delete;
+
+  private:
+    DevPtsHandle m_handle;
+};
 
 bool ParseStrictUnsignedDecimal(const char* s, u32* out_val)
 {
@@ -276,13 +309,22 @@ void DevPtsResetAll()
     }
 }
 
-i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd)
+i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd, bool privileged)
 {
     if (out_master_fd == nullptr)
     {
         return kDevPtsErrInval;
     }
     *out_master_fd = kInvalidDevPtsHandle;
+
+    if (!privileged)
+    {
+        DevPtsLockGuard guard(g_devpts_lock);
+        if (CountActivePtysForPidLocked(owner_pid) >= kMaxPtysPerPid)
+        {
+            return kDevPtsErrNfile;
+        }
+    }
 
     PtyId pty_id = kInvalidPtyId;
     if (!PtyOpen(&pty_id) || pty_id >= kMaxPtyPairs)
@@ -298,13 +340,17 @@ i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd)
     DevPtsHandle allocated = kInvalidDevPtsHandle;
     {
         DevPtsLockGuard guard(g_devpts_lock);
+        const bool quota_exceeded = !privileged && (CountActivePtysForPidLocked(owner_pid) >= kMaxPtysPerPid);
         u32 free_idx = kInvalidDevPtsSlot;
-        for (u32 i = 0u; i < kMaxDevPtsHandles; ++i)
+        if (!quota_exceeded)
         {
-            if (!g_handles[i].in_use)
+            for (u32 i = 0u; i < kMaxDevPtsHandles; ++i)
             {
-                free_idx = i;
-                break;
+                if (!g_handles[i].in_use)
+                {
+                    free_idx = i;
+                    break;
+                }
             }
         }
         if (free_idx == kInvalidDevPtsSlot)
@@ -349,7 +395,7 @@ i64 DevPtsOpenPtmx(u32 owner_pid, DevPtsHandle* out_master_fd)
     return kDevPtsOk;
 }
 
-i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd)
+i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd, bool privileged)
 {
     if (out_slave_fd == nullptr)
     {
@@ -374,6 +420,10 @@ i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd)
             return kDevPtsErrIo;
         }
         if (meta.pts_locked)
+        {
+            return kDevPtsErrAcces;
+        }
+        if (!privileged && meta.owner_pid != 0u && owner_pid != meta.owner_pid)
         {
             return kDevPtsErrAcces;
         }
@@ -405,7 +455,7 @@ i64 DevPtsOpenPts(u32 pts_idx, u32 owner_pid, DevPtsHandle* out_slave_fd)
         {
             err = kDevPtsErrIo;
         }
-        else if (meta.pts_locked)
+        else if (meta.pts_locked || (!privileged && meta.owner_pid != 0u && owner_pid != meta.owner_pid))
         {
             err = kDevPtsErrAcces;
         }
@@ -666,14 +716,85 @@ i64 DevPtsCloseHandle(DevPtsHandle handle)
     return kDevPtsOk;
 }
 
+bool DevPtsAddRef(DevPtsHandle handle)
+{
+    return DevPtsDupHandle(handle, nullptr) == kDevPtsOk;
+}
+
+void DevPtsReleaseRef(DevPtsHandle handle)
+{
+    (void)DevPtsCloseHandle(handle);
+}
+
+u32 DevPtsPollEvents(DevPtsHandle handle)
+{
+    DevPtsHandleKind kind = DevPtsHandleKind::None;
+    PtyId pty_id = kInvalidPtyId;
+    if (!PinHandle(handle, &kind, &pty_id))
+    {
+        return kDevPtsPollErr | kDevPtsPollHup;
+    }
+    ScopedDevPtsPin pin(handle);
+
+    PtyStats st{};
+    if (!PtyGetStats(pty_id, &st))
+    {
+        return kDevPtsPollErr | kDevPtsPollHup;
+    }
+
+    u32 mask = 0u;
+    if (kind == DevPtsHandleKind::Master)
+    {
+        if (st.master_rx_avail > 0u)
+        {
+            mask |= kDevPtsPollIn;
+        }
+        if (st.slave_open_count > 0u && !st.hangup)
+        {
+            if (st.slave_rx_avail < kPtyRingCapacity)
+            {
+                mask |= kDevPtsPollOut;
+            }
+        }
+        else
+        {
+            mask |= kDevPtsPollHup;
+        }
+        return mask;
+    }
+
+    if (kind == DevPtsHandleKind::Slave)
+    {
+        if (st.slave_rx_avail > 0u || st.eof_pending > 0u)
+        {
+            mask |= kDevPtsPollIn;
+        }
+        if (st.master_open && !st.hangup)
+        {
+            if (st.master_rx_avail < kPtyRingCapacity)
+            {
+                mask |= kDevPtsPollOut;
+            }
+        }
+        else
+        {
+            mask |= kDevPtsPollHup;
+        }
+        return mask;
+    }
+
+    return kDevPtsPollErr;
+}
+
 i64 DevPtsRead(DevPtsHandle handle, u8* out, usize cap)
 {
     DevPtsHandleKind kind = DevPtsHandleKind::None;
     PtyId pty_id = kInvalidPtyId;
-    if (!ResolveHandle(handle, &kind, &pty_id))
+    if (!PinHandle(handle, &kind, &pty_id))
     {
         return kDevPtsErrBadf;
     }
+    ScopedDevPtsPin pin(handle);
 
     if (kind == DevPtsHandleKind::Master)
     {
@@ -690,10 +811,11 @@ i64 DevPtsWrite(DevPtsHandle handle, const u8* data, usize len)
 {
     DevPtsHandleKind kind = DevPtsHandleKind::None;
     PtyId pty_id = kInvalidPtyId;
-    if (!ResolveHandle(handle, &kind, &pty_id))
+    if (!PinHandle(handle, &kind, &pty_id))
     {
         return kDevPtsErrBadf;
     }
+    ScopedDevPtsPin pin(handle);
 
     if (kind == DevPtsHandleKind::Master)
     {
@@ -710,10 +832,11 @@ i64 DevPtsIoctl(DevPtsHandle handle, u32 request, void* arg, usize arg_len)
 {
     DevPtsHandleKind kind = DevPtsHandleKind::None;
     PtyId pty_id = kInvalidPtyId;
-    if (!ResolveHandle(handle, &kind, &pty_id))
+    if (!PinHandle(handle, &kind, &pty_id))
     {
         return kDevPtsErrBadf;
     }
+    ScopedDevPtsPin pin(handle);
 
     switch (request)
     {
@@ -812,6 +935,7 @@ i64 DevPtsIoctl(DevPtsHandle handle, u32 request, void* arg, usize arg_len)
     }
 
     case kIoctlTcsets:
+    case kIoctlTcsetsw:
     {
         if (arg == nullptr || arg_len < sizeof(PtyTermios))
         {
@@ -819,6 +943,38 @@ i64 DevPtsIoctl(DevPtsHandle handle, u32 request, void* arg, usize arg_len)
         }
         PtyTermios termios{};
         CopyBytes(&termios, arg, sizeof(termios));
+        if (!PtySetTermios(pty_id, termios))
+        {
+            return kDevPtsErrBadf;
+        }
+        return kDevPtsOk;
+    }
+
+    case kIoctlTcsetsf:
+    {
+        if (arg == nullptr || arg_len < sizeof(PtyTermios))
+        {
+            return kDevPtsErrInval;
+        }
+        PtyTermios termios{};
+        CopyBytes(&termios, arg, sizeof(termios));
+        // Flush any uncommitted canonical input into slave_rx, drain unread
+        // slave input bytes in a bounded pass, then commit the requested termios.
+        PtyTermios flush_t = termios;
+        flush_t.lflag &= ~kPtyIcanon;
+        if (!PtySetTermios(pty_id, flush_t))
+        {
+            return kDevPtsErrBadf;
+        }
+        u8 discard[256];
+        constexpr u32 kMaxDrainPasses = static_cast<u32>((kPtyRingCapacity / sizeof(discard)) + 2u);
+        for (u32 pass = 0u; pass < kMaxDrainPasses; ++pass)
+        {
+            if (PtySlaveRead(pty_id, discard, sizeof(discard)) <= 0)
+            {
+                break;
+            }
+        }
         if (!PtySetTermios(pty_id, termios))
         {
             return kDevPtsErrBadf;
@@ -971,7 +1127,7 @@ i64 DevPtsPumpSessionOutput(DevPtsHandle master_handle)
     PtyId pty_id = kInvalidPtyId;
     {
         DevPtsLockGuard guard(g_devpts_lock);
-        const DevPtsHandleSlot* slot = LookupLiveSlotLocked(master_handle);
+        DevPtsHandleSlot* slot = LookupLiveSlotLocked(master_handle);
         if (slot == nullptr || slot->pty_id >= kMaxPtyPairs)
         {
             return kDevPtsErrBadf;
@@ -979,6 +1135,10 @@ i64 DevPtsPumpSessionOutput(DevPtsHandle master_handle)
         if (slot->kind != DevPtsHandleKind::Master)
         {
             return kDevPtsErrNotty;
+        }
+        if (slot->refcount == 0xFFFFFFFFu)
+        {
+            return kDevPtsErrMfile;
         }
         const DevPtsPairMeta& meta = g_pts_meta[slot->pty_id];
         if (!meta.active || !meta.master_open)
@@ -989,8 +1149,10 @@ i64 DevPtsPumpSessionOutput(DevPtsHandle master_handle)
         {
             return kDevPtsErrInval;
         }
+        ++slot->refcount;
         pty_id = slot->pty_id;
     }
+    ScopedDevPtsPin pin(master_handle);
 
     return static_cast<i64>(PtyPumpToConsoleMux(pty_id));
 }
@@ -1168,16 +1330,17 @@ void DevPtsSelfTest()
         return;
     }
 
-    if (DevPtsOpenPts(pts_id, 101u, &slave_h) != kDevPtsErrAcces)
+    if (DevPtsOpenPts(pts_id, 100u, &slave_h) != kDevPtsErrAcces)
     {
         EmitSelfTestFail("locked-open");
         return;
     }
 
-    // 3. Unlock via TIOCSPTLCK(0) and open /dev/pts/<N>.
+    // 3. Unlock via TIOCSPTLCK(0), verify unprivileged foreign PID rejected, and open /dev/pts/<N>.
     u32 unlock_val = 0u;
     if (DevPtsIoctl(master_h, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)) != kDevPtsOk ||
-        DevPtsOpenPts(pts_id, 101u, &slave_h) != kDevPtsOk || !slave_h.IsValid())
+        DevPtsOpenPts(pts_id, 101u, &slave_h) != kDevPtsErrAcces ||
+        DevPtsOpenPts(pts_id, 100u, &slave_h) != kDevPtsOk || !slave_h.IsValid())
     {
         EmitSelfTestFail("unlock-open");
         return;

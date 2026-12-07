@@ -13,6 +13,8 @@
  * been hoisted to syscall_internal.h yet.
  */
 
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "log/klog.h"
@@ -90,7 +92,11 @@ i64 DoFchdir(u64 fd)
     // (not -EINVAL). state==1 (reserved-tty), 3/4 (pipe ends),
     // 5 (eventfd), 6 (socket) are all not-directories. State
     // 11 IS a directory; state 2 is a regular file.
-    if (acquired.snapshot.state != 11)
+    const bool is_virtual_dir =
+        (acquired.snapshot.state == 2 && ((acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts &&
+                                           acquired.snapshot.vfs_subkind == kDevPtsSubkindDir) ||
+                                          LinuxCgroupIsDirFd(acquired.snapshot)));
+    if (acquired.snapshot.state != 11 && !is_virtual_dir)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         KLOG_WARN_V("linux/path", "DoFchdir: ENOTDIR (fd not a directory)", fd);

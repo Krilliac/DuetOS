@@ -35,6 +35,7 @@
  * in the shared open-file description and snapshotted before a read can park.
  */
 
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -1000,8 +1001,16 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     case 1: // tty
         ready = (interest_mask & kEPOLLOUT);
         break;
-    case 2: // regular file — always readable + writable
-        ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
+    case 2: // regular file or virtual state==2 device (DevPts / cgroup / ramvol / vfs)
+        if (LinuxDevPtsIsFd(slot))
+        {
+            const u32 mask = LinuxDevPtsPollMask(slot);
+            ready = (mask & (interest_mask | kEPOLLHUP | kEPOLLERR));
+        }
+        else
+        {
+            ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
+        }
         break;
     case 3: // pipe-read
         if ((interest_mask & kEPOLLIN) && ::duetos::ipc::PipeReadReady(slot.first_cluster))

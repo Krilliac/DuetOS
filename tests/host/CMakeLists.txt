@@ -3492,4 +3492,249 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
 )
 
+# =====================================================================
+# Wave 22 Host Tests (16 Tracks)
+# =====================================================================
+
+# Wave 22 Track 1: sched/reaper `0xDEDEDEDE` race fix + SMP Reaper stress + policy invariants.
+add_host_test(sched_reaper_race_wave22)
+target_compile_definitions(test_sched_reaper_race_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_sched_reaper_race_wave22 PRIVATE Threads::Threads)
+
+# Wave 22 Track 2: Sealed account-table persistence (/system/secrets/auth.duet).
+add_host_test(auth_persist_wave22)
+target_compile_definitions(
+    test_auth_persist_wave22
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_sources(
+    test_auth_persist_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_persist_wave22 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_persist_wave22 PRIVATE Threads::Threads)
+
+# Wave 22 Track 3: Live keyboard-to-IME overlay, compositor focus/window A11y & narration cue hooks.
+add_host_test(ime_a11y_live_hooks_wave22)
+target_compile_definitions(test_ime_a11y_live_hooks_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_ime_a11y_live_hooks_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/live_ui_hooks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/ime_input_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)
+
+# Wave 22 Track 4: Linux /dev/ptmx & /dev/pts/<N> VFS/FD/Ioctl/getdents64 bridge.
+add_host_test(linux_devpts_wave22)
+target_compile_definitions(test_linux_devpts_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_devpts_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/devpts_linux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+
+# Wave 22 Track 5: In-OS duet-pkg VFS store & shell pkg/rdp service commands.
+add_host_test(pkg_rdp_ops_wave22)
+target_compile_definitions(test_pkg_rdp_ops_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pkg_rdp_ops_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_vfs_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_rdp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+)
+
+# Wave 22 Track 6: VFS path_limits.h (255-byte components) & Files/NTFS regression suite.
+add_host_test(vfs_files_ntfs_wave22)
+target_compile_definitions(test_vfs_files_ntfs_wave22 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 22 Track 7: Driver/hypervisor fuzzer contract tests (kpatch, VMM, SDHCI, USB4).
+add_host_test(driver_fuzz_contracts_wave22)
+target_compile_definitions(test_driver_fuzz_contracts_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_driver_fuzz_contracts_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch_elf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmm_device.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmx_svm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/ept_npt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb4.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb4_pci.cpp"
+)
+
+# Wave 22 Track 8: Web Engine JS runtime fidelity (TypeError/RangeError, ToNumber, ASI, Symbol.toPrimitive) & CSS Layout depth.
+add_host_test(web_js_layout_wave22)
+target_compile_definitions(test_web_js_layout_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_web_js_layout_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_layout_wave22 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Wave 22 Track 9: PE32 (*_32) VirtualQuery, FormatMessageA/W, msvcrt_32 float & _initterm, SEH3/DebugBreak, user32_32 wndextra.
+add_host_test(pe32_residuals_wave22)
+target_compile_definitions(test_pe32_residuals_wave22 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 22 Track 10: HTTP chunked trailer hardening & freestanding IPv6 NDP wire engine.
+add_host_test(net_ipv6_http_wave22)
+target_compile_definitions(test_net_ipv6_http_wave22 PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_net_ipv6_http_wave22 PRIVATE -Wno-unused-parameter)
+endif()
+target_include_directories(
+    test_net_ipv6_http_wave22
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_net_ipv6_http_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+
+# Wave 22 Track 11: Linux /sys/fs/cgroup v2 VFS bridge & live RT scheduler syscall wiring.
+add_host_test(linux_cgroup_rt_wave22)
+target_compile_definitions(test_linux_cgroup_rt_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_cgroup_rt_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/cgroup_linux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_sched.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup_fs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
+)
+
+# Wave 22 Track 12: Windowed Terminal /dev/pts PTY binding + DeviceMgr/Notes localization.
+add_host_test(apps_i18n_terminal_wave22)
+target_compile_definitions(test_apps_i18n_terminal_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_apps_i18n_terminal_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/terminal.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)
+
+# Wave 22 Track 13: Win32 IOCP dup/FIFO drain, FLS callback teardown, and alertable User APC contracts.
+add_host_test(win32_iocp_apc_wave22)
+target_compile_definitions(test_win32_iocp_apc_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_win32_iocp_apc_wave22 PRIVATE Threads::Threads)
+
+# Wave 22 Track 14: SYS_WIN_CONTROLS_DISPATCH (236) syscall boundary & TPM_* filtering.
+add_host_test(win32_controls_syscall_wave22)
+target_compile_definitions(test_win32_controls_syscall_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_win32_controls_syscall_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/controls_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/controls_dispatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/win32_controls.cpp"
+)
+
+# Wave 22 Track 15: SYS_D2D_CALL (237) ring-3 D2D/DirectWrite syscall bridge.
+add_host_test(d2d_dwrite_syscall_wave22)
+target_compile_definitions(test_d2d_dwrite_syscall_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_d2d_dwrite_syscall_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+)
+
+# Wave 22 Track 16: SYS_CHECKPOINT_OP (238) & SYS_LIVEPATCH_OP (239) kernel admin syscalls.
+add_host_test(checkpoint_livepatch_syscall_wave22)
+target_compile_definitions(test_checkpoint_livepatch_syscall_wave22 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_checkpoint_livepatch_syscall_wave22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/sys_checkpoint_livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch_elf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint_io.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/perf_report.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)
+
 

@@ -3,8 +3,11 @@
 > **Audience:** package authors, repo maintainers, daily-driver
 > operators who want to install third-party software
 >
-> **Maturity:** Phase 1 (manifest parsing + local registry). No
-> network, no crypto, no install path yet.
+> **Maturity:** Host CLI Phases 1–7 complete; kernel-side `duet-pkg`
+> manager (`kernel/fs/{pkg_index,pkg_manager,pkg_vfs_store}.{h,cpp}`) and
+> interactive `pkg` / `rdp` shell commands (`kernel/shell/shell_pkg_rdp.{h,cpp}`,
+> `[pkg-rdp-ops-selftest] PASS`, Wave 22) live over RamVol `/var/pkg/*`
+> with CRC-32 `installed.db` persistence and rollback.
 
 `duet-pkg` is the package manager DuetOS will eventually ship.
 The implementation lands in seven phases (see

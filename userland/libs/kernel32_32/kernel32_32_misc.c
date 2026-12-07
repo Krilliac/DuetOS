@@ -85,16 +85,23 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
     OutputDebugStringA(ascii);
 }
 
+/* Shared proc-env page & top-level UnhandledExceptionFilter slot (matches
+ * kernel32_32.c::SetUnhandledExceptionFilter and msvcrt_32_crt.c::_XcptFilter). */
+#define DUET32_MISC_PROCENV_VA 0x65000000u
+#define DUET32_MISC_UEF_SLOT_OFF 0x600u
+
 /* DebugBreak — raise STATUS_BREAKPOINT (0x80000003) through the i386
  * SEH / UnhandledExceptionFilter chain whenever a debugger, an active
  * fs:[0] SEH frame, or a top-level unhandled-exception filter is installed.
- * When none is installed (undebugged diagnostic hint), emit a debug line
- * and return cleanly rather than killing the guest. */
+ * Ring-3 bare `int3` without an attached GDB stub triggers IsolateTask in
+ * kernel/arch/x86_64/traps.cpp, so delivering via RaiseException ensures
+ * __try/__except(STATUS_BREAKPOINT) and SetUnhandledExceptionFilter catch
+ * cleanly; when none is installed, emit a debug line and return cleanly. */
 __declspec(dllexport) void __stdcall DebugBreak(void)
 {
     const DUET32_SEH_REGISTRATION* seh_head = duet_seh32_get_chain_head();
     const int has_seh = (seh_head != (const DUET32_SEH_REGISTRATION*)0 && !duet_seh32_is_end_frame(seh_head));
-    const unsigned* filter_slot = (const unsigned*)(0x65000000u + 0x600u);
+    const unsigned* filter_slot = (const unsigned*)(DUET32_MISC_PROCENV_VA + DUET32_MISC_UEF_SLOT_OFF);
     const int has_filter = (__atomic_load_n(filter_slot, __ATOMIC_ACQUIRE) != 0u);
     if (IsDebuggerPresent() || has_seh || has_filter)
     {
@@ -322,6 +329,8 @@ static const duet_fm_uptr* k32_32_fm_args(DWORD dwFlags, void* Arguments, unsign
     return va_slots;
 }
 
+#define DUET32_FM_MAX_ALLOC_CHARS 65536u
+
 __declspec(dllexport) DWORD __stdcall FormatMessageW(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, wchar_t16* lpBuffer, DWORD nSize,
                                                      void* Arguments)
@@ -360,7 +369,14 @@ __declspec(dllexport) DWORD __stdcall FormatMessageW(DWORD dwFlags, const void* 
     if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
     {
         const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, (unsigned short*)0, 0u);
-        const unsigned int alloc_chars = (need + 1u > nSize) ? (need + 1u) : nSize;
+        if (need >= DUET32_FM_MAX_ALLOC_CHARS)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        unsigned int alloc_chars = need + 1u;
+        if (nSize > alloc_chars)
+            alloc_chars = (nSize > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : nSize;
         wchar_t16* heap_buf = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, alloc_chars * (unsigned int)sizeof(wchar_t16));
         if (heap_buf == (wchar_t16*)0)
         {
@@ -378,12 +394,18 @@ __declspec(dllexport) DWORD __stdcall FormatMessageW(DWORD dwFlags, const void* 
         return 0;
     }
     const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, lpBuffer, nSize);
-    return (need + 1u <= nSize) ? need : (nSize - 1u);
+    if (need + 1u > nSize)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return nSize - 1u;
+    }
+    return need;
 }
 
 /* FormatMessageA — handles narrow lpSource / narrow %1..%9 string inserts
  * directly via duet_fm_format_w(default_wide_str=0) so narrow pointers are
- * never misread as UTF-16. */
+ * never misread as UTF-16. Stack buffers stay below 4 KiB to avoid __chkstk;
+ * oversized ALLOCATE_BUFFER outputs spill cleanly to a temporary LocalAlloc. */
 __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, char* lpBuffer, DWORD nSize, void* Arguments)
 {
@@ -394,7 +416,7 @@ __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* 
         return 0;
     }
 
-    wchar_t16 tmpl_w[256];
+    wchar_t16 tmpl_w[512];
     const char* src_a = (const char*)0;
     if ((dwFlags & DUET_FM_FROM_STRING) != 0u)
     {
@@ -410,29 +432,56 @@ __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* 
         src_a = duet_fm_system_message_a(dwMessageId);
     }
     unsigned ti = 0;
-    for (; src_a[ti] != '\0' && ti + 1u < 256u; ++ti)
+    for (; src_a[ti] != '\0' && ti + 1u < 512u; ++ti)
         tmpl_w[ti] = (wchar_t16)(unsigned char)src_a[ti];
     tmpl_w[ti] = 0u;
 
     unsigned int arg_count = 0u;
     const duet_fm_uptr* args = k32_32_fm_args(dwFlags, Arguments, &arg_count);
 
-    wchar_t16 out_w[512];
-    const unsigned int need = duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, 512u);
-    const unsigned int produced = (need < 511u) ? need : 511u;
+    const unsigned int need = duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, (unsigned short*)0, 0u);
+
+    wchar_t16 stack_out_w[768];
+    wchar_t16* out_w = stack_out_w;
+    unsigned int out_cap = 768u;
+    int heap_tmp = 0;
 
     if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
     {
-        const unsigned int alloc_chars = (produced + 1u > nSize) ? (produced + 1u) : nSize;
+        if (need >= DUET32_FM_MAX_ALLOC_CHARS)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        if (need + 1u > out_cap)
+        {
+            out_w = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, (need + 1u) * (unsigned int)sizeof(wchar_t16));
+            if (out_w == (wchar_t16*)0)
+            {
+                SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+                return 0;
+            }
+            out_cap = need + 1u;
+            heap_tmp = 1;
+        }
+        (void)duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, out_cap);
+        const unsigned int produced = (need < out_cap - 1u) ? need : (out_cap - 1u);
+        unsigned int alloc_chars = produced + 1u;
+        if (nSize > alloc_chars)
+            alloc_chars = (nSize > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : nSize;
         char* heap_buf = (char*)LocalAlloc(LMEM_ZEROINIT, alloc_chars);
         if (heap_buf == (char*)0)
         {
+            if (heap_tmp)
+                (void)LocalFree((HANDLE)out_w);
             SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
             return 0;
         }
         for (unsigned int i = 0; i < produced; ++i)
             heap_buf[i] = (char)(out_w[i] & 0xFFu);
         heap_buf[produced] = '\0';
+        if (heap_tmp)
+            (void)LocalFree((HANDLE)out_w);
         *(char**)lpBuffer = heap_buf;
         return produced;
     }
@@ -442,10 +491,36 @@ __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* 
         SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
         return 0;
     }
+    /* Compute the wide bounce capacity needed (up to min(need + 1, nSize),
+     * bounded by DUET32_FM_MAX_ALLOC_CHARS). When the caller provides a buffer
+     * larger than stack_out_w[768] and output exceeds 767 chars, spill to a
+     * temporary LocalAlloc freed before return so nSize > 768 never silently
+     * truncates at 767 characters. */
+    const unsigned int want_chars = (need + 1u < nSize) ? (need + 1u) : nSize;
+    const unsigned int bounce_cap = (want_chars > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : want_chars;
+    if (bounce_cap > out_cap)
+    {
+        wchar_t16* heap_w = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, bounce_cap * (unsigned int)sizeof(wchar_t16));
+        if (heap_w == (wchar_t16*)0)
+        {
+            SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+            lpBuffer[0] = '\0';
+            return 0;
+        }
+        out_w = heap_w;
+        out_cap = bounce_cap;
+        heap_tmp = 1;
+    }
+    (void)duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, out_cap);
+    const unsigned int produced = (need < out_cap - 1u) ? need : (out_cap - 1u);
     unsigned int i = 0;
     for (; i < produced && i + 1u < nSize; ++i)
         lpBuffer[i] = (char)(out_w[i] & 0xFFu);
     lpBuffer[i] = '\0';
+    if (heap_tmp)
+        (void)LocalFree((HANDLE)out_w);
+    if (need + 1u > nSize || i < need)
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
     return i;
 }
 
@@ -1116,9 +1191,11 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
     unsigned sz = sizeLow;
     if (sz == 0u && hFile != (HANDLE)-1 && Duet32IsFileHandle(hFile))
     {
-        unsigned fsz = 0;
+        /* SYS_FILE_FSTAT writes an 8-byte u64; passing a 4-byte slot would
+         * overwrite adjacent stack bytes on i386. */
+        unsigned long long fsz = 0ULL;
         if (duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsz) == 0)
-            sz = fsz;
+            sz = (fsz > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)(fsz & 0xFFFFFFFFu);
     }
     if (sz == 0u)
         sz = 4096u;
@@ -1358,10 +1435,16 @@ __declspec(dllexport) DWORD __stdcall GetTimeZoneInformation(void* lpTimeZoneInf
 
 __declspec(dllexport) BOOL __stdcall SystemTimeToFileTime(const unsigned short* st, DWORD* ft)
 {
-    (void)st;
-    if (!ft)
+    if (!st || !ft)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    GetSystemTimeAsFileTime(ft);
+    }
+    if (duet_syscall2(41 /* SYS_ST_TO_FT */, (unsigned)(unsigned long)st, (unsigned)(unsigned long)ft) != 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
     return 1;
 }
 

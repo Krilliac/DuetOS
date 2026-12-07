@@ -657,11 +657,13 @@ __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* l
     return (DWORD)rv;
 }
 
+extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                               DWORD dwMilliseconds, BOOL bAlertable);
+
 __declspec(dllexport) DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                      DWORD dwMilliseconds, BOOL bAlertable)
 {
-    (void)bAlertable;
-    return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
+    return kernel32_wait_multiple_objects_ex(nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable);
 }
 
 __declspec(dllexport) LONG ApiSetQueryApiSetPresence(const void* Namespace, unsigned char* Present)

@@ -800,6 +800,9 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     core::Process::LinuxFd snapshot{};
     if (!core::LinuxFdRefreshRetainedRegular(&acquired, &io_guard, &snapshot))
         return kEBADF;
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts ||
+        snapshot.vfs_backing == core::Process::kLinuxFdBackingCgroup)
+        return kENODEV;
 
     const bool is_fat32 = (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32);
     const fs::fat32::Volume* v = is_fat32 ? fs::fat32::Fat32Volume(snapshot.vfs_volume) : nullptr;

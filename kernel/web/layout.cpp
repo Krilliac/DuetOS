@@ -695,12 +695,23 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
 
             const i32 borderBoxW = SatAdd(contentW, hPadBorder);
             i32 borderX = 0;
-            if (hasL && hasR && s.margin.left.IsAuto() && s.margin.right.IsAuto())
+            if (hasL && hasR)
             {
-                const i32 span = SatSub(cbW, SatAdd(leftPx, rightPx));
-                const i32 rem = SatSub(span, borderBoxW);
-                const i32 off = (rem > 0) ? (rem / 2) : 0;
-                borderX = SatAdd(SatAdd(cbRect.x, leftPx), off);
+                if (s.margin.left.IsAuto() && s.margin.right.IsAuto())
+                {
+                    const i32 span = SatSub(cbW, SatAdd(leftPx, rightPx));
+                    const i32 rem = SatSub(span, borderBoxW);
+                    const i32 off = (rem > 0) ? (rem / 2) : 0;
+                    borderX = SatAdd(SatAdd(cbRect.x, leftPx), off);
+                }
+                else if (s.margin.left.IsAuto())
+                {
+                    borderX = SatSub(SatSub(SatAdd(cbRect.x, cbW), rightPx), SatAdd(mRight, borderBoxW));
+                }
+                else
+                {
+                    borderX = SatAdd(SatAdd(cbRect.x, leftPx), mLeft);
+                }
             }
             else if (hasL)
             {
@@ -716,8 +727,10 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
             }
 
             // Provisional Y (adjusted after measuring content height if `bottom`
-            // is set without `top` and height was auto).
+            // is set without `top`, or when vertical `margin: auto` distributes
+            // free space between `top` and `bottom` per CSS2 §10.6.4).
             const bool resolveBottomAfter = (!hasT && hasB);
+            const bool resolveAutoVertAfter = (hasT && hasB && (s.margin.top.IsAuto() || s.margin.bottom.IsAuto()));
             i32 borderY = 0;
             if (hasT)
             {
@@ -740,9 +753,41 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
 
             const i32 finalH = ClampMinMaxPx(box.contentH, minH, maxH);
             const i32 borderBoxH = SatAdd(finalH, vPadBorder);
+            if (finalH != box.contentH)
+            {
+                const i32 padH = SatAdd(finalH, SatAdd(pTop, pBot));
+                if (box.bgSlot != kNoDisplaySlot && box.bgSlot < ctx.out->count)
+                {
+                    ctx.out->items[box.bgSlot].rect.h = padH;
+                }
+                if (box.borderSlot != kNoDisplaySlot && box.borderSlot < ctx.out->count)
+                {
+                    ctx.out->items[box.borderSlot].rect.h = borderBoxH;
+                }
+            }
             if (resolveBottomAfter)
             {
                 const i32 targetY = SatSub(SatSub(SatAdd(cbRect.y, cbH), botPx), SatAdd(mBot, borderBoxH));
+                const i32 dy = SatSub(targetY, borderY);
+                if (dy != 0)
+                {
+                    ShiftItemRange(ctx, startItem, ctx.out->count, 0, dy);
+                }
+            }
+            else if (resolveAutoVertAfter)
+            {
+                i32 targetY = borderY;
+                if (s.margin.top.IsAuto() && s.margin.bottom.IsAuto())
+                {
+                    const i32 span = SatSub(cbH, SatAdd(topPx, botPx));
+                    const i32 rem = SatSub(span, borderBoxH);
+                    const i32 off = (rem > 0) ? (rem / 2) : 0;
+                    targetY = SatAdd(SatAdd(cbRect.y, topPx), off);
+                }
+                else if (s.margin.top.IsAuto())
+                {
+                    targetY = SatSub(SatSub(SatAdd(cbRect.y, cbH), botPx), SatAdd(mBot, borderBoxH));
+                }
                 const i32 dy = SatSub(targetY, borderY);
                 if (dy != 0)
                 {
@@ -900,8 +945,14 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
         const i32 topGap = CollapseMargins(*carryMargin, mTop);
         const i32 imgY = SatAdd(originY, topGap);
         const u32 startIdx = ctx.out->count;
+        const bool imgPositioned = (s.position == Position::Relative || s.position == Position::Sticky);
+        const i32 savedImgZ = ctx.currentElemZ;
+        if (imgPositioned && s.hasZIndex)
+        {
+            ctx.currentElemZ = s.zIndex;
+        }
         const i32 h = LayoutImage(ctx, node, s, SatAdd(cbX, mLeft), cbWidth, imgY, selfHref);
-        if (s.position == Position::Relative || s.position == Position::Sticky)
+        if (imgPositioned)
         {
             i32 dx = 0;
             i32 dy = 0;
@@ -913,6 +964,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
                 FinalizeStackingContext(ctx, startIdx, startIdx, ctx.out->count, s.zIndex);
             }
         }
+        ctx.currentElemZ = savedImgZ;
         *carryMargin = mBot;    // carry this box's bottom margin to the next sibling
         return SatAdd(imgY, h); // bottom border edge (no border on <img>)
     }
@@ -1260,7 +1312,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         const u32 startIdx = ctx.out->count;
         BoxEmitResult fr = LayoutFlexBoxFixed(ctx, node, borderX, borderY, forcedContentW, forcedContentH, cbWidth,
                                               cbHeight, linkHref);
-        if (s.position == Position::Relative)
+        if (s.position == Position::Relative || s.position == Position::Sticky)
         {
             i32 dx = 0;
             i32 dy = 0;
@@ -1275,7 +1327,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         const u32 startIdx = ctx.out->count;
         BoxEmitResult gr = LayoutGridBoxFixed(ctx, node, borderX, borderY, forcedContentW, forcedContentH, cbWidth,
                                               cbHeight, linkHref);
-        if (s.position == Position::Relative)
+        if (s.position == Position::Relative || s.position == Position::Sticky)
         {
             i32 dx = 0;
             i32 dy = 0;
@@ -1290,7 +1342,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         const u32 startIdx = ctx.out->count;
         BoxEmitResult tr = LayoutTableBoxFixed(ctx, node, borderX, borderY, forcedContentW, forcedContentH, cbWidth,
                                                cbHeight, linkHref);
-        if (s.position == Position::Relative)
+        if (s.position == Position::Relative || s.position == Position::Sticky)
         {
             i32 dx = 0;
             i32 dy = 0;
@@ -1478,7 +1530,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         ApplyClipToRange(ctx, firstChildItem, ctx.out->count, padRect);
     }
 
-    if (s.position == Position::Relative)
+    if (s.position == Position::Relative || s.position == Position::Sticky)
     {
         i32 relDx = 0;
         i32 relDy = 0;
@@ -1703,6 +1755,7 @@ struct GridItemInfo
     i32 bRight = 0;
     i32 bBot = 0;
     i32 bLeft = 0;
+    i32 measuredOuterW = 0;
     i32 measuredOuterH = 0;
     u32 startItem = 0;
     u32 endItem = 0;
@@ -1711,7 +1764,40 @@ struct GridItemInfo
     bool isAnonText = false;
     bool definiteH = false;
     bool emitted = false;
+    bool autoML = false;
+    bool autoMR = false;
+    bool autoMT = false;
+    bool autoMB = false;
 };
+
+i64 GridAlignContentExtraBefore(AlignContent ac, i64 freeCross, u32 r, u32 rowCount)
+{
+    const i64 lim = static_cast<i64>(kMaxLayoutPx) * 2;
+    const i64 clamped = (freeCross < -lim) ? -lim : ((freeCross > lim) ? lim : freeCross);
+    switch (ac)
+    {
+    case AlignContent::FlexEnd:
+        return clamped;
+    case AlignContent::Center:
+        return clamped / 2;
+    case AlignContent::SpaceBetween:
+        if (clamped <= 0 || rowCount <= 1)
+        {
+            return 0;
+        }
+        return (clamped * static_cast<i64>(r)) / static_cast<i64>(rowCount - 1u);
+    case AlignContent::SpaceAround:
+        if (clamped <= 0 || rowCount == 0)
+        {
+            return clamped / 2;
+        }
+        return (clamped * static_cast<i64>(2u * r + 1u)) / static_cast<i64>(2u * rowCount);
+    case AlignContent::Stretch:
+    case AlignContent::FlexStart:
+    default:
+        return 0;
+    }
+}
 
 bool GridHasNonWs(const char* s)
 {
@@ -2066,6 +2152,10 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             it.mRight = EdgePx(cs.margin.right, pctWBasis);
             it.mBot = EdgePx(cs.margin.bottom, pctWBasis);
             it.mLeft = EdgePx(cs.margin.left, pctWBasis);
+            it.autoMT = cs.margin.top.IsAuto();
+            it.autoMR = cs.margin.right.IsAuto();
+            it.autoMB = cs.margin.bottom.IsAuto();
+            it.autoML = cs.margin.left.IsAuto();
             it.pTop = PaddingPx(cs.padding.top, pctWBasis);
             it.pRight = PaddingPx(cs.padding.right, pctWBasis);
             it.pBot = PaddingPx(cs.padding.bottom, pctWBasis);
@@ -2185,6 +2275,12 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             {
                 itemContentW = ClampNonNegPx(ResolveLength(cs.width, cellW, itemContentW));
             }
+            else if (it.autoML || it.autoMR)
+            {
+                const i32 availCellInner = itemContentW;
+                const i32 intrW = MeasureNodeIntrinsicWidth(ctx, it.node, cs, availCellInner);
+                itemContentW = ClampMinMaxPx(intrW, 0, availCellInner);
+            }
             const i32 iminW = cs.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(cs.minWidth, cellW, 0));
             const i32 imaxW =
                 cs.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(cs.maxWidth, cellW, kMaxLayoutPx));
@@ -2197,7 +2293,7 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                      : ClampNonNegPx(ResolvePercentPx(cs.height.value, containerH));
                 forcedH = rawH;
             }
-            else if (it.row < explicitRows && rowTracks[it.row].kind == GridTrackKind::Px)
+            else if (it.row < explicitRows && rowTracks[it.row].kind == GridTrackKind::Px && !it.autoMT && !it.autoMB)
             {
                 forcedH = ClampNonNegPx(SatSub(ClampNonNegPx(rowTracks[it.row].value), itemVChrome));
             }
@@ -2207,17 +2303,43 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         if (it.isAnonText)
         {
             const i32 endY = LayoutInlineSiblings(ctx, s, it.node, it.node->nextSibling, 0, itemContentW, 0, selfHref);
+            it.measuredOuterW = itemContentW;
             it.measuredOuterH = ClampNonNegPx(endY);
         }
         else
         {
+            const bool staticGridZ =
+                (it.style != nullptr && it.style->hasZIndex && it.style->position == Position::Static);
+            const i32 savedItemZ = ctx.currentElemZ;
+            if (staticGridZ)
+            {
+                ctx.currentElemZ = it.style->zIndex;
+            }
             ++ctx.depth;
             const BoxEmitResult br = LayoutBoxFixed(ctx, it.node, 0, 0, itemContentW, forcedH, cellW,
                                                     (definiteH ? containerH : -1), selfHref);
             --ctx.depth;
+            ctx.currentElemZ = savedItemZ;
             it.bgSlot = br.bgSlot;
             it.borderSlot = br.borderSlot;
+            it.measuredOuterW = SatAdd(br.contentW, itemHChrome);
             it.measuredOuterH = SatAdd(br.contentH, itemVChrome);
+            it.endItem = ctx.out->count;
+            if (staticGridZ)
+            {
+                // CSS Grid §5.4: a grid item with non-auto `z-index` creates a
+                // stacking context even when `position: static`.
+                u32 childStart = it.startItem;
+                if (it.bgSlot != kNoDisplaySlot && it.bgSlot + 1u > childStart)
+                {
+                    childStart = it.bgSlot + 1u;
+                }
+                if (it.borderSlot != kNoDisplaySlot && it.borderSlot + 1u > childStart)
+                {
+                    childStart = it.borderSlot + 1u;
+                }
+                FinalizeStackingContext(ctx, it.startItem, childStart, it.endItem, it.style->zIndex);
+            }
         }
         it.endItem = ctx.out->count;
         it.emitted = true;
@@ -2282,20 +2404,62 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         }
     }
 
+    i64 sumRowsH = totalRowGap;
+    for (u32 r = 0; r < numRows; ++r)
+    {
+        sumRowsH += static_cast<i64>(rowH[r]);
+    }
+    if (!definiteH)
+    {
+        containerH = ClampMinMaxPx(ClampNonNegPx(sumRowsH), containerMinH, containerMaxH);
+    }
+    else if (s.hasAlignContent && s.alignContent == AlignContent::Stretch && numRows > 0)
+    {
+        const i64 freeStretchH = static_cast<i64>(containerH) - sumRowsH;
+        if (freeStretchH > 0)
+        {
+            u32 autoRowCount = 0;
+            for (u32 r = 0; r < numRows; ++r)
+            {
+                const bool isAutoRow = (r >= explicitRows || rowTracks[r].kind == GridTrackKind::Auto);
+                if (isAutoRow)
+                {
+                    ++autoRowCount;
+                }
+            }
+            if (autoRowCount > 0)
+            {
+                u32 autoIdx = 0;
+                for (u32 r = 0; r < numRows; ++r)
+                {
+                    const bool isAutoRow = (r >= explicitRows || rowTracks[r].kind == GridTrackKind::Auto);
+                    if (!isAutoRow)
+                    {
+                        continue;
+                    }
+                    const i64 share = (freeStretchH * static_cast<i64>(autoIdx + 1u)) / static_cast<i64>(autoRowCount) -
+                                      (freeStretchH * static_cast<i64>(autoIdx)) / static_cast<i64>(autoRowCount);
+                    rowH[r] = SatAdd(rowH[r], ClampNonNegPx(share));
+                    ++autoIdx;
+                }
+                sumRowsH = static_cast<i64>(containerH);
+            }
+        }
+    }
+
+    const i64 freeRowsH = definiteH ? (static_cast<i64>(containerH) - sumRowsH) : 0;
+    const AlignContent effGridAC = (definiteH && s.hasAlignContent) ? s.alignContent : AlignContent::FlexStart;
     i32 curY = 0;
     for (u32 r = 0; r < numRows; ++r)
     {
-        rowY[r] = curY;
+        const i64 extraY = GridAlignContentExtraBefore(effGridAC, freeRowsH, r, numRows);
+        rowY[r] = ClampLayoutPx(static_cast<i64>(curY) + extraY);
         curY = SatAdd(curY, SatAdd(rowH[r], rowGap));
     }
-    const i32 totalRowsH = (numRows > 0) ? SatSub(curY, rowGap) : 0;
-    if (!definiteH)
-    {
-        containerH = ClampMinMaxPx(ClampNonNegPx(totalRowsH), containerMinH, containerMaxH);
-    }
 
-    // Stretch auto-height items to their row height and translate every item to
-    // its final cell origin.
+    // Stretch auto-height items to their row height (unless vertical `margin:
+    // auto` absorbs free space) and translate every item to its final cell
+    // origin (honoring horizontal and vertical `margin: auto`).
     for (u32 i = 0; i < itemCount; ++i)
     {
         const GridItemInfo& it = items[i];
@@ -2303,7 +2467,7 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             continue;
         }
-        if (!it.isAnonText && !it.definiteH)
+        if (!it.isAnonText && !it.definiteH && !it.autoMT && !it.autoMB)
         {
             const i32 targetBordH = ClampNonNegPx(SatSub(rowH[it.row], SatAdd(it.mTop, it.mBot)));
             const i32 targetPadH = ClampNonNegPx(SatSub(targetBordH, SatAdd(it.bTop, it.bBot)));
@@ -2318,8 +2482,40 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 ctx.out->items[it.borderSlot].rect.h = targetBordH;
             }
         }
-        const i32 dx = SatAdd(contentX, SatAdd(colX[it.col], it.mLeft));
-        const i32 dy = SatAdd(contentTop, SatAdd(rowY[it.row], it.mTop));
+        i32 autoOffX = 0;
+        if (it.autoML || it.autoMR)
+        {
+            const i32 remX = SatSub(colW[it.col], it.measuredOuterW);
+            if (remX > 0)
+            {
+                if (it.autoML && it.autoMR)
+                {
+                    autoOffX = remX / 2;
+                }
+                else if (it.autoML)
+                {
+                    autoOffX = remX;
+                }
+            }
+        }
+        i32 autoOffY = 0;
+        if (it.autoMT || it.autoMB)
+        {
+            const i32 remY = SatSub(rowH[it.row], it.measuredOuterH);
+            if (remY > 0)
+            {
+                if (it.autoMT && it.autoMB)
+                {
+                    autoOffY = remY / 2;
+                }
+                else if (it.autoMT)
+                {
+                    autoOffY = remY;
+                }
+            }
+        }
+        const i32 dx = SatAdd(contentX, SatAdd(colX[it.col], SatAdd(it.mLeft, autoOffX)));
+        const i32 dy = SatAdd(contentTop, SatAdd(rowY[it.row], SatAdd(it.mTop, autoOffY)));
         ShiftItemRange(ctx, it.startItem, it.endItem, dx, dy);
     }
 

@@ -53,6 +53,7 @@
 
 #include "subsystems/linux/syscall.h"
 
+#include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/linux_syscall_table_generated.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -2422,6 +2423,7 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     if (nr == kSysExit || nr == kSysExitGroup)
     {
         LinuxOnThreadExitClearTid();
+        LinuxSchedOnTaskExit(sched::CurrentTaskId());
         if (proc != nullptr && (nr == kSysExitGroup || sched::SchedProcessReadyForExec(proc)))
         {
             fs::IoUringDetachProcess(proc->pid);

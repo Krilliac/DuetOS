@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/tty/devpts.h"
 #include "drivers/video/console_mux.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
@@ -201,5 +202,70 @@ bool TerminalPrevSession();
 /// Feed raw VT bytes into a specific open Terminal session's parser
 /// regardless of whether it is currently foregrounded.
 bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, const duetos::u8* bytes, duetos::u32 len);
+
+// ---------------------------------------------------------------
+// `/dev/pts` PTY master binding, resize & output pump (Wave 22).
+//
+// Any open Terminal session may optionally bind a `/dev/ptmx` master
+// `DevPtsHandle`. When PTY-backed:
+//   - Grid / window resizes forward `DevPtsWinsize` via
+//     `DevPtsIoctl(handle, kIoctlTiocswinsz, &ws, sizeof(ws))`.
+//   - `TerminalPumpPtySession` / `TerminalPumpPtySessions` drain master
+//     output (`DevPtsRead`) directly into the session's VT cell grid
+//     (`TerminalFeedBytesSession`).
+//   - User keystrokes (`TerminalFeedChar` / `TerminalFeedArrow`) write to
+//     the PTY master (`DevPtsWrite`) instead of the kernel shell.
+// Non-PTY sessions keep boot `ConsoleMux` + kernel shell routing intact.
+// ---------------------------------------------------------------
+
+/// Bind a live `/dev/ptmx` master handle to an existing open Terminal
+/// session `sid`. If `owns_handle` is true, `TerminalCloseSession` or
+/// `TerminalUnbindDevPtsSession` closes `master_handle` via
+/// `DevPtsCloseHandle`. Immediately forwards the session's current grid
+/// dimensions via `kIoctlTiocswinsz`. Returns false if `sid` is not an
+/// open Terminal session or `master_handle` is not a live Master handle.
+bool TerminalBindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid,
+                               duetos::drivers::tty::DevPtsHandle master_handle, bool owns_handle = false);
+
+/// Detach any PTY master handle bound to `sid`. Closes the handle if owned
+/// by the session. Returns true iff a bound handle was detached.
+bool TerminalUnbindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Allocate a fresh `/dev/ptmx` pair (`DevPtsOpenPtmx`), unlock its slave
+/// via `kIoctlTiocsptlck(0)`, open a new Terminal session via
+/// `TerminalCreateSession(name)`, and bind the master handle (owned by the
+/// session). Optionally writes the master handle and `/dev/pts/<N>` index.
+/// Returns the new `ConsoleSessionId` or `kConsoleSessionInvalid` on failure.
+duetos::drivers::video::ConsoleSessionId TerminalOpenPtySession(
+    const char* name = nullptr, duetos::u32 owner_pid = 0u,
+    duetos::drivers::tty::DevPtsHandle* out_master_handle = nullptr, duetos::u32* out_pts_id = nullptr);
+
+/// Return the bound PTY master handle for `sid`, or `kInvalidDevPtsHandle`
+/// if `sid` is invalid or not PTY-backed.
+duetos::drivers::tty::DevPtsHandle TerminalGetSessionDevPts(duetos::drivers::video::ConsoleSessionId sid);
+
+/// True iff `sid` is an open Terminal session bound to a live PTY master.
+bool TerminalSessionIsPtyBacked(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Resize an open Terminal session's grid to `(cols, rows)` (clamped to
+/// `[1..kMaxCols] x [1..kMaxRows]`) and forward `kIoctlTiocswinsz` with
+/// `(xpixel, ypixel)` when PTY-backed.
+bool TerminalResizeSession(duetos::drivers::video::ConsoleSessionId sid, duetos::u32 cols, duetos::u32 rows,
+                           duetos::u16 xpixel = 0u, duetos::u16 ypixel = 0u);
+
+/// Pump buffered master PTY output for a single open PTY-backed session
+/// (`DevPtsRead` -> `TerminalFeedBytesSession`). Returns total bytes pumped.
+duetos::u32 TerminalPumpPtySession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Pump buffered master PTY output across all open PTY-backed Terminal
+/// sessions (`DevPtsRead` -> `TerminalFeedBytesSession`). Returns total bytes pumped.
+duetos::u32 TerminalPumpPtySessions();
+
+/// Return the current localized Terminal header chrome buffer.
+const char* TerminalHeaderText();
+
+/// Refresh localized Terminal chrome text from `duetos::i18n` and update
+/// the Terminal window's bound `A11yCompositorBridge` labels.
+void TerminalRefreshLocalization(duetos::u32 locale_session_id = 0u);
 
 } // namespace duetos::apps::terminal

@@ -231,8 +231,8 @@ void TestPtmxLockUnlockAndTiocgptn()
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocsptlck, &lock_bit, sizeof(lock_bit)), kDevPtsOk);
     EXPECT_FALSE(DevPtsIsLocked(pts_id));
 
-    // Slave open now succeeds.
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 201u, &slave1), kDevPtsOk);
+    // Slave open now succeeds (same owner or privileged).
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 200u, &slave1), kDevPtsOk);
     EXPECT_TRUE(slave1.IsValid());
     EXPECT_EQ(PtySlaveOpenCount(pts_id), 1u);
 
@@ -247,7 +247,7 @@ void TestPtmxLockUnlockAndTiocgptn()
     // Unlock again and open second independent slave handle.
     lock_bit = 0u;
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocsptlck, &lock_bit, sizeof(lock_bit)), kDevPtsOk);
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 202u, &slave2), kDevPtsOk);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 202u, &slave2, /*privileged=*/true), kDevPtsOk);
     EXPECT_EQ(PtySlaveOpenCount(pts_id), 2u);
 
     DevPtsHandleInfo info{};
@@ -280,7 +280,7 @@ void TestIoAndIoctlBridge()
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocgptn, &pts_id, sizeof(pts_id)), kDevPtsOk);
     u32 unlock_val = 0u;
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)), kDevPtsOk);
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 301u, &slave), kDevPtsOk);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 300u, &slave), kDevPtsOk);
 
     // Canonical master -> slave write + echo + FIONREAD on both sides.
     const u8 in_seq[] = {'h', 'e', 'x', 0x7Fu, 'l', 'o', '\r'};
@@ -412,7 +412,7 @@ void TestDupEofHangupAbaAndBounds()
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocgptn, &pts_id, sizeof(pts_id)), kDevPtsOk);
     u32 unlock_val = 0u;
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)), kDevPtsOk);
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 401u, &slave), kDevPtsOk);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 400u, &slave), kDevPtsOk);
 
     // Dup slave handle: refcount 1 -> 2.
     DevPtsHandle slave_dup = kInvalidDevPtsHandle;
@@ -445,7 +445,7 @@ void TestDupEofHangupAbaAndBounds()
     // Stale-generation ABA test: reopen slave so the exact same handle slot is
     // reused with generation + 1; stale handle MUST still fail with -EBADF.
     DevPtsHandle fresh_slave = kInvalidDevPtsHandle;
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 402u, &fresh_slave), kDevPtsOk);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 400u, &fresh_slave), kDevPtsOk);
     EXPECT_EQ(fresh_slave.slot, stale_slave.slot);
     EXPECT_NE(fresh_slave.generation, stale_slave.generation);
 
@@ -496,7 +496,7 @@ void TestDupEofHangupAbaAndBounds()
     EXPECT_EQ(dir_count, 0u);
 
     DevPtsHandle denied_slave = kInvalidDevPtsHandle;
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 403u, &denied_slave), kDevPtsErrIo);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 400u, &denied_slave), kDevPtsErrIo);
 
     // Slave drains buffered line, then sees EOF (0); slave write returns -EIO.
     EXPECT_TRUE(ReadHandleStr(fresh_slave, &rc) == "bye\n");
@@ -528,12 +528,12 @@ void TestDupEofHangupAbaAndBounds()
     DevPtsHandle slaves[kRemainingHandles] = {};
     for (u32 i = 0u; i < kRemainingHandles; ++i)
     {
-        EXPECT_EQ(DevPtsOpenPts(0u, 600u + i, &slaves[i]), kDevPtsOk);
+        EXPECT_EQ(DevPtsOpenPts(0u, 600u + i, &slaves[i], /*privileged=*/true), kDevPtsOk);
     }
     EXPECT_EQ(DevPtsActiveHandleCount(), kMaxDevPtsHandles);
 
     DevPtsHandle overflow_slave = kInvalidDevPtsHandle;
-    EXPECT_EQ(DevPtsOpenPts(0u, 700u, &overflow_slave), kDevPtsErrNfile);
+    EXPECT_EQ(DevPtsOpenPts(0u, 700u, &overflow_slave, /*privileged=*/true), kDevPtsErrNfile);
 
     for (u32 i = 0u; i < kRemainingHandles; ++i)
     {
@@ -561,7 +561,7 @@ void TestConsoleMuxTerminalConnector()
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocgptn, &pts_id, sizeof(pts_id)), kDevPtsOk);
     u32 unlock_val = 0u;
     EXPECT_EQ(DevPtsIoctl(master, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)), kDevPtsOk);
-    EXPECT_EQ(DevPtsOpenPts(pts_id, 801u, &slave), kDevPtsOk);
+    EXPECT_EQ(DevPtsOpenPts(pts_id, 800u, &slave), kDevPtsOk);
 
     // Invalid / wrong-kind calls before attaching.
     video::ConsoleSessionId sid = video::kConsoleSessionInvalid;

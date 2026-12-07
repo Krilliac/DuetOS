@@ -236,3 +236,7 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 233 | `SYS_DLL_LIFECYCLE` | dynamic | none | system | mixed | `rdi` scalar; `rsi` scalar; `rdx` user_pointer; `r10` size |
 | 234 | `SYS_GAMEPAD_RUMBLE` | static: kCapInput | none | graphics | scalar | `rdi` scalar; `rsi` scalar; `rdx` scalar |
 | 235 | `SYS_AUDIO_READ` | dynamic | none | audio | buffer | `rdi` user_pointer; `rsi` user_buffer |
+| 236 | `SYS_WIN_CONTROLS_DISPATCH` | dynamic | none | graphics | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 237 | `SYS_D2D_CALL` | dynamic | none | graphics | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 238 | `SYS_CHECKPOINT_OP` | dynamic | none | process | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 239 | `SYS_LIVEPATCH_OP` | static: kCapDiag, kCapServiceControl | none | system | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |

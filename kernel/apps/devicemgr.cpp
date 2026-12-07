@@ -1,5 +1,10 @@
 #include "util/types.h"
 
+#if !defined(DUETOS_DEVICEMGR_PURE_ONLY) || defined(DUETOS_DEVICEMGR_L10N_HELPERS)
+#include "accessibility/a11y_compositor.h"
+#include "i18n/locale_table.h"
+#endif
+
 #ifndef DUETOS_DEVICEMGR_PURE_ONLY
 #include "apps/devicemgr.h"
 
@@ -353,6 +358,68 @@ constexpr bool IsRootOrSystemMountPoint(const char* mount_point)
         return false;
     return StrEqLit(mount_point, "/") || StrEqLit(mount_point, "/system") || StrEqLit(mount_point, "/esp");
 }
+
+#if !defined(DUETOS_DEVICEMGR_PURE_ONLY) || defined(DUETOS_DEVICEMGR_L10N_HELPERS)
+inline constexpr u32 kDmA11yWidgetHeader = 1u;
+inline constexpr u32 kDmA11yWidgetStatus = 2u;
+
+inline void FormatDeviceMgrHeader(char* out, u32 cap, u32 locale_session_id = 0u)
+{
+    if (out == nullptr || cap == 0u)
+        return;
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* title = i18n::LookupString(loc, i18n::MsgId::DeviceManager);
+    if (title == nullptr || title[0] == '\0')
+        title = "Device Manager";
+    u32 i = 0u;
+    for (; title[i] != '\0' && i + 1u < cap; ++i)
+        out[i] = title[i];
+    out[i] = '\0';
+}
+
+inline const char* DeviceMgrOkStatusLabel(u32 locale_session_id = 0u)
+{
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* label = i18n::LookupString(loc, i18n::MsgId::Ok);
+    return (label != nullptr && label[0] != '\0') ? label : "OK";
+}
+
+inline bool RegisterDeviceMgrA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
+{
+    if (a11y_win_id == accessibility::kInvalidWindowId || locale_session_id >= i18n::kMaxLocaleSessions)
+        return false;
+    auto& a11y = accessibility::GlobalA11yCompositor();
+    bool win_ready = false;
+    if (a11y.ResolveNode(a11y_win_id) != accessibility::kInvalidNodeId)
+    {
+        win_ready = a11y.BindLocalizedLabel(a11y_win_id, accessibility::kInvalidWidgetId, locale_session_id,
+                                            i18n::MsgId::DeviceManager);
+    }
+    else
+    {
+        win_ready = a11y.RegisterWindowLocalized(a11y_win_id, locale_session_id, i18n::MsgId::DeviceManager) !=
+                    accessibility::kInvalidNodeId;
+    }
+    if (!win_ready)
+        return false;
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* hdr = i18n::LookupString(loc, i18n::MsgId::DeviceManager);
+    if (a11y.ResolveNode(a11y_win_id, kDmA11yWidgetHeader) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kDmA11yWidgetHeader, accessibility::A11yRole::Label, hdr) !=
+            accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kDmA11yWidgetHeader, locale_session_id, i18n::MsgId::DeviceManager);
+    }
+    const char* ok_lbl = i18n::LookupString(loc, i18n::MsgId::Ok);
+    if (a11y.ResolveNode(a11y_win_id, kDmA11yWidgetStatus) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kDmA11yWidgetStatus, accessibility::A11yRole::Label, ok_lbl) !=
+            accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kDmA11yWidgetStatus, locale_session_id, i18n::MsgId::Ok);
+    }
+    return true;
+}
+#endif
 
 } // namespace duetos::apps::devicemgr::detail
 
@@ -776,12 +843,12 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     BuildDeviceName(name, sizeof(name), d.vendor_id, d.class_code, d.subclass, d.prog_if);
     FramebufferDrawString(rx + kColName, y, name, c.fg, row_bg);
 
-    // Col 3: status — "EJECTED" if user-detached, "OK" if a known driver covers
-    // this device, else "no driver"
+    // Col 3: status — "EJECTED" if user-detached, localized "OK" if a known
+    // driver covers this device, else "no driver"
     const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id, d.device_id);
     const bool has_driver = detail::HasBoundDriver(drv);
     const bool detached = IsDeviceDetached(d.addr);
-    const char* status = detached ? "EJECTED" : (has_driver ? "OK" : "no driver");
+    const char* status = detached ? "EJECTED" : (has_driver ? detail::DeviceMgrOkStatusLabel(0u) : "no driver");
     const u32 status_fg = detached ? c.section : (has_driver ? c.ok_fg : c.dim);
     FramebufferDrawString(rx + kColStatus, y, status, status_fg, row_bg);
 
@@ -1056,9 +1123,10 @@ using duetos::drivers::video::app_widgets::Rect;
 
 // AppLabel stores text by pointer so the buffers must outlive
 // every Paint. DrawFn re-renders them each frame.
-constinit char g_header_text[40] = {};
+constinit char g_header_text[64] = {};
 constinit char g_status_text[96] = "READY";
 constinit char g_footer_text[64] = {};
+constinit u32 g_dm_a11y_window_id = duetos::accessibility::kInvalidWindowId;
 
 // Forward decls for the toolbar click trampolines (defined below;
 // they live above the constinit g_devicemgr that captures them by
@@ -1218,11 +1286,7 @@ void RebindDevicemgrBounds(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void RefreshDevicemgrHeader()
 {
-    static const char kHeader[] = "DEVICE MANAGER";
-    u32 i = 0;
-    for (; kHeader[i] != '\0' && i + 1 < sizeof(g_header_text); ++i)
-        g_header_text[i] = kHeader[i];
-    g_header_text[i] = '\0';
+    detail::FormatDeviceMgrHeader(g_header_text, sizeof(g_header_text), 0u);
 }
 
 void RefreshDevicemgrFooter()
@@ -1477,6 +1541,20 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 void DeviceMgrInit(WindowHandle handle)
 {
     g_handle = handle;
+    RefreshDevicemgrHeader();
+    const u32 pub_hwnd = duetos::drivers::video::WindowPublicHandle(handle);
+    const u32 a11y_win_id =
+        (pub_hwnd != 0u) ? pub_hwnd
+                         : ((handle != kWindowInvalid) ? (handle + 1u) : duetos::accessibility::kInvalidWindowId);
+    if (g_dm_a11y_window_id != duetos::accessibility::kInvalidWindowId && g_dm_a11y_window_id != a11y_win_id)
+    {
+        (void)duetos::accessibility::GlobalA11yCompositor().CloseWindow(g_dm_a11y_window_id);
+        g_dm_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+    }
+    if (a11y_win_id != duetos::accessibility::kInvalidWindowId && detail::RegisterDeviceMgrA11y(a11y_win_id, 0u))
+    {
+        g_dm_a11y_window_id = a11y_win_id;
+    }
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, DeviceMgrOnWheel);
 }

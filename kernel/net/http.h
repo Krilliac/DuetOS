@@ -188,6 +188,12 @@ inline const char* HttpResultFindTrailer(const HttpResult& resp, const char* nam
     return resp.FindTrailer(name);
 }
 
+// RFC 9110 §6.5.1 forbidden trailer field classifier (case-insensitive).
+// Returns true for message-framing, routing, authentication, cookie,
+// caching, conditional, range, or content-representation fields that
+// MUST NOT be honored when received in a chunked trailer section.
+bool IsForbiddenTrailerHeader(const char* name);
+
 // -----------------------------------------------------------------
 // Drive a full request/response (including redirect following) over
 // `transport`. The transport supplied is used for the FIRST request;

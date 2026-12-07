@@ -39,6 +39,10 @@
 #include "net/bluetooth/hid.h"
 #include "net/firewall.h"
 #include "net/ipv4_parse.h"
+#include "net/ipv6_wire.h"
+#include "net/nfs.h"
+#include "net/nfs_transport.h"
+#include "net/print_spooler.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/wifi.h"
@@ -58,7 +62,145 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SHELL_NET_NOINLINE __declspec(noinline)
+#else
+#define SHELL_NET_NOINLINE __attribute__((noinline))
+#endif
+
+void WriteIpv6(const duetos::net::Ipv6Address& ip)
+{
+    for (u32 g = 0u; g < 8u; ++g)
+    {
+        if (g != 0u)
+            ConsoleWriteChar(':');
+        const u16 word =
+            static_cast<u16>((static_cast<u16>(ip.octets[g * 2u]) << 8u) | static_cast<u16>(ip.octets[g * 2u + 1u]));
+        WriteU64Hex(word, 0u);
+    }
+}
+
+const char* NdpStateLabel(duetos::net::ipv6::NdpState st)
+{
+    switch (st)
+    {
+    case duetos::net::ipv6::NdpState::Incomplete:
+        return "INCOMPLETE";
+    case duetos::net::ipv6::NdpState::Reachable:
+        return "REACHABLE";
+    case duetos::net::ipv6::NdpState::Stale:
+        return "STALE";
+    case duetos::net::ipv6::NdpState::Free:
+        break;
+    }
+    return "FREE";
+}
+
+const char* SpoolJobStateLabel(duetos::net::spooler::JobState st)
+{
+    switch (st)
+    {
+    case duetos::net::spooler::JobState::Pending:
+        return "pending";
+    case duetos::net::spooler::JobState::PendingHeld:
+        return "pending-held";
+    case duetos::net::spooler::JobState::Processing:
+        return "processing";
+    case duetos::net::spooler::JobState::ProcessingStopped:
+        return "stopped";
+    case duetos::net::spooler::JobState::Canceled:
+        return "canceled";
+    case duetos::net::spooler::JobState::Aborted:
+        return "aborted";
+    case duetos::net::spooler::JobState::Completed:
+        return "completed";
+    }
+    return "unknown";
+}
+
+const char* NextArgToken(const char* p, char* out, u32 out_cap)
+{
+    if (out != nullptr && out_cap > 0u)
+        out[0] = '\0';
+    if (p == nullptr)
+        return nullptr;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    if (*p == '\0')
+        return nullptr;
+    u32 n = 0u;
+    while (*p != '\0' && *p != ' ' && *p != '\t')
+    {
+        if (out != nullptr && n + 1u < out_cap)
+            out[n++] = *p;
+        ++p;
+    }
+    if (out != nullptr && out_cap > 0u)
+        out[n] = '\0';
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    return p;
+}
+
+void JoinArgvTail(u32 argc, char** argv, u32 start_idx, char* out, u32 out_cap)
+{
+    if (out == nullptr || out_cap == 0u)
+        return;
+    u32 pos = 0u;
+    for (u32 i = start_idx; i < argc && pos + 1u < out_cap; ++i)
+    {
+        if (argv[i] == nullptr)
+            continue;
+        if (pos > 0u && pos + 1u < out_cap)
+            out[pos++] = ' ';
+        const char* s = argv[i];
+        while (*s != '\0' && pos + 1u < out_cap)
+            out[pos++] = *s++;
+    }
+    out[pos] = '\0';
+}
+
+SHELL_NET_NOINLINE void PrintIpv6NdpEntries()
+{
+    duetos::net::ipv6::NdpEntry entries[duetos::net::ipv6::kMaxNdpEntries] = {};
+    const u32 count = duetos::net::ipv6::GlobalNdpSnapshot(entries, duetos::net::ipv6::kMaxNdpEntries);
+    if (count == 0u)
+    {
+        ConsoleWriteln("  (IPv6 neighbor cache empty)");
+        return;
+    }
+    for (u32 i = 0u; i < count; ++i)
+    {
+        const auto& e = entries[i];
+        ConsoleWrite("  net");
+        WriteU64Dec(e.iface_index);
+        ConsoleWrite("  ");
+        WriteIpv6(e.ip);
+        ConsoleWrite("  ->  ");
+        if (e.state == duetos::net::ipv6::NdpState::Incomplete)
+        {
+            ConsoleWrite("(incomplete)");
+        }
+        else
+        {
+            WriteMac(e.mac.octets);
+        }
+        ConsoleWrite("  [");
+        ConsoleWrite(NdpStateLabel(e.state));
+        if (e.is_router)
+            ConsoleWrite(",ROUTER");
+        ConsoleWriteln("]");
+    }
+}
+
 } // namespace
+
+void CmdNetIpv6(const char* args);
+void CmdIpv6(u32 argc, char** argv);
+void CmdNetNfs(const char* args);
+void CmdNetNfs(u32 argc, char** argv);
+void CmdNetPrint(const char* args);
+void CmdNetPrint(u32 argc, char** argv);
 
 // Parse dotted-quad `a.b.c.d`. Returns true on exact 4-octet match.
 bool ParseIpv4(const char* s, duetos::net::Ipv4Address* out)
@@ -498,10 +640,28 @@ void CmdIfconfig()
                 ConsoleWriteln("");
             }
         }
+        if (bound)
+        {
+            const auto ll6 = duetos::net::Ipv6InterfaceLinkLocal(static_cast<duetos::u32>(i));
+            if (!duetos::net::Ipv6AddressIsZero(ll6))
+            {
+                ConsoleWrite("       inet6   ");
+                WriteIpv6(ll6);
+                ConsoleWriteln("/64 (link-local)");
+            }
+        }
     }
     ConsoleWrite("ARP cache: ");
     WriteU64Dec(duetos::net::ArpEntryCount());
     ConsoleWriteln(" live entries");
+    const u32 ndp_live = duetos::net::ipv6::GlobalNdpLiveCount();
+    ConsoleWrite("IPv6 NDP cache: ");
+    WriteU64Dec(ndp_live);
+    ConsoleWriteln(" live entries");
+    if (ndp_live > 0u)
+    {
+        PrintIpv6NdpEntries();
+    }
 }
 
 void CmdArp()
@@ -1252,7 +1412,7 @@ void CmdNet(u32 argc, char** argv)
 {
     if (argc < 2)
     {
-        ConsoleWriteln("NET: usage: net <up|status|test>");
+        ConsoleWriteln("NET: usage: net <up|status|test|ipv6|nfs|print>");
         return;
     }
     if (StrEq(argv[1], "up"))
@@ -1329,6 +1489,8 @@ void CmdNet(u32 argc, char** argv)
         }
         ConsoleWrite("  arp=");
         WriteU64Dec(duetos::net::ArpEntryCount());
+        ConsoleWrite("  ndp=");
+        WriteU64Dec(duetos::net::ipv6::GlobalNdpLiveCount());
         ConsoleWriteln("");
         return;
     }
@@ -1439,7 +1601,28 @@ void CmdNet(u32 argc, char** argv)
         ConsoleWriteln("NET TEST: PASS — DuetOS is online");
         return;
     }
-    ConsoleWriteln("NET: usage: net <up|status|test>");
+    if (StrEq(argv[1], "ipv6") || StrEq(argv[1], "ndp"))
+    {
+        char arg_buf[128] = {};
+        JoinArgvTail(argc, argv, 2u, arg_buf, sizeof(arg_buf));
+        CmdNetIpv6(arg_buf);
+        return;
+    }
+    if (StrEq(argv[1], "nfs"))
+    {
+        char arg_buf[128] = {};
+        JoinArgvTail(argc, argv, 2u, arg_buf, sizeof(arg_buf));
+        CmdNetNfs(arg_buf);
+        return;
+    }
+    if (StrEq(argv[1], "print") || StrEq(argv[1], "spooler"))
+    {
+        char arg_buf[128] = {};
+        JoinArgvTail(argc, argv, 2u, arg_buf, sizeof(arg_buf));
+        CmdNetPrint(arg_buf);
+        return;
+    }
+    ConsoleWriteln("NET: usage: net <up|status|test|ipv6|nfs|print>");
 }
 
 void CmdUsbNet(u32 argc, char** argv)
@@ -2257,6 +2440,324 @@ void CmdBt(u32 argc, char** argv)
 
     if (!show_events)
         ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb)");
+}
+
+// ---------------------------------------------------------------------------
+// Live IPv6 Neighbor Cache, NFSv3 Transport, & IPP/USB Print Spooler Commands
+// ---------------------------------------------------------------------------
+
+void CmdNetIpv6(const char* args)
+{
+    char sub[32] = {};
+    (void)NextArgToken(args, sub, sizeof(sub));
+    if (sub[0] != '\0' && !StrEq(sub, "status") && !StrEq(sub, "ndp") && !StrEq(sub, "cache"))
+    {
+        ConsoleWriteln("IPV6: usage: ipv6 [status|ndp]");
+        return;
+    }
+
+    const auto s = duetos::net::Ipv6StatsRead();
+    ConsoleWrite("IPV6 RX:        pkts=");
+    WriteU64Dec(s.rx_packets);
+    ConsoleWrite(" icmpv6=");
+    WriteU64Dec(s.rx_icmpv6);
+    ConsoleWrite(" udp=");
+    WriteU64Dec(s.rx_udp);
+    ConsoleWrite(" tcp=");
+    WriteU64Dec(s.rx_tcp);
+    ConsoleWriteln("");
+    ConsoleWrite("IPV6 EXT/DROP:  ext=");
+    WriteU64Dec(s.rx_ext_headers);
+    ConsoleWrite(" ext_drop=");
+    WriteU64Dec(s.rx_ext_dropped);
+    ConsoleWrite(" frag_drop=");
+    WriteU64Dec(s.rx_frag_dropped);
+    ConsoleWrite(" bad_len=");
+    WriteU64Dec(s.rx_bad_length);
+    ConsoleWriteln("");
+    ConsoleWrite("IPV6 ND/TX:     ns_rx=");
+    WriteU64Dec(s.nd_solicit_rx);
+    ConsoleWrite(" na_tx=");
+    WriteU64Dec(s.nd_advert_tx);
+    ConsoleWrite(" udp_tx=");
+    WriteU64Dec(s.tx_udp);
+    ConsoleWrite(" tx_fail=");
+    WriteU64Dec(s.tx_failures);
+    ConsoleWriteln("");
+
+    const u64 iface_count = duetos::net::InterfaceCount();
+    for (u64 i = 0u; i < iface_count; ++i)
+    {
+        const u32 idx = static_cast<u32>(i);
+        if (!duetos::net::InterfaceIsBound(idx))
+            continue;
+        const auto ll6 = duetos::net::Ipv6InterfaceLinkLocal(idx);
+        const auto snm_ip = duetos::net::ipv6::DeriveSolicitedNodeMulticastIp(ll6);
+        const auto snm_mac = duetos::net::ipv6::DeriveSolicitedNodeMulticastMac(ll6);
+        ConsoleWrite("  net");
+        WriteU64Dec(idx);
+        ConsoleWrite(" ll=");
+        WriteIpv6(ll6);
+        ConsoleWrite(" snm=");
+        WriteIpv6(snm_ip);
+        ConsoleWrite(" mcast=");
+        WriteMac(snm_mac.octets);
+        ConsoleWriteln("");
+    }
+
+    const auto ns = duetos::net::ipv6::GlobalNdpStats();
+    ConsoleWrite("NDP CACHE:      live=");
+    WriteU64Dec(duetos::net::ipv6::GlobalNdpLiveCount());
+    ConsoleWrite("/");
+    WriteU64Dec(duetos::net::ipv6::kMaxNdpEntries);
+    ConsoleWrite(" hits=");
+    WriteU64Dec(ns.lookups_hit);
+    ConsoleWrite(" misses=");
+    WriteU64Dec(ns.lookups_miss);
+    ConsoleWrite(" evict=");
+    WriteU64Dec(ns.evictions);
+    ConsoleWrite(" bad=");
+    WriteU64Dec(ns.malformed_dropped);
+    ConsoleWriteln("");
+    PrintIpv6NdpEntries();
+}
+
+void CmdIpv6(u32 argc, char** argv)
+{
+    char arg_buf[128] = {};
+    JoinArgvTail(argc, argv, 1u, arg_buf, sizeof(arg_buf));
+    CmdNetIpv6(arg_buf);
+}
+
+void CmdNetNfs(const char* args)
+{
+    char sub[32] = {};
+    const char* rest = NextArgToken(args, sub, sizeof(sub));
+    if (sub[0] == '\0' || StrEq(sub, "status"))
+    {
+        const u32 count = duetos::net::nfs::NfsMountCount();
+        ConsoleWrite("NFS: ");
+        WriteU64Dec(count);
+        ConsoleWrite("/");
+        WriteU64Dec(duetos::net::nfs::kNfsMaxMounts);
+        ConsoleWriteln(" active NFSv3 mount(s)");
+        if (count == 0u)
+        {
+            ConsoleWriteln("  (no active mounts; run `nfs probe <ipv4>` to query Portmapper v2)");
+            return;
+        }
+        for (u32 h = 1u; h <= duetos::net::nfs::kNfsMaxMounts; ++h)
+        {
+            const duetos::net::nfs::NfsMountInfo* m = duetos::net::nfs::NfsGetMount(h);
+            if (m == nullptr || !m->in_use)
+                continue;
+            ConsoleWrite("  [");
+            WriteU64Dec(h);
+            ConsoleWrite("] ");
+            ConsoleWrite(m->name);
+            ConsoleWrite(" on ");
+            ConsoleWrite(m->mount_point);
+            ConsoleWrite("  server=");
+            ConsoleWrite(m->server);
+            ConsoleWrite(":");
+            ConsoleWrite(m->export_path);
+            ConsoleWrite(m->read_only ? " (ro)" : " (rw)");
+            ConsoleWrite(" xid=");
+            WriteU64Dec(m->client.next_xid);
+            ConsoleWrite(" last_nfs=");
+            WriteU64Dec(m->client.last_nfs_stat);
+            ConsoleWriteln("");
+        }
+        return;
+    }
+
+    if (StrEq(sub, "probe"))
+    {
+        char ip_tok[48] = {};
+        (void)NextArgToken(rest, ip_tok, sizeof(ip_tok));
+        duetos::net::Ipv4Address server_ip{};
+        if (ip_tok[0] == '\0' || !ParseIpv4(ip_tok, &server_ip))
+        {
+            ConsoleWriteln("NFS: usage: nfs probe <ipv4>");
+            return;
+        }
+        u32 iface_index = duetos::net::kInvalidNetInterfaceIndex;
+        duetos::net::Ipv4InterfaceConfig cfg{};
+        if (!duetos::net::Ipv4ConfigForTargetRead(server_ip, &iface_index, &cfg))
+        {
+            ConsoleWrite("NFS PROBE: no configured interface can route ");
+            WriteIpv4(server_ip);
+            ConsoleWriteln("");
+            return;
+        }
+        ConsoleWrite("NFS PROBE: querying Portmapper v2 on ");
+        WriteIpv4(server_ip);
+        ConsoleWrite(" via net");
+        WriteU64Dec(iface_index);
+        ConsoleWriteln(" ...");
+#if !defined(DUETOS_HOST_TEST)
+        const duetos::net::nfs::NfsNetOps ops = duetos::net::nfs::MakeKernelNfsNetOps();
+        duetos::net::nfs::NfsTransportConfig tcfg{};
+        tcfg.timeout_ticks = 100u; // 1.0 s bounded probe
+        tcfg.max_retransmits = 1u;
+        tcfg.use_tcp = true;
+        tcfg.portmap_port = duetos::net::nfs::kPortmapDefaultPort;
+
+        u16 nfs_port = 0u;
+        const bool nfs_ok = duetos::net::nfs::NfsPortmapGetPort(ops, server_ip, tcfg, duetos::net::nfs::kNfsProgram,
+                                                                duetos::net::nfs::kNfsVersion3, true, &nfs_port);
+        u16 mnt_port = 0u;
+        const bool mnt_ok = duetos::net::nfs::NfsPortmapGetPort(ops, server_ip, tcfg, duetos::net::nfs::kMountProgram,
+                                                                duetos::net::nfs::kMountVersion3, true, &mnt_port);
+
+        ConsoleWrite("  NFSv3   (prog 100003 v3 tcp): ");
+        if (nfs_ok)
+        {
+            ConsoleWrite("port ");
+            WriteU64Dec(nfs_port);
+            ConsoleWriteln("");
+        }
+        else
+        {
+            ConsoleWriteln("unreachable/unregistered");
+        }
+        ConsoleWrite("  MOUNTv3 (prog 100005 v3 tcp): ");
+        if (mnt_ok)
+        {
+            ConsoleWrite("port ");
+            WriteU64Dec(mnt_port);
+            ConsoleWriteln("");
+        }
+        else
+        {
+            ConsoleWriteln("unreachable/unregistered");
+        }
+#else
+        ConsoleWriteln("NFS PROBE: kernel socket backend unavailable in host test mode");
+#endif
+        return;
+    }
+
+    ConsoleWriteln("NFS: usage: nfs <status|probe <ipv4>>");
+}
+
+void CmdNetNfs(u32 argc, char** argv)
+{
+    char arg_buf[128] = {};
+    JoinArgvTail(argc, argv, 1u, arg_buf, sizeof(arg_buf));
+    CmdNetNfs(arg_buf);
+}
+
+void CmdNetPrint(const char* args)
+{
+    char sub[32] = {};
+    (void)NextArgToken(args, sub, sizeof(sub));
+
+    if (sub[0] == '\0' || StrEq(sub, "status"))
+    {
+        const auto s = duetos::net::spooler::SpoolerGetStats();
+        const auto uvc = duetos::net::spooler::UvcRingGetStats();
+        ConsoleWrite("PRINT: printers=");
+        WriteU64Dec(s.printers_attached);
+        ConsoleWrite("/");
+        WriteU64Dec(duetos::net::spooler::kSpoolerMaxPrinters);
+        ConsoleWrite("  active_jobs=");
+        WriteU64Dec(s.active_jobs);
+        ConsoleWrite("/");
+        WriteU64Dec(duetos::net::spooler::kSpoolerMaxJobs);
+        ConsoleWriteln("");
+        ConsoleWrite("       ipp handled=");
+        WriteU64Dec(s.ipp_requests_handled);
+        ConsoleWrite(" rejected=");
+        WriteU64Dec(s.ipp_requests_rejected);
+        ConsoleWrite("  jobs submitted=");
+        WriteU64Dec(s.jobs_submitted);
+        ConsoleWrite(" completed=");
+        WriteU64Dec(s.jobs_completed);
+        ConsoleWrite(" canceled=");
+        WriteU64Dec(s.jobs_canceled);
+        ConsoleWriteln("");
+        ConsoleWrite("       usb chunks=");
+        WriteU64Dec(s.chunks_delivered);
+        ConsoleWrite(" bytes=");
+        WriteU64Dec(s.bytes_delivered);
+        ConsoleWrite(" backpressure=");
+        WriteU64Dec(s.sink_backpressure_events);
+        ConsoleWrite(" resets=");
+        WriteU64Dec(s.soft_resets);
+        ConsoleWriteln("");
+        ConsoleWrite("       uvc ring queued=");
+        WriteU64Dec(uvc.queued_frames);
+        ConsoleWrite("/");
+        WriteU64Dec(duetos::net::spooler::kUvcRingSlots);
+        ConsoleWrite(" completed=");
+        WriteU64Dec(uvc.frames_completed);
+        ConsoleWrite(" dropped_err=");
+        WriteU64Dec(uvc.frames_dropped_error);
+        ConsoleWriteln("");
+        return;
+    }
+
+    if (StrEq(sub, "jobs"))
+    {
+        const auto s = duetos::net::spooler::SpoolerGetStats();
+        ConsoleWrite("PRINT JOBS: active=");
+        WriteU64Dec(s.active_jobs);
+        ConsoleWrite(" submitted=");
+        WriteU64Dec(s.jobs_submitted);
+        ConsoleWrite(" completed=");
+        WriteU64Dec(s.jobs_completed);
+        ConsoleWrite(" canceled=");
+        WriteU64Dec(s.jobs_canceled);
+        ConsoleWriteln("");
+
+        const u32 max_id = (s.jobs_submitted > duetos::net::spooler::kSpoolerMaxJobs)
+                               ? s.jobs_submitted
+                               : duetos::net::spooler::kSpoolerMaxJobs;
+        const u32 min_id = (max_id > 64u) ? (max_id - 63u) : 1u;
+        const u32 span = (max_id >= min_id) ? (max_id - min_id + 1u) : 0u;
+        u32 shown = 0u;
+        for (u32 n = 0u; n < span; ++n)
+        {
+            const u32 id = min_id + n;
+            duetos::net::spooler::SpoolJobInfo info{};
+            if (!duetos::net::spooler::SpoolerGetJobInfo(id, &info))
+                continue;
+            ConsoleWrite("  [#");
+            WriteU64Dec(info.job_id);
+            ConsoleWrite("] printer=");
+            WriteU64Dec(info.printer_idx);
+            ConsoleWrite(" state=");
+            ConsoleWrite(SpoolJobStateLabel(info.state));
+            ConsoleWrite(" copies=");
+            WriteI64Dec(info.copies);
+            ConsoleWrite(" bytes=");
+            WriteU64Dec(info.delivered_bytes);
+            ConsoleWrite("/");
+            WriteU64Dec(info.payload_len);
+            ConsoleWrite(" chunks=");
+            WriteU64Dec(info.chunks_delivered);
+            ConsoleWrite(" name=\"");
+            ConsoleWrite(info.job_name);
+            ConsoleWrite("\" fmt=");
+            ConsoleWriteln(info.document_format);
+            ++shown;
+        }
+        if (shown == 0u)
+        {
+            ConsoleWriteln("  (no spooled print jobs)");
+        }
+        return;
+    }
+
+    ConsoleWriteln("PRINT: usage: print <status|jobs>");
+}
+
+void CmdNetPrint(u32 argc, char** argv)
+{
+    char arg_buf[128] = {};
+    JoinArgvTail(argc, argv, 1u, arg_buf, sizeof(arg_buf));
+    CmdNetPrint(arg_buf);
 }
 
 } // namespace duetos::core::shell::internal

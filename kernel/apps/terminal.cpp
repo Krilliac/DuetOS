@@ -1,17 +1,23 @@
 #include "apps/terminal.h"
 
+#include "accessibility/a11y_compositor.h"
 #include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/tty/devpts.h"
+#include "drivers/video/console.h"
+#include "i18n/locale_table.h"
+#include "util/vt_parser.h"
+
+#if !defined(DUETOS_HOST_TEST)
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
-#include "drivers/video/console.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "shell/shell.h"
-#include "util/vt_parser.h"
+#endif
 
 namespace duetos::apps::terminal
 {
@@ -19,14 +25,16 @@ namespace duetos::apps::terminal
 namespace
 {
 
+using duetos::drivers::video::kWindowInvalid;
+using duetos::drivers::video::WindowHandle;
+
+#if !defined(DUETOS_HOST_TEST)
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextWeight;
 using duetos::drivers::video::FramebufferDrawChar;
 using duetos::drivers::video::FramebufferDrawString;
 using duetos::drivers::video::FramebufferFillRect;
-using duetos::drivers::video::kWindowInvalid;
 using duetos::drivers::video::ThemeCurrent;
-using duetos::drivers::video::WindowHandle;
 using duetos::drivers::video::WindowSetContentDraw;
 using duetos::drivers::video::app_widgets::AppLabel;
 using duetos::drivers::video::app_widgets::Compose;
@@ -40,6 +48,7 @@ constexpr u32 kGlyphW = 8;
 constexpr u32 kCellW = kGlyphW;
 constexpr u32 kCellH = 10;
 constexpr u32 kPad = 4;
+#endif
 
 // SGR attribute flags packed into a single u8 per cell. Bold maps
 // to a brighter ink (or the matching bright-palette index when
@@ -55,6 +64,7 @@ constexpr u8 kAttrReverse = 1u << 2;
 // safe sentinel because every real palette index is 0..15.
 constexpr u8 kColorDefault = 0xFFu;
 
+#if !defined(DUETOS_HOST_TEST)
 // 16-colour ANSI palette (8 normal + 8 bright). VGA-flavoured —
 // matches what ls / git / clang colour escapes were designed for.
 // Indexed by SGR-derived `fg` / `bg` cell fields. Index 0..7 are
@@ -79,6 +89,7 @@ constexpr u32 kPalette[16] = {
     0x0000FFFFu, // 14 bright cyan
     0x00FFFFFFu, // 15 bright white
 };
+#endif
 
 struct Cell
 {
@@ -124,6 +135,14 @@ struct SessionState
     u8 cur_fg;
     u8 cur_bg;
     bool cur_visible;
+
+    // Optional `/dev/pts` PTY master binding (Wave 22).
+    duetos::drivers::tty::DevPtsHandle pty_master;
+    bool pty_owned;
+    u16 pty_last_cols;
+    u16 pty_last_rows;
+    u16 pty_last_xpixel;
+    u16 pty_last_ypixel;
 };
 
 constinit WindowHandle g_term_window = kWindowInvalid;
@@ -162,17 +181,20 @@ u32 FindSlotIndexBySession(duetos::drivers::video::ConsoleSessionId sid)
 // RecomputeGridSize sees the SHRUNKEN inner band so cells fill
 // exactly the gap between the two chrome rows.
 
+constinit char g_term_header[64] = "Terminal";
+constinit char g_term_footer[88] = "Ctrl+C: interrupt  Ctrl+L: clear  Ctrl+Shift+C: copy  Wheel: scroll";
+constinit u32 g_term_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+constinit u32 g_term_locale_session_id = 0u;
+constinit bool g_terminal_self_test_passed = false;
+constinit u32 g_terminal_command_count = 0u;
+
+#if !defined(DUETOS_HOST_TEST)
 constexpr u32 kTermHeaderH = 14U;
 constexpr u32 kTermFooterH = 12U;
-
-constinit char g_term_header[32] = "TERMINAL";
-constinit char g_term_footer[88] = "Ctrl+C: interrupt  Ctrl+L: clear  Ctrl+Shift+C: copy  Wheel: scroll";
 
 constinit auto g_term_chrome = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
 constinit bool g_term_chrome_bound = false;
-constinit bool g_terminal_self_test_passed = false;
-constinit u32 g_terminal_command_count = 0u;
 
 AppLabel& TermHeader()
 {
@@ -227,6 +249,7 @@ void RebindTerminalChromeBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 fy = (ch > kTermFooterH) ? cy + ch - kTermFooterH : cy;
     TermFooter().bounds = Rect{cx, fy, cw, kTermFooterH};
 }
+#endif
 
 // ---- Grid primitives -------------------------------------------
 
@@ -644,6 +667,165 @@ void OnOsc(void* /*cookie*/, u32 /*cmd*/, const char* /*str*/, u32 /*str_len*/)
     // WindowSetTitle here once that API exists. v0 swallows.
 }
 
+#if defined(DUETOS_HOST_TEST)
+void HostVtResetParser(util::vt::Parser& p)
+{
+    p.state = util::vt::State::Ground;
+    p.utf8_bytes_remaining = 0u;
+    p.utf8_seq_len = 0u;
+    p.utf8_accum_cp = 0u;
+    p.nparams = 0u;
+    p.current_param = 0u;
+    p.current_param_set = false;
+    p.overflow_params = false;
+    p.private_marker = 0;
+    p.osc_len = 0u;
+    p.osc_truncated = false;
+}
+
+void HostVtInitParser(util::vt::Parser& p, const util::vt::Callbacks& cb)
+{
+    p = {};
+    p.cb = cb;
+    HostVtResetParser(p);
+}
+
+void HostVtFeedParser(util::vt::Parser& p, const u8* bytes, u32 len)
+{
+    if (bytes == nullptr || len == 0u)
+    {
+        return;
+    }
+    for (u32 i = 0u; i < len; ++i)
+    {
+        const u8 b = bytes[i];
+        switch (p.state)
+        {
+        case util::vt::State::Ground:
+            if (b == 0x1Bu)
+            {
+                p.state = util::vt::State::Escape;
+            }
+            else if (b >= 0x07u && b <= 0x0Du)
+            {
+                if (p.cb.execute != nullptr)
+                {
+                    p.cb.execute(p.cb.cookie, b);
+                }
+            }
+            else if (b >= 0x20u && b < 0x7Fu)
+            {
+                if (p.cb.print != nullptr)
+                {
+                    p.cb.print(p.cb.cookie, static_cast<u32>(b));
+                }
+            }
+            break;
+        case util::vt::State::Escape:
+            if (b == '[')
+            {
+                p.state = util::vt::State::CsiEntry;
+                p.nparams = 0u;
+                p.current_param = 0u;
+                p.current_param_set = false;
+                p.overflow_params = false;
+                p.private_marker = 0;
+            }
+            else if (b == ']')
+            {
+                p.state = util::vt::State::OscString;
+                p.osc_len = 0u;
+                p.osc_truncated = false;
+            }
+            else
+            {
+                p.state = util::vt::State::Ground;
+            }
+            break;
+        case util::vt::State::CsiEntry:
+            if (b == '?' || b == '>' || b == '=' || b == '<')
+            {
+                p.private_marker = static_cast<char>(b);
+                p.state = util::vt::State::CsiParam;
+                break;
+            }
+            p.state = util::vt::State::CsiParam;
+            [[fallthrough]];
+        case util::vt::State::CsiParam:
+            if (b >= '0' && b <= '9')
+            {
+                const u32 d = static_cast<u32>(b - '0');
+                p.current_param = (p.current_param < 6553u) ? (p.current_param * 10u + d) : 65535u;
+                p.current_param_set = true;
+            }
+            else if (b == ';')
+            {
+                if (p.nparams < util::vt::kMaxParams)
+                {
+                    p.params[p.nparams++] = static_cast<u16>(p.current_param_set ? p.current_param : 0u);
+                }
+                else
+                {
+                    p.overflow_params = true;
+                }
+                p.current_param = 0u;
+                p.current_param_set = false;
+            }
+            else if (b >= 0x40u && b <= 0x7Eu)
+            {
+                if (p.current_param_set || p.nparams > 0u)
+                {
+                    if (p.nparams < util::vt::kMaxParams)
+                    {
+                        p.params[p.nparams++] = static_cast<u16>(p.current_param_set ? p.current_param : 0u);
+                    }
+                }
+                if (p.cb.csi != nullptr)
+                {
+                    p.cb.csi(p.cb.cookie, static_cast<char>(b), p.private_marker, p.params, p.nparams);
+                }
+                p.state = util::vt::State::Ground;
+            }
+            else if (b == 0x1Bu)
+            {
+                p.state = util::vt::State::Escape;
+            }
+            break;
+        case util::vt::State::OscString:
+            if (b == 0x07u)
+            {
+                p.state = util::vt::State::Ground;
+            }
+            else if (b == 0x1Bu)
+            {
+                p.state = util::vt::State::OscEscape;
+            }
+            else if (p.osc_len < util::vt::kMaxOscLen)
+            {
+                p.osc_buf[p.osc_len++] = static_cast<char>(b);
+            }
+            else
+            {
+                p.osc_truncated = true;
+            }
+            break;
+        case util::vt::State::OscEscape:
+            p.state = util::vt::State::Ground;
+            break;
+        }
+    }
+}
+#endif
+
+void VtFeed(util::vt::Parser& p, const u8* bytes, u32 len)
+{
+#if defined(DUETOS_HOST_TEST)
+    HostVtFeedParser(p, bytes, len);
+#else
+    (void)util::vt::ParserFeed(p, bytes, len);
+#endif
+}
+
 void InitSessionParser(SessionState& s)
 {
     util::vt::Callbacks cb = {};
@@ -652,7 +834,11 @@ void InitSessionParser(SessionState& s)
     cb.execute = &OnExecute;
     cb.csi = &OnCsi;
     cb.osc = &OnOsc;
+#if defined(DUETOS_HOST_TEST)
+    HostVtInitParser(s.parser, cb);
+#else
     util::vt::ParserInit(s.parser, cb);
+#endif
 }
 
 void ResetSessionState(SessionState& s)
@@ -666,11 +852,92 @@ void ResetSessionState(SessionState& s)
     s.scrollback_count = 0;
     s.scroll_offset = 0;
     ClearAll(s);
+#if defined(DUETOS_HOST_TEST)
+    HostVtResetParser(s.parser);
+#else
     util::vt::ParserReset(s.parser);
+#endif
+}
+
+void ClearPtyBinding(SessionState& s, bool close_if_owned)
+{
+    const duetos::drivers::tty::DevPtsHandle h = s.pty_master;
+    const bool owned = s.pty_owned;
+    s.pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
+    s.pty_owned = false;
+    s.pty_last_cols = 0u;
+    s.pty_last_rows = 0u;
+    s.pty_last_xpixel = 0u;
+    s.pty_last_ypixel = 0u;
+    if (close_if_owned && owned && h.IsValid())
+    {
+        (void)duetos::drivers::tty::DevPtsCloseHandle(h);
+    }
+}
+
+bool ForwardPtyWinsize(SessionState& s, u16 cols, u16 rows, u16 xpixel, u16 ypixel)
+{
+    if (!s.pty_master.IsValid() || cols == 0u || rows == 0u)
+    {
+        return false;
+    }
+    duetos::drivers::tty::DevPtsWinsize ws{};
+    ws.ws_row = rows;
+    ws.ws_col = cols;
+    ws.ws_xpixel = xpixel;
+    ws.ws_ypixel = ypixel;
+    const i64 rc =
+        duetos::drivers::tty::DevPtsIoctl(s.pty_master, duetos::drivers::tty::kIoctlTiocswinsz, &ws, sizeof(ws));
+    if (rc == duetos::drivers::tty::kDevPtsOk)
+    {
+        s.pty_last_cols = cols;
+        s.pty_last_rows = rows;
+        s.pty_last_xpixel = xpixel;
+        s.pty_last_ypixel = ypixel;
+        return true;
+    }
+    return false;
 }
 
 // ---- Drawing ---------------------------------------------------
 
+char CpToAscii(u32 cp)
+{
+    if (cp >= 0x20 && cp < 0x7F)
+        return static_cast<char>(cp);
+    if (cp == 0)
+        return ' ';
+    // Non-ASCII fallback. Bitmap font is 7-bit; a follow-up slice
+    // would route through TTF for full Unicode.
+    return '?';
+}
+
+void RefreshTerminalHeader(u32 locale_session_id = g_term_locale_session_id)
+{
+    const SessionState& s = Active();
+    const duetos::i18n::LocaleId loc = duetos::i18n::GetSessionLocale(locale_session_id);
+    const char* title = duetos::i18n::LookupString(loc, duetos::i18n::MsgId::Terminal);
+    duetos::u32 o = 0;
+    ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o,
+                      (title != nullptr && title[0] != '\0') ? title : "Terminal");
+    if (TerminalSessionCount() > 1u)
+    {
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [S");
+        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.session_id);
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "]");
+    }
+    if (s.pty_master.IsValid())
+    {
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [PTY]");
+    }
+    if (s.scroll_offset > 0)
+    {
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "  SCROLL:+");
+        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.scroll_offset);
+    }
+}
+
+#if !defined(DUETOS_HOST_TEST)
 void RecomputeGridSize(SessionState& s, u32 cw, u32 ch)
 {
     if (cw < (2 * kPad + kCellW) || ch < (2 * kPad + kCellH))
@@ -687,40 +954,28 @@ void RecomputeGridSize(SessionState& s, u32 cw, u32 ch)
         s.cur_x = s.cols - 1;
     if (s.cur_y >= s.rows && s.rows > 0)
         s.cur_y = s.rows - 1;
-}
 
-char CpToAscii(u32 cp)
-{
-    if (cp >= 0x20 && cp < 0x7F)
-        return static_cast<char>(cp);
-    if (cp == 0)
-        return ' ';
-    // Non-ASCII fallback. Bitmap font is 7-bit; a follow-up slice
-    // would route through TTF for full Unicode.
-    return '?';
-}
-
-void RefreshTerminalHeader()
-{
-    const SessionState& s = Active();
-    duetos::u32 o = 0;
-    ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "TERMINAL");
-    if (TerminalSessionCount() > 1u)
+    if (s.pty_master.IsValid() && s.cols > 0u && s.rows > 0u)
     {
-        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, " [S");
-        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.session_id);
-        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "]");
-    }
-    if (s.scroll_offset > 0)
-    {
-        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "  SCROLL:+");
-        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, s.scroll_offset);
+        const u16 cols16 = static_cast<u16>(s.cols);
+        const u16 rows16 = static_cast<u16>(s.rows);
+        const u16 xpx = static_cast<u16>((cw > 0xFFFFu) ? 0xFFFFu : cw);
+        const u16 ypx = static_cast<u16>((ch > 0xFFFFu) ? 0xFFFFu : ch);
+        if (cols16 != s.pty_last_cols || rows16 != s.pty_last_rows || xpx != s.pty_last_xpixel ||
+            ypx != s.pty_last_ypixel)
+        {
+            (void)ForwardPtyWinsize(s, cols16, rows16, xpx, ypx);
+        }
     }
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     SessionState& s = Active();
+    if (s.in_use && s.pty_master.IsValid())
+    {
+        (void)TerminalPumpPtySession(s.session_id);
+    }
     const auto& t = ThemeCurrent();
     const u32 ink_default = ResolveTerminalInk(t.banner_fg, 0x00E8EDF2u);
     const u32 ink_default_bold = 0x00FFFFFFu; // brightened theme ink for SGR bold
@@ -820,6 +1075,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         }
     }
 }
+#endif // !defined(DUETOS_HOST_TEST)
 
 // ---- Scrollback navigation -------------------------------------
 
@@ -863,6 +1119,7 @@ void OnWheel(i32 dz, u8 modifiers)
 
 // ---- Viewport → clipboard --------------------------------------
 
+#if !defined(DUETOS_HOST_TEST)
 // Serialize the currently visible viewport (whatever the painter
 // would render right now — live grid or a mix with scrollback)
 // into a single ASCII buffer, trimming trailing whitespace on
@@ -917,6 +1174,7 @@ void CopyVisibleViewport()
     out[out_len] = 0;
     WindowClipboardSetText(out);
 }
+#endif // !defined(DUETOS_HOST_TEST)
 
 // ---- ConsoleMux per-session sink callback ----------------------
 //
@@ -932,9 +1190,10 @@ void MuxSinkCallback(duetos::drivers::video::ConsoleSessionId /*sid*/, const cha
     {
         return;
     }
-    util::vt::ParserFeed(s->parser, reinterpret_cast<const u8*>(data), len);
+    VtFeed(s->parser, reinterpret_cast<const u8*>(data), len);
 }
 
+#if !defined(DUETOS_HOST_TEST)
 // ---- Initial-grid seed -----------------------------------------
 //
 // When the terminal window opens, we want to show whatever the
@@ -953,12 +1212,13 @@ void SeedFromConsole(SessionState& s)
         {
             const char ch = duetos::drivers::video::ConsoleShellCharAt(r, c);
             const u8 byte = static_cast<u8>(ch);
-            util::vt::ParserFeed(s.parser, &byte, 1);
+            VtFeed(s.parser, &byte, 1);
         }
         const u8 nl[] = {'\r', '\n'};
-        util::vt::ParserFeed(s.parser, nl, 2);
+        VtFeed(s.parser, nl, 2);
     }
 }
+#endif // !defined(DUETOS_HOST_TEST)
 
 } // namespace
 
@@ -968,8 +1228,18 @@ void TerminalInit(WindowHandle handle)
     g_term_window = handle;
     for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
     {
+        if (g_sessions[i].in_use)
+        {
+            ClearPtyBinding(g_sessions[i], true);
+        }
         g_sessions[i].in_use = false;
         g_sessions[i].session_id = duetos::drivers::video::kConsoleSessionInvalid;
+        g_sessions[i].pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
+        g_sessions[i].pty_owned = false;
+        g_sessions[i].pty_last_cols = 0u;
+        g_sessions[i].pty_last_rows = 0u;
+        g_sessions[i].pty_last_xpixel = 0u;
+        g_sessions[i].pty_last_ypixel = 0u;
     }
     g_active_slot = 0u;
 
@@ -994,12 +1264,64 @@ void TerminalInit(WindowHandle handle)
     // backing buffer (boot log + first prompt), then bind session 0's
     // ConsoleMux sink so subsequent ConsoleWrite* calls land here
     // without double-echoing through the legacy mirror slot.
+#if !defined(DUETOS_HOST_TEST)
     SeedFromConsole(s0);
     duetos::drivers::video::ConsoleRegisterMirror(nullptr);
+#endif
     (void)duetos::drivers::video::ConsoleMuxRegisterSink(s0.session_id, &MuxSinkCallback, &s0);
 
+    // Bind localized chrome text and register (or upgrade in-place if
+    // WindowRegister already opened it on GlobalA11yCompositor) the Terminal
+    // window + header label so locale switches refresh cleanly.
+    g_term_locale_session_id = 0u;
+    RefreshTerminalHeader(0u);
+    {
+        auto& a11y = duetos::accessibility::GlobalA11yCompositor();
+#if !defined(DUETOS_HOST_TEST)
+        const u32 pub_hwnd = duetos::drivers::video::WindowPublicHandle(handle);
+        const u32 a11y_win_id =
+            (pub_hwnd != 0u) ? pub_hwnd
+                             : ((handle != kWindowInvalid) ? (handle + 1u) : duetos::accessibility::kInvalidWindowId);
+#else
+        const u32 a11y_win_id = (handle != kWindowInvalid) ? (handle + 1u) : duetos::accessibility::kInvalidWindowId;
+#endif
+        if (g_term_a11y_window_id != duetos::accessibility::kInvalidWindowId && g_term_a11y_window_id != a11y_win_id)
+        {
+            (void)a11y.CloseWindow(g_term_a11y_window_id);
+            g_term_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+        }
+        if (a11y_win_id != duetos::accessibility::kInvalidWindowId)
+        {
+            bool win_ready = false;
+            if (a11y.ResolveNode(a11y_win_id) != duetos::accessibility::kInvalidNodeId)
+            {
+                win_ready = a11y.BindLocalizedLabel(a11y_win_id, duetos::accessibility::kInvalidWidgetId, 0u,
+                                                    duetos::i18n::MsgId::Terminal);
+            }
+            else
+            {
+                win_ready = a11y.RegisterWindowLocalized(a11y_win_id, 0u, duetos::i18n::MsgId::Terminal) !=
+                            duetos::accessibility::kInvalidNodeId;
+            }
+            if (win_ready)
+            {
+                g_term_a11y_window_id = a11y_win_id;
+                const char* hdr_label =
+                    duetos::i18n::LookupString(duetos::i18n::GetSessionLocale(0u), duetos::i18n::MsgId::Terminal);
+                if (a11y.ResolveNode(a11y_win_id, 1u) != duetos::accessibility::kInvalidNodeId ||
+                    a11y.RegisterWidget(a11y_win_id, 1u, duetos::accessibility::A11yRole::Label, hdr_label) !=
+                        duetos::accessibility::kInvalidNodeId)
+                {
+                    (void)a11y.BindLocalizedLabel(a11y_win_id, 1u, 0u, duetos::i18n::MsgId::Terminal);
+                }
+            }
+        }
+    }
+
+#if !defined(DUETOS_HOST_TEST)
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, &OnWheel);
+#endif
 }
 
 WindowHandle TerminalWindow()
@@ -1014,6 +1336,21 @@ bool TerminalIsOpen()
 
 bool TerminalFeedChar(char c)
 {
+    SessionState& s = Active();
+    // PTY-backed sessions write every keystroke directly to the bound
+    // `/dev/pts` master handle instead of routing through the kernel shell.
+    if (s.in_use && s.pty_master.IsValid())
+    {
+        ScrollSnapLive(s);
+        if (c == '\r' || c == '\n')
+        {
+            ++g_terminal_command_count;
+        }
+        const u8 byte = static_cast<u8>(c);
+        (void)duetos::drivers::tty::DevPtsWrite(s.pty_master, &byte, 1u);
+        return true;
+    }
+
     // Ctrl+L (0x0C): clear the visible viewport, home the cursor,
     // and return to live view while preserving scrollback history.
     if (static_cast<u8>(c) == 0x0C)
@@ -1025,8 +1362,8 @@ bool TerminalFeedChar(char c)
     // Any input snaps the viewport to live so the user sees the
     // shell's response, not the historical position they were
     // browsing — same convention as xterm / iTerm / Konsole.
-    SessionState& s = Active();
     ScrollSnapLive(s);
+#if !defined(DUETOS_HOST_TEST)
     if (s.in_use && s.session_id != duetos::drivers::video::kConsoleSessionInvalid &&
         duetos::core::ShellActiveSession() != s.session_id)
     {
@@ -1049,15 +1386,22 @@ bool TerminalFeedChar(char c)
         return true;
     }
     duetos::core::ShellFeedChar(c);
+#else
+    if (c == '\r' || c == '\n')
+    {
+        ++g_terminal_command_count;
+    }
+#endif
     return true;
 }
 
 bool TerminalFeedArrow(u16 keycode)
 {
     SessionState& s = Active();
-    // Up / Down: scrollback line-by-line while scrolled, else shell
-    // history cycle. PgUp / PgDn: scrollback by (rows - 1) for context
-    // overlap. Home / End: scrollback limits.
+    const bool pty_backed = s.in_use && s.pty_master.IsValid();
+    // Up / Down: scrollback line-by-line while scrolled, else PTY ANSI arrow
+    // sequence (when PTY-backed) or shell history cycle. PgUp / PgDn:
+    // scrollback by (rows - 1) for context overlap. Home / End: scrollback limits.
     if (keycode == duetos::drivers::input::kKeyArrowUp)
     {
         if (s.scroll_offset > 0)
@@ -1065,7 +1409,15 @@ bool TerminalFeedArrow(u16 keycode)
             ScrollAdjust(s, 1);
             return true;
         }
+        if (pty_backed)
+        {
+            const u8 seq[3] = {0x1Bu, '[', 'A'};
+            (void)duetos::drivers::tty::DevPtsWrite(s.pty_master, seq, sizeof(seq));
+            return true;
+        }
+#if !defined(DUETOS_HOST_TEST)
         duetos::core::ShellHistoryPrev();
+#endif
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyArrowDown)
@@ -1075,7 +1427,29 @@ bool TerminalFeedArrow(u16 keycode)
             ScrollAdjust(s, -1);
             return true;
         }
+        if (pty_backed)
+        {
+            const u8 seq[3] = {0x1Bu, '[', 'B'};
+            (void)duetos::drivers::tty::DevPtsWrite(s.pty_master, seq, sizeof(seq));
+            return true;
+        }
+#if !defined(DUETOS_HOST_TEST)
         duetos::core::ShellHistoryNext();
+#endif
+        return true;
+    }
+    if (pty_backed && keycode == duetos::drivers::input::kKeyArrowRight)
+    {
+        ScrollSnapLive(s);
+        const u8 seq[3] = {0x1Bu, '[', 'C'};
+        (void)duetos::drivers::tty::DevPtsWrite(s.pty_master, seq, sizeof(seq));
+        return true;
+    }
+    if (pty_backed && keycode == duetos::drivers::input::kKeyArrowLeft)
+    {
+        ScrollSnapLive(s);
+        const u8 seq[3] = {0x1Bu, '[', 'D'};
+        (void)duetos::drivers::tty::DevPtsWrite(s.pty_master, seq, sizeof(seq));
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyPageUp)
@@ -1106,12 +1480,14 @@ bool TerminalFeedArrow(u16 keycode)
 
 void TerminalCopyVisibleViewport()
 {
+#if !defined(DUETOS_HOST_TEST)
     CopyVisibleViewport();
+#endif
 }
 
 void TerminalFeedBytes(const u8* bytes, u32 len)
 {
-    util::vt::ParserFeed(Active().parser, bytes, len);
+    VtFeed(Active().parser, bytes, len);
 }
 
 void TerminalClearScreen()
@@ -1174,6 +1550,8 @@ bool ExpectCellAttrs(const SessionState& s, u32 x, u32 y, u8 expect_fg, u8 expec
 
 void TerminalSelfTest()
 {
+    duetos::drivers::video::ConsoleMuxInit();
+
     // Save real state, install a clean one. `SessionState` is ~131 KiB
     // once the scrollback ring is included, so the snapshot lives
     // in BSS (static) rather than on the kernel stack — a stack
@@ -1182,12 +1560,22 @@ void TerminalSelfTest()
     // 2026-05-21).
     static SessionState saved;
     const u32 saved_slot = g_active_slot;
+#if !defined(DUETOS_HOST_TEST)
     const auto saved_shell_sid = duetos::core::ShellActiveSession();
+#endif
+    char saved_header[sizeof(g_term_header)] = {};
+    for (u32 i = 0u; i < sizeof(saved_header); ++i)
+    {
+        saved_header[i] = g_term_header[i];
+    }
+
     g_active_slot = 0u;
     saved = g_sessions[0];
     g_sessions[0] = {};
     g_sessions[0].in_use = true;
     g_sessions[0].session_id = duetos::drivers::video::kConsoleSessionDefault;
+    g_sessions[0].pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
+    g_sessions[0].pty_owned = false;
     g_sessions[0].cols = 16;
     g_sessions[0].rows = 4;
     g_sessions[0].cur_visible = false;
@@ -1198,17 +1586,17 @@ void TerminalSelfTest()
 
     // 1. Plain print + LF.
     const u8 t1[] = {'A', 'B', '\r', '\n', 'C'};
-    util::vt::ParserFeed(s.parser, t1, 5);
+    VtFeed(s.parser, t1, 5);
     ok &= ExpectCell(s, 0, 0, 'A', "row0col0");
     ok &= ExpectCell(s, 1, 0, 'B', "row0col1");
     ok &= ExpectCell(s, 0, 1, 'C', "row1col0");
 
     // 2. CSI CUP: move to (1,1) one-based -> (0,0).
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
     ok &= ExpectCursor(s, 0, 0, "cup-1-1");
 
     // 3. CSI CUP: move to (3,5).
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
     ok &= ExpectCursor(s, 4, 2, "cup-3-5");
 
     // 4. Scroll on overflow.
@@ -1219,7 +1607,7 @@ void TerminalSelfTest()
     for (u32 i = 0; i < 5; ++i)
     {
         const u8 line[] = {static_cast<u8>('0' + i), '\r', '\n'};
-        util::vt::ParserFeed(s.parser, line, 3);
+        VtFeed(s.parser, line, 3);
     }
     ok &= ExpectCell(s, 0, 0, '2', "scroll-row0");
     ok &= ExpectCell(s, 0, 1, '3', "scroll-row1");
@@ -1227,7 +1615,7 @@ void TerminalSelfTest()
     ok &= ExpectCell(s, 0, 3, 0, "scroll-row3-blank");
 
     // 5. Erase in display mode 2 — full clear.
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[2J"), 4);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[2J"), 4);
     ok &= ExpectCell(s, 0, 0, 0, "ed2-clears");
 
     // 6. SGR colours — red fg, then white-on-blue, then reset, then
@@ -1236,17 +1624,17 @@ void TerminalSelfTest()
     s.cols = 16;
     s.rows = 4;
     s.cur_visible = false;
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
     ok &= ExpectCellAttrs(s, 0, 0, /*fg=*/1u, kColorDefault, /*attr=*/0u, "sgr-31-red-fg");
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
     ok &= ExpectCellAttrs(s, 1, 0, /*fg=*/7u, /*bg=*/4u, /*attr=*/0u, "sgr-37;44-white-on-blue");
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
     ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, kColorDefault, 0u, "sgr-0-resets-colour");
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
     ok &= ExpectCellAttrs(s, 3, 0, /*fg=*/10u, kColorDefault, 0u, "sgr-92-bright-green");
 
     // 7. Bold mid-sequence preserves prior colour selection.
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
     ok &= ExpectCellAttrs(s, 4, 0, /*fg=*/3u, kColorDefault, kAttrBold, "sgr-33;1-yellow-bold");
 
     // 8. 256-colour selector consumes its sub-params so a trailing
@@ -1255,14 +1643,14 @@ void TerminalSelfTest()
     s.cols = 16;
     s.rows = 4;
     s.cur_visible = false;
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
     ok &= ExpectCellAttrs(s, 0, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-38;5;N;1-consumes-and-bolds");
 
     // 9. Default-colour codes (39 fg-default / 49 bg-default).
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[39md"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[39md"), 6);
     ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, /*bg=*/4u, kAttrBold, "sgr-39-fg-default-bg-stays");
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("\x1b[49me"), 6);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[49me"), 6);
     ok &= ExpectCellAttrs(s, 3, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-49-bg-default");
 
     // 10. Scrollback — write enough lines to retire one into the
@@ -1271,7 +1659,7 @@ void TerminalSelfTest()
     s.cols = 4;
     s.rows = 2;
     s.cur_visible = false;
-    util::vt::ParserFeed(s.parser, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
+    VtFeed(s.parser, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
     if (s.scrollback_count != 1)
     {
         arch::SerialWrite("[terminal-selftest] FAIL sb-count\n");
@@ -1328,19 +1716,24 @@ void TerminalSelfTest()
         ok = false;
     }
 
-    // 12. Pass D chrome bind + bounds rebind.
+    // 12. Pass D chrome bind + bounds rebind + localized header refresh.
+    RefreshTerminalHeader();
+#if !defined(DUETOS_HOST_TEST)
     BindTerminalChromeOnce();
     RebindTerminalChromeBounds(0U, 0U, 320U, 200U);
+#endif
     if (g_term_header[0] == '\0' || g_term_footer[0] == '\0')
     {
         arch::SerialWrite("[terminal-selftest] FAIL chrome-text-empty\n");
         ok = false;
     }
+#if !defined(DUETOS_HOST_TEST)
     if (TermHeader().text == nullptr || TermFooter().text == nullptr)
     {
         arch::SerialWrite("[terminal-selftest] FAIL chrome-label-unbound\n");
         ok = false;
     }
+#endif
 
     // 13. Footer must advertise "Ctrl+C".
     {
@@ -1377,7 +1770,7 @@ void TerminalSelfTest()
         for (u32 i = 0; i < 8; ++i)
         {
             const u8 ln[] = {static_cast<u8>('0' + i), '\r', '\n'};
-            util::vt::ParserFeed(s.parser, ln, 3);
+            VtFeed(s.parser, ln, 3);
         }
         const u32 sb = s.scrollback_count;
         OnWheel(1, 0U);
@@ -1441,9 +1834,94 @@ void TerminalSelfTest()
         }
     }
 
+    // 16. Wave 22 `/dev/pts` PTY session bind, TIOCSWINSZ resize, keystroke write, and pump.
+    {
+        using namespace duetos::drivers::tty;
+        const u32 base_handles = DevPtsActiveHandleCount();
+        const u32 base_ptys = PtyActiveCount();
+        DevPtsHandle master_h = kInvalidDevPtsHandle;
+        u32 pts_id = kInvalidPtyId;
+        const auto pty_sid = TerminalOpenPtySession("pty-st", 0u, &master_h, &pts_id);
+        if (pty_sid == duetos::drivers::video::kConsoleSessionInvalid || !master_h.IsValid() ||
+            !TerminalSessionIsPtyBacked(pty_sid))
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL pty-open\n");
+            ok = false;
+        }
+        else
+        {
+            DevPtsHandle slave_h = kInvalidDevPtsHandle;
+            if (DevPtsOpenPts(pts_id, 0u, &slave_h) != kDevPtsOk || !slave_h.IsValid())
+            {
+                arch::SerialWrite("[terminal-selftest] FAIL pty-open-slave\n");
+                ok = false;
+            }
+            else
+            {
+                DevPtsWinsize ws{};
+                if (!TerminalResizeSession(pty_sid, 72u, 20u, 576u, 200u) ||
+                    DevPtsIoctl(slave_h, kIoctlTiocgwinsz, &ws, sizeof(ws)) != kDevPtsOk ||
+                    ws.ws_col != static_cast<u16>(72u) || ws.ws_row != static_cast<u16>(20u) ||
+                    ws.ws_xpixel != static_cast<u16>(576u) || ws.ws_ypixel != static_cast<u16>(200u))
+                {
+                    arch::SerialWrite("[terminal-selftest] FAIL pty-winsize\n");
+                    ok = false;
+                }
+                if (!TerminalSwitchSession(pty_sid))
+                {
+                    arch::SerialWrite("[terminal-selftest] FAIL pty-switch\n");
+                    ok = false;
+                }
+                else
+                {
+                    (void)TerminalFeedChar('h');
+                    (void)TerminalFeedChar('i');
+                    (void)TerminalFeedChar('\n');
+                    u8 slave_rx[16] = {};
+                    const i64 sread = DevPtsRead(slave_h, slave_rx, sizeof(slave_rx));
+                    if (sread != 3 || slave_rx[0] != 'h' || slave_rx[1] != 'i' || slave_rx[2] != '\n')
+                    {
+                        arch::SerialWrite("[terminal-selftest] FAIL pty-key-write\n");
+                        ok = false;
+                    }
+                    // Pump echoed "hi\r\n" from master into VT grid (row 0), then slave "OK" (row 1).
+                    (void)TerminalPumpPtySessions();
+                    ok &= ExpectCell(Active(), 0, 0, 'h', "pty-echo-cell0");
+                    ok &= ExpectCell(Active(), 1, 0, 'i', "pty-echo-cell1");
+
+                    const u8 slave_tx[2] = {'O', 'K'};
+                    if (DevPtsWrite(slave_h, slave_tx, sizeof(slave_tx)) != 2 || TerminalPumpPtySessions() < 2u)
+                    {
+                        arch::SerialWrite("[terminal-selftest] FAIL pty-pump\n");
+                        ok = false;
+                    }
+                    else
+                    {
+                        ok &= ExpectCell(Active(), 0, 1, 'O', "pty-slave-cell0");
+                        ok &= ExpectCell(Active(), 1, 1, 'K', "pty-slave-cell1");
+                    }
+                }
+                (void)DevPtsCloseHandle(slave_h);
+            }
+            if (!TerminalCloseSession(pty_sid) ||
+                TerminalActiveSession() != duetos::drivers::video::kConsoleSessionDefault ||
+                DevPtsActiveHandleCount() != base_handles || PtyActiveCount() != base_ptys)
+            {
+                arch::SerialWrite("[terminal-selftest] FAIL pty-close-leak\n");
+                ok = false;
+            }
+        }
+    }
+
     g_sessions[0] = saved;
     g_active_slot = saved_slot;
+    for (u32 i = 0u; i < sizeof(g_term_header); ++i)
+    {
+        g_term_header[i] = saved_header[i];
+    }
+#if !defined(DUETOS_HOST_TEST)
     (void)duetos::core::ShellSwitchSession(saved_shell_sid);
+#endif
     g_terminal_self_test_passed = ok;
     if (ok)
         arch::SerialWrite("[terminal-selftest] PASS\n");
@@ -1466,6 +1944,9 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
     // yet been sized by a window draw pass.
     if (s.rows == 0u || s.cols == 0u)
     {
+#if defined(DUETOS_HOST_TEST)
+        return 0u;
+#else
         using duetos::drivers::video::ConsoleShellCharAt;
         using duetos::drivers::video::kConsoleCols;
         using duetos::drivers::video::kConsoleRows;
@@ -1509,6 +1990,7 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
             ++written;
         }
         return written;
+#endif
     }
 
     // Live grid has rows [0 .. active_rows-1] plus scrollback_count retired rows.
@@ -1630,6 +2112,12 @@ duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name)
     const SessionState& cur = Active();
     s.in_use = true;
     s.session_id = sid;
+    s.pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
+    s.pty_owned = false;
+    s.pty_last_cols = 0u;
+    s.pty_last_rows = 0u;
+    s.pty_last_xpixel = 0u;
+    s.pty_last_ypixel = 0u;
     s.cols = (cur.cols > 0u) ? cur.cols : duetos::drivers::video::kConsoleCols;
     s.rows = (cur.rows > 0u) ? cur.rows : kMaxRows;
     s.cur_visible = true;
@@ -1647,7 +2135,13 @@ bool TerminalSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         return false;
     }
     g_active_slot = slot;
-    (void)duetos::core::ShellSwitchSession(sid);
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_sessions[slot].pty_master.IsValid())
+    {
+        (void)duetos::core::ShellSwitchSession(sid);
+    }
+#endif
+    RefreshTerminalHeader();
     return true;
 }
 
@@ -1662,6 +2156,7 @@ bool TerminalCloseSession(duetos::drivers::video::ConsoleSessionId sid)
     {
         return false;
     }
+    ClearPtyBinding(g_sessions[slot], true);
     (void)duetos::drivers::video::ConsoleMuxRegisterSink(sid, nullptr, nullptr);
     (void)duetos::drivers::video::ConsoleMuxCloseSession(sid);
     g_sessions[slot].in_use = false;
@@ -1669,8 +2164,11 @@ bool TerminalCloseSession(duetos::drivers::video::ConsoleSessionId sid)
     if (g_active_slot == slot)
     {
         g_active_slot = 0u;
+#if !defined(DUETOS_HOST_TEST)
         (void)duetos::core::ShellSwitchSession(g_sessions[0].session_id);
+#endif
     }
+    RefreshTerminalHeader();
     return true;
 }
 
@@ -1719,8 +2217,257 @@ bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, cons
     {
         return false;
     }
-    util::vt::ParserFeed(g_sessions[slot].parser, bytes, len);
+    VtFeed(g_sessions[slot].parser, bytes, len);
     return true;
+}
+
+bool TerminalBindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid,
+                               duetos::drivers::tty::DevPtsHandle master_handle, bool owns_handle)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    duetos::drivers::tty::DevPtsHandleInfo info{};
+    if (!duetos::drivers::tty::DevPtsGetHandleInfo(master_handle, &info) ||
+        info.kind != duetos::drivers::tty::DevPtsHandleKind::Master || info.hangup)
+    {
+        return false;
+    }
+
+    // Reject binding a master handle (or underlying PTY pair) that is already
+    // bound to another active Terminal session so two sessions can never
+    // compete on DevPtsRead or double-close the same owned PTY master handle.
+    for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
+    {
+        if (i != slot && g_sessions[i].in_use && g_sessions[i].pty_master.IsValid())
+        {
+            if (g_sessions[i].pty_master == master_handle)
+            {
+                return false;
+            }
+            duetos::drivers::tty::DevPtsHandleInfo other_info{};
+            if (duetos::drivers::tty::DevPtsGetHandleInfo(g_sessions[i].pty_master, &other_info) &&
+                other_info.pty_id == info.pty_id)
+            {
+                return false;
+            }
+        }
+    }
+
+    SessionState& s = g_sessions[slot];
+    if (s.pty_master.IsValid() && s.pty_master != master_handle)
+    {
+        ClearPtyBinding(s, true);
+    }
+    s.pty_master = master_handle;
+    s.pty_owned = owns_handle;
+    s.pty_last_cols = 0u;
+    s.pty_last_rows = 0u;
+    s.pty_last_xpixel = 0u;
+    s.pty_last_ypixel = 0u;
+
+    if (s.cols > 0u && s.rows > 0u)
+    {
+        const u16 cols16 = static_cast<u16>((s.cols > kMaxCols) ? kMaxCols : s.cols);
+        const u16 rows16 = static_cast<u16>((s.rows > kMaxRows) ? kMaxRows : s.rows);
+        (void)ForwardPtyWinsize(s, cols16, rows16, 0u, 0u);
+    }
+    if (slot == g_active_slot)
+    {
+        RefreshTerminalHeader();
+    }
+    return true;
+}
+
+bool TerminalUnbindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions || !g_sessions[slot].pty_master.IsValid())
+    {
+        return false;
+    }
+    ClearPtyBinding(g_sessions[slot], true);
+    if (slot == g_active_slot)
+    {
+        RefreshTerminalHeader();
+    }
+    return true;
+}
+
+duetos::drivers::video::ConsoleSessionId TerminalOpenPtySession(const char* name, duetos::u32 owner_pid,
+                                                                duetos::drivers::tty::DevPtsHandle* out_master_handle,
+                                                                duetos::u32* out_pts_id)
+{
+    using namespace duetos::drivers::tty;
+    if (out_master_handle != nullptr)
+    {
+        *out_master_handle = kInvalidDevPtsHandle;
+    }
+    if (out_pts_id != nullptr)
+    {
+        *out_pts_id = kInvalidPtyId;
+    }
+
+    DevPtsHandle master = kInvalidDevPtsHandle;
+    if (DevPtsOpenPtmx(owner_pid, &master) != kDevPtsOk || !master.IsValid())
+    {
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+
+    u32 pts_id = kInvalidPtyId;
+    u32 unlock_val = 0u;
+    if (DevPtsIoctl(master, kIoctlTiocgptn, &pts_id, sizeof(pts_id)) != kDevPtsOk ||
+        DevPtsIoctl(master, kIoctlTiocsptlck, &unlock_val, sizeof(unlock_val)) != kDevPtsOk)
+    {
+        (void)DevPtsCloseHandle(master);
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+
+    const auto sid = TerminalCreateSession(name);
+    if (sid == duetos::drivers::video::kConsoleSessionInvalid)
+    {
+        (void)DevPtsCloseHandle(master);
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+
+    if (!TerminalBindDevPtsSession(sid, master, /*owns_handle=*/true))
+    {
+        (void)TerminalCloseSession(sid);
+        (void)DevPtsCloseHandle(master);
+        return duetos::drivers::video::kConsoleSessionInvalid;
+    }
+
+    if (out_master_handle != nullptr)
+    {
+        *out_master_handle = master;
+    }
+    if (out_pts_id != nullptr)
+    {
+        *out_pts_id = pts_id;
+    }
+    return sid;
+}
+
+duetos::drivers::tty::DevPtsHandle TerminalGetSessionDevPts(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return duetos::drivers::tty::kInvalidDevPtsHandle;
+    }
+    return g_sessions[slot].pty_master;
+}
+
+bool TerminalSessionIsPtyBacked(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    return (slot < kMaxTerminalSessions) && g_sessions[slot].pty_master.IsValid();
+}
+
+bool TerminalResizeSession(duetos::drivers::video::ConsoleSessionId sid, duetos::u32 cols, duetos::u32 rows,
+                           duetos::u16 xpixel, duetos::u16 ypixel)
+{
+    if (cols == 0u || rows == 0u)
+    {
+        return false;
+    }
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return false;
+    }
+    SessionState& s = g_sessions[slot];
+    const u32 clamped_cols = (cols > kMaxCols) ? kMaxCols : cols;
+    const u32 clamped_rows = (rows > kMaxRows) ? kMaxRows : rows;
+    s.cols = clamped_cols;
+    s.rows = clamped_rows;
+    if (s.cur_x >= s.cols)
+    {
+        s.cur_x = s.cols - 1u;
+    }
+    if (s.cur_y >= s.rows)
+    {
+        s.cur_y = s.rows - 1u;
+    }
+
+    if (s.pty_master.IsValid())
+    {
+        return ForwardPtyWinsize(s, static_cast<u16>(clamped_cols), static_cast<u16>(clamped_rows), xpixel, ypixel);
+    }
+    return true;
+}
+
+duetos::u32 TerminalPumpPtySession(duetos::drivers::video::ConsoleSessionId sid)
+{
+    const u32 slot = FindSlotIndexBySession(sid);
+    if (slot >= kMaxTerminalSessions)
+    {
+        return 0u;
+    }
+    SessionState& s = g_sessions[slot];
+    if (!s.pty_master.IsValid())
+    {
+        return 0u;
+    }
+
+    u32 total = 0u;
+    u8 chunk[128] = {};
+    // Bounded drain (16 * 128 = 2048 bytes == kPtyRingCapacity) keeps frame
+    // latency predictable and stack usage small (< 256 bytes).
+    for (u32 iter = 0u; iter < 16u; ++iter)
+    {
+        const i64 n = duetos::drivers::tty::DevPtsRead(s.pty_master, chunk, sizeof(chunk));
+        if (n <= 0)
+        {
+            break;
+        }
+        const u32 got = static_cast<u32>(n);
+        (void)TerminalFeedBytesSession(sid, chunk, got);
+        total += got;
+        if (got < sizeof(chunk))
+        {
+            break;
+        }
+    }
+    return total;
+}
+
+duetos::u32 TerminalPumpPtySessions()
+{
+    u32 total = 0u;
+    for (u32 i = 0u; i < kMaxTerminalSessions; ++i)
+    {
+        if (g_sessions[i].in_use && g_sessions[i].pty_master.IsValid())
+        {
+            total += TerminalPumpPtySession(g_sessions[i].session_id);
+        }
+    }
+    return total;
+}
+
+const char* TerminalHeaderText()
+{
+    return g_term_header;
+}
+
+void TerminalRefreshLocalization(duetos::u32 locale_session_id)
+{
+    if (locale_session_id < duetos::i18n::kMaxLocaleSessions)
+    {
+        g_term_locale_session_id = locale_session_id;
+    }
+    RefreshTerminalHeader(g_term_locale_session_id);
+    auto& a11y = duetos::accessibility::GlobalA11yCompositor();
+    if (g_term_a11y_window_id != duetos::accessibility::kInvalidWindowId)
+    {
+        (void)a11y.BindLocalizedLabel(g_term_a11y_window_id, duetos::accessibility::kInvalidWidgetId,
+                                      g_term_locale_session_id, duetos::i18n::MsgId::Terminal);
+        (void)a11y.BindLocalizedLabel(g_term_a11y_window_id, 1u, g_term_locale_session_id,
+                                      duetos::i18n::MsgId::Terminal);
+    }
+    (void)a11y.RefreshLocalizedLabels(g_term_locale_session_id);
 }
 
 } // namespace duetos::apps::terminal

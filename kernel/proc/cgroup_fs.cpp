@@ -53,7 +53,6 @@ struct SubtreeCtrlSidecar
     bool node_seen_in_use[kCgroupMaxNodes];
 };
 
-constinit CgroupTable g_default_cgroup_table = {};
 constinit SubtreeCtrlSidecar g_subtree_sidecars[kMaxSidecarTables] = {};
 constinit u32 g_sidecar_evict_cursor = 0u;
 
@@ -73,7 +72,6 @@ struct CgroupFsSpinLock
 #endif
 };
 
-constinit CgroupFsSpinLock g_default_table_lock = {};
 constinit CgroupFsSpinLock g_sidecar_lock = {};
 
 class CgroupFsLockGuard
@@ -112,7 +110,6 @@ class CgroupFsLockGuard
     CgroupFsSpinLock& m_lock;
 };
 #else
-constinit sync::SpinLock g_default_table_lock = {};
 constinit sync::SpinLock g_sidecar_lock = {};
 using CgroupFsLockGuard = sync::SpinLockGuard;
 #endif
@@ -404,11 +401,12 @@ SubtreeCtrlSidecar* GetOrCreateSidecarLocked(const CgroupTable* table)
 
     if (free_slot == nullptr)
     {
-        // Never evict the default kernel cgroup table slot if present.
+        // Never evict the unified global kernel cgroup table slot if present.
+        const CgroupTable* default_id = CgroupDefaultTableIdentity();
         for (u32 attempt = 0u; attempt < kMaxSidecarTables; ++attempt)
         {
             const u32 idx = (g_sidecar_evict_cursor + attempt) % kMaxSidecarTables;
-            if (g_subtree_sidecars[idx].table_ptr != &g_default_cgroup_table)
+            if (g_subtree_sidecars[idx].table_ptr != default_id)
             {
                 free_slot = &g_subtree_sidecars[idx];
                 g_sidecar_evict_cursor = (idx + 1u) % kMaxSidecarTables;
@@ -454,15 +452,6 @@ void SetSubtreeMask(const CgroupTable* table, u32 cgroup_id, u8 mask)
     CgroupFsLockGuard guard(g_sidecar_lock);
     SubtreeCtrlSidecar* sc = GetOrCreateSidecarLocked(table);
     sc->masks[cgroup_id] = static_cast<u8>(mask & kCgroupCtrlAll);
-}
-
-void EnsureDefaultTableInitLocked()
-{
-    if (!g_default_cgroup_table.initialized)
-    {
-        CgroupTableInit(&g_default_cgroup_table);
-        CgroupFsResetMetadata(&g_default_cgroup_table);
-    }
 }
 
 i64 CgroupStatusToErrno(CgroupStatus status)
@@ -1398,13 +1387,20 @@ usize StrLenC(const char* s)
 
 void CgroupFsInit()
 {
-    CgroupFsLockGuard guard(g_default_table_lock);
-    EnsureDefaultTableInitLocked();
+    (void)CgroupWithDefaultTableLocked(
+        [](CgroupTable* default_table, void*) -> i64
+        {
+            // EnsureGlobalInitLocked() already initialized `default_table` if
+            // needed; prime its sidecar entry without disturbing existing nodes.
+            (void)GetSubtreeMask(default_table, kCgroupRootId);
+            return 0;
+        },
+        nullptr);
 }
 
 void CgroupFsResetMetadata(const CgroupTable* table)
 {
-    const CgroupTable* key = (table != nullptr) ? table : &g_default_cgroup_table;
+    const CgroupTable* key = (table != nullptr) ? table : CgroupDefaultTableIdentity();
     CgroupFsLockGuard guard(g_sidecar_lock);
     for (u32 i = 0u; i < kMaxSidecarTables; ++i)
     {
@@ -1419,9 +1415,18 @@ i64 CgroupFsResolvePath(CgroupTable* table, const char* path, CgroupFsResolvedPa
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return ResolvePathOnTable(&g_default_cgroup_table, path, out);
+        struct Ctx
+        {
+            const char* path;
+            CgroupFsResolvedPath* out;
+        } ctx{path, out};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return ResolvePathOnTable(t, c->path, c->out);
+            },
+            &ctx);
     }
     return ResolvePathOnTable(table, path, out);
 }
@@ -1430,9 +1435,20 @@ i64 CgroupFsRead(CgroupTable* table, const char* path, u64 offset, char* out_buf
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return ReadOnTable(&g_default_cgroup_table, path, offset, out_buf, buf_len);
+        struct Ctx
+        {
+            const char* path;
+            u64 offset;
+            char* out_buf;
+            usize buf_len;
+        } ctx{path, offset, out_buf, buf_len};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return ReadOnTable(t, c->path, c->offset, c->out_buf, c->buf_len);
+            },
+            &ctx);
     }
     return ReadOnTable(table, path, offset, out_buf, buf_len);
 }
@@ -1441,9 +1457,19 @@ i64 CgroupFsWrite(CgroupTable* table, const char* path, const char* data, usize 
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return WriteOnTable(&g_default_cgroup_table, path, data, data_len);
+        struct Ctx
+        {
+            const char* path;
+            const char* data;
+            usize data_len;
+        } ctx{path, data, data_len};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return WriteOnTable(t, c->path, c->data, c->data_len);
+            },
+            &ctx);
     }
     return WriteOnTable(table, path, data, data_len);
 }
@@ -1452,9 +1478,18 @@ i64 CgroupFsMkdir(CgroupTable* table, const char* path, u32* out_id)
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return MkdirOnTable(&g_default_cgroup_table, path, out_id);
+        struct Ctx
+        {
+            const char* path;
+            u32* out_id;
+        } ctx{path, out_id};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return MkdirOnTable(t, c->path, c->out_id);
+            },
+            &ctx);
     }
     return MkdirOnTable(table, path, out_id);
 }
@@ -1463,9 +1498,17 @@ i64 CgroupFsRmdir(CgroupTable* table, const char* path)
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return RmdirOnTable(&g_default_cgroup_table, path);
+        struct Ctx
+        {
+            const char* path;
+        } ctx{path};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return RmdirOnTable(t, c->path);
+            },
+            &ctx);
     }
     return RmdirOnTable(table, path);
 }
@@ -1475,9 +1518,20 @@ i64 CgroupFsListDir(CgroupTable* table, const char* path, CgroupFsDirEntry* out_
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return ListDirOnTable(&g_default_cgroup_table, path, out_entries, max_entries, out_total);
+        struct Ctx
+        {
+            const char* path;
+            CgroupFsDirEntry* out_entries;
+            u32 max_entries;
+            u32* out_total;
+        } ctx{path, out_entries, max_entries, out_total};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return ListDirOnTable(t, c->path, c->out_entries, c->max_entries, c->out_total);
+            },
+            &ctx);
     }
     return ListDirOnTable(table, path, out_entries, max_entries, out_total);
 }
@@ -1486,9 +1540,18 @@ i64 CgroupFsStat(CgroupTable* table, const char* path, CgroupFsStatInfo* out_sta
 {
     if (table == nullptr)
     {
-        CgroupFsLockGuard guard(g_default_table_lock);
-        EnsureDefaultTableInitLocked();
-        return StatOnTable(&g_default_cgroup_table, path, out_stat);
+        struct Ctx
+        {
+            const char* path;
+            CgroupFsStatInfo* out_stat;
+        } ctx{path, out_stat};
+        return CgroupWithDefaultTableLocked(
+            [](CgroupTable* t, void* raw) -> i64
+            {
+                const auto* c = static_cast<const Ctx*>(raw);
+                return StatOnTable(t, c->path, c->out_stat);
+            },
+            &ctx);
     }
     return StatOnTable(table, path, out_stat);
 }

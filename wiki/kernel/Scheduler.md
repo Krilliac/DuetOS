@@ -406,7 +406,15 @@ must transition `Ready` and re-enqueue.
   *under* the global lock — dropping the global from the `Schedule()`
   path is Roadmap **B2-followup** steps 3-4, deferred until a profile
   shows contention (rewriting the context-switch UAF handshake isn't
-  worth the risk unprofiled).
+  worth the risk unprofiled). Wave 22 hardened the exit/reap handoff by
+  draining `PerCpu::ctxsw_dying_task_to_zombie`, setting
+  `Task::zombie_queued`, pushing onto `g_zombies`, and waking
+  `g_reaper_wq` atomically inside `SchedFinishTaskSwitch` before
+  releasing `g_sched_lock` (`kernel/sched/sched_b2_policy.h`,
+  `[sched-reaper-race-selftest] PASS`, `test_sched_reaper_race_wave22`),
+  and by masking local IRQs across xAPIC MMIO `ICR_HIGH`/`ICR_LOW`
+  writes in `LapicSendIcr` (`kernel/arch/x86_64/lapic.cpp`) plus
+  `SpinForCompletion` re-nudge (`kernel/cpu/ipi_call.cpp`).
 - **MLFQ bands with behavioral aging and Bounded Priority Inheritance.** Four
   bands derived from `win32_priority_class` (`kernel/sched/mlfq_policy.h`) plus
   Wave 6 CPU-burn decay / interactive wake boost / starvation aging sweeps, and

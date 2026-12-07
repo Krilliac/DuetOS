@@ -21,6 +21,8 @@
  * + ignore), TIOCGWINSZ (fake 80×24).
  */
 
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -110,6 +112,20 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
         return FinishRegularIo(&guard, acquired, kEBADF);
     if ((status_flags & kOAccmode) == kOWronly)
         return FinishRegularIo(&guard, acquired, kEBADF);
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts)
+    {
+        if (snapshot.vfs_subkind == kDevPtsSubkindDir)
+            return FinishRegularIo(&guard, acquired, kEISDIR);
+        if (positioned)
+            return FinishRegularIo(&guard, acquired, kESPIPE);
+        if (len == 0)
+            return FinishRegularIo(&guard, acquired, 0);
+        const i64 rc = (kernel_dst != nullptr)
+                           ? LinuxDevPtsReadRaw(snapshot.vfs_subkind, LinuxDevPtsDecodeHandle(snapshot),
+                                                static_cast<u8*>(kernel_dst), len)
+                           : LinuxDevPtsRead(snapshot, user_buf, len);
+        return FinishRegularIo(&guard, acquired, rc);
+    }
     if (len == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
@@ -177,7 +193,72 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     }
 
     // Virtual /dev/* devices (/dev/null, /dev/zero, /dev/tty, /dev/urandom)
-    // do not mutate any filesystem and do not require kCapFsWrite.
+    // and PTYs do not mutate any filesystem and do not require kCapFsWrite.
+    if (acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts)
+    {
+        core::LinuxFdIoGuard guard{};
+        if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return kEBADF;
+        }
+        core::Process::LinuxFd snapshot{};
+        u32 status_flags = 0;
+        if (!core::LinuxFdRefreshAcquired(process, fd, acquired, &guard, &snapshot) ||
+            !core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAccmode) == 0)
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if (positioned)
+            return FinishRegularIo(&guard, acquired, kESPIPE);
+        if (len == 0)
+            return FinishRegularIo(&guard, acquired, 0);
+        const i64 rc = (kernel_src != nullptr)
+                           ? LinuxDevPtsWriteRaw(snapshot.vfs_subkind, LinuxDevPtsDecodeHandle(snapshot),
+                                                 static_cast<const u8*>(kernel_src), len)
+                           : LinuxDevPtsWrite(snapshot, user_buf, len);
+        return FinishRegularIo(&guard, acquired, rc);
+    }
+    if (acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingCgroup)
+    {
+        core::LinuxFdIoGuard guard{};
+        if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return kEBADF;
+        }
+        core::Process::LinuxFd snapshot{};
+        u32 status_flags = 0;
+        if (!core::LinuxFdRefreshAcquired(process, fd, acquired, &guard, &snapshot) ||
+            !core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAccmode) == 0)
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if (kernel_src != nullptr)
+        {
+            if (snapshot.vfs_subkind == kLinuxCgroupSubkindDir)
+                return FinishRegularIo(&guard, acquired, kEISDIR);
+            if (!core::ProcessHasCap(process, core::kCapServiceControl) &&
+                !core::ProcessHasCap(process, core::kCapDebug))
+            {
+                core::RecordSandboxDenial(core::kCapServiceControl);
+                return FinishRegularIo(&guard, acquired, kEACCES);
+            }
+            if (len == 0)
+                return FinishRegularIo(&guard, acquired, 0);
+            if (len > static_cast<u64>(proc::cgroup::kCgroupFsMaxWriteLen))
+                return FinishRegularIo(&guard, acquired, kEINVAL);
+            char rel_path[proc::cgroup::kCgroupFsMaxPath]{};
+            const char* cg_path = snapshot.path;
+            if (LinuxCgroupIsPath(snapshot.path) &&
+                LinuxCgroupToRelativePath(snapshot.path, rel_path, sizeof(rel_path)))
+                cg_path = rel_path;
+            const i64 rc = proc::cgroup::CgroupFsWrite(nullptr, cg_path, static_cast<const char*>(kernel_src),
+                                                       static_cast<usize>(len));
+            return FinishRegularIo(&guard, acquired, rc);
+        }
+        return FinishRegularIo(&guard, acquired, LinuxCgroupWrite(process, snapshot, user_buf, len));
+    }
     if (acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev)
     {
         core::LinuxFdIoGuard guard{};
@@ -847,6 +928,11 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
         core::LinuxFdAcquiredRelease(&acquired);
         return (subkind == 5) ? kESPIPE : 0; // /dev/tty -> ESPIPE; null/zero/urandom -> 0
     }
+    if (acquired.snapshot.state == 2 && acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kESPIPE;
+    }
     if (acquired.snapshot.state != 2 && acquired.snapshot.state != 14)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "lseek: fd not a regular file -> EBADF; fd", fd);
@@ -952,6 +1038,14 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl: fd not open -> EBADF; fd", fd);
         return kEBADF;
+    }
+    if (acquired.snapshot.state == 2 && LinuxDevPtsIsFd(acquired.snapshot))
+    {
+        // Keep `acquired` (and its pinned DevPtsHandle ref) live across ioctl so a
+        // concurrent close + open("/dev/ptmx") can never recycle the PTY slot.
+        const i64 rc = LinuxDevPtsIoctl(acquired.snapshot, cmd, arg);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return rc;
     }
     if (cmd == kFIONREAD)
     {
@@ -1423,6 +1517,14 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
+    }
+    if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts ||
+        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingCgroup ||
+        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev ||
+        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualProc)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEOPNOTSUPP;
     }
     if ((acquired.snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
     {
