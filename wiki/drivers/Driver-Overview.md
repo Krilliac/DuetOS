@@ -21,13 +21,14 @@ directly.
 |-------|------|-----------------|
 | PCI bus | `kernel/drivers/pci/` | PCIe enumeration |
 | VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, virtio-blk, virtio-net (virtqueues + I/O) |
-| Storage | `kernel/drivers/storage/` | NVMe, AHCI |
-| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS class |
+| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI |
+| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager |
 | Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu, Intel/AMD/NVIDIA discovery |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
-| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse |
-| Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme |
+| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad, IME |
+| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/pts/*`) |
+| Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme, ConsoleMux, OSK |
 | Power | `kernel/drivers/power/` | Reboot / shutdown |
 | IOMMU | `kernel/drivers/iommu/` | Intel VT-d + AMD-Vi DMA remapping — see [IOMMU](IOMMU.md) |
 | MEI | `kernel/drivers/mei/` | Intel Management Engine Interface (HECI) — see [ME/PSP Mitigation](../security/ME-PSP-Mitigation.md) |
@@ -104,7 +105,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 |-------|--------------|------|
 | `audio` | 5 | `kernel/drivers/audio/` |
 | `gpu` | 27 | `kernel/drivers/gpu/` |
-| `input` | 4 | `kernel/drivers/input/` |
+| `input` | 6 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
 | `net` | 22 | `kernel/drivers/net/` |
@@ -112,9 +113,10 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `pci` | 1 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
-| `storage` | 4 | `kernel/drivers/storage/` |
-| `tpm` | 3 | `kernel/drivers/tpm/` |
-| `usb` | 22 | `kernel/drivers/usb/` |
+| `storage` | 5 | `kernel/drivers/storage/` |
+| `tpm` | 4 | `kernel/drivers/tpm/` |
+| `tty` | 1 | `kernel/drivers/tty/` |
+| `usb` | 25 | `kernel/drivers/usb/` |
 | `video` | 56 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->

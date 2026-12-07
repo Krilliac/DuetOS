@@ -215,13 +215,8 @@ cleanup debt: move the residual up and delete the rest.
 
 ### Real KASAN
 
-- **Residual:** shadow-memory mapping, compiler-plugin
-  integration, per-access shadow lookup. Big lift; deferred until
-  a use-after-free hunt needs it. (Slab allocator + freed-object
-  poison landed; automatic KMalloc→slab routing for ≤512 B
-  allocations landed 2026-06-10 — 8 `kmalloc-N` irq-safe caches,
-  route-header discrimination, `[kmalloc-route-selftest]` boot
-  gate; see `kernel/mm/kmalloc_route.h` + Design-Decisions.)
+- **Landed (Wave 20 — shadow-byte contract):** freestanding 8:1 `KasanShadowWindow` (`kernel/security/kcfi.{h,cpp}`, partial 1..7 tail access checks, redzone/UAF/quarantine tags `0xFA..0xFE`, `[kcfi-livepatch-selftest] PASS`, `tests/host/test_kcfi_livepatch_wave20.cpp`) alongside slab freed-object poison and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`).
+- **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation.
 
 ### Re-check F-040 hung-task soft-panic under saturation
 
@@ -655,15 +650,8 @@ and `kernel/drivers/npu/npu.cpp:50,66`).
 
 ### Windowing — modal dialogs, common controls
 
-- **Residual:** common controls, multi-threaded message queues.
-  Menu GAPs: `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation
-  filtering, menubars + `LoadMenu` resource loading. See
-  [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for
-  live state. (Message pump, GDI paint, popup menus +
-  `WM_CONTEXTMENU` + `TPM_*` flags, modal dialog primitive,
-  native scroll bars with drag-the-thumb + click-on-track,
-  interactive Move/Size via `modal_input.{h,cpp}`, Files-app
-  rename UI, Trash + ramfs Files per-row context menus landed.)
+- **Landed (Wave 20 — kernel control models):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`).
+- **Residual:** bind user-mode `user32` / `comctl32` resource/syscall thunks to `win32_controls` and add `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation filtering. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
@@ -1075,13 +1063,14 @@ rather than inherit the launch path's extension guess. See
 
 ### Terminal emulator (windowed userland shell)
 
-- **Today (Wave 19):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
+- **Today (Waves 19–20):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
   gives `Shell` isolated per-session channels (`ShellActiveSession`/
-  `ShellSwitchSession`/`ShellExecuteInSession`) and `Terminal` hosts up to
-  `4` interactive ring-0 sessions/tabs (`[console-selftest] PASS`,
-  `[shell-selftest] PASS`, `tests/host/test_terminal_osk_imageview_wave19.cpp`).
-- **Remaining (`Owner: userland/shell/` + PTY):** userland shell host +
-  PTY transport once ring-3 interactive apps need external shells.
+  `ShellSwitchSession`/`ShellExecuteInSession`), `Terminal` hosts up to
+  `4` interactive ring-0 sessions/tabs (Wave 19), and `kernel/drivers/tty/pty.{h,cpp}`
+  adds POSIX PTY master/slave pairs (`/dev/pts/<id>`, `PtyTermios` `ICANON`/`ECHO`/
+  `ISIG`/`ICRNL`/`ONLCR`, `TIOCSWINSZ`/`SIGWINCH`, and `ConsoleMux` bridge;
+  `[pty-selftest] PASS`, `tests/host/test_pty_terminal_wave20.cpp`, Wave 20).
+- **Remaining (`Owner: userland/shell/`):** bind `/dev/pts/*` VFS descriptors and a ring-3 windowed terminal host.
 
 ### PNG / JPEG / PDF / video viewers
 
@@ -1096,14 +1085,13 @@ rather than inherit the launch path's extension guess. See
 
 ### IME / non-Latin input
 
-- PS/2 + xHCI HID drivers hardcode US layout. Blocks on an
-  input-method framework refactor.
+- **Landed (Wave 20 — core engine):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, `tests/host/test_i18n_ime_a11y_wave20.cpp`).
+- **Residual:** wire live PS/2 + xHCI HID key events and compositor candidate popup UI into the IME context.
 
 ### Locale / language switching
 
-- UI strings are C++ literals in `kernel/apps/*.cpp`. Blocks on
-  a string-table layer with id → text indirection; refactor
-  across all apps.
+- **Landed (Wave 20 — string catalog):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (`tests/host/test_i18n_ime_a11y_wave20.cpp`).
+- **Residual:** migrate remaining hardcoded C++ UI literals in `kernel/apps/*.cpp` onto `i18n::LookupString`.
 
 ### Disk installer — real-hardware boot verification
 
@@ -1127,9 +1115,8 @@ rather than inherit the launch path's extension guess. See
 
 ### Accessibility — screen reader + on-screen keyboard
 
-- **Landed:** Magnifier and docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`,
-  `[osk-selftest] PASS`, Wave 19).
-- **Residual:** screen reader (blocks on an AT-SPI-equivalent kernel surface).
+- **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), and AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20).
+- **Residual:** live widget focus hooks and TTS audio output backend.
 
 ---
 
@@ -1432,7 +1419,7 @@ done, it is merely written.
       bounding box.
 15. **D3D9.** Large back catalogue; simpler than 11/12.
 16. **D3D11 completeness** and **D3D12** beyond the current thunk layer.
-17. **DirectWrite / Direct2D.** [dep: 13]
+17. **DirectWrite / Direct2D** — freestanding fixed-point 2D Bezier/polygon/gradient/clip software rasterizer + DirectWrite shaping/line-break/hit-testing core landed (`kernel/subsystems/graphics/d2d_dwrite.{h,cpp}`, `[d2d-dwrite-selftest] PASS`, `tests/host/test_d2d_dwrite_wave20.cpp`, Wave 20); user-mode `d2d1.dll`/`dwrite.dll` COM surfaces remain pending. [dep: 13]
 18. **Vulkan ICD completeness (HW/real-GPU gap)** — per-RT 16-bit depth,
     multi-format 0..7 raster/clear/copy/blit, SPIR-V compute workgroup
     barriers/atomics, and 2×2-quad derivatives landed in Wave 13; real GPU
@@ -1563,12 +1550,10 @@ done, it is merely written.
     which needs the writable persistent store to fix properly.
 30. **Secure Boot chain verification.**
 31. ~~**Bluetooth (HCI + L2CAP/RFCOMM/GATT/A2DP).**~~ **LANDED (Wave 19):** HCI parser + `btusb` ACL/LE scan+connect transport + L2CAP B/K-frame mux + TS 07.10 RFCOMM + ATT/GATT Battery (`0x180F`) / HOGP (`0x1812` LE HID binding) + AVDTP v1.3 / SBC A2DP (`kernel/net/bluetooth/`, `[bt-upper-selftest] PASS`, `test_bt_l2cap_gatt_a2dp_wave19`); serial `btuart` transport and physical HW pairing remain deferred.
-32. **Precision touchpad HID** — gestures, palm rejection.
-33. **UVC camera.**
+32. **Precision touchpad HID** — freestanding HID Usage Page `0x0D` PTP 5-contact decoder, palm rejection, 1F/2F/3F/4F gestures (`kernel/drivers/input/touchpad.{h,cpp}`, `[touchpad-selftest] PASS`, Wave 20) landed; physical I2C/USB PTP hardware binding remains HW-gated.
+33. **UVC camera & USB Printer / IPP** — UVC 1.1/1.5 VC/VS + probe/commit + payload parser (`uvc.{h,cpp}`), USB Printer Class `0x07` IEEE 1284 (`usb_printer.{h,cpp}`), and RFC 8010/8011 IPP codec (`ipp.{h,cpp}`, `[uvc-printer-ipp-selftest] PASS`, Wave 20) landed; live USB isochronous/bulk hardware transfer remains HW-gated.
 34. **Multi-monitor + hotplug**, per-head modeset.
-35. **SD/MMC**, **Thunderbolt/USB4**, **more NICs** (broader Realtek 2.5G
-    variants beyond the exact RTL8125 target, Intel I225), **fingerprint /
-    sensors**.
+35. **SD/MMC & Thunderbolt/USB4** — SDHCI v3/v4 state machine + ADMA2 (`sdhci.{h,cpp}`) and USB4 Connection Manager route-string/DROM/HopID tunnel planner (`usb4.{h,cpp}`, `[sdhci-usb4-selftest] PASS`, Wave 20) landed; PCI/MMIO bare-metal bring-up, **more NICs** (broader Realtek 2.5G variants beyond the exact RTL8125 target, Intel I225), and **fingerprint / sensors** remain HW-gated.
 36. **Real GPU engine-busy sampling.** AMD `mmGRBM_STATUS` bit 31 is already
     mapped but read ONCE at probe — a single read of a level-triggered bit
     is not a duty cycle; it needs a periodic sampler. Intel: RC6 residency
@@ -1585,7 +1570,7 @@ done, it is merely written.
 41. ~~**File-change notification** (`ReadDirectoryChangesW` / inotify).~~ **LANDED (Wave 3):** kernel-owned `kernel/fs/fs_watch.{h,cpp}` pub/sub bus wired to `file_route.cpp`, Linux `inotify`/`fanotify`, and Win32 `ReadDirectoryChangesW` (`test_fs_watch.cpp`).
 42. **Memory-mapped file completeness.**
 43. ~~**SMB client**~~ **LANDED (Wave 19):** SMB2/SMB3 VFS client (`smb2.{h,cpp}`, `smb2_auth.{h,cpp}`, RFC 1320 MD4 / HMAC-MD5 / NTLMv2 + SPNEGO, dialects `0x0202`–`0x0311` w/ SHA-512 preauth hash, `FsType::Smb2` / `VfsBackend::Smb2` mount/CRUD/readdir, loopback verification in `[smb2-selftest] PASS` and `tests/host/test_smb2_client_wave19.cpp`).
-44. **Disk quotas**, **NFS client**.
+44. ~~**Disk quotas**, **NFS client**.~~ **LANDED (Wave 20 — core + VFS):** per-volume/per-UID soft+hard block/inode quotas with grace enforcement (`kernel/fs/quota.{h,cpp}`, `[quota-selftest] PASS`, `tests/host/test_disk_quotas_wave20.cpp`) and ONC-RPC v2 / XDR + MOUNT v3 + NFSv3 client + `FsType::Nfs3`/`VfsBackend::Nfs3` VFS mount/CRUD/readdir integration (`kernel/net/nfs.{h,cpp}`, `kernel/fs/{mount,vfs}.{h,cpp}`, `[nfs-selftest] PASS`, `tests/host/test_nfs_client_wave20.cpp`); live UDP/TCP wire transport & VFS-wide write-path quota hookup remain follow-ons.
 
 ### Tier 5 — networking
 
@@ -1621,15 +1606,15 @@ done, it is merely written.
     `g_serial_in_progress_per_cpu` + `g_serial_lock` (`serial.cpp`), and
     Wave 14 serialized kernel page-table walks/allocs under `g_paging_lock`
     (`kLockClassPaging`, `paging.cpp`).
-52. **CET / shadow stacks** (Wave 18 supervisor token priming + `#CP` decoder + per-image Exploit Guard Matrix landed; CR4.CET enable awaits `-fcf-protection=branch`), **per-entry IBRS**, **KCFI**.
+52. **CET / shadow stacks** (Wave 18 supervisor token priming + `#CP` decoder + per-image Exploit Guard Matrix landed; CR4.CET enable awaits `-fcf-protection=branch`), **per-entry IBRS**, **KCFI** (Wave 20 freestanding `KcfiRegistry` + `KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `[kcfi-livepatch-selftest] PASS`; compiler `-fsanitize=kcfi` build flag awaits clang toolchain enablement).
 53. **NUMA awareness** (SRAT frame allocator + Wave 15 ACPI `SLIT` distance
     matrix & distance-weighted scheduler load balancer landed; huge pages and
     memory compression remain).
-54. **io_uring-style async I/O.**
-55. **Real-time scheduling class**, **cgroup-style resource limits**.
-56. **Checkpoint / restore** of a running process.
-57. **Kernel live patching.**
-58. **Crash reporting with symbolisation**; **sampling profiler**.
+54. ~~**io_uring-style async I/O.**~~ **LANDED (Wave 16):** SQ/CQ ring engine (`kernel/fs/io_uring.{h,cpp}`, `test_iouring_b2_wave16.cpp`).
+55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 `pids.max`/`memory.high`/`.max`/`cpu.weight`/`.max` controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`) landed; wiring into `sched.cpp`/`process.cpp` syscalls remains follow-on.
+56. **Checkpoint / restore** — Wave 20 deterministic CRC32 binary image codec for regs/VMAs/FDs/memory chunks (`kernel/proc/checkpoint.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) landed; live process freeze/rehydrate syscall hookup remains follow-on.
+57. **Kernel live patching** — Wave 20 atomic staging/quiescence/rel32/KCFI + rollback ledger (`kernel/core/livepatch.{h,cpp}`, `[kcfi-livepatch-selftest] PASS`) landed alongside `hot_patch.{h,cpp}`; relocatable `.ko` ELF patch loading remains follow-on.
+58. **Crash reporting with symbolisation; sampling profiler** — Wave 20 multi-frame callstack sampling profiler + hotspot fold/report formatter (`kernel/diag/profiler.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) landed alongside `perf_profile.{h,cpp}`; live PMU NMI hook remains follow-on.
 
 ### Tier 7 — the differentiator
 
@@ -1646,10 +1631,8 @@ done, it is merely written.
     cross-ABI ring, 0 leaked handles/fds) via `userland/apps/interop_elf_pe/`,
     `smoke=linux`, and `test_pe_elf_interop_contract` (including 3-stage
     concurrent `ELF->PE->ELF` / `PE->ELF->PE` and `EPIPE` cascade).
-60. **Hypervisor.** [dep: 23] Run Linux/Windows guests; `tools/vmm` already
-    drives WHP on the host side.
-61. **Package manager / installer**, **multi-user + fast switching**,
-    **remote desktop**, **accessibility** (screen reader), **i18n**.
+60. **Hypervisor & AArch64 core** — Wave 20 lands freestanding Intel VT-x VMCS + AMD-V VMCB validation/exit decoding + 4-level EPT/NPT guest-physical page-table mapper (`kernel/virt/{vmx_svm,ept_npt}.{h,cpp}`, `[hypervisor-selftest] PASS`) and AArch64 GICv3/VMSAv8-64 4-level MMU/Generic Timer (`kernel/arch/aarch64/{gicv3,mmu_arm64,timer_arm64}.{h,cpp}`, `[aarch64-core-selftest] PASS`); live `VMXON`/`VMRUN` ring-0 execution and ARM64 boot bring-up remain follow-ons. [dep: 23]
+61. **Package manager / multi-user / remote desktop / accessibility / i18n** — Wave 20 lands freestanding multi-user session switching (`kernel/security/session_switch.{h,cpp}`), `duet-pkg` HMAC-verified index + SemVer solver (`kernel/fs/pkg_index.{h,cpp}`), RDP X.224/MCS + RLE-tile/input PDU codec (`kernel/net/rdp_proto.{h,cpp}`, `[multiuser-pkg-rdp-selftest] PASS`), AT-SPI screen reader (`kernel/accessibility/screen_reader.{h,cpp}`), IME (`kernel/drivers/input/ime.{h,cpp}`), and 5-locale catalog (`kernel/i18n/locale_table.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`); live userland daemon/network/compositor wiring remains follow-on.
 
 ### Standing rules for this backlog
 

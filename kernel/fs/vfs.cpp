@@ -7,6 +7,7 @@
 #include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "net/nfs.h"
 #include "net/smb2.h"
 #include "proc/process.h"
 #include "sync/spinlock.h"
@@ -544,6 +545,9 @@ bool FsTypeForVfsBackend(VfsBackend b, FsType* out_ft)
     case VfsBackend::Smb2:
         *out_ft = FsType::Smb2;
         return true;
+    case VfsBackend::Nfs3:
+        *out_ft = FsType::Nfs3;
+        return true;
     case VfsBackend::Ramfs:
     case VfsBackend::Invalid:
     default:
@@ -601,6 +605,14 @@ bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget
         out_target->backend = VfsBackend::Smb2;
         out_target->handle = me->block_handle;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Nfs3:
+        if (me->block_handle == net::nfs::kNfsInvalidHandle)
+        {
+            return false;
+        }
+        out_target->backend = VfsBackend::Nfs3;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::Ramfs:
     default:
         return false;
@@ -653,6 +665,10 @@ bool VfsNodeIsDir(const VfsNode& n)
     {
         return n.smb2_is_dir;
     }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return n.nfs_is_dir;
+    }
     return false;
 }
 
@@ -691,6 +707,10 @@ bool VfsNodeIsFile(const VfsNode& n)
     {
         return !n.smb2_is_dir;
     }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return !n.nfs_is_dir;
+    }
     return false;
 }
 
@@ -728,6 +748,10 @@ u64 VfsNodeSize(const VfsNode& n)
     if (n.backend == VfsBackend::Smb2)
     {
         return n.smb2_is_dir ? 0 : n.smb2_size_bytes;
+    }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return n.nfs_is_dir ? 0 : n.nfs_size_bytes;
     }
     return 0;
 }
@@ -806,6 +830,43 @@ i32 VfsListDir(const VfsNode& dir_node, VfsDirEntry* out_entries, u32 max_entrie
         const i32 rc = net::smb2::Smb2ListDirStream(dir_node.smb2_mount_handle, subpath, cb, &ctx);
         return (rc < 0) ? -1 : static_cast<i32>(ctx.count);
     }
+    if (dir_node.backend == VfsBackend::Nfs3)
+    {
+        if (dir_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        const char* subpath = dir_node.backend_path;
+        struct NfsCollectCtx
+        {
+            VfsDirEntry* out;
+            u32 cap;
+            u32 count;
+        };
+        NfsCollectCtx ctx{out_entries, max_entries, 0u};
+        auto cb = [](const net::nfs::NfsDirEntry& e, void* cookie) -> bool
+        {
+            auto* c = static_cast<NfsCollectCtx*>(cookie);
+            if (c->count >= c->cap)
+            {
+                return false;
+            }
+            VfsDirEntry& dst = c->out[c->count++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            while (e.name[k] != '\0' && k < kVfsNameMax)
+            {
+                dst.name[k] = e.name[k];
+                ++k;
+            }
+            dst.name[k] = '\0';
+            dst.size_bytes = e.size_bytes;
+            dst.is_dir = e.is_dir;
+            return c->count < c->cap;
+        };
+        const i32 rc = net::nfs::NfsListDirStream(dir_node.nfs_mount_handle, subpath, cb, &ctx);
+        return (rc < 0) ? -1 : static_cast<i32>(ctx.count);
+    }
     return -1;
 }
 
@@ -855,6 +916,14 @@ i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_byt
         }
         return net::smb2::Smb2ReadFile(file_node.smb2_mount_handle, file_node.backend_path, offset, out_buf, max_bytes);
     }
+    if (file_node.backend == VfsBackend::Nfs3)
+    {
+        if (file_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        return net::nfs::NfsReadFile(file_node.nfs_mount_handle, file_node.backend_path, offset, out_buf, max_bytes);
+    }
     return -1;
 }
 
@@ -875,6 +944,14 @@ i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len
             return -1;
         }
         return net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false);
+    }
+    if (file_node.backend == VfsBackend::Nfs3)
+    {
+        if (file_node.backend_path[0] != '/' || file_node.nfs_read_only)
+        {
+            return -1;
+        }
+        return net::nfs::NfsWriteFile(file_node.nfs_mount_handle, file_node.backend_path, offset, data, len, false);
     }
     return -1;
 }
@@ -948,6 +1025,10 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
                     if (me->fs_type == FsType::Smb2 && out.backend == VfsBackend::Smb2)
                     {
                         out.smb2_read_only = out.smb2_read_only || me->read_only;
+                    }
+                    else if (me->fs_type == FsType::Nfs3 && out.backend == VfsBackend::Nfs3)
+                    {
+                        out.nfs_read_only = out.nfs_read_only || me->read_only;
                     }
                     return out;
                 }
@@ -1232,6 +1313,22 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
         }
         out_target->handle = root_node.smb2_mount_handle;
         out_target->read_only = root_node.smb2_read_only || m->read_only;
+        return VfsJoinSubtreePath(root_node.backend_path, path, path_max, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Nfs3)
+    {
+        if (root_node.backend_path[0] != '/')
+        {
+            return false;
+        }
+        const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(root_node.nfs_mount_handle);
+        if (m == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.nfs_mount_handle;
+        out_target->read_only = root_node.nfs_read_only || m->read_only;
         return VfsJoinSubtreePath(root_node.backend_path, path, path_max, out_target->backend_path,
                                   sizeof(out_target->backend_path));
     }

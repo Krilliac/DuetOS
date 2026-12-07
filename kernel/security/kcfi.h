@@ -1,0 +1,319 @@
+#pragma once
+
+#include "util/types.h"
+
+/*
+ * DuetOS — Kernel Control-Flow Integrity (KCFI) & KASAN Shadow Contract.
+ *
+ * Strictly disjoint from `duetos::mm::Poison*` (hardware-poison frame
+ * blacklist / slab canaries in `kernel/mm/poison.h`) and
+ * `duetos::debug::HotPatch*` (`kernel/debug/hot_patch.h`).
+ *
+ * Components:
+ *   1. KCFI indirect-call target verification (`KcfiRegistry`):
+ *      - Bounded registry (`kKcfiMaxTargets = 128`) mapping canonical
+ *        executable target VAs to 32-bit FNV-1a / Clang-style type hashes
+ *        and owning module IDs.
+ *      - Policy modes: `Enforce` (block + record), `Audit` (allow + record),
+ *        and `Disabled` (allow without recording).
+ *      - 32-entry circular fault ring (`KcfiViolationRecord`) and monotonic
+ *        statistics counters (`KcfiStats`).
+ *
+ *   2. KASAN 8:1 shadow-byte window (`KasanShadowWindow`):
+ *      - Covers up to 64 KiB of managed address space using an 8 KiB shadow
+ *        byte array (embedded inside the struct; allocate in static BSS,
+ *        never on a kernel stack frame).
+ *      - Exact 8:1 encoding: `0x00` = all 8 bytes accessible, `1..7` =
+ *        leading N bytes accessible (partial tail precision), `0xFA` = heap
+ *        redzone, `0xFB` = freed, `0xFC` = global redzone, `0xFD` = stack
+ *        redzone, `0xFE` = quarantine.
+ *      - Overflow-free span checks classifying `Ok`, `UseAfterFree`,
+ *        `OutOfBoundsRight`, `OutOfBoundsLeft`, `RedzoneHit`, and `Unmapped`.
+ *
+ * Context: freestanding C++23 (kernel + hosted CTest). No heap allocation;
+ * global wrappers serialize via spinlock and never log while holding a lock.
+ */
+
+namespace duetos::security::kcfi
+{
+
+// ---------------------------------------------------------------------------
+// KCFI constants & helpers
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kKcfiMaxTargets = 128u;
+inline constexpr u32 kKcfiViolationRingSize = 32u;
+
+inline constexpr u32 kKcfiFnv1aOffsetBasis = 0x811C9DC5u;
+inline constexpr u32 kKcfiFnv1aPrime = 0x01000193u;
+
+/// Compute a deterministic 32-bit FNV-1a type hash over a byte sequence.
+/// Used to derive Clang-style KCFI indirect-call type hashes from canonical
+/// function signature strings without runtime allocation.
+constexpr u32 KcfiTypeHashBytes(const u8* data, u32 len) noexcept
+{
+    if (data == nullptr || len == 0u)
+    {
+        return 0u;
+    }
+    u32 hash = kKcfiFnv1aOffsetBasis;
+    for (u32 i = 0u; i < len; ++i)
+    {
+        hash ^= static_cast<u32>(data[i]);
+        hash *= kKcfiFnv1aPrime;
+    }
+    return (hash == 0u) ? 1u : hash;
+}
+
+/// Compute a 32-bit FNV-1a type hash over a NUL-terminated signature string.
+constexpr u32 KcfiTypeHashString(const char* sig) noexcept
+{
+    if (sig == nullptr || sig[0] == '\0')
+    {
+        return 0u;
+    }
+    u32 hash = kKcfiFnv1aOffsetBasis;
+    for (u32 i = 0u; sig[i] != '\0'; ++i)
+    {
+        hash ^= static_cast<u32>(static_cast<u8>(sig[i]));
+        hash *= kKcfiFnv1aPrime;
+    }
+    return (hash == 0u) ? 1u : hash;
+}
+
+/// Returns true iff `va` is a canonical 48-bit x86_64 virtual address
+/// (either lower-half canonical or higher-half canonical).
+constexpr bool KcfiIsCanonicalVa(u64 va) noexcept
+{
+    const u64 top = va >> 47u;
+    return (top == 0ULL) || (top == 0x1FFFFULL);
+}
+
+enum class KcfiMode : u8
+{
+    Disabled = 0,
+    Audit = 1,
+    Enforce = 2,
+};
+
+enum class KcfiVerdict : u8
+{
+    Allowed = 0,
+    UnknownTarget = 1,
+    TypeHashMismatch = 2,
+    NonCanonicalTarget = 3,
+    NotExecutable = 4,
+};
+
+const char* KcfiModeName(KcfiMode mode) noexcept;
+const char* KcfiVerdictName(KcfiVerdict verdict) noexcept;
+
+struct KcfiTargetEntry
+{
+    u64 target_va;
+    u32 type_hash;
+    u32 module_id;
+    bool executable;
+    bool active;
+    u8 reserved[6];
+};
+
+struct KcfiViolationRecord
+{
+    u64 target_va;
+    u64 caller_va;
+    u32 expected_type_hash;
+    u32 actual_type_hash;
+    u32 module_id;
+    u32 seq;
+    KcfiVerdict verdict;
+    KcfiMode mode_at_fault;
+    bool blocked;
+    u8 reserved[5];
+};
+
+struct KcfiStats
+{
+    u64 total_checks;
+    u64 allowed_calls;
+    u64 audit_logged_violations;
+    u64 enforced_blocks;
+    u64 unknown_target_faults;
+    u64 type_mismatch_faults;
+    u64 non_canonical_faults;
+    u64 not_executable_faults;
+    u32 registered_targets;
+    u32 violation_ring_count;
+};
+
+/// Bounded KCFI policy & target verification engine (~4.5 KiB).
+/// Store in static BSS or caller-managed storage — never on a kernel stack.
+struct KcfiRegistry
+{
+    KcfiTargetEntry targets[kKcfiMaxTargets];
+    KcfiViolationRecord violations[kKcfiViolationRingSize];
+    KcfiStats stats;
+    u64 exec_window_base;
+    u64 exec_window_size;
+    u32 violation_head;
+    u32 violation_seq;
+    KcfiMode mode;
+    u8 reserved[7];
+
+    void Reset(KcfiMode initial_mode = KcfiMode::Enforce) noexcept;
+    void SetMode(KcfiMode new_mode) noexcept;
+    KcfiMode Mode() const noexcept;
+
+    /// Optionally constrain executable targets to `[base_va, base_va + size_bytes)`.
+    /// Pass `(0, 0)` to disable the global window check and rely solely on
+    /// per-target `executable` bits.
+    bool SetExecutableWindow(u64 base_va, u64 size_bytes) noexcept;
+
+    /// Register a valid indirect-call target. Rejects zero/non-canonical VAs,
+    /// zero type hashes, duplicates, and full tables.
+    bool RegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable = true) noexcept;
+
+    bool UnregisterTarget(u64 target_va) noexcept;
+    u32 UnregisterModule(u32 module_id) noexcept;
+    bool SetTargetExecutable(u64 target_va, bool executable) noexcept;
+    const KcfiTargetEntry* LookupTarget(u64 target_va) const noexcept;
+
+    /// Verify an indirect call from `caller_va` to `target_va` expecting
+    /// `expected_type_hash`.
+    ///   - In `Disabled` mode: always returns `Allowed` without recording.
+    ///   - In `Audit` mode: records any fault into the violation ring with
+    ///     `blocked = false`, writes the underlying fault to `out_raw_verdict`
+    ///     if non-null, and returns `Allowed`.
+    ///   - In `Enforce` mode: records any fault with `blocked = true` and
+    ///     returns the fault verdict.
+    KcfiVerdict CheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va,
+                          KcfiVerdict* out_raw_verdict = nullptr) noexcept;
+
+    KcfiStats Stats() const noexcept;
+    u32 CopyViolations(KcfiViolationRecord* out, u32 max_count) const noexcept;
+    bool LatestViolation(KcfiViolationRecord* out) const noexcept;
+};
+
+// ---------------------------------------------------------------------------
+// Global thread-safe KCFI facade (backed by static BSS registry)
+// ---------------------------------------------------------------------------
+
+void KcfiInit(KcfiMode mode = KcfiMode::Enforce) noexcept;
+void KcfiSetMode(KcfiMode mode) noexcept;
+KcfiMode KcfiGetMode() noexcept;
+bool KcfiSetExecutableWindow(u64 base_va, u64 size_bytes) noexcept;
+bool KcfiRegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable = true) noexcept;
+bool KcfiUnregisterTarget(u64 target_va) noexcept;
+u32 KcfiUnregisterModule(u32 module_id) noexcept;
+bool KcfiSetTargetExecutable(u64 target_va, bool executable) noexcept;
+KcfiVerdict KcfiCheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va,
+                          KcfiVerdict* out_raw_verdict = nullptr) noexcept;
+KcfiStats KcfiGetStats() noexcept;
+u32 KcfiCopyViolations(KcfiViolationRecord* out, u32 max_count) noexcept;
+bool KcfiLatestViolation(KcfiViolationRecord* out) noexcept;
+
+// ---------------------------------------------------------------------------
+// KASAN 8:1 shadow-byte window contract
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kKasanShadowScaleShift = 3u;
+inline constexpr u32 kKasanGranuleBytes = 8u;
+inline constexpr u32 kKasanWindowBytes = 64u * 1024u;
+inline constexpr u32 kKasanShadowBytes = kKasanWindowBytes >> kKasanShadowScaleShift;
+
+inline constexpr u8 kKasanShadowAccessible = 0x00u;
+inline constexpr u8 kKasanShadowHeapRedzone = 0xFAu;
+inline constexpr u8 kKasanShadowFreed = 0xFBu;
+inline constexpr u8 kKasanShadowGlobalRedzone = 0xFCu;
+inline constexpr u8 kKasanShadowStackRedzone = 0xFDu;
+inline constexpr u8 kKasanShadowQuarantine = 0xFEu;
+
+enum class KasanAccessResult : u8
+{
+    Ok = 0,
+    UseAfterFree = 1,
+    OutOfBoundsRight = 2,
+    OutOfBoundsLeft = 3,
+    RedzoneHit = 4,
+    Unmapped = 5,
+};
+
+const char* KasanAccessResultName(KasanAccessResult result) noexcept;
+
+struct KasanFaultRecord
+{
+    u64 addr;
+    u64 access_size;
+    u32 seq;
+    KasanAccessResult result;
+    u8 shadow_tag;
+    bool is_write;
+    u8 reserved;
+};
+
+struct KasanStats
+{
+    u64 total_checks;
+    u64 ok_checks;
+    u64 uaf_faults;
+    u64 oob_right_faults;
+    u64 oob_left_faults;
+    u64 redzone_faults;
+    u64 unmapped_faults;
+    u64 poison_ops;
+    u64 unpoison_ops;
+};
+
+/// Bounded 8:1 KASAN shadow window (~8.2 KiB).
+/// Store in static BSS or caller-managed storage — never on a kernel stack.
+struct KasanShadowWindow
+{
+    u64 base_va;
+    u64 region_size;
+    u8 shadow[kKasanShadowBytes];
+    KasanStats stats;
+    KasanFaultRecord last_fault;
+    u32 fault_seq;
+    bool has_fault;
+    bool initialized;
+    u8 reserved[2];
+
+    /// Initialize a managed region `[base_va, base_va + region_size)` where
+    /// `base_va` and `region_size` are 8-byte aligned and
+    /// `0 < region_size <= kKasanWindowBytes`.
+    bool Init(u64 base, u64 size = kKasanWindowBytes, u8 initial_tag = kKasanShadowHeapRedzone) noexcept;
+    void Reset() noexcept;
+
+    /// Poison `[addr, addr + size)` with `poison_tag` (must be >= 0x08).
+    bool PoisonRange(u64 addr, u64 size, u8 poison_tag) noexcept;
+
+    /// Unpoison `[addr, addr + size)` with exact 1..7 byte partial-tail
+    /// precision. `addr` must be 8-byte aligned within the managed window.
+    bool UnpoisonRange(u64 addr, u64 size) noexcept;
+
+    /// Verify a memory access of `access_size` bytes at `addr`.
+    KasanAccessResult CheckAccess(u64 addr, u64 access_size, bool is_write) noexcept;
+
+    u8 ReadShadowByte(u64 addr, bool* out_valid = nullptr) const noexcept;
+    KasanStats Stats() const noexcept;
+    bool LastFault(KasanFaultRecord* out) const noexcept;
+    u64 BaseVa() const noexcept;
+    u64 RegionSize() const noexcept;
+    bool IsInitialized() const noexcept;
+};
+
+// ---------------------------------------------------------------------------
+// Global thread-safe KASAN shadow facade (backed by static BSS window)
+// ---------------------------------------------------------------------------
+
+bool KasanInitWindow(u64 base_va, u64 region_size = kKasanWindowBytes,
+                     u8 initial_tag = kKasanShadowHeapRedzone) noexcept;
+void KasanResetWindow() noexcept;
+bool KasanPoisonRange(u64 addr, u64 size, u8 poison_tag) noexcept;
+bool KasanUnpoisonRange(u64 addr, u64 size) noexcept;
+KasanAccessResult KasanCheckAccess(u64 addr, u64 access_size, bool is_write) noexcept;
+u8 KasanReadShadowByte(u64 addr, bool* out_valid = nullptr) noexcept;
+KasanStats KasanGetStats() noexcept;
+bool KasanGetLastFault(KasanFaultRecord* out) noexcept;
+
+} // namespace duetos::security::kcfi

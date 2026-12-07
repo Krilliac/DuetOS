@@ -126,6 +126,7 @@ enum class VfsBackend : u8
     Ntfs = 6,   ///< NTFS read-only tier (Windows interop); fs::ntfs::*
     Exfat = 7,  ///< exFAT read-only tier (root dir only); fs::exfat::*
     Smb2 = 8,   ///< SMB2/SMB3 network share; net::smb2::*
+    Nfs3 = 9,   ///< ONC-RPC v2 / NFSv3 network export; net::nfs::*
 };
 
 /// Resolved node — backend-tagged. Storage is by-value so the
@@ -189,6 +190,13 @@ struct VfsNode
     u64 smb2_size_bytes;
     bool smb2_is_dir;
     bool smb2_read_only;
+    /// NFSv3-backed nodes — mount registry handle (`1..kNfsMaxMounts`)
+    /// plus snapshotted size and directory flag. Canonical export-relative path
+    /// lives in `backend_path`.
+    u32 nfs_mount_handle;
+    u64 nfs_size_bytes;
+    bool nfs_is_dir;
+    bool nfs_read_only;
     /// Canonical volume-relative absolute path within this node's backend
     /// (e.g. "/", "/SANDBOX", "/sub/dir"; for RamVol mirrors `ramvol_path`).
     /// Populated by mount/VFS lookups so subtree-rooted path mapping and
@@ -221,21 +229,21 @@ struct VfsDirEntry
 };
 
 /// Enumerate directory entries from a resolved `VfsNode` directory.
-/// Currently dispatches `VfsBackend::Ramfs` and `VfsBackend::Smb2`
-/// (`duetos::net::smb2::Smb2ListDirStream`). Returns entry count written
-/// (clamped to `max_entries`), or `-1` on error / non-directory / unsupported backend.
+/// Currently dispatches `VfsBackend::Ramfs`, `VfsBackend::Smb2`, and
+/// `VfsBackend::Nfs3`. Returns entry count written (clamped to `max_entries`),
+/// or `-1` on error / non-directory / unsupported backend.
 i32 VfsListDir(const VfsNode& dir_node, VfsDirEntry* out_entries, u32 max_entries);
 
 /// Resolve `path` from `root` via `VfsResolve` and enumerate its directory entries.
 i32 VfsListDir(const RamfsNode* root, const char* path, u64 path_max, VfsDirEntry* out_entries, u32 max_entries);
 
 /// Read up to `max_bytes` from a resolved regular-file `VfsNode` starting at `offset`.
-/// Dispatches `VfsBackend::Ramfs` and `VfsBackend::Smb2` (`net::smb2::Smb2ReadFile`).
+/// Dispatches `VfsBackend::Ramfs`, `VfsBackend::Smb2`, and `VfsBackend::Nfs3`.
 /// Returns bytes read, or `-1` on error / non-file / unsupported backend.
 i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_bytes);
 
 /// Write `len` bytes to a resolved regular-file `VfsNode` starting at `offset`.
-/// Dispatches `VfsBackend::Smb2` (`net::smb2::Smb2WriteFile`). Returns bytes
+/// Dispatches `VfsBackend::Smb2` and `VfsBackend::Nfs3`. Returns bytes
 /// written, or `-1` on error / read-only / unsupported backend.
 i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len);
 

@@ -11,6 +11,7 @@
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "net/nfs.h"
 #include "net/smb2.h"
 #include "util/string.h"
 
@@ -84,6 +85,8 @@ const char* FsTypeName(FsType t)
         return "exfat";
     case FsType::Smb2:
         return "smb2";
+    case FsType::Nfs3:
+        return "nfs3";
     }
     return "unknown";
 }
@@ -108,7 +111,7 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
         }
     }
     else if ((fs_type != FsType::DuetFs && block_handle == drivers::storage::kBlockHandleInvalid) ||
-             ((fs_type == FsType::Exfat || fs_type == FsType::Smb2) && block_handle == 0))
+             ((fs_type == FsType::Exfat || fs_type == FsType::Smb2 || fs_type == FsType::Nfs3) && block_handle == 0))
     {
         return kInvalidMountId;
     }
@@ -159,6 +162,14 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
             else if (fs_type == FsType::Smb2)
             {
                 const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
+                if (m != nullptr && m->read_only)
+                {
+                    g_mounts[i].read_only = true;
+                }
+            }
+            else if (fs_type == FsType::Nfs3)
+            {
+                const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(block_handle);
                 if (m != nullptr && m->read_only)
                 {
                     g_mounts[i].read_only = true;
@@ -290,6 +301,30 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
         return kInvalidMountId;
     }
     const MountId id = VfsMount(mount_point, FsType::Smb2, smb2_handle);
+    if (id == kInvalidMountId)
+    {
+        return kInvalidMountId;
+    }
+    g_mounts[id].read_only = read_only || m->read_only;
+    return id;
+}
+
+MountId VfsMountNfsExport(const char* mount_point, u32 nfs_handle, bool read_only)
+{
+    if (!ValidMountPoint(mount_point) || nfs_handle == net::nfs::kNfsInvalidHandle)
+    {
+        return kInvalidMountId;
+    }
+    if (VfsMountFind(mount_point) != nullptr)
+    {
+        return kInvalidMountId;
+    }
+    const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(nfs_handle);
+    if (m == nullptr)
+    {
+        return kInvalidMountId;
+    }
+    const MountId id = VfsMount(mount_point, FsType::Nfs3, nfs_handle);
     if (id == kInvalidMountId)
     {
         return kInvalidMountId;
@@ -1497,6 +1532,86 @@ bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
 
 constinit VfsBackendOps g_smb2_ops = {&Smb2Lookup, &Smb2LookupFromNode};
 
+bool Nfs3Lookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    if (subpath == nullptr || out_node == nullptr || block_handle == net::nfs::kNfsInvalidHandle)
+    {
+        return false;
+    }
+    if (!VfsPathComponentsWithinMax(subpath, 4096u))
+    {
+        return false;
+    }
+    const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(block_handle);
+    if (m == nullptr)
+    {
+        return false;
+    }
+    net::nfs::NfsDirEntry entry{};
+    if (!net::nfs::NfsStatPath(block_handle, subpath, &entry))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    ResetVfsNode(out);
+    out->backend = VfsBackend::Nfs3;
+    out->nfs_mount_handle = block_handle;
+    out->nfs_size_bytes = entry.size_bytes;
+    out->nfs_is_dir = entry.is_dir;
+    out->nfs_read_only = m->read_only;
+    SetBackendPathCanonical(out, subpath);
+    if (out->backend_path[0] != '/')
+    {
+        ResetVfsNode(out);
+        return false;
+    }
+    return true;
+}
+
+bool Nfs3LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
+{
+    if (root_node_ptr == nullptr || rel_path == nullptr || rel_path_max == 0 || out_node == nullptr)
+    {
+        return false;
+    }
+    const auto* root = static_cast<const VfsNode*>(root_node_ptr);
+    if (root->backend != VfsBackend::Nfs3 || !root->nfs_is_dir ||
+        root->nfs_mount_handle == net::nfs::kNfsInvalidHandle || root->backend_path[0] != '/')
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(rel_path, rel_path_max) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(root->nfs_mount_handle);
+    if (m == nullptr)
+    {
+        return false;
+    }
+    char joined[sizeof(VfsNode::backend_path)];
+    if (!VfsJoinSubtreePath(root->backend_path, rel_path, rel_path_max, joined, sizeof(joined)) || joined[0] != '/')
+    {
+        return false;
+    }
+    net::nfs::NfsDirEntry entry{};
+    if (!net::nfs::NfsStatPath(root->nfs_mount_handle, joined, &entry))
+    {
+        return false;
+    }
+    auto* out = static_cast<VfsNode*>(out_node);
+    ResetVfsNode(out);
+    out->backend = VfsBackend::Nfs3;
+    out->nfs_mount_handle = root->nfs_mount_handle;
+    out->nfs_size_bytes = entry.size_bytes;
+    out->nfs_is_dir = entry.is_dir;
+    out->nfs_read_only = root->nfs_read_only || m->read_only;
+    StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+    return true;
+}
+
+constinit VfsBackendOps g_nfs3_ops = {&Nfs3Lookup, &Nfs3LookupFromNode};
+
 } // namespace
 
 const VfsBackendOps* VfsBackendForFsType(FsType t)
@@ -1533,6 +1648,9 @@ const VfsBackendOps* VfsBackendForFsType(FsType t)
     case FsType::Smb2:
         // SMB2/SMB3 network share backend (`net::smb2::*`).
         return &g_smb2_ops;
+    case FsType::Nfs3:
+        // ONC-RPC v2 / NFSv3 network export backend (`net::nfs::*`).
+        return &g_nfs3_ops;
     case FsType::Ramfs:
     default:
         return nullptr;

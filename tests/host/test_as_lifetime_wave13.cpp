@@ -24,6 +24,7 @@
 #include "subsystems/win32/section.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -1015,7 +1016,14 @@ struct ModelForkScheduler
                 ++resched_ipi_count;
             }
             ++yield_count;
-            std::this_thread::yield();
+            if (max_yields > 32u && (attempt & 15u) == 15u)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            else
+            {
+                std::this_thread::yield();
+            }
         }
         ResumeSiblings(out_set);
         return duetos::sched::ForkQuiesceStatus::TimedOut;

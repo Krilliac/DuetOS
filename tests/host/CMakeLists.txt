@@ -3137,3 +3137,169 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp"
 )
 
+# Wave 20 Track 1: ONC-RPC v2 / XDR + NFSv3 + MOUNT v3 Client & Bounded Mount Registry.
+add_host_test(nfs_client_wave20)
+target_compile_definitions(test_nfs_client_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_nfs_client_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/nfs.cpp"
+)
+
+# Wave 20 Track 2: Per-Volume / Per-UID Disk Quota Accounting & Enforcement.
+add_host_test(disk_quotas_wave20)
+target_compile_definitions(test_disk_quotas_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_disk_quotas_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+)
+
+# Wave 20 Track 3: TPM 2.0 CRB Transport, ACPI TPM2 Parser, PCR Bank + Quote, & Sealed Envelope.
+add_host_test(tpm_crb_wave20)
+target_compile_definitions(test_tpm_crb_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_tpm_crb_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# Wave 20 Track 4: KCFI Indirect-Call Policy, KASAN 8:1 Shadow, & Atomic Kernel Live-Patch Ledger.
+add_host_test(kcfi_livepatch_wave20)
+target_compile_definitions(test_kcfi_livepatch_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_kcfi_livepatch_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/livepatch.cpp"
+)
+
+# Wave 20 Track 5: Freestanding Real-Time Scheduler Policy & Hierarchical cgroup v2 Controller.
+add_host_test(rt_cgroup_wave20)
+target_compile_definitions(test_rt_cgroup_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_rt_cgroup_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+)
+
+# Wave 20 Track 6: Process Checkpoint/Restore Binary Codec & Multi-Frame Callstack Sampling Profiler.
+add_host_test(checkpoint_profiler_wave20)
+target_compile_definitions(test_checkpoint_profiler_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_checkpoint_profiler_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/checkpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/profiler.cpp"
+)
+
+# Wave 20 Track 7: Win32 UI Controls (MenuBar/Accelerators, Modal Dialog, Scrollbar Math) & Thread Queue Router.
+add_host_test(win32_controls_wave20)
+target_compile_definitions(test_win32_controls_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_win32_controls_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/win32_controls.cpp"
+)
+
+# Wave 20 Track 8: Freestanding Direct2D Fixed-Point 2D Software Rasterizer & DirectWrite Text Layout/Hit-Testing.
+add_host_test(d2d_dwrite_wave20)
+target_compile_definitions(test_d2d_dwrite_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_d2d_dwrite_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+)
+
+# Wave 20 Track 9: Precision Touchpad (HID Usage Page 0x0D / PTP) Tracker, Palm Rejection, & Gestures.
+add_host_test(touchpad_gestures_wave20)
+target_compile_definitions(test_touchpad_gestures_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_touchpad_gestures_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/touchpad.cpp"
+)
+
+# Wave 20 Track 10: UVC 1.1/1.5 VC+VS/Probe-Commit/Payload, USB Printer Class (0x07), & RFC 8010/8011 IPP.
+add_host_test(uvc_printer_ipp_wave20)
+target_compile_definitions(test_uvc_printer_ipp_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_uvc_printer_ipp_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/uvc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_printer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipp.cpp"
+)
+
+# Wave 20 Track 11: SD/MMC SDHCI v3/v4 State Machine & ADMA2 + USB4 Connection Manager.
+add_host_test(sdhci_usb4_wave20)
+target_compile_definitions(test_sdhci_usb4_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_sdhci_usb4_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb4.cpp"
+)
+
+# Wave 20 Track 12: Freestanding Intel VT-x VMCS, AMD-V VMCB, & 4-Level EPT/NPT Hypervisor Core.
+add_host_test(hypervisor_vmx_svm_wave20)
+target_compile_definitions(test_hypervisor_vmx_svm_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_hypervisor_vmx_svm_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmx_svm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/ept_npt.cpp"
+)
+
+# Wave 20 Track 13: AArch64 Core (GICv3, VMSAv8-64 4-Level 4 KiB MMU, & ARMv8 Generic Timer).
+add_host_test(aarch64_core_wave20)
+target_compile_definitions(test_aarch64_core_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_aarch64_core_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/gicv3.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/mmu_arm64.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/aarch64/timer_arm64.cpp"
+)
+
+# Wave 20 Track 14: Freestanding POSIX PTY Master/Slave Pair Subsystem & ConsoleMux Bridge.
+add_host_test(pty_terminal_wave20)
+target_compile_definitions(test_pty_terminal_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_pty_terminal_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+)
+
+# Wave 20 Track 15: I18N Locale Catalog, Dead-Key/Romaji->Kana IME, & Accessibility Screen Reader.
+add_host_test(i18n_ime_a11y_wave20)
+target_compile_definitions(test_i18n_ime_a11y_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_i18n_ime_a11y_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+)
+
+# Wave 20 Track 16: Multi-User Fast Session Switching, duet-pkg Signed Index & SemVer Solver, & RDP Tile/Input Codec.
+add_host_test(multiuser_pkg_rdp_wave20)
+target_compile_definitions(test_multiuser_pkg_rdp_wave20 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_multiuser_pkg_rdp_wave20
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+)
+
+

@@ -25,6 +25,7 @@
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "acpi/ec.h"
+#include "arch/aarch64/timer_arm64.h"
 #include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cet.h"
@@ -94,11 +95,13 @@
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/touchpad.h"
 #include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/iommu/ivrs.h"
 #include "drivers/tpm/tpm.h"
+#include "drivers/tpm/tpm_crb.h"
 #include "drivers/tpm/tpm_measure.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
@@ -121,7 +124,9 @@
 #include "net/drsh/drsh.h"
 #include "net/cookies.h"
 #include "net/http.h"
+#include "net/ipp.h"
 #include "net/net_adv_selftest.h"
+#include "net/nfs.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/bt_stack_selftest.h"
@@ -170,6 +175,7 @@
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/usb_class_desc.h"
+#include "drivers/usb/usb4.h"
 #include "drivers/usb/msc_scsi.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
@@ -182,6 +188,7 @@
 #include "net/tls.h"
 #include "net/tls_socket.h"
 #include "net/wireguard.h"
+#include "subsystems/graphics/d2d_dwrite.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
 #include "drivers/storage/ahci.h"
@@ -198,6 +205,7 @@
 #include "fs/installer.h"
 #include "fs/io_uring.h"
 #include "fs/ntfs.h"
+#include "fs/quota.h"
 #include "fs/updater.h"
 #include "apps/calculator.h"
 #include "apps/about.h"
@@ -243,6 +251,8 @@
 #include "apps/terminal.h"
 #include "apps/trash.h"
 #include "web/js/engine.h"
+#include "accessibility/screen_reader.h"
+#include "drivers/tty/pty.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
@@ -304,6 +314,7 @@
 #include "diag/gdb_server.h"
 #include "diag/minidump.h"
 #include "diag/perf_profile.h"
+#include "diag/profiler.h"
 #include "diag/fma/diagnose.h"
 #include "diag/hung_task.h"
 #include "diag/kstat.h"
@@ -353,6 +364,7 @@
 #include "security/login.h"
 #include "core/boot_cmdline.h"
 #include "core/init.h"
+#include "core/livepatch.h"
 #include "core/menu_dispatch.h"
 #include "core/panic.h"
 #include "core/serial_input.h"
@@ -360,6 +372,7 @@
 #include "core/service_bootstrap_live.h"
 #include "core/session_restore.h"
 #include "syscall/cap_gate.h"
+#include "proc/cgroup.h"
 #include "proc/process.h"
 #include "util/random.h"
 #include "security/domain_dump.h"
@@ -389,6 +402,7 @@
 #include "subsystems/win32/nt_coverage.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/token_syscall.h"
+#include "subsystems/win32/win32_controls.h"
 #include "subsystems/win32/window_syscall.h"
 #include "loader/apiset_static.h"
 #include "loader/sxs_dll.h"
@@ -397,6 +411,7 @@
 #include "loader/elf_loader.h"
 #include "shell/shell.h"
 #include "syscall/syscall.h"
+#include "virt/vmx_svm.h"
 #include "mm/kheap.h"
 #include "mm/slab.h"
 #include "mm/kstack.h"
@@ -415,6 +430,7 @@
 #include "security/pentest_gui.h"
 #include "security/policy.h"
 #include "security/purple_team.h"
+#include "security/session_switch.h"
 #include "test/smoke_profile.h"
 #include "core/boot_bringup.h"
 
@@ -720,11 +736,13 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     duetos::arch::CpuMitigationsProbe();
     duetos::arch::CetProbe();
     DUETOS_BOOT_SELFTEST(duetos::arch::CetSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::arch::aarch64::Aarch64CoreSelfTest());
     duetos::arch::FpuInit();
     duetos::arch::AsmEntryAnchorReport();
 
     SerialWrite("[boot] Detecting hypervisor.\n");
     duetos::arch::HypervisorProbe();
+    DUETOS_BOOT_SELFTEST(duetos::virt::HypervisorSelfTest());
 
     // The MSR sensor probes (thermal / RAPL / cpufreq) used to run
     // here. They now PROBE their MSRs through `arch::ReadMsrSafe`
@@ -793,6 +811,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
 
     SerialWrite("[boot] Exercising process / capability helpers.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::ProcessSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::RtCgroupSelfTest());
 
     SerialWrite("[boot] Exercising PE app-compat sidecar parser.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::compat::SelfTest());
@@ -1424,6 +1443,7 @@ void BootBringupMemPaging()
         {
             SerialWrite("[boot] WARN: hot-patch self-test failed — see serial log\n");
         }
+        DUETOS_BOOT_SELFTEST(duetos::core::livepatch::KcfiLivePatchSelfTest());
     }
 
 #ifdef DUETOS_GDB_DEMO
@@ -1614,6 +1634,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // kernel/drivers/tpm/tpm_wire.h for what is deliberately refused.
     duetos::drivers::tpm::TpmInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::TpmSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::crb::TpmCrbSelfTest());
 
     // Measured boot as a LOCAL tripwire: extend PCR 8/9 with what
     // actually booted, fold PCR 0..9 into one digest, and compare it
@@ -2154,6 +2175,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                               []()
                                               {
                                                   duetos::diag::PerfProfileSelfTest();
+                                                  duetos::diag::profiler::CheckpointProfilerSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
         // RCU (plan B1.4) — quiescent-state read-copy-update keyed
@@ -2589,10 +2611,13 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::hid::HidSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::HidKeyboardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::GamepadSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbAudioSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::ipp::UvcPrinterIppSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::xhci::HotplugRecoverySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::SdhciUsb4SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::msc::MscSelfTest());
 
     // ath9k_htc USB Wi-Fi adapters (AR9271 / AR7010 family) are the
@@ -2723,7 +2748,9 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::subsystems::graphics::GraphicsIcdInit();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::GraphicsIcdSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::spirv::SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dDwriteSelfTest());
     duetos::subsystems::win32::GdiInit();
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::Win32ControlsSelfTest());
 
     SerialWrite("[boot] Bringing up block device layer.\n");
     duetos::drivers::storage::BlockLayerInit();
@@ -2786,6 +2813,7 @@ void BootBringupDevices(bool force_net_smoke)
 
     DUETOS_BOOT_SELFTEST(duetos::fs::TmpFsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::RamVolSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::quota::QuotaSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
     duetos::fs::gpt::GptProbeAllBlockDevices();
@@ -2866,6 +2894,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::smb2::Smb2SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::nfs::NfsSelfTest());
     // Cookie jar: Set-Cookie parse, domain/path/expiry/secure/host-only
     // matching, eviction, and same-name overwrite. In-memory only; disk
     // round-trip requires a live FAT32 volume (GAP'd from the self-test).
@@ -4548,6 +4577,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
     duetos::drivers::video::SplashAdvancePhase("auth ready");
 
     // Shell welcome + initial prompt. Landing here after every
@@ -4556,8 +4586,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // output, then their own typing cursor.
     duetos::core::ShellInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::ConsoleSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tty::PtySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has

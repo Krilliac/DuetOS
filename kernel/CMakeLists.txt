@@ -95,7 +95,7 @@ list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^rust/(target|cargo-targ
 # does not yet build into a runnable kernel. Exclude from the
 # x86_64 kernel image; the assemble-verify rule below proves the
 # files are valid AArch64 without trying to link a kernel.
-list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/")
+list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/.*\\.S$")
 
 # security/stack_canary.cpp provides __stack_chk_fail and the
 # RandomizeStackCanary helper. The latter updates the cookie at
