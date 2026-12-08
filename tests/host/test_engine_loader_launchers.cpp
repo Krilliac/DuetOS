@@ -61,6 +61,17 @@ std::string ReadRepoFile(const char* rel_path)
     return oss.str();
 }
 
+void CopyBoundedCString(char* dst, std::size_t cap, const char* src)
+{
+    if (dst == nullptr || cap == 0)
+        return;
+    const std::size_t src_len = (src != nullptr) ? std::strlen(src) : 0;
+    const std::size_t copy_len = src_len < cap - 1 ? src_len : cap - 1;
+    if (copy_len > 0)
+        std::memcpy(dst, src, copy_len);
+    dst[copy_len] = '\0';
+}
+
 } // namespace
 
 // Minimal host stubs required to compile `kernel/drivers/video/start_menu_apps.cpp`.
@@ -110,7 +121,7 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     if (p == "APPS" || p == "/APPS")
     {
         std::memset(out, 0, sizeof(*out));
-        std::strncpy(out->name, "APPS", sizeof(out->name) - 1);
+        CopyBoundedCString(out->name, sizeof(out->name), "APPS");
         out->attributes = 0x10;
         out->first_cluster = 2;
         return true;
@@ -118,7 +129,7 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     if (p == "APPS/SAMPLE.MNF")
     {
         std::memset(out, 0, sizeof(*out));
-        std::strncpy(out->name, "SAMPLE.MNF", sizeof(out->name) - 1);
+        CopyBoundedCString(out->name, sizeof(out->name), "SAMPLE.MNF");
         out->attributes = 0x20;
         out->first_cluster = 3;
         out->size_bytes = 1;
@@ -145,7 +156,7 @@ u32 Fat32ListDirByCluster(const Volume* v, u32, DirEntry* out, u32 cap)
     for (size_t i = 0; i < g_fake_apps_files.size() && n < cap; ++i)
     {
         std::memset(&out[n], 0, sizeof(out[n]));
-        std::strncpy(out[n].name, g_fake_apps_files[i].name.c_str(), sizeof(out[n].name) - 1);
+        CopyBoundedCString(out[n].name, sizeof(out[n].name), g_fake_apps_files[i].name.c_str());
         out[n].attributes = 0x20;
         out[n].first_cluster = static_cast<u32>(100 + i);
         out[n].size_bytes = static_cast<u32>(g_fake_apps_files[i].body.size());

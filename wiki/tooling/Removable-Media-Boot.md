@@ -149,6 +149,8 @@ handoff work).
 
 `BootSafetyPolicyParse` (`kernel/core/boot_safety_policy.h`) parses `hw-safe=1` (safe GPU + no disk writes + `iommu=off`), `nomodeset`/`nomodeset=1` (GOP read-only display fallback), `no-disk-write`/`no-disk-write=1` (blocks non-RAM persistent storage writes across `block`, `nvme`, `ahci`, `virtio_blk`, `sdhci_blk`, `fat32`, `duetfs` root-seed, `klog_persist`, and `screenshot`), `duetos-hw-probe=1`, and `iommu=off|passthrough|strict`. Offline/DRSH recon analysis lives in `tools/hw-recon/duetos-baremetal-recon.sh` (parsing `[hw-probe]` logs from `--log`, `--usb-log-dir`, `--log-image`, or read-only `--host` DRSH).
 
+Wave 24 hardened device-path/symlink/FIFO guards across `make-usb-profiles.sh` and `duetos-baremetal-recon.sh`, fixed 6 recon log-classification bugs (ACPI absent-table filtering, `pci.cpp` BAR/ReBAR decoding, Node1/Main/QEMU platform detection, `no-disk-write=1` zero-write confirmation), and added automated regular-file-only verification in `tools/test/usb-profiles-smoke.sh` (builds all 4 images, checks GPT/ESP/DUETLOGS/GRUB/UEFI via `mtools`/`parted`, boots a temp copy of `duetos-probe.img` under OVMF QEMU, and runs `duetos-baremetal-recon.sh` on both serial and `--log-image`) and `tools/test/test-usb-profiles-contract.py`. Physical bare-metal USB boot on Node1 and Main remains `[HW-GATED]`.
+
 ## Related pages
 
 - [Daily-Driver Readiness](../reference/Daily-Driver-Readiness.md)

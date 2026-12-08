@@ -1,6 +1,6 @@
 #include "drivers/video/gui_send_service.h"
 
-#if defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
 #include <atomic>
 #endif
 
@@ -15,7 +15,7 @@ u64 g_next_gui_send_service_incarnation = 1;
 
 u64 AtomicLoadServiceIncarnation(u64* value)
 {
-#if defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
     return std::atomic_ref<u64>(*value).load(std::memory_order_relaxed);
 #else
     return __atomic_load_n(value, __ATOMIC_RELAXED);
@@ -24,7 +24,7 @@ u64 AtomicLoadServiceIncarnation(u64* value)
 
 bool AtomicCompareExchangeServiceIncarnation(u64* value, u64* expected, u64 desired)
 {
-#if defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_HOST_TEST) || defined(_MSC_VER)
     return std::atomic_ref<u64>(*value).compare_exchange_weak(*expected, desired, std::memory_order_relaxed,
                                                               std::memory_order_relaxed);
 #else

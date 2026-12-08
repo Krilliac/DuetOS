@@ -10,6 +10,7 @@ PAGING_CPP = ROOT / "kernel" / "mm" / "paging.cpp"
 PAGING_H = ROOT / "kernel" / "mm" / "paging.h"
 KSTACK_CPP = ROOT / "kernel" / "mm" / "kstack.cpp"
 SCHED_CPP = ROOT / "kernel" / "sched" / "sched.cpp"
+SCHED_B2_POLICY_H = ROOT / "kernel" / "sched" / "sched_b2_policy.h"
 CONTEXT_SWITCH_S = ROOT / "kernel" / "sched" / "context_switch.S"
 
 
@@ -26,6 +27,7 @@ class TlbShootdownContractTest(unittest.TestCase):
         cls.paging_h = PAGING_H.read_text(encoding="utf-8")
         cls.kstack_cpp = KSTACK_CPP.read_text(encoding="utf-8")
         cls.sched_cpp = SCHED_CPP.read_text(encoding="utf-8")
+        cls.sched_b2_policy_h = SCHED_B2_POLICY_H.read_text(encoding="utf-8")
         cls.context_switch_s = CONTEXT_SWITCH_S.read_text(encoding="utf-8")
 
     def test_stack_frames_are_not_freed_before_confirmed_barrier(self) -> None:
@@ -129,9 +131,44 @@ class TlbShootdownContractTest(unittest.TestCase):
             "void SchedYield()",
         )
 
-        self.assertIn("sync::IrqFlags flags{.rflags = resumed_lock_rflags}", finish)
+        # SchedFinishTaskSwitch drains the 2-deep LIFO ctxsw lock stack and
+        # computes release RFLAGS via b2::EffectiveReleaseRflags(resumed_lock_rflags, ...):
+        # inner locks always keep IF masked, and only the outermost g_sched_lock
+        # release restores resumed_lock_rflags (unless inside a nested hard IRQ).
+        self.assertIn("locks_lifo[lock_count - 1u] == &g_sched_lock", finish)
+        inner_rflags = finish.index(
+            "b2::EffectiveReleaseRflags(resumed_lock_rflags, i, lock_count, hard_irq_depth)"
+        )
+        inner_release = finish.index(
+            "sync::SpinLockRelease(*locks_lifo[i], sync::IrqFlags{.rflags = rel_rflags})",
+            inner_rflags,
+        )
+        outer_rflags = finish.index(
+            "b2::EffectiveReleaseRflags(resumed_lock_rflags, lock_count - 1u, lock_count, hard_irq_depth)",
+            inner_release,
+        )
+        outer_release = finish.index(
+            "sync::SpinLockRelease(*locks_lifo[lock_count - 1u], sync::IrqFlags{.rflags = outer_rflags})",
+            outer_rflags,
+        )
+        self.assertLess(inner_rflags, inner_release)
+        self.assertLess(inner_release, outer_rflags)
+        self.assertLess(outer_rflags, outer_release)
         self.assertNotIn("flags{.rflags = pcpu->ctxsw_lock_flags}", finish)
+        self.assertNotIn("EffectiveReleaseRflags(pcpu->ctxsw_lock_flags", finish)
+        self.assertNotIn("EffectiveReleaseRflags(diag_flags", finish)
+        self.assertNotIn(".rflags = diag_flags", finish)
         self.assertIn("SchedFinishTaskSwitch(lock_flags.rflags);", handoff_tail)
+
+        policy = source_between(
+            self.sched_b2_policy_h,
+            "constexpr u64 EffectiveReleaseRflags(",
+            "constexpr u32 B2FreshTaskLockdepSeedCount(",
+        )
+        self.assertIn("const bool is_outermost = ((release_index_lifo + 1u) == total_locks);", policy)
+        self.assertIn("if (!is_outermost || hard_irq_depth != 0u)", policy)
+        self.assertIn("return resumed_rflags & ~kRflagsIfBit;", policy)
+        self.assertIn("return resumed_rflags;", policy)
 
         trampoline = source_between(
             self.context_switch_s,

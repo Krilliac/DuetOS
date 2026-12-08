@@ -14,6 +14,10 @@
 #include "util/soft_float.h"
 #include "util/string.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 /*
  * DuetOS — Vulkan ICD implementation, v0.
  *
@@ -296,15 +300,38 @@ struct DebugLabelEntry
 DebugLabelEntry g_debug_label_table[kMaxDebugLabels] = {};
 u32 g_debug_label_head = 0;
 
+#if defined(_MSC_VER)
+using AtomicFlag = long;
+inline bool AtomicFlagExchangeTrue(AtomicFlag* flag)
+{
+    return _InterlockedExchange(flag, 1L) != 0L;
+}
+inline void AtomicFlagStoreFalse(AtomicFlag* flag)
+{
+    _ReadWriteBarrier();
+    _InterlockedExchange(flag, 0L);
+}
+#else
+using AtomicFlag = bool;
+inline bool AtomicFlagExchangeTrue(AtomicFlag* flag)
+{
+    return __atomic_exchange_n(flag, true, __ATOMIC_ACQ_REL);
+}
+inline void AtomicFlagStoreFalse(AtomicFlag* flag)
+{
+    __atomic_store_n(flag, false, __ATOMIC_RELEASE);
+}
+#endif
+
 // One-shot logging keyed by entry point.  Enum + LogOnce
 // signature live in `graphics_vk_internal.h` so other TUs can
 // participate.  Storage lives here.
-bool g_logged[EpCount] = {};
+AtomicFlag g_logged[EpCount] = {};
 void LogOnce(EpId id, const char* name)
 {
     if (id < 0 || id >= EpCount)
         return;
-    if (__atomic_exchange_n(&g_logged[id], true, __ATOMIC_ACQ_REL))
+    if (AtomicFlagExchangeTrue(&g_logged[id]))
         return;
     // Hold the line guard across the 3-call chain so a concurrent
     // writer (net-smoke, a klog WARN) can't splice between the prefix,
@@ -384,7 +411,7 @@ struct DepthSurfaceEntry
 };
 
 DepthSurfaceEntry g_depth_surfaces[kMaxDepthSurfaces]{};
-bool g_depth_oom_logged = false;
+AtomicFlag g_depth_oom_logged = {};
 
 void FillDepthU16(u16* data, u64 count, u16 value)
 {
@@ -491,7 +518,7 @@ DepthSurfaceLease DepthSurfaceAcquireForTarget(VkImage key, u64 owner_pid, u32 w
     auto* new_data = static_cast<u16*>(mm::KMalloc(bytes));
     if (new_data == nullptr)
     {
-        if (!__atomic_exchange_n(&g_depth_oom_logged, true, __ATOMIC_ACQ_REL))
+        if (!AtomicFlagExchangeTrue(&g_depth_oom_logged))
             KLOG_WARN_V("subsystems/graphics", "depth surface alloc failed; depth test skipped", bytes);
         return {};
     }
@@ -654,7 +681,7 @@ void DepthSurfaceFreeAll()
         if (old_data != nullptr)
             mm::KFree(old_data);
     }
-    __atomic_store_n(&g_depth_oom_logged, false, __ATOMIC_RELEASE);
+    AtomicFlagStoreFalse(&g_depth_oom_logged);
 }
 
 u32 DepthSurfaceLiveCount()
@@ -2719,6 +2746,8 @@ VkResult VkGetPhysicalDeviceFormatProperties(VkPhysicalDevice phys, u32 format, 
     case kVkFormatR32G32B32A32Sfloat:
     case kVkFormatR8G8B8Unorm:
     case kVkFormatB8G8R8Unorm:
+    case kVkFormatR8G8B8A8Srgb:
+    case kVkFormatR5G6B5UnormPack16:
         out->linearTilingFeatures = baseline;
         out->optimalTilingFeatures = baseline;
         out->bufferFeatures = buffer_baseline;
@@ -2998,7 +3027,6 @@ void ReplayCopyImageToBuffer(const CmdRecord& op, u64 owner_pid)
 void ReplayBlitImage(const CmdRecord& op, u64 owner_pid)
 {
     using ::duetos::core::Sf32;
-    using ::duetos::core::Sf32Add;
     using ::duetos::core::Sf32Div;
     using ::duetos::core::Sf32FromBits;
     using ::duetos::core::Sf32FromU32;
@@ -3578,7 +3606,10 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             st.bound_pipeline = op.pipeline;
             break;
         case CmdOp::BindDescriptorSets:
-            st.bound_descriptor_set = op.descriptor_set;
+            if (op.descriptor_set_index < spirv::Program::kMaxDescriptorSets)
+                st.bound_descriptor_sets[op.descriptor_set_index] = op.descriptor_set;
+            if (op.descriptor_set_index == 0u)
+                st.bound_descriptor_set = op.descriptor_set;
             break;
         case CmdOp::WaitEvents:
         case CmdOp::BeginQuery:
@@ -4386,7 +4417,7 @@ bool LeakCheckHandlePools()
         "image-view",      "buffer",          "device-memory", "fence",       "semaphore",    "descriptor-set-layout",
         "descriptor-pool", "descriptor-set",  "surface",       "swapchain",   "sampler",      "event",
         "pipeline-cache",  "query-pool"};
-    constexpr u32 n = sizeof(pools) / sizeof(pools[0]);
+    constexpr u32 n = static_cast<u32>(sizeof(pools) / sizeof(pools[0]));
     u32 leaked_live = 0;
     const char* leaked_name = nullptr;
     {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "power/s0ix_state.h"
 #include "util/types.h"
 
 /*
@@ -170,6 +171,32 @@ SuspendOutcome PowerSuspendCheck(SuspendMode* out_mode = nullptr);
 /// Enter S3. Returns `Cycled` only when the machine actually slept
 /// and came back through the wake trampoline.
 SuspendOutcome PowerSuspendToRam();
+
+/// Current S0ix Modern Standby state machine phase.
+S0ixState PowerS0ixState();
+
+/// Snapshot of cumulative S0ix residency, veto, rollback, and wake telemetry.
+S0ixResidencyStats PowerS0ixStats();
+
+/// Configure the platform S0ix state machine (LPS0 _DSM vendor/mask, MWAIT
+/// hint plan, and spurious-wake retry budget).
+void PowerS0ixConfigure(const S0ixConfig& cfg);
+
+/// Update the default S0ix wake-source mask (RTC, PowerButton, Lid,
+/// Keyboard/HID, Network WoL, EC `_Qxx`). Returns false on empty mask.
+bool PowerS0ixSetWakeMask(u32 wake_mask);
+
+/// Register a device for S0ix Modern Standby quiesce/resume tracking.
+bool PowerS0ixRegisterDevice(const char* name, S0ixDeviceVerdict (*quiesce)(void* ctx), void (*resume)(void* ctx),
+                             void* ctx = nullptr);
+
+/// Register a permanent S0ix veto naming the blocking driver and reason.
+bool PowerS0ixVeto(const char* name, const char* reason);
+
+/// Enter S0ix Modern Standby (`Active -> ScreenOff -> Lps0Entry -> DeepIdle ->
+/// Lps0Exit -> Active`) when FADT advertises `LOW_POWER_S0_IDLE_CAPABLE`.
+/// Leaves existing S3 `PowerSuspendToRam()` semantics completely untouched.
+S0ixOutcome PowerEnterS0ix(u32 wake_mask = kS0ixUseConfiguredWakeMask, const S0ixPlatformHooks* hooks = nullptr);
 
 /// Log the participant + veto lists (one line each, Info level).
 void PowerSuspendReport();

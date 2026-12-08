@@ -195,7 +195,7 @@ class LinuxChildRelationContractTests(unittest.TestCase):
     def test_process_owns_fixed_stateful_relation_rows_and_atomic_sequence(self) -> None:
         process = type_body(self.process_h, r"struct\s+Process\b")
         states = type_body(self.process_h, r"enum\s+class\s+LinuxChildRelationState")
-        for state in ("Free", "Live", "Exited"):
+        for state in ("Free", "Live", "Exited", "Reaping"):
             self.assertRegex(states, rf"\b{state}\b")
         self.assertRegex(process, r"kLinuxChildRelationCap\s*=\s*64")
         self.assertRegex(process, r"LinuxChildRelation\s+linux_child_relations\s*\[\s*kLinuxChildRelationCap\s*\]")
@@ -330,11 +330,70 @@ class LinuxChildRelationContractTests(unittest.TestCase):
         self.assertIn("SpinLockRelease(g_sched_lock, flags)", mismatch_body)
         self.assertRegex(mismatch_body, r"return\s+false\s*;")
 
+    def test_claim_commit_abort_preserve_rows_until_userspace_copy_commits(self) -> None:
+        claim = function_body(self.process_cpp, r"LinuxChildWaitResult\s+ProcessClaimLinuxChild")
+        claim_locked = guarded_block(claim, "SpinLockGuard child_guard(parent->linux_child_exit_lock)")
+        self.assertRegex(claim_locked, r"target_pid\s*>\s*0[\s\S]*relation\.exit\.pid[\s\S]*!=\s*target_pid")
+        self.assertIn("relation.state != Process::LinuxChildRelationState::Exited", claim_locked)
+        assert_ordered(
+            self,
+            claim_locked,
+            "relation.state = Process::LinuxChildRelationState::Reaping",
+            "relation.claim_token = token",
+            "*exit_out = relation.exit",
+            "*claim_token_out = token",
+            "__atomic_load_n(&parent->linux_child_event_sequence, __ATOMIC_ACQUIRE)",
+        )
+        self.assertNotIn("ClearLinuxChildRelationLocked", claim_locked)
+        self.assertNotIn("WaitQueueWake", claim_locked)
+        self.assertIn("LinuxChildWaitResult::NoMatchingChild", claim)
+        self.assertIn("LinuxChildWaitResult::Pending", claim)
+        self.assertIn("LinuxChildWaitResult::Exited", claim)
+
+        commit = function_body(self.process_cpp, r"bool\s+ProcessCommitLinuxChildClaim")
+        commit_locked = guarded_block(commit, "SpinLockGuard child_guard(parent->linux_child_exit_lock)")
+        self.assertIn("relation.state != Process::LinuxChildRelationState::Reaping", commit_locked)
+        self.assertIn("relation.claim_token != claim_token", commit_locked)
+        self.assertIn("ClearLinuxChildRelationLocked(parent, relation)", commit_locked)
+        self.assertNotIn("WaitQueueWake", commit_locked)
+        assert_ordered(
+            self,
+            commit,
+            "ClearLinuxChildRelationLocked(parent, relation)",
+            "WaitQueueWakeAll(&parent->linux_wait_wq)",
+        )
+
+        abort = function_body(self.process_cpp, r"bool\s+ProcessAbortLinuxChildClaim")
+        abort_locked = guarded_block(abort, "SpinLockGuard child_guard(parent->linux_child_exit_lock)")
+        self.assertIn("relation.state != Process::LinuxChildRelationState::Reaping", abort_locked)
+        self.assertIn("relation.claim_token != claim_token", abort_locked)
+        assert_ordered(
+            self,
+            abort_locked,
+            "relation.state = Process::LinuxChildRelationState::Exited",
+            "relation.claim_token = 0",
+            "AdvanceLinuxChildEventLocked(parent)",
+        )
+        self.assertNotIn("WaitQueueWake", abort_locked)
+        assert_ordered(
+            self,
+            abort,
+            "AdvanceLinuxChildEventLocked(parent)",
+            "WaitQueueWakeAll(&parent->linux_wait_wq)",
+        )
+
     def test_wait4_and_waitid_use_relation_results_not_scheduler_counts_or_cli(self) -> None:
         for name in (r"i64\s+DoWait4", r"i64\s+DoWaitid"):
             with self.subTest(name=name):
                 body = function_body(self.wait_cpp, name)
-                self.assertIn("ProcessPollLinuxChild", body)
+                assert_ordered(
+                    self,
+                    body,
+                    "ProcessClaimLinuxChild",
+                    "CopyToUser",
+                    "ProcessAbortLinuxChildClaim",
+                    "ProcessCommitLinuxChildClaim",
+                )
                 self.assertIn("LinuxChildWaitResult::NoMatchingChild", body)
                 self.assertIn("ProcessWaitForLinuxChildEvent", body)
                 self.assertNotIn("SchedCountChildrenOfPid", body)
@@ -348,6 +407,10 @@ class LinuxChildRelationContractTests(unittest.TestCase):
         self.assertRegex(
             waitid,
             r"info\.si_status\s*=[\s\S]*exit\.was_signaled[\s\S]*exit\.exit_signal[\s\S]*exit\.exit_code",
+        )
+        self.assertRegex(
+            waitid,
+            r"if\s*\(\s*nowait\s*\)[\s\S]*ProcessAbortLinuxChildClaim[\s\S]*else[\s\S]*ProcessCommitLinuxChildClaim",
         )
 
 

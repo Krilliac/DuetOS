@@ -27,14 +27,31 @@
 
 #include "host_test_helper.h"
 
-#include "crypto_host_shims.h"
+#include "debug/probes.h"
 #include "fs/fat32.h"
 #include "net/http.h"
 #include "net/ipv6_wire.h"
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
+
+namespace
+{
+std::atomic<duetos::u32> g_selftest_probe_fails{0};
+} // namespace
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId id, duetos::u64, duetos::u64)
+{
+    if (id == ProbeId::kBootSelftestFail)
+    {
+        g_selftest_probe_fails.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+} // namespace duetos::debug
 
 namespace duetos::fs::fat32
 {
@@ -374,11 +391,10 @@ void TestHttpChunkedMidTrailerEofAndHardening()
         EXPECT_EQ(res.error, HttpError::BadChunk);
     }
 
-    // 1m. Boot HttpSelfTest() emits PASS (all) and zero FAIL.
-    g_crypto_serial.clear();
+    // 1m. Boot HttpSelfTest() completes with zero kBootSelftestFail probes.
+    g_selftest_probe_fails.store(0u, std::memory_order_relaxed);
     HttpSelfTest();
-    EXPECT_TRUE(g_crypto_serial.find("[net/http-selftest] PASS (all)") != std::string::npos);
-    EXPECT_TRUE(g_crypto_serial.find("FAIL") == std::string::npos);
+    EXPECT_EQ(g_selftest_probe_fails.load(std::memory_order_relaxed), 0u);
 }
 
 // =========================================================================
@@ -882,11 +898,10 @@ void TestIpv6WireFrameDemux()
                   WireDemuxStatus::ExtHeaderDepthExceeded);
     }
 
-    // 4d. Boot NetIpv6WireSelfTest() emits PASS and zero FAIL.
-    g_crypto_serial.clear();
+    // 4d. Boot NetIpv6WireSelfTest() completes with zero kBootSelftestFail probes.
+    g_selftest_probe_fails.store(0u, std::memory_order_relaxed);
     NetIpv6WireSelfTest();
-    EXPECT_TRUE(g_crypto_serial.find("[net-ipv6-wire-selftest] PASS") != std::string::npos);
-    EXPECT_TRUE(g_crypto_serial.find("FAIL") == std::string::npos);
+    EXPECT_EQ(g_selftest_probe_fails.load(std::memory_order_relaxed), 0u);
 }
 
 } // namespace

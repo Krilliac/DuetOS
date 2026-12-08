@@ -300,7 +300,18 @@ inline u16 EncodeNdcDepthU16(Sf32 z_ndc)
     const Sf32 mapped = ::duetos::core::Sf32Mul(::duetos::core::Sf32Add(z_clamped, ::duetos::core::Sf32One()),
                                                 ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(0xFFFFu), half));
     const i32 z_int = ::duetos::core::Sf32ToI32(mapped);
-    return (z_int < 0) ? 0u : (z_int > 0xFFFF ? 0xFFFFu : static_cast<u16>(z_int));
+    if (z_int < 0)
+        return 0u;
+    if (z_int > 0xFFFF)
+        return static_cast<u16>(0xFFFFu);
+    return static_cast<u16>(z_int);
+}
+
+inline Sf32 SafeReciprocalSf32(Sf32 v)
+{
+    if (::duetos::core::Sf32IsZero(v) || ::duetos::core::Sf32IsNaN(v) || ::duetos::core::Sf32IsInf(v))
+        return ::duetos::core::Sf32One();
+    return ::duetos::core::Sf32Div(::duetos::core::Sf32One(), v);
 }
 
 // Convert a signed i64 edge-function value to Sf32 without truncation for
@@ -310,10 +321,18 @@ inline Sf32 EdgeToSf32(i64 v)
     if (v >= -2147483647LL && v <= 2147483647LL)
         return ::duetos::core::Sf32FromI32(static_cast<i32>(v));
     const bool neg = (v < 0);
-    const u64 mag = neg ? static_cast<u64>(-v) : static_cast<u64>(v);
-    // Shift down by 16 bits and multiply by 65536.0f.
-    const Sf32 hi = ::duetos::core::Sf32FromU32(static_cast<u32>(mag >> 16));
-    const Sf32 scaled = ::duetos::core::Sf32Mul(hi, ::duetos::core::Sf32FromBits(0x47800000u));
+    const u64 mag = neg ? (static_cast<u64>(0) - static_cast<u64>(v)) : static_cast<u64>(v);
+    Sf32 scaled{0};
+    if ((mag >> 48) != 0u)
+    {
+        const Sf32 hi = ::duetos::core::Sf32FromU32(static_cast<u32>(mag >> 32));
+        scaled = ::duetos::core::Sf32Mul(hi, ::duetos::core::Sf32FromBits(0x4F800000u));
+    }
+    else
+    {
+        const Sf32 hi = ::duetos::core::Sf32FromU32(static_cast<u32>(mag >> 16));
+        scaled = ::duetos::core::Sf32Mul(hi, ::duetos::core::Sf32FromBits(0x47800000u));
+    }
     return neg ? ::duetos::core::Sf32Neg(scaled) : scaled;
 }
 
@@ -330,6 +349,8 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DUET_VK_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define DUET_VK_NOINLINE __declspec(noinline)
 #else
 #define DUET_VK_NOINLINE
 #endif
@@ -424,9 +445,7 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                 if (persp)
                 {
                     const Sf32 invw_pix = BaryLerp(inv_w0, inv_w1, inv_w2, bw0, bw1, bw2);
-                    const Sf32 w_pix = ::duetos::core::Sf32IsZero(invw_pix)
-                                           ? ::duetos::core::Sf32One()
-                                           : ::duetos::core::Sf32Div(::duetos::core::Sf32One(), invw_pix);
+                    const Sf32 w_pix = SafeReciprocalSf32(invw_pix);
                     for (u32 vi = 0; vi < vcap; ++vi)
                     {
                         const VaryingSnapshot& a_ss = vdivw[0 * varying_n + vi];
@@ -504,7 +523,9 @@ bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py
     const Sf32 x = Sf32FromBits(pos_bits[0]);
     const Sf32 y = Sf32FromBits(pos_bits[1]);
     const Sf32 w = Sf32FromBits(pos_bits[3]);
-    if (::duetos::core::Sf32IsZero(w) || ::duetos::core::Sf32IsNaN(w))
+    if (::duetos::core::Sf32IsZero(w) || ::duetos::core::Sf32IsNaN(w) || ::duetos::core::Sf32IsInf(w) ||
+        ::duetos::core::Sf32IsNaN(x) || ::duetos::core::Sf32IsInf(x) || ::duetos::core::Sf32IsNaN(y) ||
+        ::duetos::core::Sf32IsInf(y))
         return false;
     // NDC = clip / w.
     const Sf32 ndc_x = ::duetos::core::Sf32Div(x, w);
@@ -601,12 +622,9 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     u32 pixel_xy[2];
     const u32 rt_bpt = BytesPerTexelForFormat(rt_format);
 
-    // Precompute the inverse of |area2| as Sf32 plus signed barycentric
+    // Precompute the signed inverse of area2 as Sf32 plus signed barycentric
     // screen slopes db_dx / db_dy for OpDPdx / OpDPdy evaluation.
-    const u64 abs_area = (area2 < 0) ? static_cast<u64>(-area2) : static_cast<u64>(area2);
-    const Sf32 inv_area =
-        ::duetos::core::Sf32Div(::duetos::core::Sf32One(), ::duetos::core::Sf32FromU32(static_cast<u32>(abs_area)));
-    const Sf32 s_inv_area2 = (area2 < 0) ? ::duetos::core::Sf32Neg(inv_area) : inv_area;
+    const Sf32 s_inv_area2 = ::duetos::core::Sf32Div(::duetos::core::Sf32One(), EdgeToSf32(area2));
     const Sf32 db0_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(by - cy), s_inv_area2);
     const Sf32 db1_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(cy - ay), s_inv_area2);
     const Sf32 db2_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(ay - by), s_inv_area2);
@@ -695,12 +713,9 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             pixel_xy[0] = static_cast<u32>(px);
             pixel_xy[1] = static_cast<u32>(py);
 
-            const u64 aw0 = (w0 < 0) ? static_cast<u64>(-w0) : static_cast<u64>(w0);
-            const u64 aw1 = (w1 < 0) ? static_cast<u64>(-w1) : static_cast<u64>(w1);
-            const u64 aw2 = (w2 < 0) ? static_cast<u64>(-w2) : static_cast<u64>(w2);
-            const Sf32 bw0 = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw0)), inv_area);
-            const Sf32 bw1 = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw1)), inv_area);
-            const Sf32 bw2 = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(static_cast<u32>(aw2)), inv_area);
+            const Sf32 bw0 = ::duetos::core::Sf32Mul(EdgeToSf32(w0), s_inv_area2);
+            const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(w1), s_inv_area2);
+            const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(w2), s_inv_area2);
 
             // Early-Z test before running the fragment shader; depth write
             // is deferred until after the FS completes without OpKill.
@@ -708,7 +723,7 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             u64 zi = 0u;
             if (depth_test)
             {
-                if (abs_area == 0 || static_cast<u32>(px) >= dsurf->w || static_cast<u32>(py) >= dsurf->h)
+                if (static_cast<u32>(px) >= dsurf->w || static_cast<u32>(py) >= dsurf->h)
                     continue;
                 const Sf32 z_pix = BaryLerp(z0, z1, z2, bw0, bw1, bw2);
                 z_new = EncodeNdcDepthU16(z_pix);
@@ -725,15 +740,9 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                 const Sf32 dinvw_dy = BaryLerp(inv_w0, inv_w1, inv_w2, db0_dy, db1_dy, db2_dy);
                 const Sf32 invw_px = ::duetos::core::Sf32Add(invw_pix, dinvw_dx);
                 const Sf32 invw_py = ::duetos::core::Sf32Add(invw_pix, dinvw_dy);
-                const Sf32 w_pix = ::duetos::core::Sf32IsZero(invw_pix)
-                                       ? ::duetos::core::Sf32One()
-                                       : ::duetos::core::Sf32Div(::duetos::core::Sf32One(), invw_pix);
-                const Sf32 w_px = ::duetos::core::Sf32IsZero(invw_px)
-                                      ? ::duetos::core::Sf32One()
-                                      : ::duetos::core::Sf32Div(::duetos::core::Sf32One(), invw_px);
-                const Sf32 w_py = ::duetos::core::Sf32IsZero(invw_py)
-                                      ? ::duetos::core::Sf32One()
-                                      : ::duetos::core::Sf32Div(::duetos::core::Sf32One(), invw_py);
+                const Sf32 w_pix = SafeReciprocalSf32(invw_pix);
+                const Sf32 w_px = SafeReciprocalSf32(invw_px);
+                const Sf32 w_py = SafeReciprocalSf32(invw_py);
                 for (u32 vi = 0; vi < varying_n; ++vi)
                 {
                     const VaryingSnapshot& a_ss = vdivw[0 * varying_n + vi];
@@ -934,12 +943,14 @@ u32 BytesPerTexelForFormat(u32 format)
     {
     case kVkFormatB8G8R8A8Unorm:
     case kVkFormatR8G8B8A8Unorm:
-        return 4u; // BGRA8 / RGBA8
+    case kVkFormatR8G8B8A8Srgb:
+        return 4u; // BGRA8 / RGBA8 / RGBA8_SRGB
     case kVkFormatR8Unorm:
         return 1u; // R8
     case kVkFormatR8G8Unorm:
     case kVkFormatR16Unorm:
-        return 2u; // R8G8 / R16
+    case kVkFormatR5G6B5UnormPack16:
+        return 2u; // R8G8 / R16 / RGB565
     case kVkFormatR32G32B32A32Sfloat:
         return 16u; // R32G32B32A32_SFLOAT
     case kVkFormatR8G8B8Unorm:
@@ -952,6 +963,39 @@ u32 BytesPerTexelForFormat(u32 format)
 
 namespace
 {
+// Exact IEC 61966-2-1 sRGB [0..255] -> linear IEEE-754 binary32 LUT.
+constexpr u32 kSrgbToLinearBits[256] = {
+    0x00000000u, 0x399F22B4u, 0x3A1F22B4u, 0x3A6EB40Eu, 0x3A9F22B4u, 0x3AC6EB61u, 0x3AEEB40Eu, 0x3B0B3E5Du, 0x3B1F22B4u,
+    0x3B33070Au, 0x3B46EB61u, 0x3B5B518Eu, 0x3B70F18Fu, 0x3B83E1C6u, 0x3B8FE616u, 0x3B9C87FDu, 0x3BA9C9B6u, 0x3BB7AD6Fu,
+    0x3BC6354Au, 0x3BD56360u, 0x3BE539C1u, 0x3BF5BA71u, 0x3C0373B6u, 0x3C0C6153u, 0x3C15A705u, 0x3C1F45BEu, 0x3C293E6Bu,
+    0x3C3391F7u, 0x3C3E4149u, 0x3C494D44u, 0x3C54B6C9u, 0x3C607EB4u, 0x3C6CA5DFu, 0x3C792D22u, 0x3C830AA9u, 0x3C89AF9Fu,
+    0x3C9085DCu, 0x3C978DC6u, 0x3C9EC7C2u, 0x3CA63433u, 0x3CADD37Du, 0x3CB5A602u, 0x3CBDAC21u, 0x3CC5E63Au, 0x3CCE54ACu,
+    0x3CD6F7D5u, 0x3CDFD010u, 0x3CE8DDBAu, 0x3CF2212Du, 0x3CFB9AC3u, 0x3D02A56Au, 0x3D0798DDu, 0x3D0CA7E6u, 0x3D11D2AFu,
+    0x3D171964u, 0x3D1C7C30u, 0x3D21FB3Cu, 0x3D2796B2u, 0x3D2D4EBBu, 0x3D332381u, 0x3D39152Bu, 0x3D3F23E4u, 0x3D454FD2u,
+    0x3D4B991Du, 0x3D51FFECu, 0x3D588468u, 0x3D5F26B6u, 0x3D65E6FDu, 0x3D6CC563u, 0x3D73C20Eu, 0x3D7ADD24u, 0x3D810B65u,
+    0x3D84B793u, 0x3D88732Eu, 0x3D8C3E48u, 0x3D9018F4u, 0x3D940344u, 0x3D97FD49u, 0x3D9C0715u, 0x3DA020BAu, 0x3DA44A4Au,
+    0x3DA883D6u, 0x3DACCD6Fu, 0x3DB12727u, 0x3DB5910Fu, 0x3DBA0B38u, 0x3DBE95B3u, 0x3DC33090u, 0x3DC7DBE0u, 0x3DCC97B4u,
+    0x3DD1641Du, 0x3DD6412Bu, 0x3DDB2EEEu, 0x3DE02D76u, 0x3DE53CD4u, 0x3DEA5D18u, 0x3DEF8E51u, 0x3DF4D090u, 0x3DFA23E5u,
+    0x3DFF885Eu, 0x3E027F06u, 0x3E05427Fu, 0x3E080EA2u, 0x3E0AE377u, 0x3E0DC104u, 0x3E10A753u, 0x3E13966Au, 0x3E168E51u,
+    0x3E198F0Fu, 0x3E1C98ACu, 0x3E1FAB30u, 0x3E22C6A1u, 0x3E25EB07u, 0x3E29186Au, 0x3E2C4ED0u, 0x3E2F8E42u, 0x3E32D6C5u,
+    0x3E362862u, 0x3E39831Fu, 0x3E3CE703u, 0x3E405417u, 0x3E43CA60u, 0x3E4749E6u, 0x3E4AD2AFu, 0x3E4E64C3u, 0x3E520029u,
+    0x3E55A4E7u, 0x3E595305u, 0x3E5D0A89u, 0x3E60CB7Au, 0x3E6495DFu, 0x3E6869BEu, 0x3E6C471Fu, 0x3E702E07u, 0x3E741E7Eu,
+    0x3E78188Bu, 0x3E7C1C33u, 0x3E8014BFu, 0x3E822039u, 0x3E84308Bu, 0x3E8645B8u, 0x3E885FC3u, 0x3E8A7EB0u, 0x3E8CA281u,
+    0x3E8ECB3Bu, 0x3E90F8DFu, 0x3E932B72u, 0x3E9562F6u, 0x3E979F6Fu, 0x3E99E0E0u, 0x3E9C274Cu, 0x3E9E72B6u, 0x3EA0C321u,
+    0x3EA31890u, 0x3EA57307u, 0x3EA7D288u, 0x3EAA3716u, 0x3EACA0B6u, 0x3EAF0F68u, 0x3EB18332u, 0x3EB3FC15u, 0x3EB67A14u,
+    0x3EB8FD34u, 0x3EBB8576u, 0x3EBE12DEu, 0x3EC0A56Eu, 0x3EC33D2Au, 0x3EC5DA14u, 0x3EC87C30u, 0x3ECB2380u, 0x3ECDD008u,
+    0x3ED081CAu, 0x3ED338C9u, 0x3ED5F508u, 0x3ED8B68Au, 0x3EDB7D52u, 0x3EDE4963u, 0x3EE11ABFu, 0x3EE3F169u, 0x3EE6CD65u,
+    0x3EE9AEB5u, 0x3EEC955Bu, 0x3EEF815Cu, 0x3EF272B8u, 0x3EF56974u, 0x3EF86593u, 0x3EFB6716u, 0x3EFE6E00u, 0x3F00BD2Bu,
+    0x3F02460Cu, 0x3F03D1A5u, 0x3F055FF7u, 0x3F06F104u, 0x3F0884CDu, 0x3F0A1B54u, 0x3F0BB499u, 0x3F0D509Fu, 0x3F0EEF65u,
+    0x3F1090EFu, 0x3F12353Du, 0x3F13DC50u, 0x3F15862Au, 0x3F1732CCu, 0x3F18E237u, 0x3F1A946Eu, 0x3F1C4970u, 0x3F1E0140u,
+    0x3F1FBBDEu, 0x3F21794Du, 0x3F23398Cu, 0x3F24FC9Fu, 0x3F26C285u, 0x3F288B41u, 0x3F2A56D2u, 0x3F2C253Cu, 0x3F2DF67Fu,
+    0x3F2FCA9Cu, 0x3F31A194u, 0x3F337B6Au, 0x3F35581Du, 0x3F3737B0u, 0x3F391A24u, 0x3F3AFF7Au, 0x3F3CE7B2u, 0x3F3ED2CFu,
+    0x3F40C0D2u, 0x3F42B1BCu, 0x3F44A58Eu, 0x3F469C49u, 0x3F4895EFu, 0x3F4A9280u, 0x3F4C91FFu, 0x3F4E946Cu, 0x3F5099C9u,
+    0x3F52A216u, 0x3F54AD56u, 0x3F56BB88u, 0x3F58CCAFu, 0x3F5AE0CCu, 0x3F5CF7DFu, 0x3F5F11EAu, 0x3F612EEFu, 0x3F634EEEu,
+    0x3F6571E9u, 0x3F6797E0u, 0x3F69C0D5u, 0x3F6BECCAu, 0x3F6E1BBFu, 0x3F704DB5u, 0x3F7282AEu, 0x3F74BAABu, 0x3F76F5AEu,
+    0x3F7933B6u, 0x3F7B74C6u, 0x3F7DB8DEu, 0x3F800000u,
+};
+
 // Sf32 helpers shared with the format unpack/pack table.
 ::duetos::core::Sf32 U8ToSf32Unorm(u8 v)
 {
@@ -962,6 +1006,70 @@ namespace
 {
     // v / 65535.0
     return ::duetos::core::Sf32Div(::duetos::core::Sf32FromU32(v), ::duetos::core::Sf32FromU32(65535u));
+}
+::duetos::core::Sf32 SrgbU8ToLinearSf32(u8 v)
+{
+    return ::duetos::core::Sf32FromBits(kSrgbToLinearBits[v]);
+}
+u8 LinearSf32ToSrgbU8(u32 sf_bits)
+{
+    using ::duetos::core::Sf32;
+    using ::duetos::core::Sf32Abs;
+    using ::duetos::core::Sf32GreaterOrEqual;
+    using ::duetos::core::Sf32IsNaN;
+    using ::duetos::core::Sf32LessOrEqual;
+    using ::duetos::core::Sf32LessThan;
+    using ::duetos::core::Sf32One;
+    using ::duetos::core::Sf32Sub;
+    using ::duetos::core::Sf32Zero;
+    const Sf32 x{sf_bits};
+    if (Sf32IsNaN(x) || Sf32LessOrEqual(x, Sf32Zero()))
+        return 0u;
+    if (Sf32GreaterOrEqual(x, Sf32One()))
+        return 255u;
+    u32 lo = 0u;
+    u32 hi = 255u;
+    while (lo + 1u < hi)
+    {
+        const u32 mid = lo + ((hi - lo) >> 1);
+        if (kSrgbToLinearBits[mid] <= sf_bits)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const Sf32 d_lo = Sf32Abs(Sf32Sub(x, Sf32{kSrgbToLinearBits[lo]}));
+    const Sf32 d_hi = Sf32Abs(Sf32Sub(Sf32{kSrgbToLinearBits[hi]}, x));
+    return Sf32LessThan(d_hi, d_lo) ? static_cast<u8>(hi) : static_cast<u8>(lo);
+}
+u32 Sf32ToUnormBitsRounded(u32 sf_bits, u32 max_val)
+{
+    using ::duetos::core::Sf32;
+    using ::duetos::core::Sf32Add;
+    using ::duetos::core::Sf32Clamp;
+    using ::duetos::core::Sf32FromBits;
+    using ::duetos::core::Sf32FromU32;
+    using ::duetos::core::Sf32IsNaN;
+    using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32One;
+    using ::duetos::core::Sf32ToI32;
+    using ::duetos::core::Sf32Zero;
+    const Sf32 s{sf_bits};
+    if (Sf32IsNaN(s))
+        return 0u;
+    const Sf32 clamped = Sf32Clamp(s, Sf32Zero(), Sf32One());
+    const Sf32 scaled = Sf32Add(Sf32Mul(clamped, Sf32FromU32(max_val)), Sf32FromBits(0x3F000000u));
+    const i32 v = Sf32ToI32(scaled);
+    if (v < 0)
+        return 0u;
+    if (static_cast<u32>(v) > max_val)
+        return max_val;
+    return static_cast<u32>(v);
+}
+void PackRgb565Le(u32 r5, u32 g6, u32 b5, u8* dst)
+{
+    const u16 packed = static_cast<u16>(((r5 & 0x1Fu) << 11) | ((g6 & 0x3Fu) << 5) | (b5 & 0x1Fu));
+    dst[0] = static_cast<u8>(packed & 0xFFu);
+    dst[1] = static_cast<u8>((packed >> 8) & 0xFFu);
 }
 u8 Sf32ToU8Unorm(u32 sf_bits)
 {
@@ -1034,11 +1142,20 @@ void PackPixelArgbToFormat(u32 format, u32 argb, u8* dst)
         dst[3] = a;
         break;
     case kVkFormatR8G8B8A8Unorm:
+    case kVkFormatR8G8B8A8Srgb:
         dst[0] = r;
         dst[1] = g;
         dst[2] = b;
         dst[3] = a;
         break;
+    case kVkFormatR5G6B5UnormPack16:
+    {
+        const u32 r5 = (static_cast<u32>(r) * 31u + 127u) / 255u;
+        const u32 g6 = (static_cast<u32>(g) * 63u + 127u) / 255u;
+        const u32 b5 = (static_cast<u32>(b) * 31u + 127u) / 255u;
+        PackRgb565Le(r5, g6, b5, dst);
+        break;
+    }
     case kVkFormatR8Unorm:
         dst[0] = r;
         break;
@@ -1085,8 +1202,20 @@ u32 UnpackPixelFormatToArgb(u32 format, const u8* src)
         return (static_cast<u32>(src[3]) << 24) | (static_cast<u32>(src[2]) << 16) | (static_cast<u32>(src[1]) << 8) |
                static_cast<u32>(src[0]);
     case kVkFormatR8G8B8A8Unorm:
+    case kVkFormatR8G8B8A8Srgb:
         return (static_cast<u32>(src[3]) << 24) | (static_cast<u32>(src[0]) << 16) | (static_cast<u32>(src[1]) << 8) |
                static_cast<u32>(src[2]);
+    case kVkFormatR5G6B5UnormPack16:
+    {
+        const u16 p16 = static_cast<u16>(static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8));
+        const u32 r5 = (static_cast<u32>(p16) >> 11) & 0x1Fu;
+        const u32 g6 = (static_cast<u32>(p16) >> 5) & 0x3Fu;
+        const u32 b5 = static_cast<u32>(p16) & 0x1Fu;
+        const u32 r8 = (r5 * 255u + 15u) / 31u;
+        const u32 g8 = (g6 * 255u + 31u) / 63u;
+        const u32 b8 = (b5 * 255u + 15u) / 31u;
+        return 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+    }
     case kVkFormatR8Unorm:
         return 0xFF000000u | (static_cast<u32>(src[0]) << 16);
     case kVkFormatR8G8Unorm:
@@ -1133,6 +1262,16 @@ void PackPixelSf32ToFormat(u32 format, const u32 rgba_sf32[4], u8* dst)
         dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
         dst[2] = Sf32ToU8Unorm(rgba_sf32[2]);
         dst[3] = Sf32ToU8Unorm(rgba_sf32[3]);
+        break;
+    case kVkFormatR8G8B8A8Srgb:
+        dst[0] = LinearSf32ToSrgbU8(rgba_sf32[0]);
+        dst[1] = LinearSf32ToSrgbU8(rgba_sf32[1]);
+        dst[2] = LinearSf32ToSrgbU8(rgba_sf32[2]);
+        dst[3] = Sf32ToU8Unorm(rgba_sf32[3]);
+        break;
+    case kVkFormatR5G6B5UnormPack16:
+        PackRgb565Le(Sf32ToUnormBitsRounded(rgba_sf32[0], 31u), Sf32ToUnormBitsRounded(rgba_sf32[1], 63u),
+                     Sf32ToUnormBitsRounded(rgba_sf32[2], 31u), dst);
         break;
     case kVkFormatR8Unorm:
         dst[0] = Sf32ToU8Unorm(rgba_sf32[0]);
@@ -1193,6 +1332,26 @@ void UnpackPixelFormatToSf32(u32 format, const u8* src, u32 out_rgba_sf32[4])
         out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[2]));
         out_rgba_sf32[3] = Sf32ToBits(U8ToSf32Unorm(src[3]));
         break;
+    case kVkFormatR8G8B8A8Srgb:
+        out_rgba_sf32[0] = Sf32ToBits(SrgbU8ToLinearSf32(src[0]));
+        out_rgba_sf32[1] = Sf32ToBits(SrgbU8ToLinearSf32(src[1]));
+        out_rgba_sf32[2] = Sf32ToBits(SrgbU8ToLinearSf32(src[2]));
+        out_rgba_sf32[3] = Sf32ToBits(U8ToSf32Unorm(src[3]));
+        break;
+    case kVkFormatR5G6B5UnormPack16:
+    {
+        const u16 p16 = static_cast<u16>(static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8));
+        const u32 r5 = (static_cast<u32>(p16) >> 11) & 0x1Fu;
+        const u32 g6 = (static_cast<u32>(p16) >> 5) & 0x3Fu;
+        const u32 b5 = static_cast<u32>(p16) & 0x1Fu;
+        out_rgba_sf32[0] =
+            Sf32ToBits(::duetos::core::Sf32Div(::duetos::core::Sf32FromU32(r5), ::duetos::core::Sf32FromU32(31u)));
+        out_rgba_sf32[1] =
+            Sf32ToBits(::duetos::core::Sf32Div(::duetos::core::Sf32FromU32(g6), ::duetos::core::Sf32FromU32(63u)));
+        out_rgba_sf32[2] =
+            Sf32ToBits(::duetos::core::Sf32Div(::duetos::core::Sf32FromU32(b5), ::duetos::core::Sf32FromU32(31u)));
+        break;
+    }
     case kVkFormatR8Unorm:
         out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[0]));
         break;
@@ -1285,150 +1444,232 @@ void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb)
     PackPixelArgbToFormat(rec.format, argb, static_cast<u8*>(rec.backing) + off);
 }
 
-u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddressMode mode_u, SamplerAddressMode mode_v,
-                     u8 filter)
+namespace
 {
-    ImageRecord rec{};
-    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
-        return 0xFF000000u;
-    if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0 ||
-        !IsRecognisedImageFormat(rec.format))
-        return 0xFF000000u;
-    const u32 bpt = BytesPerTexelForFormat(rec.format);
+::duetos::core::Sf32 FoldSamplerUv(::duetos::core::Sf32 v, SamplerAddressMode mode)
+{
     using ::duetos::core::Sf32;
+    using ::duetos::core::Sf32Abs;
     using ::duetos::core::Sf32Clamp;
+    using ::duetos::core::Sf32Fract;
     using ::duetos::core::Sf32FromU32;
     using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32One;
+    using ::duetos::core::Sf32Sub;
+    using ::duetos::core::Sf32Zero;
+    switch (mode)
+    {
+    case SamplerAddressMode::Repeat:
+        return Sf32Fract(v);
+    case SamplerAddressMode::MirroredRepeat:
+    {
+        // Vulkan mirrored repeat: 1 - |fract(v * 0.5) * 2 - 1| produces a
+        // 0 -> 1 -> 0 triangle wave (0 maps to 0, 1 maps to 1, 1.25 maps to 0.75).
+        const Sf32 half{0x3F000000u};
+        const Sf32 two = Sf32FromU32(2u);
+        const Sf32 f = Sf32Fract(Sf32Mul(v, half));
+        const Sf32 saw = Sf32Abs(Sf32Sub(Sf32Mul(f, two), Sf32One()));
+        return Sf32Sub(Sf32One(), saw);
+    }
+    case SamplerAddressMode::ClampToBorder:
+        return v;
+    case SamplerAddressMode::ClampToEdge:
+    default:
+        return Sf32Clamp(v, Sf32Zero(), Sf32One());
+    }
+}
+
+u32 WrapSamplerTexel(i32 c, u32 dim, SamplerAddressMode mode, bool* is_border)
+{
+    switch (mode)
+    {
+    case SamplerAddressMode::Repeat:
+    {
+        const i64 d = static_cast<i64>(dim);
+        i64 r = static_cast<i64>(c) % d;
+        if (r < 0)
+            r += d;
+        return static_cast<u32>(r);
+    }
+    case SamplerAddressMode::MirroredRepeat:
+    {
+        const i64 d = static_cast<i64>(dim);
+        const i64 period = d * 2;
+        i64 r = static_cast<i64>(c) % period;
+        if (r < 0)
+            r += period;
+        if (r >= d)
+            r = (period - 1) - r;
+        return static_cast<u32>(r);
+    }
+    case SamplerAddressMode::ClampToBorder:
+        if (c < 0 || static_cast<u32>(c) >= dim)
+        {
+            *is_border = true;
+            return 0u;
+        }
+        return static_cast<u32>(c);
+    case SamplerAddressMode::ClampToEdge:
+    default:
+        if (c < 0)
+            return 0u;
+        if (static_cast<u32>(c) >= dim)
+            return dim - 1u;
+        return static_cast<u32>(c);
+    }
+}
+} // namespace
+
+bool SampleImageSf32(u64 resource_handle, u32 u_bits, u32 v_bits, u32 out_rgba_sf32[4], SamplerAddressMode mode_u,
+                     SamplerAddressMode mode_v, u8 filter)
+{
+    if (out_rgba_sf32 == nullptr)
+        return false;
+    out_rgba_sf32[0] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[1] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[2] = Sf32ToBits(::duetos::core::Sf32Zero());
+    out_rgba_sf32[3] = Sf32ToBits(::duetos::core::Sf32One());
+
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
+        return false;
+    if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0 ||
+        !IsRecognisedImageFormat(rec.format))
+        return false;
+
+    using ::duetos::core::Sf32;
+    using ::duetos::core::Sf32Floor;
+    using ::duetos::core::Sf32FromU32;
+    using ::duetos::core::Sf32GreaterThan;
+    using ::duetos::core::Sf32IsInf;
+    using ::duetos::core::Sf32IsNaN;
+    using ::duetos::core::Sf32LessThan;
+    using ::duetos::core::Sf32Mix;
+    using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32NegOne;
     using ::duetos::core::Sf32One;
     using ::duetos::core::Sf32Sub;
     using ::duetos::core::Sf32ToI32;
     using ::duetos::core::Sf32Zero;
 
-    // ClampToBorder is checked per-axis: only the axes whose
-    // mode is ClampToBorder return the border colour when thei
-    // UV component falls outside [0, 1]. A mixed sampler such as
-    // (REPEAT_U, BORDER_V) correctly produces tiled-X /
-    // border-stamped-Y output instead of border-everywhere. v0's
-    // border colour is always transparent black (0x00000000); the
-    // spec's per-sampler borderColor variants (opaque black,
-    // opaque white, ints, custom) land when VkSamplerCreateInfo
-    // grows the field.
-    {
-        const Sf32 zero = Sf32Zero();
-        const Sf32 one = Sf32One();
-        const Sf32 uval{u_bits};
-        const Sf32 vval{v_bits};
-        const bool u_out = ::duetos::core::Sf32LessThan(uval, zero) || ::duetos::core::Sf32GreaterThan(uval, one);
-        const bool v_out = ::duetos::core::Sf32LessThan(vval, zero) || ::duetos::core::Sf32GreaterThan(vval, one);
-        if ((mode_u == SamplerAddressMode::ClampToBorder && u_out) ||
-            (mode_v == SamplerAddressMode::ClampToBorder && v_out))
-            return 0x00000000u;
-    }
+    Sf32 u_raw{u_bits};
+    Sf32 v_raw{v_bits};
+    if (Sf32IsNaN(u_raw) || Sf32IsInf(u_raw))
+        u_raw = Sf32Zero();
+    if (Sf32IsNaN(v_raw) || Sf32IsInf(v_raw))
+        v_raw = Sf32Zero();
 
-    // Apply each axis's addressing mode independently to fold raw
-    // UV into [0, 1]. The two folds operate on different scalars
-    // and don't share state — the lambda just routes through the
-    // per-axis mode.
-    auto fold = [](u32 bits, SamplerAddressMode mode) -> Sf32
-    {
-        Sf32 v{bits};
-        switch (mode)
-        {
-        case SamplerAddressMode::Repeat:
-            // fract(uv) wraps mod 1.0.
-            return ::duetos::core::Sf32Fract(v);
-        case SamplerAddressMode::MirroredRepeat:
-        {
-            // |fract(uv * 0.5) - 0.5| * 2 — produces a 0..1..0 sawtooth.
-            const Sf32 half = Sf32{0x3F000000u};
-            const Sf32 two = ::duetos::core::Sf32FromU32(2u);
-            const Sf32 f = ::duetos::core::Sf32Fract(::duetos::core::Sf32Mul(v, half));
-            return ::duetos::core::Sf32Mul(::duetos::core::Sf32Abs(::duetos::core::Sf32Sub(f, half)), two);
-        }
-        case SamplerAddressMode::ClampToBorder:
-        case SamplerAddressMode::ClampToEdge:
-        default:
-            return Sf32Clamp(v, Sf32Zero(), Sf32One());
-        }
-    };
-    // Bilinear filtering: sample the 4 texels around (u*w, v*h),
-    // blend by the sub-texel weights. Nearest filter (filter == 0)
-    // short-circuits the bilerp and returns the single texel at
-    // the rounded coordinate — VK_FILTER_NEAREST semantics.
-    const Sf32 u = fold(u_bits, mode_u);
-    const Sf32 v = fold(v_bits, mode_v);
-    const Sf32 fx = Sf32Mul(u, Sf32FromU32(rec.extent.width - 1));
-    const Sf32 fy = Sf32Mul(v, Sf32FromU32(rec.extent.height - 1));
-    const i32 ix = Sf32ToI32(fx);
-    const i32 iy = Sf32ToI32(fy);
+    const u32 w = rec.extent.width;
+    const u32 h = rec.extent.height;
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
+    const auto* backing = static_cast<const u8*>(rec.backing);
 
-    auto clamp_to_extent = [&](i32 x, u32 max_w) -> u32
+    auto fetch_tap = [&](i32 cx, i32 cy, u32 tap_rgba[4])
     {
-        if (x < 0)
-            return 0;
-        if (static_cast<u32>(x) >= max_w)
-            return max_w - 1u;
-        return static_cast<u32>(x);
+        bool border = false;
+        const u32 tx = WrapSamplerTexel(cx, w, mode_u, &border);
+        const u32 ty = WrapSamplerTexel(cy, h, mode_v, &border);
+        if (border)
+        {
+            tap_rgba[0] = 0u;
+            tap_rgba[1] = 0u;
+            tap_rgba[2] = 0u;
+            tap_rgba[3] = 0u;
+            return;
+        }
+        const u64 off = (static_cast<u64>(ty) * w + tx) * bpt;
+        UnpackPixelFormatToSf32(rec.format, backing + off, tap_rgba);
     };
 
     if (filter == 0u)
     {
-        // VK_FILTER_NEAREST: single texel, no blend. Read the
-        // already-clamped (ix, iy) coordinate.
-        const u32 nx = clamp_to_extent(ix, rec.extent.width);
-        const u32 ny = clamp_to_extent(iy, rec.extent.height);
-        const u64 noff = (static_cast<u64>(ny) * rec.extent.width + nx) * bpt;
-        return UnpackPixelFormatToArgb(rec.format, static_cast<const u8*>(rec.backing) + noff);
+        // VK_FILTER_NEAREST: fold UV per axis, then floor(u * w).
+        const bool u_out = Sf32LessThan(u_raw, Sf32Zero()) || Sf32GreaterThan(u_raw, Sf32One());
+        const bool v_out = Sf32LessThan(v_raw, Sf32Zero()) || Sf32GreaterThan(v_raw, Sf32One());
+        if ((mode_u == SamplerAddressMode::ClampToBorder && u_out) ||
+            (mode_v == SamplerAddressMode::ClampToBorder && v_out))
+        {
+            out_rgba_sf32[0] = 0u;
+            out_rgba_sf32[1] = 0u;
+            out_rgba_sf32[2] = 0u;
+            out_rgba_sf32[3] = 0u;
+            return true;
+        }
+        const Sf32 u = FoldSamplerUv(u_raw, mode_u);
+        const Sf32 v = FoldSamplerUv(v_raw, mode_v);
+        i32 ix = Sf32ToI32(Sf32Floor(Sf32Mul(u, Sf32FromU32(w))));
+        i32 iy = Sf32ToI32(Sf32Floor(Sf32Mul(v, Sf32FromU32(h))));
+        if (ix < 0)
+            ix = 0;
+        else if (static_cast<u32>(ix) >= w)
+            ix = static_cast<i32>(w - 1u);
+        if (iy < 0)
+            iy = 0;
+        else if (static_cast<u32>(iy) >= h)
+            iy = static_cast<i32>(h - 1u);
+        const u64 off = (static_cast<u64>(static_cast<u32>(iy)) * w + static_cast<u32>(ix)) * bpt;
+        UnpackPixelFormatToSf32(rec.format, backing + off, out_rgba_sf32);
+        return true;
     }
 
-    // Sub-pixel offsets (the fractional parts) become the blend weights.
-    const Sf32 fxf = Sf32Sub(fx, Sf32FromU32(static_cast<u32>(ix)));
-    const Sf32 fyf = Sf32Sub(fy, Sf32FromU32(static_cast<u32>(iy)));
-
-    const u32 x0 = clamp_to_extent(ix, rec.extent.width);
-    const u32 y0 = clamp_to_extent(iy, rec.extent.height);
-    const u32 x1 = clamp_to_extent(ix + 1, rec.extent.width);
-    const u32 y1 = clamp_to_extent(iy + 1, rec.extent.height);
-
-    auto fetch_texel = [&](u32 x, u32 y) -> u32
+    // VK_FILTER_LINEAR: texel-center convention u_tex = u * w - 0.5 with
+    // per-axis tap wrap and linear-space Sf32Mix across the 2x2 footprint.
+    const Sf32 two = Sf32FromU32(2u);
+    if ((mode_u == SamplerAddressMode::ClampToBorder &&
+         (Sf32LessThan(u_raw, Sf32NegOne()) || Sf32GreaterThan(u_raw, two))) ||
+        (mode_v == SamplerAddressMode::ClampToBorder &&
+         (Sf32LessThan(v_raw, Sf32NegOne()) || Sf32GreaterThan(v_raw, two))))
     {
-        const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
-        return UnpackPixelFormatToArgb(rec.format, static_cast<const u8*>(rec.backing) + off);
-    };
-    const u32 t00 = fetch_texel(x0, y0);
-    const u32 t10 = fetch_texel(x1, y0);
-    const u32 t01 = fetch_texel(x0, y1);
-    const u32 t11 = fetch_texel(x1, y1);
+        out_rgba_sf32[0] = 0u;
+        out_rgba_sf32[1] = 0u;
+        out_rgba_sf32[2] = 0u;
+        out_rgba_sf32[3] = 0u;
+        return true;
+    }
 
-    // Per-channel bilinear blend in fixed point (channels are
-    // already u8 0..255; Sf32 weights mix fine).
-    auto lerp_chan = [](u8 a, u8 b, Sf32 t) -> u8
+    const Sf32 half{0x3F000000u};
+    const Sf32 u = FoldSamplerUv(u_raw, mode_u);
+    const Sf32 v = FoldSamplerUv(v_raw, mode_v);
+    const Sf32 u_tex = Sf32Sub(Sf32Mul(u, Sf32FromU32(w)), half);
+    const Sf32 v_tex = Sf32Sub(Sf32Mul(v, Sf32FromU32(h)), half);
+    const Sf32 fu = Sf32Floor(u_tex);
+    const Sf32 fv = Sf32Floor(v_tex);
+    const Sf32 alpha_u = Sf32Sub(u_tex, fu);
+    const Sf32 alpha_v = Sf32Sub(v_tex, fv);
+    const i32 i0 = Sf32ToI32(fu);
+    const i32 j0 = Sf32ToI32(fv);
+    const i32 i1 = i0 + 1;
+    const i32 j1 = j0 + 1;
+
+    u32 t00[4]{};
+    u32 t10[4]{};
+    u32 t01[4]{};
+    u32 t11[4]{};
+    fetch_tap(i0, j0, t00);
+    fetch_tap(i1, j0, t10);
+    fetch_tap(i0, j1, t01);
+    fetch_tap(i1, j1, t11);
+
+    for (u32 c = 0; c < 4u; ++c)
     {
-        const Sf32 inv_t = Sf32Sub(Sf32One(), t);
-        const Sf32 fa = Sf32Mul(Sf32FromU32(a), inv_t);
-        const Sf32 fb = Sf32Mul(Sf32FromU32(b), t);
-        const i32 r = Sf32ToI32(::duetos::core::Sf32Add(fa, fb));
-        if (r < 0)
-            return 0;
-        if (r > 255)
-            return 255;
-        return static_cast<u8>(r);
-    };
-    auto blend = [&](u32 c00, u32 c10, u32 c01, u32 c11, u32 ch_shift) -> u8
-    {
-        const u8 a = static_cast<u8>((c00 >> ch_shift) & 0xFFu);
-        const u8 b = static_cast<u8>((c10 >> ch_shift) & 0xFFu);
-        const u8 c = static_cast<u8>((c01 >> ch_shift) & 0xFFu);
-        const u8 d = static_cast<u8>((c11 >> ch_shift) & 0xFFu);
-        const u8 top = lerp_chan(a, b, fxf);
-        const u8 bot = lerp_chan(c, d, fxf);
-        return lerp_chan(top, bot, fyf);
-    };
-    const u8 R = blend(t00, t10, t01, t11, 16);
-    const u8 G = blend(t00, t10, t01, t11, 8);
-    const u8 B = blend(t00, t10, t01, t11, 0);
-    const u8 A = blend(t00, t10, t01, t11, 24);
-    return (static_cast<u32>(A) << 24) | (static_cast<u32>(R) << 16) | (static_cast<u32>(G) << 8) | B;
+        const Sf32 top = Sf32Mix(Sf32FromBits(t00[c]), Sf32FromBits(t10[c]), alpha_u);
+        const Sf32 bot = Sf32Mix(Sf32FromBits(t01[c]), Sf32FromBits(t11[c]), alpha_u);
+        out_rgba_sf32[c] = Sf32ToBits(Sf32Mix(top, bot, alpha_v));
+    }
+    return true;
+}
+
+u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddressMode mode_u, SamplerAddressMode mode_v,
+                     u8 filter)
+{
+    u32 rgba[4]{};
+    if (!SampleImageSf32(resource_handle, u_bits, v_bits, rgba, mode_u, mode_v, filter))
+        return 0xFF000000u;
+    const u32 r = Sf32ToUnormBitsRounded(rgba[0], 255u);
+    const u32 g = Sf32ToUnormBitsRounded(rgba[1], 255u);
+    const u32 b = Sf32ToUnormBitsRounded(rgba[2], 255u);
+    const u32 a = Sf32ToUnormBitsRounded(rgba[3], 255u);
+    return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
 spirv::Program* ShaderProgram(VkShaderModule shader)
@@ -1463,6 +1704,59 @@ PipelineShaders PipelineShaderHandles(VkPipeline pipe)
     return out;
 }
 
+namespace
+{
+void BindDescriptorSetsToProgram(spirv::Program* prog, const DescriptorSetRecord* sets, const bool* has_set, u64 caller)
+{
+    for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
+    {
+        for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
+        {
+            if (!has_set[s] || b >= kMaxDescriptorBindings)
+            {
+                spirv::BindDescriptor(prog, s, b, 0u);
+                spirv::BindSampler(prog, s, b, 0u);
+                spirv::BindDescriptorBufferRW(prog, s, b, nullptr, 0u);
+                continue;
+            }
+            const DescriptorBinding& db = sets[s].bindings[b];
+            const u64 handle = db.handle;
+            spirv::BindDescriptor(prog, s, b, handle);
+            spirv::BindSampler(prog, s, b, db.sampler_handle);
+            BufferRecord brec{};
+            if (handle != 0 && HandleInRange(handle, kBufferBase) && SnapshotBufferRecord(handle, caller, &brec) &&
+                brec.backing != nullptr)
+            {
+                const u32 clamped_size = (brec.size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(brec.size);
+                const bool is_ubo = (db.type == static_cast<u32>(VkDescriptorType::UniformBuffer)) ||
+                                    (db.type == static_cast<u32>(VkDescriptorType::UniformBufferDynamic));
+                if (is_ubo)
+                    spirv::BindDescriptorBuffer(prog, s, b, brec.backing, clamped_size);
+                else
+                    spirv::BindDescriptorBufferRW(prog, s, b, brec.backing, clamped_size);
+            }
+            else
+            {
+                spirv::BindDescriptorBufferRW(prog, s, b, nullptr, 0u);
+            }
+        }
+    }
+}
+
+void ClearDescriptorSetsOnProgram(spirv::Program* prog)
+{
+    for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
+    {
+        for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
+        {
+            spirv::BindDescriptor(prog, s, b, 0u);
+            spirv::BindSampler(prog, s, b, 0u);
+            spirv::BindDescriptorBufferRW(prog, s, b, nullptr, 0u);
+        }
+    }
+}
+} // namespace
+
 bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
 {
     if (st.bound_pipeline == 0 || !HandleInRange(st.bound_pipeline, kPipelineBase))
@@ -1485,8 +1779,8 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     const u64 caller = CurrentOwnerPid();
     PipelineRecord pipe_copy{};
     bool has_pipe = false;
-    DescriptorSetRecord dsr_copy{};
-    bool has_ds = false;
+    DescriptorSetRecord dsr_copy[spirv::Program::kMaxDescriptorSets]{};
+    bool has_ds[spirv::Program::kMaxDescriptorSets]{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
@@ -1495,49 +1789,31 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
             pipe_copy = g_pipeline_data[pslot];
             has_pipe = true;
         }
-        if (st.bound_descriptor_set != 0 && HandleInRange(st.bound_descriptor_set, kDescSetBase))
+        for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
         {
-            const u32 dsslot = SlotOf(st.bound_descriptor_set, kDescSetBase);
-            if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
+            VkDescriptorSet dsh = st.bound_descriptor_sets[s];
+            if (s == 0u && dsh == 0u)
+                dsh = st.bound_descriptor_set;
+            if (dsh != 0u && HandleInRange(dsh, kDescSetBase))
             {
-                dsr_copy = g_desc_set_data[dsslot];
-                has_ds = true;
+                const u32 dsslot = SlotOf(dsh, kDescSetBase);
+                if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
+                {
+                    dsr_copy[s] = g_desc_set_data[dsslot];
+                    has_ds[s] = true;
+                }
             }
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     const PipelineRecord* pipe_rec = has_pipe ? &pipe_copy : nullptr;
 
-    if (has_ds)
-    {
-        for (u32 b = 0; b < kMaxDescriptorBindings && b < spirv::Program::kMaxBindingsPerSet; ++b)
-        {
-            const u64 handle = dsr_copy.bindings[b].handle;
-            spirv::BindDescriptor(vs, 0, b, handle);
-            spirv::BindDescriptor(fs, 0, b, handle);
-            spirv::BindSampler(vs, 0, b, dsr_copy.bindings[b].sampler_handle);
-            spirv::BindSampler(fs, 0, b, dsr_copy.bindings[b].sampler_handle);
-            BufferRecord brec{};
-            if (handle != 0 && HandleInRange(handle, kBufferBase) && SnapshotBufferRecord(handle, caller, &brec) &&
-                brec.backing != nullptr)
-            {
-                spirv::BindDescriptorBufferRW(vs, 0, b, brec.backing, static_cast<u32>(brec.size));
-                spirv::BindDescriptorBufferRW(fs, 0, b, brec.backing, static_cast<u32>(brec.size));
-            }
-            else
-            {
-                spirv::BindDescriptorBufferRW(vs, 0, b, nullptr, 0u);
-                spirv::BindDescriptorBufferRW(fs, 0, b, nullptr, 0u);
-            }
-        }
-    }
+    BindDescriptorSetsToProgram(vs, dsr_copy, has_ds, caller);
+    BindDescriptorSetsToProgram(fs, dsr_copy, has_ds, caller);
     auto clear_desc_buffers = [&]()
     {
-        for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
-        {
-            spirv::BindDescriptorBufferRW(vs, 0, b, nullptr, 0u);
-            spirv::BindDescriptorBufferRW(fs, 0, b, nullptr, 0u);
-        }
+        ClearDescriptorSetsOnProgram(vs);
+        ClearDescriptorSetsOnProgram(fs);
     };
     u32 fb_w = 0, fb_h = 0;
     u8* rt_backing = nullptr;
@@ -1616,7 +1892,8 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         for (u32 v = 0; v < 3; ++v)
         {
             const Sf32 w = Sf32FromBits(pos[v][3]);
-            if (::duetos::core::Sf32IsZero(w) || ::duetos::core::Sf32IsNaN(w) || ::duetos::core::Sf32IsNegative(w))
+            if (::duetos::core::Sf32IsZero(w) || ::duetos::core::Sf32IsNaN(w) || ::duetos::core::Sf32IsInf(w) ||
+                ::duetos::core::Sf32IsNegative(w))
             {
                 ortho = true;
                 break;
@@ -1652,20 +1929,26 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         return false;
     const u64 caller = CurrentOwnerPid();
     VkShaderModule cs_handle = 0;
-    DescriptorSetRecord dsr_copy{};
-    bool has_ds = false;
+    DescriptorSetRecord dsr_copy[spirv::Program::kMaxDescriptorSets]{};
+    bool has_ds[spirv::Program::kMaxDescriptorSets]{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
         if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
             cs_handle = g_pipeline_data[pslot].compute_shader;
-        if (st.bound_descriptor_set != 0 && HandleInRange(st.bound_descriptor_set, kDescSetBase))
+        for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
         {
-            const u32 dsslot = SlotOf(st.bound_descriptor_set, kDescSetBase);
-            if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
+            VkDescriptorSet dsh = st.bound_descriptor_sets[s];
+            if (s == 0u && dsh == 0u)
+                dsh = st.bound_descriptor_set;
+            if (dsh != 0u && HandleInRange(dsh, kDescSetBase))
             {
-                dsr_copy = g_desc_set_data[dsslot];
-                has_ds = true;
+                const u32 dsslot = SlotOf(dsh, kDescSetBase);
+                if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
+                {
+                    dsr_copy[s] = g_desc_set_data[dsslot];
+                    has_ds[s] = true;
+                }
             }
         }
         sync::SpinLockRelease(g_vk_lock, flags);
@@ -1692,30 +1975,8 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
     if (cap == 0)
         return false;
 
-    if (has_ds)
-    {
-        for (u32 b = 0; b < kMaxDescriptorBindings && b < spirv::Program::kMaxBindingsPerSet; ++b)
-        {
-            const u64 handle = dsr_copy.bindings[b].handle;
-            spirv::BindDescriptor(cs, 0, b, handle);
-            spirv::BindSampler(cs, 0, b, dsr_copy.bindings[b].sampler_handle);
-            BufferRecord brec{};
-            if (handle != 0 && HandleInRange(handle, kBufferBase) && SnapshotBufferRecord(handle, caller, &brec) &&
-                brec.backing != nullptr)
-            {
-                spirv::BindDescriptorBufferRW(cs, 0, b, brec.backing, static_cast<u32>(brec.size));
-            }
-            else
-            {
-                spirv::BindDescriptorBufferRW(cs, 0, b, nullptr, 0u);
-            }
-        }
-    }
-    auto clear_cs_buffers = [&]()
-    {
-        for (u32 b = 0; b < spirv::Program::kMaxBindingsPerSet; ++b)
-            spirv::BindDescriptorBufferRW(cs, 0, b, nullptr, 0u);
-    };
+    BindDescriptorSetsToProgram(cs, dsr_copy, has_ds, caller);
+    auto clear_cs_buffers = [&]() { ClearDescriptorSetsOnProgram(cs); };
 
     const u32 num_wg[3] = {group_count_x, group_count_y, group_count_z};
     const u32 local_size[3] = {local_x, local_y, local_z};

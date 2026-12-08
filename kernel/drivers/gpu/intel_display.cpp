@@ -10,6 +10,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/gpu/display_connector.h"
 #include "drivers/gpu/intel_forcewake.h"
 #include "drivers/gpu/intel_gpu.h"
 #include "time/timekeeper.h"
@@ -33,6 +34,23 @@ static_assert(EncodeDpAuxI2cRead(0x50u, 16u, true).data[0] == 0x5000500Fu, "DP-A
 static_assert(EncodeDpAuxI2cRead(0x50u, 16u, true).tx_bytes == 4u, "DP-AUX EDID read tx_bytes");
 static_assert(EncodeDpAuxI2cWrite(0x50u, nullptr, 0u, false).data[0] == 0x00005000u, "DP-AUX I2C STOP");
 static_assert(EncodeDpAuxI2cWrite(0x50u, nullptr, 0u, false).tx_bytes == 3u, "DP-AUX I2C STOP tx_bytes");
+
+// DPCD native AUX, link training, Intel Pipe timing, DP M/N, and HDMI AVI InfoFrame checks.
+static_assert(EncodeDpAuxNativeRead(kDpcdLane01Status, 6u).tx_bytes == 4u, "DP-AUX native read tx_bytes");
+static_assert(EncodeDpAuxNativeRead(kDpcdLane01Status, 6u).data[0] == 0x90020205u, "DP-AUX native read 0x202 len 6");
+static_assert(DpEncodeTrainingLaneSet(0u, 0u) == 0x00u, "DP lane set sw=0 pe=0");
+static_assert(DpEncodeTrainingLaneSet(3u, 0u) == 0x27u, "DP lane set sw=3 max-swing + max-pre");
+static_assert(IntelTransHTotalReg(IntelPipe::PipeA) == 0x60000u, "TRANS_HTOTAL_A");
+static_assert(IntelTransVSyncReg(IntelPipe::PipeD) == 0x63014u, "TRANS_VSYNC_D");
+static_assert(IntelPipeSrcReg(IntelPipe::PipeB) == 0x6101Cu, "PIPESRC_B");
+static_assert(IntelDdiBufCtlReg(4u) == 0x64400u, "DDI_BUF_CTL_E");
+static_assert(IntelPipeCountForGen(IntelGpuGen::Gen9) == 3u, "Gen9 has 3 pipes");
+static_assert(IntelPipeCountForGen(IntelGpuGen::Xe2Battlemage) == 4u, "Xe2 has 4 pipes");
+static_assert(ComputeIntelDpLinkMN(148500u, 8u, DpLinkRate::Hbr2, 4u).valid, "1080p60 fits on HBR2 x4");
+static_assert(!ComputeIntelDpLinkMN(594000u, 8u, DpLinkRate::Rbr, 1u).valid, "4K60 exceeds RBR x1");
+static_assert(ComputeIntelHdmiTmdsClock(594000u, 8u).scrambling_required, "4K60 HDMI requires scrambling");
+static_assert(VerifyHdmiAviInfoFrameChecksum(EncodeHdmiAviInfoFrame(HdmiAviInfoFrameConfig{})),
+              "HDMI AVI InfoFrame checksum valid");
 
 namespace
 {
@@ -286,13 +304,36 @@ void IntelDisplaySelfTest()
     const u32 fake_reply[kDpAuxDataWords] = {0x0000FFFFu, 0xFFFFFFFFu, 0x00123456u, 0u, 0u};
     u8 unpacked[8]{};
     const u32 got = DpAuxUnpackReplyData(fake_reply, 9u, unpacked, 8u);
+
+    const DpLinkTrainingConfig lt_cfg{};
+    DpLinkTrainingState lt = DpLinkTrainingInit(lt_cfg);
+    const DpLinkTrainingStatusInput cr_ok{0x11u, 0x11u, 0x00u, 0x00u, 0x00u, true};
+    const DpLinkTrainingStatusInput eq_ok{0x77u, 0x77u, kDpInterlaneAlignDone, 0x00u, 0x00u, true};
+    const bool lt_ok = (DpLinkTrainingStep(lt_cfg, &lt, cr_ok) == DpTrainingPhase::ChannelEqualization) &&
+                       (DpLinkTrainingStep(lt_cfg, &lt, eq_ok) == DpTrainingPhase::Trained);
+
+    EdidDtd mode1080p{};
+    mode1080p.pixel_clock_khz = 148500u;
+    mode1080p.h_active = 1920u;
+    mode1080p.h_blanking = 280u;
+    mode1080p.h_sync_offset = 88u;
+    mode1080p.h_sync_pulse = 44u;
+    mode1080p.v_active = 1080u;
+    mode1080p.v_blanking = 45u;
+    mode1080p.v_sync_offset = 4u;
+    mode1080p.v_sync_pulse = 5u;
+    const IntelPipeTimingRegs pipe_regs = PlanIntelPipeTimingRegs(0xE20Bu, IntelPipe::PipeA, 0u, mode1080p);
+    const HdmiAviInfoFrame avi = EncodeHdmiAviInfoFrame(HdmiAviInfoFrameConfig{});
+
     const bool ok = EncodeGmbus1Read(0x50u, 128u) == 0x428000A1u && kGmbusSatoer == 0x400u && kGmbusHwRdy == 0x800u &&
                     wr.tx_bytes == 5u && wr.data[0] == 0x40005000u && rd.tx_bytes == 4u && rd.data[0] == 0x5000500Fu &&
                     DpAuxReplyCode(fake_reply[0]) == kDpAuxReplyAck && got == 8u && unpacked[0] == 0x00u &&
-                    unpacked[1] == 0xFFu && unpacked[7] == 0x00u;
+                    unpacked[1] == 0xFFu && unpacked[7] == 0x00u && lt_ok && pipe_regs.valid &&
+                    VerifyHdmiAviInfoFrameChecksum(avi);
     if (ok)
     {
         arch::SerialWrite("[gpu/intel/disp] selftest PASS (GMBUS + DP-AUX EDID encoders compile-verified)\n");
+        DisplayConnectorSelfTest();
         return;
     }
     KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4453u /* 'DS' */);

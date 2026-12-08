@@ -49,17 +49,18 @@ inline constexpr u32 kZenCurTempRangeSelBit = 1u << 19;
 
 /// Decode THM_TCON_CUR_TMP into millidegrees Celsius (Tctl).
 ///
-/// GAP: first- and second-generation Threadripper and the X-suffix
-/// Ryzen 1000/2000 parts bias Tctl above Tdie by a fixed +10..+27 C so
-/// their fan curves ramp early; this returns the raw reported Tctl on
-/// every part. Revisit if one of those SKUs is ever under test — the
-/// bias table is keyed off the brand string, which we would have to
-/// carry solely for those SKUs.
+/// Returns the raw control temperature (Tctl). To convert Tctl to true die
+/// temperature (Tdie) on Zen 1 / Zen+ SKUs that carry a fixed positive Tctl
+/// fan-curve offset (Ryzen 1600X/1700X/1800X, 2700X, Threadripper 19xx/29xx),
+/// add `ZenTctlOffsetMilliC(family, model, brand_string)` or call
+/// `ZenTdieMilliC(regval, family, model, brand_string)`.
 constexpr i32 ZenTempMilliC(u32 regval)
 {
     i32 milli = static_cast<i32>((regval >> kZenCurTempShift) * 125u);
     if ((regval & kZenCurTempRangeSelBit) != 0)
+    {
         milli -= 49000;
+    }
     return milli;
 }
 
@@ -76,6 +77,101 @@ constexpr i32 ZenTempMilliC(u32 regval)
 constexpr bool ZenFamilySupported(u32 family)
 {
     return family == 0x17 || family == 0x19 || family == 0x1A;
+}
+
+namespace detail
+{
+
+inline constexpr usize kZenBrandScanMax = 64u;
+
+constexpr bool BrandMatchesToken(const char* brand, const char* needle)
+{
+    if (brand == nullptr || needle == nullptr || needle[0] == '\0')
+    {
+        return false;
+    }
+    for (usize i = 0u; i < kZenBrandScanMax && brand[i] != '\0'; ++i)
+    {
+        usize j = 0u;
+        while (needle[j] != '\0' && (i + j) < kZenBrandScanMax && brand[i + j] == needle[j])
+        {
+            ++j;
+        }
+        if (needle[j] == '\0')
+        {
+            const char after = ((i + j) < kZenBrandScanMax) ? brand[i + j] : '\0';
+            if (after == '\0' || after == ' ' || after == '-' || after == '\t')
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct ZenTctlOffsetEntry
+{
+    const char* brand_token;
+    i32 offset_milli_c;
+};
+
+// Matches Linux drivers/hwmon/k10temp.c `tctl_offset_table` for Family 17h
+// Zen 1 (Summit Ridge / Whitehaven) and Zen+ (Pinnacle Ridge / Colfax).
+inline constexpr ZenTctlOffsetEntry kZen17hTctlOffsetTable[] = {
+    {"AMD Ryzen 5 1600X", -20000},
+    {"AMD Ryzen 7 1700X", -20000},
+    {"AMD Ryzen 7 1800X", -20000},
+    {"AMD Ryzen 7 2700X", -10000},
+    {"AMD Ryzen Threadripper 1900X", -27000},
+    {"AMD Ryzen Threadripper 1920X", -27000},
+    {"AMD Ryzen Threadripper 1950X", -27000},
+    {"AMD Ryzen Threadripper 2920X", -27000},
+    {"AMD Ryzen Threadripper 2950X", -27000},
+    {"AMD Ryzen Threadripper 2970WX", -27000},
+    {"AMD Ryzen Threadripper 2990WX", -27000},
+};
+
+} // namespace detail
+
+/// Return the signed `Tctl -> Tdie` offset in millidegrees Celsius matching
+/// Linux `k10temp` across AMD Zen 1 through Zen 5:
+///   - Family 17h Zen 1 X-suffix (1600X / 1700X / 1800X):          -20000 mC (-20 C)
+///   - Family 17h Zen+ 2700X:                                      -10000 mC (-10 C)
+///   - Family 17h Threadripper 1st/2nd gen (1900X..1950X,
+///     2920X / 2950X / 2970WX / 2990WX):                           -27000 mC (-27 C)
+///   - Non-X Zen 1 / Zen+ (1600/1700/2700/2600X), Zen 2 (17h >=0x30),
+///     Zen 3 / Zen 4 (19h), and Zen 5 (1Ah):                            0 mC (  0 C)
+constexpr i32 ZenTctlOffsetMilliC(u32 family, u32 model, const char* brand_string)
+{
+    if (!ZenFamilySupported(family))
+    {
+        return 0;
+    }
+    if (family == 0x19u || family == 0x1Au)
+    {
+        return 0;
+    }
+    // Family 17h models >= 0x30 are Zen 2 (Rome / Castle Peak / Matisse / Renoir):
+    // AMD dropped the Tctl fan-curve offset starting with Zen 2.
+    if (model >= 0x30u || brand_string == nullptr)
+    {
+        return 0;
+    }
+    for (const detail::ZenTctlOffsetEntry& entry : detail::kZen17hTctlOffsetTable)
+    {
+        if (detail::BrandMatchesToken(brand_string, entry.brand_token))
+        {
+            return entry.offset_milli_c;
+        }
+    }
+    return 0;
+}
+
+/// Decode THM_TCON_CUR_TMP directly into Tdie (millidegrees Celsius) by
+/// applying the SKU's `Tctl -> Tdie` offset.
+constexpr i32 ZenTdieMilliC(u32 regval, u32 family, u32 model, const char* brand_string)
+{
+    return ZenTempMilliC(regval) + ZenTctlOffsetMilliC(family, model, brand_string);
 }
 
 /// Millidegrees to whole degrees, clamping the sub-zero range to 0.

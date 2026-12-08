@@ -539,4 +539,456 @@ constexpr bool CtxswZombieHandoffCheck(const DyingSlotPublishInput& publish_in, 
            !reaper_in.still_in_dying_slot && !reaper_in.still_current_or_on_runq;
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid P/E-core (Intel 12th-15th Gen) & AMD X3D V-Cache CCD placement
+// ---------------------------------------------------------------------------
+//
+// Pure, freestanding, zero-lock CPU placement scorer shared by SMP wake/exec
+// placement and host unit tests. Hard admissibility masks (`online_mask` and
+// `affinity_mask`) are NEVER violated. Among admissible CPUs, scoring balances:
+//   - AMD X3D dual-CCD affinity (3D V-Cache CCD preferred for cache-sensitive
+//     / gaming / latency workloads; frequency CCD preferred for compute-heavy
+//     workloads; background/idle steered off the V-Cache CCD).
+//   - Intel Hybrid core class (P-cores preferred for RT / interactive /
+//     compute workloads; E-cores preferred for background / idle-class tasks).
+//   - ACPI SLIT NUMA distance penalty relative to `preferred_numa_node`.
+//   - Idle CPU bonus, SMT-sibling busy avoidance, runqueue depth penalty,
+//     and cache-warmth tie-break for `last_cpu`.
+
+inline constexpr u32 kPlacementMaxCpus = 64u;
+inline constexpr u32 kPlacementInvalidCpu = 0xFFFFFFFFu;
+inline constexpr u8 kPlacementNumaLocalDistance = 10u;
+inline constexpr u8 kPlacementNumaDefaultRemoteDistance = 20u;
+inline constexpr u8 kPlacementNoPreferredNuma = 0xFFu;
+
+enum class CpuCoreKind : u8
+{
+    Uniform = 0, // homogeneous / non-hybrid core
+    PerfP = 1,   // Intel hybrid P-core (CPUID 0x1A core type 0x40)
+    EffE = 2,    // Intel hybrid E-core (CPUID 0x1A core type 0x20)
+};
+
+enum class CcdCacheTier : u8
+{
+    Standard = 0,  // uniform / standard L3 CCD
+    VCache3D = 1,  // AMD X3D 3D V-Cache CCD (large L3, latency/gaming preferred)
+    FreqBoost = 2, // AMD dual-CCD high-frequency CCD (compute-heavy preferred)
+};
+
+enum class TaskPlacementClass : u8
+{
+    Normal = 0,         // balanced default workload
+    Realtime = 1,       // SCHED_FIFO/RR or hard-RT: strongly prefers P-core
+    Interactive = 2,    // GUI / audio / interactive: prefers P-core + low latency
+    CacheSensitive = 3, // gaming / latency-sensitive: prefers V-Cache CCD + P-core
+    ComputeHeavy = 4,   // throughput compute: prefers FreqBoost CCD + P-core
+    Background = 5,     // batch / indexer: prefers E-core / non-VCache CCD
+    IdleClass = 6,      // SCHED_IDLE / opportunistic: strongly prefers E-core
+};
+
+struct CpuPlacementDescriptor
+{
+    u32 cpu_id;
+    CpuCoreKind core_kind;
+    CcdCacheTier ccd_tier;
+    u16 ccd_id;
+    u8 numa_node;
+    bool is_idle;
+    bool smt_sibling_busy;
+    u32 runq_depth;
+    u32 freq_mhz_hint;
+};
+
+struct TaskPlacementRequest
+{
+    TaskPlacementClass workload_class;
+    u64 online_mask;
+    u64 affinity_mask;
+    u32 last_cpu;
+    u8 preferred_numa_node;
+    const u8* numa_distances; // optional [numa_node_count * numa_node_count] SLIT matrix
+    u32 numa_node_count;
+};
+
+struct PlacementScoreDetail
+{
+    u32 selected_cpu; // kPlacementInvalidCpu when no admissible CPU exists
+    i32 best_score;
+    u32 eligible_count;
+};
+
+/// Resolve the ACPI SLIT distance between `req.preferred_numa_node` and
+/// `cpu_numa_node` (10 = local/same-node; >= 20 = remote).
+constexpr u8 PlacementNumaDistance(const TaskPlacementRequest& req, u8 cpu_numa_node)
+{
+    if (req.preferred_numa_node == kPlacementNoPreferredNuma || cpu_numa_node == kPlacementNoPreferredNuma ||
+        req.preferred_numa_node == cpu_numa_node)
+    {
+        return kPlacementNumaLocalDistance;
+    }
+    if (req.numa_distances != nullptr && static_cast<u32>(req.preferred_numa_node) < req.numa_node_count &&
+        static_cast<u32>(cpu_numa_node) < req.numa_node_count)
+    {
+        const u32 idx =
+            static_cast<u32>(req.preferred_numa_node) * req.numa_node_count + static_cast<u32>(cpu_numa_node);
+        const u8 raw = req.numa_distances[idx];
+        return (raw < kPlacementNumaLocalDistance) ? kPlacementNumaLocalDistance : raw;
+    }
+    return kPlacementNumaDefaultRemoteDistance;
+}
+
+/// True iff `cpu_id` is in-range and allowed by both `online_mask` and
+/// `affinity_mask`.
+constexpr bool CpuIsPlacementAdmissible(u32 cpu_id, u64 online_mask, u64 affinity_mask)
+{
+    if (cpu_id >= kPlacementMaxCpus)
+    {
+        return false;
+    }
+    const u64 bit = 1ULL << cpu_id;
+    return (online_mask & bit) != 0ULL && (affinity_mask & bit) != 0ULL;
+}
+
+/// Pure, overflow-safe placement score for one admissible CPU. Higher is better.
+constexpr i32 ScoreCpuForTask(const CpuPlacementDescriptor& cpu, const TaskPlacementRequest& req)
+{
+    i32 score = 0;
+
+    switch (req.workload_class)
+    {
+    case TaskPlacementClass::CacheSensitive:
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score += 260;
+        }
+        else if (cpu.ccd_tier == CcdCacheTier::FreqBoost)
+        {
+            score -= 60;
+        }
+        if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score += 120;
+        }
+        else if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score -= 140;
+        }
+        break;
+
+    case TaskPlacementClass::ComputeHeavy:
+        if (cpu.ccd_tier == CcdCacheTier::FreqBoost)
+        {
+            score += 240;
+        }
+        else if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score -= 40;
+        }
+        if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score += 140;
+        }
+        else if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score -= 120;
+        }
+        if (cpu.freq_mhz_hint > 0u)
+        {
+            const u32 capped_mhz = (cpu.freq_mhz_hint > 8000u) ? 8000u : cpu.freq_mhz_hint;
+            score += static_cast<i32>(capped_mhz / 100u);
+        }
+        break;
+
+    case TaskPlacementClass::Realtime:
+        if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score += 260;
+        }
+        else if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score -= 260;
+        }
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score += 60;
+        }
+        else if (cpu.ccd_tier == CcdCacheTier::FreqBoost)
+        {
+            score += 40;
+        }
+        break;
+
+    case TaskPlacementClass::Interactive:
+        if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score += 200;
+        }
+        else if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score -= 180;
+        }
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score += 80;
+        }
+        break;
+
+    case TaskPlacementClass::Background:
+        if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score += 220;
+        }
+        else if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score -= 80;
+        }
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score -= 80;
+        }
+        else if (cpu.ccd_tier == CcdCacheTier::FreqBoost)
+        {
+            score += 20;
+        }
+        else
+        {
+            score += 40;
+        }
+        break;
+
+    case TaskPlacementClass::IdleClass:
+        if (cpu.core_kind == CpuCoreKind::EffE)
+        {
+            score += 300;
+        }
+        else if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score -= 150;
+        }
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D)
+        {
+            score -= 100;
+        }
+        break;
+
+    case TaskPlacementClass::Normal:
+    default:
+        if (cpu.core_kind == CpuCoreKind::PerfP)
+        {
+            score += 60;
+        }
+        if (cpu.ccd_tier == CcdCacheTier::VCache3D || cpu.ccd_tier == CcdCacheTier::FreqBoost)
+        {
+            score += 20;
+        }
+        break;
+    }
+
+    if (cpu.is_idle)
+    {
+        score += 150;
+    }
+
+    const u32 clamped_depth = (cpu.runq_depth > 1000u) ? 1000u : cpu.runq_depth;
+    score -= static_cast<i32>(clamped_depth) * 45;
+
+    if (cpu.smt_sibling_busy)
+    {
+        score -= (req.workload_class == TaskPlacementClass::IdleClass) ? 20 : 70;
+    }
+
+    if (req.last_cpu != kPlacementInvalidCpu && cpu.cpu_id == req.last_cpu)
+    {
+        score += 45;
+    }
+
+    const u8 numa_dist = PlacementNumaDistance(req, cpu.numa_node);
+    if (numa_dist > kPlacementNumaLocalDistance)
+    {
+        score -= static_cast<i32>(numa_dist - kPlacementNumaLocalDistance) * 40;
+    }
+
+    return score;
+}
+
+/// Select the highest-scoring admissible CPU for `req` across `cpus[0..cpu_count)`.
+/// Ties break deterministically in favor of lower `cpu_id`. Returns
+/// `kPlacementInvalidCpu` if no CPU satisfies both `online_mask` and `affinity_mask`.
+constexpr u32 SelectPreferredCpuForTask(const CpuPlacementDescriptor* cpus, u32 cpu_count,
+                                        const TaskPlacementRequest& req, PlacementScoreDetail* out_detail = nullptr)
+{
+    PlacementScoreDetail detail{};
+    detail.selected_cpu = kPlacementInvalidCpu;
+    detail.best_score = -2147483647;
+    detail.eligible_count = 0u;
+
+    if (cpus != nullptr && cpu_count > 0u)
+    {
+        const u32 limit = (cpu_count > kPlacementMaxCpus) ? kPlacementMaxCpus : cpu_count;
+        for (u32 i = 0u; i < limit; ++i)
+        {
+            const CpuPlacementDescriptor& cand = cpus[i];
+            if (!CpuIsPlacementAdmissible(cand.cpu_id, req.online_mask, req.affinity_mask))
+            {
+                continue;
+            }
+            const i32 s = ScoreCpuForTask(cand, req);
+            ++detail.eligible_count;
+            if (detail.selected_cpu == kPlacementInvalidCpu || s > detail.best_score ||
+                (s == detail.best_score && cand.cpu_id < detail.selected_cpu))
+            {
+                detail.selected_cpu = cand.cpu_id;
+                detail.best_score = s;
+            }
+        }
+    }
+
+    if (out_detail != nullptr)
+    {
+        *out_detail = detail;
+    }
+    return detail.selected_cpu;
+}
+
+// ---------------------------------------------------------------------------
+// Per-CPU lock-free local-runq transition validator
+// ---------------------------------------------------------------------------
+//
+// Enforces the lock-splitting discipline across wake-to-idle, local preemption,
+// and cross-CPU steal-victim selection with zero lock-order inversion against
+// `g_sched_lock` (`GlobalSched` class 0x01 -> `LocalRunq` class 0x0A).
+
+enum class LocalFastpathTransitionKind : u8
+{
+    WakeToIdle = 0,
+    PreemptLocal = 1,
+    StealVictim = 2,
+};
+
+enum class LocalTransitionVerdict : u8
+{
+    Allow = 0,
+    LockOrderInversion = 1,
+    BlockingPeerAcquire = 2,
+    IrqNotMasked = 3,
+    CpuOfflineOrParking = 4,
+    InvalidTaskState = 5,
+    AffinityDisallowed = 6,
+    SelfSteal = 7,
+    VictimUnderloaded = 8,
+    ProbeBudgetExhausted = 9,
+    EmptyLocalQueue = 10,
+};
+
+struct LocalFastpathTransitionInput
+{
+    LocalFastpathTransitionKind kind;
+    bool irq_masked;
+    bool holds_global_sched;
+    bool holds_any_local_runq;
+    bool acquires_global_sched;
+    bool uses_nonblocking_trylock;
+    u32 source_cpu;
+    u32 target_cpu;
+    bool target_cpu_online;
+    bool target_cpu_s3_parking;
+    bool task_is_runnable_or_waking;
+    bool task_no_requeue_or_suspended;
+    bool affinity_allows_dest;
+    u32 target_runq_depth;
+    u32 min_steal_depth;
+    u32 probes_used;
+    u32 max_probes;
+};
+
+/// Validate a per-CPU local-runq fastpath transition (`WakeToIdle`,
+/// `PreemptLocal`, or `StealVictim`) against lock ordering, IRQ masking, CPU
+/// online/S3 state, affinity, and peer try-lock discipline.
+constexpr LocalTransitionVerdict ValidateLocalFastpathTransition(const LocalFastpathTransitionInput& in)
+{
+    // Canonical lock hierarchy is strictly GlobalSched (0x01) -> LocalRunq (0x0A).
+    // Attempting to acquire g_sched_lock while holding any local runq lock is
+    // an immediate AB/BA lock-order inversion.
+    if (in.holds_any_local_runq && in.acquires_global_sched)
+    {
+        return LocalTransitionVerdict::LockOrderInversion;
+    }
+    if (!in.irq_masked)
+    {
+        return LocalTransitionVerdict::IrqNotMasked;
+    }
+    if (!in.target_cpu_online || in.target_cpu_s3_parking)
+    {
+        return LocalTransitionVerdict::CpuOfflineOrParking;
+    }
+
+    switch (in.kind)
+    {
+    case LocalFastpathTransitionKind::WakeToIdle:
+        if (!in.task_is_runnable_or_waking || in.task_no_requeue_or_suspended)
+        {
+            return LocalTransitionVerdict::InvalidTaskState;
+        }
+        if (!in.affinity_allows_dest)
+        {
+            return LocalTransitionVerdict::AffinityDisallowed;
+        }
+        if (in.target_runq_depth != 0u)
+        {
+            return LocalTransitionVerdict::InvalidTaskState;
+        }
+        if (in.source_cpu != in.target_cpu && in.holds_any_local_runq && !in.uses_nonblocking_trylock)
+        {
+            return LocalTransitionVerdict::BlockingPeerAcquire;
+        }
+        return LocalTransitionVerdict::Allow;
+
+    case LocalFastpathTransitionKind::PreemptLocal:
+        if (!in.task_is_runnable_or_waking || in.task_no_requeue_or_suspended)
+        {
+            return LocalTransitionVerdict::InvalidTaskState;
+        }
+        if (in.target_runq_depth == 0u)
+        {
+            return LocalTransitionVerdict::EmptyLocalQueue;
+        }
+        if (!in.affinity_allows_dest)
+        {
+            return LocalTransitionVerdict::AffinityDisallowed;
+        }
+        return LocalTransitionVerdict::Allow;
+
+    case LocalFastpathTransitionKind::StealVictim:
+    {
+        if (in.source_cpu == in.target_cpu)
+        {
+            return LocalTransitionVerdict::SelfSteal;
+        }
+        if (!in.uses_nonblocking_trylock)
+        {
+            return LocalTransitionVerdict::BlockingPeerAcquire;
+        }
+        if (in.max_probes > 0u && in.probes_used >= in.max_probes)
+        {
+            return LocalTransitionVerdict::ProbeBudgetExhausted;
+        }
+        const u32 min_depth = (in.min_steal_depth == 0u) ? 2u : in.min_steal_depth;
+        if (in.target_runq_depth < min_depth)
+        {
+            return LocalTransitionVerdict::VictimUnderloaded;
+        }
+        if (!in.task_is_runnable_or_waking || in.task_no_requeue_or_suspended)
+        {
+            return LocalTransitionVerdict::InvalidTaskState;
+        }
+        if (!in.affinity_allows_dest)
+        {
+            return LocalTransitionVerdict::AffinityDisallowed;
+        }
+        return LocalTransitionVerdict::Allow;
+    }
+    }
+    return LocalTransitionVerdict::InvalidTaskState;
+}
+
 } // namespace duetos::sched::b2

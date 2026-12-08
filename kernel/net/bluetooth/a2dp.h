@@ -58,6 +58,7 @@ inline constexpr u8 kAvdtpSigClose = 0x08u;
 inline constexpr u8 kAvdtpSigSuspend = 0x09u;
 inline constexpr u8 kAvdtpSigAbort = 0x0Au;
 inline constexpr u8 kAvdtpSigGetAllCapabilities = 0x0Cu;
+inline constexpr u8 kAvdtpSigDelayReport = 0x0Du;
 
 // Service Categories (§8.21)
 inline constexpr u8 kAvdtpCatMediaTransport = 0x01u;
@@ -86,6 +87,33 @@ inline constexpr u8 kA2dpMediaTypeAudio = 0x00u;
 inline constexpr u8 kA2dpTsepSource = 0x00u;
 inline constexpr u8 kA2dpTsepSink = 0x01u;
 inline constexpr u8 kA2dpCodecSbc = 0x00u;
+inline constexpr u8 kA2dpCodecMpeg24Aac = 0x02u;
+
+// MPEG-2,4 AAC Capabilities / Configuration IE Bitmasks (A2DP v1.3.2 §4.5.2)
+inline constexpr u8 kAacObjMpeg2Lc = 0x80u;
+inline constexpr u8 kAacObjMpeg4Lc = 0x40u;
+inline constexpr u8 kAacObjMpeg4Ltp = 0x20u;
+inline constexpr u8 kAacObjMpeg4Scalable = 0x10u;
+inline constexpr u8 kAacObjAll = 0xF0u;
+
+inline constexpr u16 kAacFreq8000 = 0x0800u;
+inline constexpr u16 kAacFreq11025 = 0x0400u;
+inline constexpr u16 kAacFreq12000 = 0x0200u;
+inline constexpr u16 kAacFreq16000 = 0x0100u;
+inline constexpr u16 kAacFreq22050 = 0x0080u;
+inline constexpr u16 kAacFreq24000 = 0x0040u;
+inline constexpr u16 kAacFreq32000 = 0x0020u;
+inline constexpr u16 kAacFreq44100 = 0x0010u;
+inline constexpr u16 kAacFreq48000 = 0x0008u;
+inline constexpr u16 kAacFreq64000 = 0x0004u;
+inline constexpr u16 kAacFreq88200 = 0x0002u;
+inline constexpr u16 kAacFreq96000 = 0x0001u;
+inline constexpr u16 kAacFreqAll = 0x0FFFu;
+
+inline constexpr u8 kAacChannels1 = 0x08u;
+inline constexpr u8 kAacChannels2 = 0x04u;
+inline constexpr u8 kAacChannelsAll = 0x0Cu;
+inline constexpr u32 kAacMaxBitrateBps = 0x007FFFFFu;
 
 // SBC Capabilities / Configuration IE Bitmasks (A2DP §4.3.2)
 inline constexpr u8 kSbcFreq16000 = 0x80u;
@@ -164,6 +192,45 @@ struct AvdtpSetConfigCmd
     SbcCodecIe sbc;
 };
 
+enum class A2dpCodecKind : u8
+{
+    None = 0,
+    Sbc,
+    Aac,
+};
+
+struct AacCodecIe
+{
+    u8 object_type_mask;  // kAacObj*
+    u16 sample_rate_mask; // 12-bit kAacFreq*
+    u8 channels_mask;     // kAacChannels*
+    bool vbr;
+    u32 bit_rate_bps; // 23-bit max (<= kAacMaxBitrateBps), 0 = unknown
+};
+
+struct AvdtpCapabilities
+{
+    bool has_media_transport;
+    bool has_delay_reporting;
+    bool has_sbc;
+    SbcCodecIe sbc;
+    bool has_aac;
+    AacCodecIe aac;
+};
+
+struct AvdtpFullSetConfigCmd
+{
+    u8 acp_seid;
+    u8 int_seid;
+    AvdtpCapabilities avdtp_caps;
+};
+
+struct AvdtpReconfigureCmd
+{
+    u8 acp_seid;
+    AvdtpCapabilities avdtp_caps;
+};
+
 bool AvdtpEncodeSignalPacket(const AvdtpSignalHeader& hdr, const u8* payload, u32 payload_len, u8* out, u32 out_cap,
                              u32* out_len);
 bool AvdtpDecodeSignalPacket(const u8* buf, u32 buf_len, AvdtpSignalHeader* out);
@@ -188,6 +255,24 @@ bool AvdtpDecodeReject(const u8* payload, u32 payload_len, bool has_category, u8
 
 /// True iff `cfg` selects exactly one valid choice for every SBC field and fits inside `caps`.
 bool SbcConfigCompatible(const SbcCodecIe& caps, const SbcCodecIe& cfg);
+
+/// True iff `cfg` selects exactly one valid choice for every AAC field and fits inside `caps`.
+bool AacConfigCompatible(const AacCodecIe& caps, const AacCodecIe& cfg);
+
+bool AvdtpEncodeAacCapabilities(const AacCodecIe& aac, bool include_media_transport, bool include_delay_reporting,
+                                u8* out, u32 out_cap, u32* out_len);
+bool AvdtpEncodeCapabilities(const AvdtpCapabilities& caps, bool include_v13_caps, u8* out, u32 out_cap, u32* out_len);
+bool AvdtpDecodeCapabilities(const u8* payload, u32 payload_len, AvdtpCapabilities* out);
+
+bool AvdtpEncodeFullSetConfigurationCmd(u8 tx_label, const AvdtpFullSetConfigCmd& cmd, u8* out, u32 out_cap,
+                                        u32* out_len);
+bool AvdtpDecodeFullSetConfigurationCmd(const u8* payload, u32 payload_len, AvdtpFullSetConfigCmd* out);
+
+bool AvdtpEncodeReconfigureCmd(u8 tx_label, const AvdtpReconfigureCmd& cmd, u8* out, u32 out_cap, u32* out_len);
+bool AvdtpDecodeReconfigureCmd(const u8* payload, u32 payload_len, AvdtpReconfigureCmd* out);
+
+bool AvdtpEncodeDelayReportCmd(u8 tx_label, u8 acp_seid, u16 delay_tenths_ms, u8* out, u32 out_cap, u32* out_len);
+bool AvdtpDecodeDelayReportCmd(const u8* payload, u32 payload_len, u8* out_seid, u16* out_delay_tenths_ms);
 
 // ---------------------------------------------------------------------------
 // RTP Media Header, SBC Payload Header, & SBC Frame Header + CRC-8
@@ -252,6 +337,15 @@ bool RtpDecodePacket(const u8* buf, u32 buf_len, RtpHeader* out);
 bool SbcEncodeMediaPayloadHeader(bool fragmented, bool starting, bool last, u8 num_frames, u8* out_byte);
 bool SbcDecodeMediaPayloadHeader(const u8* buf, u32 buf_len, SbcMediaPayloadHeader* out);
 
+/// Pack 1..15 complete SBC frames into one aggregated RTP + SBC media packet.
+bool A2dpPackSbcMultiFrameRtp(u8 payload_type, u16 seq, u32 timestamp, u32 ssrc, const u8* const* frames,
+                              const u16* frame_lens, u8 frame_count, u8* out, u32 out_cap, u32* out_len);
+
+/// Pack one fragment of an oversized SBC frame into a fragmented RTP + SBC media packet.
+bool A2dpBuildSbcFragmentRtp(u8 payload_type, u16 seq, u32 timestamp, u32 ssrc, bool starting, bool last,
+                             u8 remaining_fragments, const u8* frag_data, u32 frag_len, u8* out, u32 out_cap,
+                             u32* out_len);
+
 /// Compute SBC CRC-8 (poly x^8+x^4+x^3+x^2+1, init 0x0F, MSB-first) over `num_bits` of `data`.
 u8 SbcCrc8Bits(const u8* data, u32 num_bits);
 
@@ -274,6 +368,7 @@ bool SbcParseFrameHeader(const u8* frame, u32 frame_len, bool verify_crc, SbcFra
 
 inline constexpr u32 kA2dpMaxQueuedFrames = 16u;
 inline constexpr u32 kA2dpMaxFrameBytes = 256u;
+inline constexpr u32 kA2dpPacerMaxFrames = 32u;
 
 enum class A2dpSepState : u8
 {
@@ -298,12 +393,22 @@ class A2dpStreamEndpoint
 {
   public:
     void Init(u8 local_seid, u8 tsep, const SbcCodecIe& capabilities);
+    void InitAac(u8 local_seid, u8 tsep, const AacCodecIe& aac_capabilities, bool delay_reporting = true);
+    void SetAacCapabilities(const AacCodecIe& aac_capabilities);
+    void SetDelayReportingSupported(bool enabled) { delay_reporting_supported_ = enabled; }
     void Reset();
 
     A2dpSepState State() const { return state_; }
     u8 LocalSeid() const { return local_seid_; }
     u8 RemoteSeid() const { return remote_seid_; }
+    A2dpCodecKind ActiveCodec() const { return active_codec_; }
     const SbcCodecIe& ActiveConfig() const { return active_config_; }
+    const AacCodecIe& ActiveAacConfig() const { return active_aac_config_; }
+
+    bool DelayReportingConfigured() const { return delay_reporting_configured_; }
+    bool HasDelayReport() const { return has_delay_report_; }
+    u16 ReportedDelayTenthsMs() const { return reported_delay_tenths_ms_; }
+    u64 DelayReportsRx() const { return delay_reports_rx_; }
 
     /// Handle an incoming AVDTP signaling command PDU and write the response into `rsp`.
     bool HandleSignalingCommand(const u8* cmd, u32 cmd_len, u8* rsp, u32 rsp_cap, u32* rsp_len);
@@ -312,6 +417,7 @@ class A2dpStreamEndpoint
     bool FinalizeClose();
 
     /// Handle an incoming RTP + SBC media packet while in `Streaming` state.
+    /// Supports both multi-frame aggregation (F=0) and fragmented SBC reassembly (F=1).
     /// Validates RTP header, SBC payload header, each SBC frame's syncword/length/CRC-8,
     /// and queues valid frames into the bounded ring. Returns number of frames queued.
     u32 HandleMediaPacket(const u8* pkt, u32 pkt_len);
@@ -323,16 +429,38 @@ class A2dpStreamEndpoint
     u64 MediaFramesQueued() const { return frames_queued_total_; }
     u64 MediaFramesDropped() const { return frames_dropped_; }
     u64 CrcErrors() const { return crc_errors_; }
+    u64 FragmentedFramesReassembled() const { return fragmented_reassembled_; }
 
   private:
     void ClearRing();
+    void ClearFragmentState();
+    bool EnqueueValidatedSbcFrame(u16 rtp_seq, u32 rtp_timestamp, const u8* frame_data, u32 frame_len);
 
     u8 local_seid_ = 1u;
     u8 remote_seid_ = 0u;
     u8 tsep_ = kA2dpTsepSink;
     A2dpSepState state_ = A2dpSepState::Idle;
+
+    bool sbc_supported_ = true;
+    bool aac_supported_ = false;
+    bool delay_reporting_supported_ = true;
+    bool delay_reporting_configured_ = false;
     SbcCodecIe capabilities_ = {};
+    AacCodecIe aac_capabilities_ = {};
+
+    A2dpCodecKind active_codec_ = A2dpCodecKind::None;
     SbcCodecIe active_config_ = {};
+    AacCodecIe active_aac_config_ = {};
+
+    bool has_delay_report_ = false;
+    u16 reported_delay_tenths_ms_ = 0u;
+    u64 delay_reports_rx_ = 0u;
+
+    bool frag_active_ = false;
+    u16 frag_expected_seq_ = 0u;
+    u32 frag_timestamp_ = 0u;
+    u32 frag_len_ = 0u;
+    u8 frag_buf_[kA2dpMaxFrameBytes] = {};
 
     u32 ring_head_ = 0u;
     u32 ring_count_ = 0u;
@@ -342,6 +470,79 @@ class A2dpStreamEndpoint
     u64 frames_queued_total_ = 0u;
     u64 frames_dropped_ = 0u;
     u64 crc_errors_ = 0u;
+    u64 fragmented_reassembled_ = 0u;
+};
+
+// ---------------------------------------------------------------------------
+// Bounded Jitter / Pacing Ring Buffer (`A2dpMediaPacer`)
+// ---------------------------------------------------------------------------
+
+struct A2dpPacerConfig
+{
+    u32 sample_rate_hz;
+    u32 target_buffer_frames; // 1..kA2dpPacerMaxFrames
+    u16 presentation_delay_tenths_ms;
+};
+
+struct A2dpPacedFrame
+{
+    u16 rtp_seq;
+    u32 rtp_timestamp;
+    u64 presentation_time_us;
+    u32 sample_count;
+    u16 frame_len;
+    u8 bytes[kA2dpMaxFrameBytes];
+};
+
+class A2dpMediaPacer
+{
+  public:
+    bool Init(const A2dpPacerConfig& cfg);
+    void Reset();
+
+    /// Update presentation delay (in 1/10 ms units, e.g., from AVDTP DELAYREPORT).
+    void SetPresentationDelayTenthsMs(u16 delay_tenths_ms);
+
+    /// Enqueue a decoded/validated media frame with its RTP sequence, timestamp, sample count,
+    /// and local arrival clock `rx_time_us`. Returns false and increments Overruns() if full.
+    bool PushFrame(u16 rtp_seq, u32 rtp_timestamp, u32 sample_count, u64 rx_time_us, const u8* data, u16 len);
+
+    /// Pop the next frame if the buffer is primed and `now_us >= head.presentation_time_us`.
+    /// Records an underrun and re-primes if the buffer empties while primed.
+    bool PollNextFrame(u64 now_us, A2dpPacedFrame* out);
+
+    u32 BufferedFrames() const { return count_; }
+    bool IsPrimed() const { return primed_; }
+    u16 PresentationDelayTenthsMs() const { return delay_tenths_ms_; }
+    u64 NextPresentationTimeUs() const;
+
+    u64 Underruns() const { return underruns_; }
+    u64 Overruns() const { return overruns_; }
+    u64 SeqGaps() const { return seq_gaps_; }
+    u64 FramesPlayed() const { return frames_played_; }
+    u64 FramesPushed() const { return frames_pushed_; }
+
+  private:
+    bool initialized_ = false;
+    u32 sample_rate_hz_ = 44100u;
+    u32 target_buffer_frames_ = 3u;
+    u16 delay_tenths_ms_ = 0u;
+
+    bool has_base_ = false;
+    u32 base_rtp_ts_ = 0u;
+    u64 base_pts_us_ = 0u;
+    u16 last_seq_ = 0u;
+    bool primed_ = false;
+
+    u32 head_ = 0u;
+    u32 count_ = 0u;
+    A2dpPacedFrame ring_[kA2dpPacerMaxFrames] = {};
+
+    u64 underruns_ = 0u;
+    u64 overruns_ = 0u;
+    u64 seq_gaps_ = 0u;
+    u64 frames_played_ = 0u;
+    u64 frames_pushed_ = 0u;
 };
 
 } // namespace duetos::net::bluetooth

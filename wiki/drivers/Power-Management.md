@@ -506,4 +506,4 @@ Two QEMU-specific notes, both learned the hard way:
 - SMP AP park/quiesce and INIT-SIPI-SIPI resume (`SmpPrepareApsForSuspend` /
   `SmpResumeApsAfterS3`) landed in Wave 15 and are verified live under QEMU
   SeaBIOS (`s3test=smp`, 3/3 APs resumed, 4/4 CPUs online).
-- OVMF UEFI S3 resume and S0ix remain untouched.
+- OVMF UEFI S3 resume and physical-silicon S0ix remain unverified on real hardware. Wave 24 added a strictly read-only UEFI ACPI/FACS + low-memory wake-page probe (`boot/uefi/main.cpp` `[uefi/s3]`), pure 32-vs-64-bit waking-vector mutual-exclusion planning (`acpi_wakeup.{h,cpp}`), freestanding `S0ixStateMachine` (`kernel/power/s0ix_state.{h,cpp}` with Intel/AMD LPS0 `_DSM` UUID codecs, MWAIT hint planning, wake-source masks, and per-device veto rollback), and storm-protected ACPI EC `_Qxx` routing (`ec.{h,cpp}`, `acpi_power.{h,cpp}`, verified in `test_power_s0ix_uefi_s3_wave24`).

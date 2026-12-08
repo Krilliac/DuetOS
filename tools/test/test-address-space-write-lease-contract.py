@@ -87,16 +87,32 @@ class AddressSpaceWriteLeaseContract(unittest.TestCase):
         self.assertLess(release.index("lease->owner_ = nullptr"), release.index("AddressSpaceRelease(as)"))
 
     def test_every_retiring_mutator_honors_write_lease(self) -> None:
-        signatures = (
+        direct_signatures = (
             "bool AddressSpaceCommitUserReservationReplacingOwnedRange(",
-            "bool AddressSpaceUnmapUserPage(",
             "bool AddressSpaceReleaseUserReservation(",
             "bool AddressSpaceProtectUserPage(",
             "bool UnmapBorrowedRange(",
+            "bool UnmapOwnedUserPageInternal(",
         )
-        for signature in signatures:
+        for signature in direct_signatures:
             with self.subTest(signature=signature):
                 self.assertIn("RangeOverlapsWriteLease", function_body(SOURCE, signature))
+
+        # Public single-page unmap entry points delegate to the shared helper,
+        # which checks RangeOverlapsWriteLease under mutation_lock before detaching.
+        for delegating_sig in (
+            "bool AddressSpaceUnmapUserPage(",
+            "bool AddressSpaceUnmapUserPageIfFrame(",
+        ):
+            with self.subTest(signature=delegating_sig):
+                self.assertIn("UnmapOwnedUserPageInternal(", function_body(SOURCE, delegating_sig))
+
+        unmap_internal = function_body(SOURCE, "bool UnmapOwnedUserPageInternal(")
+        guard_pos = unmap_internal.index("AddressSpaceMutationGuard")
+        lease_pos = unmap_internal.index("RangeOverlapsWriteLease")
+        detach_pos = unmap_internal.index("DetachUserPageByIndexLocked")
+        self.assertLess(guard_pos, lease_pos)
+        self.assertLess(lease_pos, detach_pos)
 
         clear = function_body(SOURCE, "void AddressSpaceClearUserMappings(")
         self.assertIn("AddressSpaceHasWriteLeases", clear)

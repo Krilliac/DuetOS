@@ -25,6 +25,8 @@ extern "C" AcpiWakeContext g_acpi_wake_ctx;
 constinit AcpiWakeContext g_acpi_wake_ctx{};
 constinit u32 g_last_s3_parked_aps = 0;
 constinit u32 g_last_s3_resumed_aps = 0;
+constinit bool g_boot_facs_hw_sig_valid = false;
+constinit u32 g_boot_facs_hw_sig = 0;
 
 extern "C" void AcpiWakeResume64();
 
@@ -140,7 +142,31 @@ bool AcpiWakeArm()
         return false;
     }
     auto* facs = const_cast<u8*>(static_cast<const u8*>(acpi::AcpiMapTable(facs_phys, kFacsMinLength)));
-    const FacsWakeArmResult arm = FacsApplyRealModeWakingVector(facs, kFacsMinLength, static_cast<u32>(kAcpiWakePhys));
+    AcpiWakePlanRequest plan_req{};
+    if (!FacsParseHeaderMetadata(facs, kFacsMinLength, &plan_req))
+    {
+        KLOG_WARN("arch/acpi-wake", "FACS header invalid during waking-vector planning — S3 unavailable");
+        return false;
+    }
+    if (!g_boot_facs_hw_sig_valid)
+    {
+        g_boot_facs_hw_sig = plan_req.facs_hardware_signature;
+        g_boot_facs_hw_sig_valid = true;
+    }
+    plan_req.firmware_mode = AcpiWakeFirmwareMode::Uefi;
+    plan_req.prefer_64bit_wake = false;
+    plan_req.verify_hardware_signature = true;
+    plan_req.expected_hardware_signature = g_boot_facs_hw_sig;
+    plan_req.real_mode_wake_phys = kAcpiWakePhys;
+    plan_req.trampoline_blob_bytes = len;
+
+    const AcpiWakeVectorPlan plan = AcpiWakePlanVector(plan_req);
+    if (plan.status != AcpiWakePlanStatus::Ok)
+    {
+        KLOG_WARN_V("arch/acpi-wake", "FACS waking-vector planner rejected S3 arm", static_cast<u64>(plan.status));
+        return false;
+    }
+    const FacsWakeArmResult arm = FacsApplyWakePlan(facs, kFacsMinLength, plan);
     if (arm.status != FacsWakePolicyStatus::Ok)
     {
         KLOG_WARN_V("arch/acpi-wake", "FACS UEFI waking-vector policy verification failed",
@@ -174,10 +200,25 @@ void AcpiWakeSelfTest()
     synth_facs[2] = static_cast<u8>('C');
     synth_facs[3] = static_cast<u8>('S');
     detail::FacsWriteVolatileLe32(synth_facs + kFacsOffLength, kFacsMinLength);
+    detail::FacsWriteVolatileLe32(synth_facs + kFacsOffHardwareSignature, 0x5A5A1234u);
     detail::FacsWriteVolatileLe64(synth_facs + kFacsOffXFirmwareWakingVector, 0x00000001CAFE0000ULL);
     detail::FacsWriteVolatileLe32(synth_facs + kFacsOffOspmFlags, kFacsOspmFlag64BitWake);
-    const FacsWakeArmResult synth_res =
-        FacsApplyRealModeWakingVector(synth_facs, sizeof(synth_facs), static_cast<u32>(kAcpiWakePhys));
+    AcpiWakePlanRequest synth_req{};
+    if (!FacsParseHeaderMetadata(synth_facs, sizeof(synth_facs), &synth_req))
+        PanicWithValue("arch/acpi-wake", "FACS header parse selftest failed", 0);
+    synth_req.firmware_mode = AcpiWakeFirmwareMode::Uefi;
+    synth_req.verify_hardware_signature = true;
+    synth_req.expected_hardware_signature = 0x5A5A1234u;
+    synth_req.real_mode_wake_phys = kAcpiWakePhys;
+    synth_req.trampoline_blob_bytes = len;
+    const AcpiWakeVectorPlan synth_plan = AcpiWakePlanVector(synth_req);
+    if (synth_plan.status != AcpiWakePlanStatus::Ok || synth_plan.kind != AcpiWakeVectorKind::RealMode32 ||
+        !synth_plan.clear_x_firmware_waking_vector)
+    {
+        PanicWithValue("arch/acpi-wake", "FACS waking-vector planner selftest failed",
+                       static_cast<u64>(synth_plan.status));
+    }
+    const FacsWakeArmResult synth_res = FacsApplyWakePlan(synth_facs, sizeof(synth_facs), synth_plan);
     if (synth_res.status != FacsWakePolicyStatus::Ok || synth_res.written_vector32 != static_cast<u32>(kAcpiWakePhys) ||
         synth_res.written_x_vector64 != 0ULL || !synth_res.cleared_x_vector || !synth_res.cleared_64bit_ospm_flag)
     {
@@ -223,6 +264,16 @@ u32 AcpiWakeLastParkedAps()
 u32 AcpiWakeLastResumedAps()
 {
     return g_last_s3_resumed_aps;
+}
+
+bool AcpiWakeBootFacsHardwareSignature(u32* out_sig)
+{
+    if (!g_boot_facs_hw_sig_valid || out_sig == nullptr)
+    {
+        return false;
+    }
+    *out_sig = g_boot_facs_hw_sig;
+    return true;
 }
 
 } // namespace duetos::arch

@@ -10,7 +10,9 @@
  * Build: tools/build/build-stub-dll.sh (base 0x10340000, 128 KiB reserved).
  */
 
+#ifndef DUETOS_OPENGL32_HOST_SHIM
 __attribute__((used)) int _fltused = 0;
+#endif
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -51,6 +53,7 @@ typedef void* GLsync;
 #define NULL ((void*)0)
 #endif
 
+#ifndef DUETOS_OPENGL32_HOST_SHIM
 #define GL_NO_BUILTIN __attribute__((no_builtin("memset", "memcpy", "memcmp", "memmove")))
 
 /* --- DuetOS syscalls --- */
@@ -115,16 +118,6 @@ static void gl_vfree(void* p)
     (void)gl_syscall3(SYS_VIRTUAL_FREE, (long long)(unsigned long long)p, 0, (long long)GL_MEM_RELEASE);
 }
 
-static HANDLE gl_hwnd_from_hdc(HDC dc)
-{
-    unsigned long long v = (unsigned long long)dc;
-    if (!v)
-        return NULL;
-    if ((v & GL_GDI_TAG) == GL_GDI_TAG)
-        return (HANDLE)(v & ~GL_GDI_TAG);
-    return (HANDLE)dc;
-}
-
 static int gl_get_client_size(HANDLE hwnd, int* out_w, int* out_h)
 {
     int rect[4] = {0, 0, 0, 0};
@@ -145,6 +138,26 @@ static int gl_get_client_size(HANDLE hwnd, int* out_w, int* out_h)
     *out_w = w;
     *out_h = h;
     return 1;
+}
+
+static void gl_present_client(HANDLE target, int w, int h, const DWORD* pixels)
+{
+    (void)vk_syscall5(VkOp_PresentClient, 0, (long long)(unsigned long long)target, (long long)w, (long long)h,
+                      (long long)(unsigned long long)pixels);
+}
+#else
+#define GL_NO_BUILTIN
+#define GL_GDI_TAG 0xDC00000000ULL
+#endif
+
+static HANDLE gl_hwnd_from_hdc(HDC dc)
+{
+    unsigned long long v = (unsigned long long)dc;
+    if (!v)
+        return NULL;
+    if ((v & GL_GDI_TAG) == GL_GDI_TAG)
+        return (HANDLE)(v & ~GL_GDI_TAG);
+    return (HANDLE)dc;
 }
 
 /* --- Freestanding memory / string / math helpers --- */
@@ -198,9 +211,14 @@ static int gl_streq_ci(const char* a, const char* b)
     return *a == '\0' && *b == '\0';
 }
 
+static int gl_isfinite(float x)
+{
+    return (x == x) && ((x - x) == 0.0f);
+}
+
 static float gl_clamp01(float v)
 {
-    if (v < 0.0f)
+    if (v != v || v < 0.0f)
         return 0.0f;
     if (v > 1.0f)
         return 1.0f;
@@ -212,9 +230,21 @@ static float gl_fabsf(float x)
     return (x < 0.0f) ? -x : x;
 }
 
+static float gl_floorf(float x)
+{
+    if (!gl_isfinite(x))
+        return 0.0f;
+    float ax = gl_fabsf(x);
+    if (ax >= 8388608.0f)
+        return x;
+    int i = (int)x;
+    float f = (float)i;
+    return (x < f) ? (f - 1.0f) : f;
+}
+
 static float gl_sqrtf(float x)
 {
-    if (x <= 0.0f)
+    if (!gl_isfinite(x) || x <= 0.0f)
         return 0.0f;
     float g = x;
     if (g < 1.0f)
@@ -228,11 +258,22 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 {
     const float kPi = 3.14159265358979323846f;
     const float kTwoPi = 6.28318530717958647692f;
+    if (!gl_isfinite(deg) || deg > 16777216.0f || deg < -16777216.0f)
+    {
+        *out_s = 0.0f;
+        *out_c = 1.0f;
+        return;
+    }
     float rad = deg * (kPi / 180.0f);
-    while (rad > kPi)
-        rad -= kTwoPi;
-    while (rad < -kPi)
-        rad += kTwoPi;
+    if (rad > kPi || rad < -kPi)
+    {
+        float k = gl_floorf((rad + kPi) * (1.0f / kTwoPi));
+        rad -= k * kTwoPi;
+        if (rad > kPi)
+            rad -= kTwoPi;
+        else if (rad < -kPi)
+            rad += kTwoPi;
+    }
     int flip_cos = 0;
     if (rad > kPi * 0.5f)
     {
@@ -305,6 +346,33 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 #define GL_ONE_MINUS_DST_ALPHA 0x0305u
 #define GL_DST_COLOR 0x0306u
 #define GL_ONE_MINUS_DST_COLOR 0x0307u
+
+#define GL_FUNC_ADD 0x8006u
+#define GL_MIN 0x8007u
+#define GL_MAX 0x8008u
+#define GL_FUNC_SUBTRACT 0x800Au
+#define GL_FUNC_REVERSE_SUBTRACT 0x800Bu
+
+#define GL_NEAREST 0x2600u
+#define GL_LINEAR 0x2601u
+#define GL_NEAREST_MIPMAP_NEAREST 0x2700u
+#define GL_LINEAR_MIPMAP_NEAREST 0x2701u
+#define GL_NEAREST_MIPMAP_LINEAR 0x2702u
+#define GL_LINEAR_MIPMAP_LINEAR 0x2703u
+#define GL_TEXTURE_MAG_FILTER 0x2800u
+#define GL_TEXTURE_MIN_FILTER 0x2801u
+#define GL_TEXTURE_WRAP_S 0x2802u
+#define GL_TEXTURE_WRAP_T 0x2803u
+#define GL_CLAMP 0x2900u
+#define GL_REPEAT 0x2901u
+#define GL_CLAMP_TO_EDGE 0x812Fu
+#define GL_MIRRORED_REPEAT 0x8370u
+#define GL_TEXTURE_ENV 0x2300u
+#define GL_TEXTURE_ENV_MODE 0x2200u
+#define GL_MODULATE 0x2100u
+#define GL_DECAL 0x2101u
+#define GL_REPLACE 0x1E01u
+#define GL_ADD 0x0104u
 
 #define GL_CULL_FACE 0x0B44u
 #define GL_DEPTH_TEST 0x0B71u
@@ -419,7 +487,11 @@ typedef struct
     int in_use;
     int width;
     int height;
-    DWORD* rgba; /* ABGR / RGBA32 in memory as 0xAABBGGRR or 0xAARRGGBB (we store 0xAARRGGBB) */
+    DWORD* rgba; /* BGRA8888 in memory as 0xAARRGGBB */
+    GLenum min_filter;
+    GLenum mag_filter;
+    GLenum wrap_s;
+    GLenum wrap_t;
 } GlTexture;
 
 typedef struct
@@ -511,14 +583,18 @@ typedef struct
     int depth_test;
     int depth_mask;
     GLenum depth_func;
+    float depth_near;
+    float depth_far;
     int blend;
     GLenum blend_src_rgb, blend_dst_rgb;
     GLenum blend_src_a, blend_dst_a;
+    GLenum blend_eq_rgb, blend_eq_a;
     int cull_face;
     GLenum front_face;
     GLenum cull_mode;
     int scissor_test;
     int texture_2d;
+    GLenum tex_env_mode;
     int stencil_test;
     int multisample;
     int framebuffer_srgb;
@@ -736,6 +812,46 @@ static GlProgram* gl_active_program(const GlContext* ctx)
     return p->in_use ? p : NULL;
 }
 
+static void gl_tex_init_defaults(GlTexture* tex)
+{
+    tex->min_filter = GL_NEAREST;
+    tex->mag_filter = GL_NEAREST;
+    tex->wrap_s = GL_REPEAT;
+    tex->wrap_t = GL_REPEAT;
+}
+
+static int gl_wrap_coord(int idx, int dim, GLenum mode)
+{
+    if (dim <= 1)
+        return 0;
+    if (mode == GL_CLAMP_TO_EDGE || mode == GL_CLAMP)
+    {
+        if (idx < 0)
+            return 0;
+        if (idx >= dim)
+            return dim - 1;
+        return idx;
+    }
+    if (mode == GL_MIRRORED_REPEAT)
+    {
+        int period = dim * 2;
+        int m = idx % period;
+        if (m < 0)
+            m += period;
+        return (m < dim) ? m : (period - 1 - m);
+    }
+    int m = idx % dim;
+    if (m < 0)
+        m += dim;
+    return m;
+}
+
+static int gl_tex_use_linear(const GlTexture* tex)
+{
+    return tex->mag_filter == GL_LINEAR || tex->min_filter == GL_LINEAR ||
+           tex->min_filter == GL_LINEAR_MIPMAP_NEAREST || tex->min_filter == GL_LINEAR_MIPMAP_LINEAR;
+}
+
 static void gl_sample_tex2d(const GlContext* ctx, int unit, float u, float v, float* r, float* g, float* b, float* a)
 {
     if (unit < 0 || unit >= GL_MAX_TEX_UNITS)
@@ -746,34 +862,158 @@ static void gl_sample_tex2d(const GlContext* ctx, int unit, float u, float v, fl
     const GlTexture* tex = &g_textures[tid - 1];
     if (!tex->in_use || !tex->rgba || tex->width <= 0 || tex->height <= 0)
         return;
-    /* Wrap UVs into [0, 1). */
-    int iu = (int)u;
-    if (u < (float)iu)
-        --iu;
-    float fu = u - (float)iu;
-    int iv = (int)v;
-    if (v < (float)iv)
-        --iv;
-    float fv = v - (float)iv;
-    int tx = (int)(fu * (float)tex->width);
-    int ty = (int)(fv * (float)tex->height);
-    if (tx < 0)
-        tx = 0;
-    if (tx >= tex->width)
-        tx = tex->width - 1;
-    if (ty < 0)
-        ty = 0;
-    if (ty >= tex->height)
-        ty = tex->height - 1;
-    DWORD px = tex->rgba[(SIZE_T)ty * (SIZE_T)tex->width + (SIZE_T)tx];
-    float tr = (float)((px >> 16) & 0xFFu) * (1.0f / 255.0f);
-    float tg = (float)((px >> 8) & 0xFFu) * (1.0f / 255.0f);
-    float tb = (float)(px & 0xFFu) * (1.0f / 255.0f);
-    float ta = (float)((px >> 24) & 0xFFu) * (1.0f / 255.0f);
-    *r *= tr;
-    *g *= tg;
-    *b *= tb;
-    *a *= ta;
+    if (!gl_isfinite(u))
+        u = 0.0f;
+    if (!gl_isfinite(v))
+        v = 0.0f;
+
+    const float inv255 = 1.0f / 255.0f;
+    int w = tex->width;
+    int h = tex->height;
+    GLenum ws = tex->wrap_s ? tex->wrap_s : GL_REPEAT;
+    GLenum wt = tex->wrap_t ? tex->wrap_t : GL_REPEAT;
+    float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = 1.0f;
+
+    if (gl_tex_use_linear(tex))
+    {
+        float fu = u * (float)w - 0.5f;
+        float fv = v * (float)h - 0.5f;
+        float flu = gl_floorf(fu);
+        float flv = gl_floorf(fv);
+        float frac_u = fu - flu;
+        float frac_v = fv - flv;
+        if (flu < -1048576.0f)
+            flu = -1048576.0f;
+        else if (flu > 1048576.0f)
+            flu = 1048576.0f;
+        if (flv < -1048576.0f)
+            flv = -1048576.0f;
+        else if (flv > 1048576.0f)
+            flv = 1048576.0f;
+        int x0 = gl_wrap_coord((int)flu, w, ws);
+        int x1 = gl_wrap_coord((int)flu + 1, w, ws);
+        int y0 = gl_wrap_coord((int)flv, h, wt);
+        int y1 = gl_wrap_coord((int)flv + 1, h, wt);
+        DWORD c00 = tex->rgba[(SIZE_T)y0 * (SIZE_T)w + (SIZE_T)x0];
+        DWORD c10 = tex->rgba[(SIZE_T)y0 * (SIZE_T)w + (SIZE_T)x1];
+        DWORD c01 = tex->rgba[(SIZE_T)y1 * (SIZE_T)w + (SIZE_T)x0];
+        DWORD c11 = tex->rgba[(SIZE_T)y1 * (SIZE_T)w + (SIZE_T)x1];
+        float omu = 1.0f - frac_u;
+        float omv = 1.0f - frac_v;
+        float ch[4];
+        const int shifts[4] = {16, 8, 0, 24};
+        for (int k = 0; k < 4; ++k)
+        {
+            int sh = shifts[k];
+            float v00 = (float)((c00 >> sh) & 0xFFu) * inv255;
+            float v10 = (float)((c10 >> sh) & 0xFFu) * inv255;
+            float v01 = (float)((c01 >> sh) & 0xFFu) * inv255;
+            float v11 = (float)((c11 >> sh) & 0xFFu) * inv255;
+            float top = v00 * omu + v10 * frac_u;
+            float bot = v01 * omu + v11 * frac_u;
+            ch[k] = top * omv + bot * frac_v;
+        }
+        tr = ch[0];
+        tg = ch[1];
+        tb = ch[2];
+        ta = ch[3];
+    }
+    else
+    {
+        float su = gl_floorf(u * (float)w);
+        float sv = gl_floorf(v * (float)h);
+        if (su < -1048576.0f)
+            su = -1048576.0f;
+        else if (su > 1048576.0f)
+            su = 1048576.0f;
+        if (sv < -1048576.0f)
+            sv = -1048576.0f;
+        else if (sv > 1048576.0f)
+            sv = 1048576.0f;
+        int tx = gl_wrap_coord((int)su, w, ws);
+        int ty = gl_wrap_coord((int)sv, h, wt);
+        DWORD px = tex->rgba[(SIZE_T)ty * (SIZE_T)w + (SIZE_T)tx];
+        tr = (float)((px >> 16) & 0xFFu) * inv255;
+        tg = (float)((px >> 8) & 0xFFu) * inv255;
+        tb = (float)(px & 0xFFu) * inv255;
+        ta = (float)((px >> 24) & 0xFFu) * inv255;
+    }
+
+    GLenum env = ctx->tex_env_mode ? ctx->tex_env_mode : GL_MODULATE;
+    if (env == GL_REPLACE)
+    {
+        *r = tr;
+        *g = tg;
+        *b = tb;
+        *a = ta;
+    }
+    else if (env == GL_DECAL)
+    {
+        *r = *r * (1.0f - ta) + tr * ta;
+        *g = *g * (1.0f - ta) + tg * ta;
+        *b = *b * (1.0f - ta) + tb * ta;
+    }
+    else if (env == GL_ADD)
+    {
+        *r = gl_clamp01(*r + tr);
+        *g = gl_clamp01(*g + tg);
+        *b = gl_clamp01(*b + tb);
+        *a *= ta;
+    }
+    else
+    {
+        *r *= tr;
+        *g *= tg;
+        *b *= tb;
+        *a *= ta;
+    }
+}
+
+static float gl_blend_factor(GLenum f, float sc, float sa, float dc, float da)
+{
+    switch (f)
+    {
+    case GL_ZERO:
+        return 0.0f;
+    case GL_ONE:
+        return 1.0f;
+    case GL_SRC_COLOR:
+        return sc;
+    case GL_ONE_MINUS_SRC_COLOR:
+        return 1.0f - sc;
+    case GL_SRC_ALPHA:
+        return sa;
+    case GL_ONE_MINUS_SRC_ALPHA:
+        return 1.0f - sa;
+    case GL_DST_ALPHA:
+        return da;
+    case GL_ONE_MINUS_DST_ALPHA:
+        return 1.0f - da;
+    case GL_DST_COLOR:
+        return dc;
+    case GL_ONE_MINUS_DST_COLOR:
+        return 1.0f - dc;
+    default:
+        return 1.0f;
+    }
+}
+
+static float gl_blend_combine(GLenum eq, float s, float d)
+{
+    switch (eq)
+    {
+    case GL_FUNC_SUBTRACT:
+        return s - d;
+    case GL_FUNC_REVERSE_SUBTRACT:
+        return d - s;
+    case GL_MIN:
+        return s < d ? s : d;
+    case GL_MAX:
+        return s > d ? s : d;
+    case GL_FUNC_ADD:
+    default:
+        return s + d;
+    }
 }
 
 static int gl_depth_pass(GLenum func, float z, float cur_z)
@@ -825,16 +1065,26 @@ static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, fl
     DWORD dst = ctx->color_buf[idx];
     if (ctx->blend)
     {
-        float dr = (float)((dst >> 16) & 0xFFu) * (1.0f / 255.0f);
-        float dg = (float)((dst >> 8) & 0xFFu) * (1.0f / 255.0f);
-        float db = (float)(dst & 0xFFu) * (1.0f / 255.0f);
-        float sr_f = (ctx->blend_src_rgb == GL_SRC_ALPHA) ? a : ((ctx->blend_src_rgb == GL_ZERO) ? 0.0f : 1.0f);
-        float dr_f = (ctx->blend_dst_rgb == GL_ONE_MINUS_SRC_ALPHA) ? (1.0f - a)
-                                                                    : ((ctx->blend_dst_rgb == GL_ONE) ? 1.0f : 0.0f);
-        r = gl_clamp01(r * sr_f + dr * dr_f);
-        g = gl_clamp01(g * sr_f + dg * dr_f);
-        b = gl_clamp01(b * sr_f + db * dr_f);
-        a = 1.0f;
+        const float inv255 = 1.0f / 255.0f;
+        float dr = (float)((dst >> 16) & 0xFFu) * inv255;
+        float dg = (float)((dst >> 8) & 0xFFu) * inv255;
+        float db = (float)(dst & 0xFFu) * inv255;
+        float da = (float)((dst >> 24) & 0xFFu) * inv255;
+        float sr = r, sg = g, sb = b, sa = a;
+        GLenum srgb = ctx->blend_src_rgb;
+        GLenum drgb = ctx->blend_dst_rgb;
+        GLenum sa_f = ctx->blend_src_a;
+        GLenum da_f = ctx->blend_dst_a;
+        GLenum eq_rgb = ctx->blend_eq_rgb ? ctx->blend_eq_rgb : GL_FUNC_ADD;
+        GLenum eq_a = ctx->blend_eq_a ? ctx->blend_eq_a : GL_FUNC_ADD;
+        r = gl_clamp01(gl_blend_combine(eq_rgb, sr * gl_blend_factor(srgb, sr, sa, dr, da),
+                                        dr * gl_blend_factor(drgb, sr, sa, dr, da)));
+        g = gl_clamp01(gl_blend_combine(eq_rgb, sg * gl_blend_factor(srgb, sg, sa, dg, da),
+                                        dg * gl_blend_factor(drgb, sg, sa, dg, da)));
+        b = gl_clamp01(gl_blend_combine(eq_rgb, sb * gl_blend_factor(srgb, sb, sa, db, da),
+                                        db * gl_blend_factor(drgb, sb, sa, db, da)));
+        a = gl_clamp01(gl_blend_combine(eq_a, sa * gl_blend_factor(sa_f, sa, sa, da, da),
+                                        da * gl_blend_factor(da_f, sa, sa, da, da)));
     }
     BYTE nr = ctx->color_mask[0] ? (BYTE)(r * 255.0f + 0.5f) : (BYTE)((dst >> 16) & 0xFFu);
     BYTE ng = ctx->color_mask[1] ? (BYTE)(g * 255.0f + 0.5f) : (BYTE)((dst >> 8) & 0xFFu);
@@ -891,7 +1141,7 @@ static void gl_project_clip(const GlContext* ctx, const GlVert* clip, GlVert* ou
     float ndc_z = clip->z * inv_w;
     out->x = (float)ctx->vp_x + (ndc_x * 0.5f + 0.5f) * (float)ctx->vp_w;
     out->y = (float)ctx->vp_y + (ndc_y * 0.5f + 0.5f) * (float)ctx->vp_h;
-    out->z = ndc_z * 0.5f + 0.5f;
+    out->z = ctx->depth_near + (ndc_z * 0.5f + 0.5f) * (ctx->depth_far - ctx->depth_near);
     out->w = clip->w;
 }
 
@@ -918,8 +1168,11 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
 {
     if (!ctx || !ctx->color_buf)
         return;
+    if (!gl_isfinite(v0->x) || !gl_isfinite(v0->y) || !gl_isfinite(v1->x) || !gl_isfinite(v1->y) ||
+        !gl_isfinite(v2->x) || !gl_isfinite(v2->y))
+        return;
     float area = gl_edge(v0->x, v0->y, v1->x, v1->y, v2->x, v2->y);
-    if (gl_fabsf(area) < 1e-5f)
+    if (!gl_isfinite(area) || gl_fabsf(area) < 1e-5f)
         return;
     /* Area > 0 is CW in GL screen space (Y up), area < 0 is CCW. */
     if (ctx->cull_face)
@@ -952,10 +1205,22 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
         fmaxy = v1->y;
     if (v2->y > fmaxy)
         fmaxy = v2->y;
-    int minx = (int)fminx;
-    int maxx = (int)fmaxx + 1;
-    int miny = (int)fminy;
-    int maxy = (int)fmaxy + 1;
+    const float fw = (float)ctx->buf_w;
+    const float fh = (float)ctx->buf_h;
+    if (fmaxx < 0.0f || fmaxy < 0.0f || fminx >= fw || fminy >= fh)
+        return;
+    if (fminx < 0.0f)
+        fminx = 0.0f;
+    if (fminy < 0.0f)
+        fminy = 0.0f;
+    if (fmaxx > fw)
+        fmaxx = fw;
+    if (fmaxy > fh)
+        fmaxy = fh;
+    int minx = (int)gl_floorf(fminx);
+    int maxx = (int)gl_floorf(fmaxx) + 1;
+    int miny = (int)gl_floorf(fminy);
+    int maxy = (int)gl_floorf(fmaxy) + 1;
     if (minx < 0)
         minx = 0;
     if (miny < 0)
@@ -967,6 +1232,9 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
     if (minx > maxx || miny > maxy)
         return;
     float inv_area = 1.0f / area;
+    float iw0 = (gl_fabsf(v0->w) > 1e-6f) ? (1.0f / v0->w) : 1.0f;
+    float iw1 = (gl_fabsf(v1->w) > 1e-6f) ? (1.0f / v1->w) : 1.0f;
+    float iw2 = (gl_fabsf(v2->w) > 1e-6f) ? (1.0f / v2->w) : 1.0f;
     const GlProgram* prog = gl_active_program(ctx);
     int tex_unit = prog ? prog->tex0_unit : ctx->active_tex_unit;
     if (tex_unit < 0 || tex_unit >= GL_MAX_TEX_UNITS)
@@ -987,14 +1255,20 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
             float z = w0 * v0->z + w1 * v1->z + w2 * v2->z;
             if (z < 0.0f || z > 1.0f)
                 continue;
-            float r = w0 * v0->r + w1 * v1->r + w2 * v2->r;
-            float g = w0 * v0->g + w1 * v1->g + w2 * v2->g;
-            float b = w0 * v0->b + w1 * v1->b + w2 * v2->b;
-            float a = w0 * v0->a + w1 * v1->a + w2 * v2->a;
+            /* Perspective-correct attribute interpolation via 1/w weights. */
+            float pw0 = w0 * iw0;
+            float pw1 = w1 * iw1;
+            float pw2 = w2 * iw2;
+            float pw_sum = pw0 + pw1 + pw2;
+            float inv_pw = (gl_fabsf(pw_sum) > 1e-12f) ? (1.0f / pw_sum) : 1.0f;
+            float r = (pw0 * v0->r + pw1 * v1->r + pw2 * v2->r) * inv_pw;
+            float g = (pw0 * v0->g + pw1 * v1->g + pw2 * v2->g) * inv_pw;
+            float b = (pw0 * v0->b + pw1 * v1->b + pw2 * v2->b) * inv_pw;
+            float a = (pw0 * v0->a + pw1 * v1->a + pw2 * v2->a) * inv_pw;
             if (sample_tex)
             {
-                float u = w0 * v0->u + w1 * v1->u + w2 * v2->u;
-                float tv = w0 * v0->v + w1 * v1->v + w2 * v2->v;
+                float u = (pw0 * v0->u + pw1 * v1->u + pw2 * v2->u) * inv_pw;
+                float tv = (pw0 * v0->v + pw1 * v1->v + pw2 * v2->v) * inv_pw;
                 gl_sample_tex2d(ctx, tex_unit, u, tv, &r, &g, &b, &a);
             }
             gl_write_pixel(ctx, x, y, z, r, g, b, a);
@@ -1004,6 +1278,11 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
 
 static void gl_raster_line(GlContext* ctx, const GlVert* a, const GlVert* b)
 {
+    if (!gl_isfinite(a->x) || !gl_isfinite(a->y) || !gl_isfinite(b->x) || !gl_isfinite(b->y))
+        return;
+    if (a->x < -16384.0f || a->x > 16384.0f || a->y < -16384.0f || a->y > 16384.0f || b->x < -16384.0f ||
+        b->x > 16384.0f || b->y < -16384.0f || b->y > 16384.0f)
+        return;
     int x0 = (int)(a->x + 0.5f);
     int y0 = (int)(a->y + 0.5f);
     int x1 = (int)(b->x + 0.5f);
@@ -1107,7 +1386,9 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
             if (c.w < 0.001f)
                 continue;
             gl_project_clip(ctx, &c, &v);
-            gl_write_pixel(ctx, (int)(v.x + 0.5f), (int)(v.y + 0.5f), v.z, v.r, v.g, v.b, v.a);
+            if (gl_isfinite(v.x) && gl_isfinite(v.y) && v.x >= -16384.0f && v.x <= 16384.0f && v.y >= -16384.0f &&
+                v.y <= 16384.0f)
+                gl_write_pixel(ctx, (int)(v.x + 0.5f), (int)(v.y + 0.5f), v.z, v.r, v.g, v.b, v.a);
         }
     }
     else if (mode == GL_LINES)
@@ -1266,11 +1547,28 @@ static int gl_read_attrib_f(const GlAttribState* a, int idx, float out[4], float
         {
             out[c] = a->normalized ? ((float)p[0] * (1.0f / 255.0f)) : (float)p[0];
         }
+        else if (a->type == GL_BYTE)
+        {
+            signed char v = (signed char)p[0];
+            out[c] = a->normalized ? ((float)v * (1.0f / 127.0f)) : (float)v;
+        }
+        else if (a->type == GL_UNSIGNED_SHORT)
+        {
+            unsigned short v;
+            gl_memcpy(&v, p, 2);
+            out[c] = a->normalized ? ((float)v * (1.0f / 65535.0f)) : (float)v;
+        }
         else if (a->type == GL_SHORT)
         {
             short v;
             gl_memcpy(&v, p, 2);
             out[c] = a->normalized ? ((float)v * (1.0f / 32767.0f)) : (float)v;
+        }
+        else if (a->type == GL_UNSIGNED_INT)
+        {
+            unsigned int v;
+            gl_memcpy(&v, p, 4);
+            out[c] = (float)v;
         }
         else if (a->type == GL_INT)
         {
@@ -1318,10 +1616,15 @@ __declspec(dllexport) HGLRC wglCreateContext(HDC hdc)
     ctx->sc_h = ctx->vp_h;
     ctx->depth_mask = 1;
     ctx->depth_func = GL_LESS;
+    ctx->depth_near = 0.0f;
+    ctx->depth_far = 1.0f;
     ctx->blend_src_rgb = GL_ONE;
     ctx->blend_dst_rgb = GL_ZERO;
     ctx->blend_src_a = GL_ONE;
     ctx->blend_dst_a = GL_ZERO;
+    ctx->blend_eq_rgb = GL_FUNC_ADD;
+    ctx->blend_eq_a = GL_FUNC_ADD;
+    ctx->tex_env_mode = GL_MODULATE;
     ctx->front_face = GL_CCW;
     ctx->cull_mode = GL_BACK;
     ctx->color_mask[0] = 1;
@@ -1443,8 +1746,7 @@ __declspec(dllexport) BOOL wglSwapBuffers(HDC hdc)
     HANDLE target = hwnd ? hwnd : ctx->hwnd;
     if (!target)
         return 1;
-    (void)vk_syscall5(VkOp_PresentClient, 0, (long long)(unsigned long long)target, (long long)ctx->buf_w,
-                      (long long)ctx->buf_h, (long long)(unsigned long long)ctx->color_buf);
+    gl_present_client(target, ctx->buf_w, ctx->buf_h, ctx->color_buf);
     return 1;
 }
 
@@ -1690,7 +1992,7 @@ __declspec(dllexport) void glClear(GLbitfield mask)
     }
     if ((mask & GL_DEPTH_BUFFER_BIT) != 0u && ctx->depth_buf && ctx->depth_mask)
     {
-        float dz = (float)ctx->clear_depth;
+        float dz = gl_clamp01((float)ctx->clear_depth);
         for (int yg = y0; yg < y1; ++yg)
         {
             int py = ctx->buf_h - 1 - yg;
@@ -2056,8 +2358,10 @@ __declspec(dllexport) void glDepthMask(GLboolean flag)
 
 __declspec(dllexport) void glDepthRange(GLclampd near_v, GLclampd far_v)
 {
-    (void)near_v;
-    (void)far_v;
+    if (!g_cur_ctx)
+        return;
+    g_cur_ctx->depth_near = gl_clamp01((float)near_v);
+    g_cur_ctx->depth_far = gl_clamp01((float)far_v);
 }
 
 __declspec(dllexport) void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
@@ -2744,6 +3048,7 @@ __declspec(dllexport) void glGenTextures(GLsizei n, GLuint* textures)
             {
                 gl_memzero(&g_textures[s], sizeof(g_textures[s]));
                 g_textures[s].in_use = 1;
+                gl_tex_init_defaults(&g_textures[s]);
                 textures[i] = (GLuint)(s + 1);
                 break;
             }
@@ -2782,6 +3087,7 @@ __declspec(dllexport) void glBindTexture(GLenum target, GLuint texture)
     {
         gl_memzero(&g_textures[texture - 1], sizeof(g_textures[texture - 1]));
         g_textures[texture - 1].in_use = 1;
+        gl_tex_init_defaults(&g_textures[texture - 1]);
     }
     g_cur_ctx->bound_tex2d[g_cur_ctx->active_tex_unit] = texture;
 }
@@ -2926,46 +3232,66 @@ __declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint
     (void)h;
 }
 
+static GlTexture* gl_bound_tex2d(void)
+{
+    GlContext* ctx = g_cur_ctx;
+    if (!ctx)
+        return NULL;
+    GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
+    if (tid == 0 || tid > GL_MAX_TEXTURES || !g_textures[tid - 1].in_use)
+        return NULL;
+    return &g_textures[tid - 1];
+}
+
 __declspec(dllexport) void glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
-    (void)target;
-    (void)pname;
-    (void)param;
+    if (target != GL_TEXTURE_2D)
+        return;
+    GlTexture* tex = gl_bound_tex2d();
+    if (!tex)
+        return;
+    GLenum v = (GLenum)param;
+    if (pname == GL_TEXTURE_MIN_FILTER)
+        tex->min_filter = v;
+    else if (pname == GL_TEXTURE_MAG_FILTER)
+        tex->mag_filter = v;
+    else if (pname == GL_TEXTURE_WRAP_S)
+        tex->wrap_s = v;
+    else if (pname == GL_TEXTURE_WRAP_T)
+        tex->wrap_t = v;
 }
 
 __declspec(dllexport) void glTexParameteriv(GLenum target, GLenum pname, const GLint* params)
 {
-    (void)target;
-    (void)pname;
-    (void)params;
+    if (params)
+        glTexParameteri(target, pname, params[0]);
 }
 
 __declspec(dllexport) void glTexParameterf(GLenum target, GLenum pname, GLfloat param)
 {
-    (void)target;
-    (void)pname;
-    (void)param;
+    if (gl_isfinite(param) && param >= 0.0f && param <= 1048576.0f)
+        glTexParameteri(target, pname, (GLint)param);
 }
 
 __declspec(dllexport) void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* params)
 {
-    (void)target;
-    (void)pname;
-    (void)params;
+    if (params)
+        glTexParameterf(target, pname, params[0]);
 }
 
 __declspec(dllexport) void glTexEnvi(GLenum target, GLenum pname, GLint param)
 {
-    (void)target;
-    (void)pname;
-    (void)param;
+    if (!g_cur_ctx || target != GL_TEXTURE_ENV || pname != GL_TEXTURE_ENV_MODE)
+        return;
+    GLenum m = (GLenum)param;
+    if (m == GL_MODULATE || m == GL_REPLACE || m == GL_DECAL || m == GL_ADD)
+        g_cur_ctx->tex_env_mode = m;
 }
 
 __declspec(dllexport) void glTexEnvf(GLenum target, GLenum pname, GLfloat param)
 {
-    (void)target;
-    (void)pname;
-    (void)param;
+    if (gl_isfinite(param) && param >= 0.0f && param <= 1048576.0f)
+        glTexEnvi(target, pname, (GLint)param);
 }
 
 __declspec(dllexport) void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type,
@@ -3807,6 +4133,22 @@ static void glBlendFuncSeparate_impl(GLenum srgb, GLenum drgb, GLenum sa, GLenum
     g_cur_ctx->blend_dst_a = da;
 }
 
+static void glBlendEquation_impl(GLenum mode)
+{
+    if (!g_cur_ctx)
+        return;
+    g_cur_ctx->blend_eq_rgb = mode;
+    g_cur_ctx->blend_eq_a = mode;
+}
+
+static void glBlendEquationSeparate_impl(GLenum mode_rgb, GLenum mode_a)
+{
+    if (!g_cur_ctx)
+        return;
+    g_cur_ctx->blend_eq_rgb = mode_rgb;
+    g_cur_ctx->blend_eq_a = mode_a;
+}
+
 static void glDrawArraysInstanced_impl(GLenum mode, GLint first, GLsizei count, GLsizei primcount)
 {
     if (primcount > 0)
@@ -4011,12 +4353,33 @@ static void glGetShaderSource_impl(GLuint shader, GLsizei bufSize, GLsizei* leng
         source[0] = '\0';
 }
 
-static void glGetTexParam_zero(GLenum target, GLenum pname, GLint* params)
+static void glGetTexParameteriv_impl(GLenum target, GLenum pname, GLint* params)
 {
-    (void)target;
-    (void)pname;
-    if (params)
-        *params = 0;
+    if (!params)
+        return;
+    *params = 0;
+    if (target != GL_TEXTURE_2D)
+        return;
+    GlTexture* tex = gl_bound_tex2d();
+    if (!tex)
+        return;
+    if (pname == GL_TEXTURE_MIN_FILTER)
+        *params = (GLint)tex->min_filter;
+    else if (pname == GL_TEXTURE_MAG_FILTER)
+        *params = (GLint)tex->mag_filter;
+    else if (pname == GL_TEXTURE_WRAP_S)
+        *params = (GLint)tex->wrap_s;
+    else if (pname == GL_TEXTURE_WRAP_T)
+        *params = (GLint)tex->wrap_t;
+}
+
+static void glGetTexParameterfv_impl(GLenum target, GLenum pname, GLfloat* params)
+{
+    if (!params)
+        return;
+    GLint iv = 0;
+    glGetTexParameteriv_impl(target, pname, &iv);
+    *params = (GLfloat)iv;
 }
 
 static void glGetTexLevelParam_zero(GLenum target, GLint level, GLenum pname, GLint* params)
@@ -4194,8 +4557,8 @@ static const WglProcEntry kWglProcs[] = {
     /* Blending, Instanced draws, Queries, Sync, Debug */
     {"glBlendFuncSeparate", (PROC)glBlendFuncSeparate_impl},
     {"glBlendFuncSeparateEXT", (PROC)glBlendFuncSeparate_impl},
-    {"glBlendEquation", (PROC)gl_void_nop},
-    {"glBlendEquationSeparate", (PROC)gl_void_nop},
+    {"glBlendEquation", (PROC)glBlendEquation_impl},
+    {"glBlendEquationSeparate", (PROC)glBlendEquationSeparate_impl},
     {"glBlendColor", (PROC)gl_void_nop},
     {"glDrawArraysInstanced", (PROC)glDrawArraysInstanced_impl},
     {"glDrawElementsInstanced", (PROC)glDrawElementsInstanced_impl},
@@ -4262,8 +4625,8 @@ static const WglProcEntry kWglProcs[] = {
     {"glGetShaderSource", (PROC)glGetShaderSource_impl},
     {"glGetTexImage", (PROC)gl_void_nop},
     {"glGetTexLevelParameteriv", (PROC)glGetTexLevelParam_zero},
-    {"glGetTexParameterfv", (PROC)glGetTexParam_zero},
-    {"glGetTexParameteriv", (PROC)glGetTexParam_zero},
+    {"glGetTexParameterfv", (PROC)glGetTexParameterfv_impl},
+    {"glGetTexParameteriv", (PROC)glGetTexParameteriv_impl},
     {"glGetUniformfv", (PROC)glGetUniform_zero},
     {"glGetUniformiv", (PROC)glGetUniform_zero},
     {"glGetUniformuiv", (PROC)glGetUniform_zero},

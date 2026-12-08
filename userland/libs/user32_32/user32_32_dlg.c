@@ -782,27 +782,310 @@ __declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
     return 0;
 }
 
-// STUB: single-monitor sentinel. The compositor drives one
-// framebuffer and has no monitor objects, so every query resolves to
-// the same pseudo-handle. 0x9001 matches the PE32+ sibling so the two
-// surfaces do not diverge on the value a caller might compare.
+/* Virtual-screen / multi-monitor descriptor table.
+ * Primary monitor handle 0x9001 matches the PE32+ sibling; additional displays
+ * take 0x9002..0x9008 when virtual-screen metrics advertise > 1 monitor.
+ * When only 1 display is active (DuetOS single-framebuffer compositor), the
+ * table honestly populates a single primary descriptor from SM_CXSCREEN /
+ * SM_CYSCREEN while still enforcing MONITOR_DEFAULTTONULL / PRIMARY / NEAREST
+ * and exact point/rect hit-testing. */
+#define USER32_MAX_MONITORS 8u
+#define USER32_MONITOR_HANDLE_BASE 0x9001u
+#define USER32_MONITOR_DEFAULTTONULL 0u
+#define USER32_MONITOR_DEFAULTTOPRIMARY 1u
+#define USER32_MONITOR_DEFAULTTONEAREST 2u
+#define USER32_MONITORINFOF_PRIMARY 1u
+#define USER32_SM_XVIRTUALSCREEN 76
+#define USER32_SM_YVIRTUALSCREEN 77
+#define USER32_SM_CXVIRTUALSCREEN 78
+#define USER32_SM_CYVIRTUALSCREEN 79
+#define USER32_SM_CMONITORS 80
+
+struct user32_monitor_desc
+{
+    unsigned handle_id;
+    struct user32_rect rc_monitor;
+    struct user32_rect rc_work;
+    unsigned flags;
+    int active;
+};
+
+static unsigned user32_monitors_build_from_metrics(INT cx_screen, INT cy_screen, INT x_virt, INT y_virt, INT cx_virt,
+                                                   INT cy_virt, INT c_monitors, struct user32_monitor_desc* out,
+                                                   unsigned cap)
+{
+    if (!out || cap == 0u)
+    {
+        return 0u;
+    }
+    const INT pri_w = (cx_screen > 0) ? cx_screen : 1024;
+    const INT pri_h = (cy_screen > 0) ? cy_screen : 768;
+
+    out[0].handle_id = USER32_MONITOR_HANDLE_BASE;
+    out[0].rc_monitor.left = 0;
+    out[0].rc_monitor.top = 0;
+    out[0].rc_monitor.right = pri_w;
+    out[0].rc_monitor.bottom = pri_h;
+    out[0].rc_work = out[0].rc_monitor;
+    out[0].flags = USER32_MONITORINFOF_PRIMARY;
+    out[0].active = 1;
+
+    if (c_monitors <= 1 || cap == 1u)
+    {
+        return 1u;
+    }
+
+    unsigned target = (unsigned)c_monitors;
+    if (target > cap)
+    {
+        target = cap;
+    }
+    if (target > USER32_MAX_MONITORS)
+    {
+        target = USER32_MAX_MONITORS;
+    }
+
+    const INT eff_xv = (cx_virt > 0) ? x_virt : 0;
+    const INT eff_yv = (cy_virt > 0) ? y_virt : 0;
+    const INT eff_cw = (cx_virt > pri_w) ? cx_virt : pri_w;
+    const INT eff_ch = (cy_virt > pri_h) ? cy_virt : pri_h;
+    unsigned count = 1u;
+
+    /* Secondary monitor to the left of primary when virtual origin is negative. */
+    if (eff_xv < 0 && count < target)
+    {
+        out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+        out[count].rc_monitor.left = eff_xv;
+        out[count].rc_monitor.top = eff_yv;
+        out[count].rc_monitor.right = 0;
+        out[count].rc_monitor.bottom = eff_yv + pri_h;
+        out[count].rc_work = out[count].rc_monitor;
+        out[count].flags = 0u;
+        out[count].active = 1;
+        ++count;
+    }
+
+    /* Remaining horizontal monitors extending to the right of primary. */
+    const INT right_span = (eff_xv + eff_cw) - pri_w;
+    if (right_span > 0 && count < target)
+    {
+        const unsigned rem = target - count;
+        const INT slice_w = right_span / (INT)rem;
+        if (slice_w > 0)
+        {
+            INT cur_x = pri_w;
+            for (unsigned i = 0u; i < rem; ++i)
+            {
+                const INT next_x = (i + 1u == rem) ? (eff_xv + eff_cw) : (cur_x + slice_w);
+                out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+                out[count].rc_monitor.left = cur_x;
+                out[count].rc_monitor.top = eff_yv;
+                out[count].rc_monitor.right = next_x;
+                out[count].rc_monitor.bottom = eff_yv + pri_h;
+                out[count].rc_work = out[count].rc_monitor;
+                out[count].flags = 0u;
+                out[count].active = 1;
+                cur_x = next_x;
+                ++count;
+            }
+        }
+    }
+
+    /* Vertical stacking when virtual desktop grows vertically instead of horizontally. */
+    const INT bottom_span = (eff_yv + eff_ch) - pri_h;
+    if (bottom_span > 0 && count < target)
+    {
+        const unsigned rem = target - count;
+        const INT slice_h = bottom_span / (INT)rem;
+        if (slice_h > 0)
+        {
+            INT cur_y = pri_h;
+            for (unsigned i = 0u; i < rem; ++i)
+            {
+                const INT next_y = (i + 1u == rem) ? (eff_yv + eff_ch) : (cur_y + slice_h);
+                out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+                out[count].rc_monitor.left = 0;
+                out[count].rc_monitor.top = cur_y;
+                out[count].rc_monitor.right = pri_w;
+                out[count].rc_monitor.bottom = next_y;
+                out[count].rc_work = out[count].rc_monitor;
+                out[count].flags = 0u;
+                out[count].active = 1;
+                cur_y = next_y;
+                ++count;
+            }
+        }
+    }
+
+    return count;
+}
+
+static long long user32_point_rect_dist_sq(INT x, INT y, const struct user32_rect* r)
+{
+    long long dx = 0;
+    long long dy = 0;
+    if (x < r->left)
+    {
+        dx = (long long)r->left - (long long)x;
+    }
+    else if (x >= r->right)
+    {
+        dx = (long long)x - (long long)(r->right - 1);
+    }
+    if (y < r->top)
+    {
+        dy = (long long)r->top - (long long)y;
+    }
+    else if (y >= r->bottom)
+    {
+        dy = (long long)y - (long long)(r->bottom - 1);
+    }
+    return dx * dx + dy * dy;
+}
+
+static HANDLE user32_monitor_fallback(const struct user32_monitor_desc* table, unsigned count, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    if (flags == USER32_MONITOR_DEFAULTTOPRIMARY || flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        return (HANDLE)(unsigned long)table[0].handle_id;
+    }
+    return (HANDLE)0;
+}
+
+static HANDLE user32_monitor_from_point_table(const struct user32_monitor_desc* table, unsigned count,
+                                              struct user32_point pt, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    for (unsigned i = 0u; i < count; ++i)
+    {
+        if (!table[i].active)
+        {
+            continue;
+        }
+        const struct user32_rect* m = &table[i].rc_monitor;
+        if (pt.x >= m->left && pt.x < m->right && pt.y >= m->top && pt.y < m->bottom)
+        {
+            return (HANDLE)(unsigned long)table[i].handle_id;
+        }
+    }
+    if (flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        unsigned best = 0u;
+        long long best_d = -1;
+        for (unsigned i = 0u; i < count; ++i)
+        {
+            if (!table[i].active)
+            {
+                continue;
+            }
+            const long long d = user32_point_rect_dist_sq(pt.x, pt.y, &table[i].rc_monitor);
+            if (best_d < 0 || d < best_d)
+            {
+                best_d = d;
+                best = i;
+            }
+        }
+        return (HANDLE)(unsigned long)table[best].handle_id;
+    }
+    return user32_monitor_fallback(table, count, flags);
+}
+
+static HANDLE user32_monitor_from_rect_table(const struct user32_monitor_desc* table, unsigned count,
+                                             const struct user32_rect* r, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    if (!r)
+    {
+        return user32_monitor_fallback(table, count, flags);
+    }
+
+    unsigned best_hit = 0u;
+    long long best_area = 0;
+    for (unsigned i = 0u; i < count; ++i)
+    {
+        if (!table[i].active)
+        {
+            continue;
+        }
+        const struct user32_rect* m = &table[i].rc_monitor;
+        const INT il = (r->left > m->left) ? r->left : m->left;
+        const INT it = (r->top > m->top) ? r->top : m->top;
+        const INT ir = (r->right < m->right) ? r->right : m->right;
+        const INT ib = (r->bottom < m->bottom) ? r->bottom : m->bottom;
+        if (ir > il && ib > it)
+        {
+            const long long area = (long long)(ir - il) * (long long)(ib - it);
+            if (area > best_area)
+            {
+                best_area = area;
+                best_hit = i;
+            }
+        }
+    }
+    if (best_area > 0)
+    {
+        return (HANDLE)(unsigned long)table[best_hit].handle_id;
+    }
+    if (flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        const INT cx = (INT)(((long long)r->left + (long long)r->right) / 2);
+        const INT cy = (INT)(((long long)r->top + (long long)r->bottom) / 2);
+        struct user32_point mid;
+        mid.x = cx;
+        mid.y = cy;
+        return user32_monitor_from_point_table(table, count, mid, USER32_MONITOR_DEFAULTTONEAREST);
+    }
+    return user32_monitor_fallback(table, count, flags);
+}
+
+static unsigned user32_monitors_refresh(struct user32_monitor_desc* out, unsigned cap)
+{
+    const INT cx_screen = GetSystemMetrics(SM_CXSCREEN);
+    const INT cy_screen = GetSystemMetrics(SM_CYSCREEN);
+    const INT x_virt = GetSystemMetrics(USER32_SM_XVIRTUALSCREEN);
+    const INT y_virt = GetSystemMetrics(USER32_SM_YVIRTUALSCREEN);
+    const INT cx_virt = GetSystemMetrics(USER32_SM_CXVIRTUALSCREEN);
+    const INT cy_virt = GetSystemMetrics(USER32_SM_CYVIRTUALSCREEN);
+    const INT c_monitors = GetSystemMetrics(USER32_SM_CMONITORS);
+    return user32_monitors_build_from_metrics(cx_screen, cy_screen, x_virt, y_virt, cx_virt, cy_virt, c_monitors, out,
+                                              cap);
+}
+
 __declspec(dllexport) HANDLE __stdcall MonitorFromWindow(HWND h, DWORD flags)
 {
-    (void)h;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    if (h != (HWND)0)
+    {
+        struct user32_rect wr = {0, 0, 0, 0};
+        if (duet_syscall3(SYS_WIN_GET_RECT, (unsigned)(unsigned long)h, 0u, (unsigned)(unsigned long)&wr))
+        {
+            return user32_monitor_from_rect_table(table, count, &wr, flags);
+        }
+    }
+    return user32_monitor_fallback(table, count, flags);
 }
 
 __declspec(dllexport) HANDLE __stdcall MonitorFromPoint(struct user32_point pt, DWORD flags)
 {
-    (void)pt;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    return user32_monitor_from_point_table(table, count, pt, flags);
 }
 
 __declspec(dllexport) HANDLE __stdcall MonitorFromRect(const struct user32_rect* r, DWORD flags)
 {
-    (void)r;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    return user32_monitor_from_rect_table(table, count, r, flags);
 }

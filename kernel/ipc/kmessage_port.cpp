@@ -5,18 +5,18 @@
 #include "ipc/message_ring.h"
 
 #if defined(DUETOS_HOST_TEST)
+#include <cstddef>
 #include <new>
 #else
 #include "mm/kheap.h"
 #include "sched/sched.h"
-#endif
-
 #include <stddef.h>
+#endif
 
 namespace duetos::ipc
 {
 
-static_assert(__builtin_offsetof(KMessagePort, base) == 0, "KObject must be the first member of KMessagePort");
+static_assert(offsetof(KMessagePort, base) == 0, "KObject must be the first member of KMessagePort");
 static_assert(sizeof(KMessagePort) <= static_cast<uptr>(~static_cast<u32>(0)), "MessagePort size must fit u32");
 
 namespace

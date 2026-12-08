@@ -20,43 +20,58 @@ namespace duetos::drivers::gpu
 namespace
 {
 
-// The selectable mode list. Kept short + bounded: every entry's
-// BGRA backing is a modest contiguous allocation (the largest,
-// 1280x1024, is 5 MiB / 1280 frames) and each is a resolution the
-// virtio-gpu host accepts. Ordered small→large so the panel reads
-// top-to-bottom as "more pixels".
-constexpr DisplayMode kModes[] = {
-    {800, 600, "800 x 600"},
-    {1024, 768, "1024 x 768"},
-    {1280, 720, "1280 x 720"},
-    {1280, 1024, "1280 x 1024"},
-};
+// Ensure the global connector topology reflects a live virtio-gpu / firmware
+// virtual scanout whenever no physical connectors have been registered yet.
+void SyncVirtualConnectorFromScanout()
+{
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const DisplayTopologySnapshot snap = DisplayTopologyGetSnapshot(mgr);
+    if (snap.registered_count != 0u)
+        return;
 
-constexpr u32 kModeCount = static_cast<u32>(sizeof(kModes) / sizeof(kModes[0]));
+    const auto& sc = VirtioGpuScanoutInfo();
+    const auto fb = ::duetos::drivers::video::FramebufferGet();
+    const u32 w = sc.ready ? sc.width : fb.width;
+    const u32 h = sc.ready ? sc.height : fb.height;
+    if (w == 0u || h == 0u || w > 0xFFFFu || h > 0xFFFFu)
+        return;
+
+    const u32 prev_debounce = mgr.debounce_ms;
+    mgr.debounce_ms = 0u;
+    const u32 idx = DisplayTopologyRegisterConnector(&mgr, DisplayConnectorKind::Virtual, 0u,
+                                                     sc.ready ? "Virtual-1" : "Firmware-1");
+    if (idx != kDisplayInvalidConnector)
+    {
+        (void)DisplayTopologyNotifyHpd(&mgr, idx, true, 0ull);
+        (void)DisplayTopologySetConnectorMode(&mgr, idx, static_cast<u16>(w), static_cast<u16>(h),
+                                              kDisplayFallbackRefreshMhz);
+    }
+    mgr.debounce_ms = prev_debounce;
+}
 
 } // namespace
 
 const DisplayMode& DisplayModeAt(u32 index)
 {
-    if (index >= kModeCount)
+    if (index >= kDisplayStandardModeCount)
         index = 0;
-    return kModes[index];
+    return kDisplayStandardModes[index];
 }
 
 u32 DisplayModeCount()
 {
-    return kModeCount;
+    return kDisplayStandardModeCount;
 }
 
 u32 DisplayCurrentModeIndex()
 {
     const auto fb = ::duetos::drivers::video::FramebufferGet();
-    for (u32 i = 0; i < kModeCount; ++i)
+    for (u32 i = 0; i < kDisplayStandardModeCount; ++i)
     {
-        if (kModes[i].width == fb.width && kModes[i].height == fb.height)
+        if (kDisplayStandardModes[i].width == fb.width && kDisplayStandardModes[i].height == fb.height)
             return i;
     }
-    return kModeCount; // current geometry not in our list (e.g. boot default)
+    return kDisplayStandardModeCount; // current geometry not in our list (e.g. boot default)
 }
 
 bool DisplayModesetAvailable()
@@ -132,12 +147,62 @@ bool DisplaySetMode(u32 width, u32 height)
     // the taskbar / wallpaper / window clamps at the new geometry and
     // repaints in full (snapshot was invalidated). No explicit
     // recompose call needed — the periodic compose handles it.
+    SyncVirtualConnectorFromScanout();
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+    if (primary != kDisplayInvalidConnector && width <= 0xFFFFu && height <= 0xFFFFu)
+    {
+        (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+                                              kDisplayFallbackRefreshMhz);
+    }
+
     arch::SerialWrite("[modeset] resolution changed to ");
     arch::SerialWriteHex(width);
     arch::SerialWrite("x");
     arch::SerialWriteHex(height);
     arch::SerialWrite("\n");
     return true;
+}
+
+DisplayTopologySnapshot DisplayGetTopologySnapshot()
+{
+    SyncVirtualConnectorFromScanout();
+    return DisplayTopologyGetSnapshot(DisplayTopologyGlobal());
+}
+
+u32 DisplayConnectorCount()
+{
+    return DisplayGetTopologySnapshot().registered_count;
+}
+
+u32 DisplayConnectedCount()
+{
+    return DisplayGetTopologySnapshot().connected_count;
+}
+
+u32 DisplayPrimaryConnectorIndex()
+{
+    return DisplayGetTopologySnapshot().primary_index;
+}
+
+bool DisplayConnectorModeInfo(u32 connector_idx, DisplayConnectorTiming* out_active,
+                              DisplayConnectorTiming* out_preferred)
+{
+    SyncVirtualConnectorFromScanout();
+    const DisplayConnector* conn = DisplayTopologyGetConnector(DisplayTopologyGlobal(), connector_idx);
+    if (conn == nullptr || conn->state != DisplayConnectionState::Connected)
+        return false;
+    if (out_active != nullptr)
+        *out_active = conn->active_mode;
+    if (out_preferred != nullptr)
+        *out_preferred = conn->preferred_mode;
+    return true;
+}
+
+bool DisplayQueryConnectorModes(u32 connector_idx, DisplayMode* out_modes, u32 cap, u32* out_count)
+{
+    SyncVirtualConnectorFromScanout();
+    return DisplayBuildConnectorModeList(DisplayTopologyGlobal(), connector_idx, out_modes, cap, out_count);
 }
 
 } // namespace duetos::drivers::gpu

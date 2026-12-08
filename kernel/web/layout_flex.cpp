@@ -566,14 +566,18 @@ void EraseEmittedItem(LayoutCtx& ctx, FlexItem* items, u32 itemCount, FlexItem& 
     target.flags = static_cast<u8>(target.flags & ~kFlagEmitted);
 }
 
-// Update an already-emitted non-flex item's background and border rects in
-// place when its width or height changed due to flex stretching/growing.
-void ResizeEmittedBoxInPlace(LayoutCtx& ctx, const FlexItem& it, i32 contentW, i32 contentH)
+// Update an already-emitted non-flex item's background, border, and overflow
+// clip rects in place when its width or height changed due to flex
+// stretching/growing/clamping.
+void ResizeEmittedBoxInPlace(LayoutCtx& ctx, const FlexItem& it, i32 oldContentW, i32 oldContentH, i32 contentW,
+                             i32 contentH)
 {
     if (ctx.out == nullptr || ctx.out->items == nullptr)
     {
         return;
     }
+    const i32 oldPadW = SatAdd(oldContentW, SatAdd(it.pLeft, it.pRight));
+    const i32 oldPadH = SatAdd(oldContentH, SatAdd(it.pTop, it.pBot));
     const i32 padW = SatAdd(contentW, SatAdd(it.pLeft, it.pRight));
     const i32 padH = SatAdd(contentH, SatAdd(it.pTop, it.pBot));
     const i32 bordW = SatAdd(padW, SatAdd(it.bLeft, it.bRight));
@@ -588,6 +592,31 @@ void ResizeEmittedBoxInPlace(LayoutCtx& ctx, const FlexItem& it, i32 contentW, i
     {
         ctx.out->items[it.borderSlot].rect.w = bordW;
         ctx.out->items[it.borderSlot].rect.h = bordH;
+    }
+
+    if ((it.flags & kFlagAnonText) == 0 && it.style != nullptr &&
+        (IsClippingOverflow(it.style->overflowX) || IsClippingOverflow(it.style->overflowY)))
+    {
+        u32 childStart = it.startItem;
+        if (it.bgSlot != kNoDisplaySlot && it.bgSlot + 1u > childStart)
+        {
+            childStart = it.bgSlot + 1u;
+        }
+        if (it.borderSlot != kNoDisplaySlot && it.borderSlot + 1u > childStart)
+        {
+            childStart = it.borderSlot + 1u;
+        }
+        const u32 lim = (it.endItem <= ctx.out->count) ? it.endItem : ctx.out->count;
+        for (u32 d = childStart; d < lim; ++d)
+        {
+            DisplayItem& di = ctx.out->items[d];
+            if (di.hasClip && di.clipRect.x == it.bLeft && di.clipRect.y == it.bTop && di.clipRect.w == oldPadW &&
+                di.clipRect.h == oldPadH)
+            {
+                di.clipRect.w = padW;
+                di.clipRect.h = padH;
+            }
+        }
     }
 }
 
@@ -853,7 +882,7 @@ void ResolveFlexibleLengths(FlexItem* items, const FlexLine& line, i32 innerMain
             }
             break;
         }
-        const i8 freezeSign = (totalViolation > 0) ? 1 : -1;
+        const i8 freezeSign = static_cast<i8>((totalViolation > 0) ? 1 : -1);
         bool frozeAny = false;
         for (u32 i = line.start; i < line.end; ++i)
         {
@@ -1582,7 +1611,8 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 }
                 else
                 {
-                    ResizeEmittedBoxInPlace(ctx, it, it.targetMainContent, clampedCross);
+                    ResizeEmittedBoxInPlace(ctx, it, it.targetMainContent, it.measuredContentH, it.targetMainContent,
+                                            clampedCross);
                 }
             }
             it.outerCross = SatAdd(SatAdd(it.finalCrossContent, it.crossPadBorder), it.crossMargin);
@@ -1676,6 +1706,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 const i32 stretched = ClampMinMaxPx(availCross, it.minCrossContent, it.maxCrossContent);
                 if (stretched != it.finalCrossContent)
                 {
+                    const i32 prevCross = it.finalCrossContent;
                     it.finalCrossContent = stretched;
                     it.outerCross = SatAdd(SatAdd(stretched, it.crossPadBorder), it.crossMargin);
                     if ((it.flags & kFlagIsFlexChild) != 0 && ctx.flexRelayoutOps < kMaxFlexRelayoutOps)
@@ -1687,7 +1718,8 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                     }
                     else
                     {
-                        ResizeEmittedBoxInPlace(ctx, it, it.targetMainContent, stretched);
+                        ResizeEmittedBoxInPlace(ctx, it, it.targetMainContent, prevCross, it.targetMainContent,
+                                                stretched);
                     }
                 }
             }
@@ -1715,7 +1747,8 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 }
                 else
                 {
-                    ResizeEmittedBoxInPlace(ctx, it, it.finalCrossContent, it.targetMainContent);
+                    ResizeEmittedBoxInPlace(ctx, it, it.finalCrossContent, it.measuredContentH, it.finalCrossContent,
+                                            it.targetMainContent);
                 }
             }
         }
@@ -1789,6 +1822,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 const i32 stretched = ClampMinMaxPx(availCross, it.minCrossContent, it.maxCrossContent);
                 if (stretched != it.finalCrossContent)
                 {
+                    const i32 prevCross = it.finalCrossContent;
                     it.finalCrossContent = stretched;
                     it.outerCross = SatAdd(SatAdd(stretched, it.crossPadBorder), it.crossMargin);
                     if (ctx.flexRelayoutOps < kMaxFlexRelayoutOps)
@@ -1800,7 +1834,8 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                     }
                     else
                     {
-                        ResizeEmittedBoxInPlace(ctx, it, stretched, it.targetMainContent);
+                        ResizeEmittedBoxInPlace(ctx, it, prevCross, it.targetMainContent, stretched,
+                                                it.targetMainContent);
                     }
                 }
             }

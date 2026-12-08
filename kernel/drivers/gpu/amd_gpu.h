@@ -180,6 +180,10 @@ void Probe(GpuInfo& g);
 /// absent / not yet probed).
 const AmdIpDiscoveryTable& LastIpDiscovery();
 
+/// Most recent resolved IP Discovery register bases from `Probe` (or
+/// invalid if absent / not yet probed / out-of-bounds for BAR5).
+const AmdIpResolvedBases& LastResolvedIpBases();
+
 /// Bring the CP ring online (ONLY on verified GFX9 / GFX10 / GFX10.3).
 ///
 /// P0 SAFETY GATE (fail-closed):

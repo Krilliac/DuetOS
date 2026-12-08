@@ -82,6 +82,66 @@ inline constexpr u8 kAttHandleValueConfirmation = 0x1E;
 // report: transaction type DATA (0xA0) | report type Input (0x01).
 inline constexpr u8 kHidpHdrDataInput = 0xA1;
 
+// Classic HIDP Transaction Types (HID Profile 1.1.1 §7.4, upper nibble)
+inline constexpr u8 kHidpTransTypeMask = 0xF0u;
+inline constexpr u8 kHidpParamMask = 0x0Fu;
+
+inline constexpr u8 kHidpTransHandshake = 0x00u;
+inline constexpr u8 kHidpTransHidControl = 0x10u;
+inline constexpr u8 kHidpTransGetReport = 0x40u;
+inline constexpr u8 kHidpTransSetReport = 0x50u;
+inline constexpr u8 kHidpTransGetProtocol = 0x60u;
+inline constexpr u8 kHidpTransSetProtocol = 0x70u;
+inline constexpr u8 kHidpTransData = 0xA0u;
+
+// HANDSHAKE result codes (§7.4.1)
+inline constexpr u8 kHidpHandshakeSuccessful = 0x00u;
+inline constexpr u8 kHidpHandshakeNotReady = 0x01u;
+inline constexpr u8 kHidpHandshakeErrInvalidReportId = 0x02u;
+inline constexpr u8 kHidpHandshakeErrUnsupportedRequest = 0x03u;
+inline constexpr u8 kHidpHandshakeErrInvalidParameter = 0x04u;
+inline constexpr u8 kHidpHandshakeErrUnknown = 0x0Eu;
+inline constexpr u8 kHidpHandshakeErrFatal = 0x0Fu;
+
+// HID_CONTROL operations (§7.4.2)
+inline constexpr u8 kHidpCtrlNop = 0x00u;
+inline constexpr u8 kHidpCtrlHardReset = 0x01u;
+inline constexpr u8 kHidpCtrlSoftReset = 0x02u;
+inline constexpr u8 kHidpCtrlSuspend = 0x03u;
+inline constexpr u8 kHidpCtrlExitSuspend = 0x04u;
+inline constexpr u8 kHidpCtrlVirtualCableUnplug = 0x05u;
+
+// Report Types (§7.4.3, §7.4.4, §7.4.7)
+inline constexpr u8 kHidpReportTypeOther = 0x00u;
+inline constexpr u8 kHidpReportTypeInput = 0x01u;
+inline constexpr u8 kHidpReportTypeOutput = 0x02u;
+inline constexpr u8 kHidpReportTypeFeature = 0x03u;
+inline constexpr u8 kHidpGetReportSizeFlag = 0x08u;
+
+enum class BtHidProtocolMode : u8
+{
+    Boot = 0x00u,
+    Report = 0x01u,
+};
+
+// Extended HID report decoder constants
+inline constexpr u32 kBtHidNkroBitmapBytes = 32u; // 256 usage bits (0x00..0xFF)
+inline constexpr u32 kBtHidNkroMaxEdges = 64u;
+inline constexpr u32 kBtHidMaxControlPayload = 64u;
+
+inline constexpr u8 kBtHidMouseBtnLeft = 0x01u;
+inline constexpr u8 kBtHidMouseBtnRight = 0x02u;
+inline constexpr u8 kBtHidMouseBtnMiddle = 0x04u;
+inline constexpr u8 kBtHidMouseBtnBack = 0x08u;
+inline constexpr u8 kBtHidMouseBtnForward = 0x10u;
+inline constexpr u8 kBtHidMouseBtnMask = 0x1Fu;
+
+inline constexpr u8 kBtHidHatCentered = 0x08u;
+inline constexpr u8 kBtHidDpadUp = 0x01u;
+inline constexpr u8 kBtHidDpadDown = 0x02u;
+inline constexpr u8 kBtHidDpadLeft = 0x04u;
+inline constexpr u8 kBtHidDpadRight = 0x08u;
+
 // ACL Packet-Boundary flag values (Vol 4 Part E §5.4.2). Only the
 // continuation case needs distinguishing; everything else starts a
 // fresh L2CAP PDU.
@@ -214,5 +274,249 @@ BtHidConnectionInfo BtHidConnectionAt(u32 index);
 /// the boot input stream stays clean. Logs `[bt-hid] selftest
 /// pass` and panics on mismatch.
 void BtHidSelfTest();
+
+// ---------------------------------------------------------------------------
+// Classic HIDP Transaction Codecs (HID Profile 1.1.1 §7.4)
+// ---------------------------------------------------------------------------
+
+struct HidpTransaction
+{
+    u8 trans_type;
+    u8 param;
+    const u8* payload;
+    u32 payload_len;
+};
+
+struct HidpGetReportCmd
+{
+    u8 report_type; // kHidpReportTypeInput / Output / Feature
+    bool has_report_id;
+    u8 report_id;
+    bool has_buffer_size;
+    u16 buffer_size;
+};
+
+bool HidpDecodeTransaction(const u8* buf, u32 len, HidpTransaction* out);
+
+bool HidpEncodeHandshake(u8 result_code, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeHandshake(const u8* buf, u32 len, u8* out_result_code);
+
+bool HidpEncodeHidControl(u8 ctrl_op, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeHidControl(const u8* buf, u32 len, u8* out_ctrl_op);
+
+bool HidpEncodeGetReport(const HidpGetReportCmd& cmd, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeGetReport(const u8* buf, u32 len, bool expect_report_id, HidpGetReportCmd* out);
+
+bool HidpEncodeSetReport(u8 report_type, const u8* data, u32 data_len, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeSetReport(const u8* buf, u32 len, u8* out_report_type, const u8** out_data, u32* out_data_len);
+
+bool HidpEncodeGetProtocol(u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeGetProtocol(const u8* buf, u32 len);
+
+bool HidpEncodeSetProtocol(BtHidProtocolMode mode, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeSetProtocol(const u8* buf, u32 len, BtHidProtocolMode* out_mode);
+
+bool HidpEncodeData(u8 report_type, const u8* data, u32 data_len, u8* out, u32 out_cap, u32* out_len);
+bool HidpDecodeData(const u8* buf, u32 len, u8* out_report_type, const u8** out_data, u32* out_data_len);
+
+// ---------------------------------------------------------------------------
+// Extended HID Report Decoders (NKRO Keyboard, 5-Button High-DPI Mouse, Gamepad)
+// ---------------------------------------------------------------------------
+
+struct BtHidNkroReport
+{
+    bool has_report_id;
+    u8 report_id;
+    u8 modifiers;
+    u8 bitmap_bytes;
+    u8 key_bitmap[kBtHidNkroBitmapBytes];
+    u16 pressed_count;
+};
+
+struct BtHidNkroKeyEdge
+{
+    u8 usage;
+    u8 modifiers;
+    bool is_release;
+    bool is_modifier_only;
+};
+
+bool BtHidNkroIsUsagePressed(const BtHidNkroReport& rep, u8 usage);
+bool BtHidDecodeNkroKeyboardReport(const u8* report, u32 len, bool has_report_id, BtHidNkroReport* out);
+u32 BtHidDiffNkroKeyboard(const BtHidNkroReport& prev, const BtHidNkroReport& curr, BtHidNkroKeyEdge* out_edges,
+                          u32 max_edges);
+
+struct BtHidMouseReport
+{
+    bool has_report_id;
+    u8 report_id;
+    u8 buttons; // 5-bit mask (kBtHidMouseBtn*)
+    i16 dx;     // signed 16-bit high-DPI X delta
+    i16 dy;     // signed 16-bit high-DPI Y delta
+    i16 wheel;  // vertical wheel (signed 16-bit or sign-extended 8-bit)
+    i16 ac_pan; // horizontal AC-Pan (signed 16-bit or sign-extended 8-bit)
+};
+
+bool BtHidDecodeHighDpiMouseReport(const u8* report, u32 len, bool has_report_id, BtHidMouseReport* out);
+
+struct BtHidGamepadReport
+{
+    bool has_report_id;
+    u8 report_id;
+    u16 buttons;
+    u8 hat;           // 0..7 directional, >=8 centered
+    u8 dpad_mask;     // kBtHidDpad*
+    u8 left_trigger;  // 0..255
+    u8 right_trigger; // 0..255
+    i16 thumb_lx;     // -32768..32767
+    i16 thumb_ly;     // -32768..32767
+    i16 thumb_rx;     // -32768..32767
+    i16 thumb_ry;     // -32768..32767
+};
+
+bool BtHidDecodeGamepadReport(const u8* report, u32 len, bool has_report_id, BtHidGamepadReport* out);
+i16 BtHidGamepadApplyDeadzone(i16 value, u16 deadzone);
+
+// ---------------------------------------------------------------------------
+// Automatic Reconnect Backoff State Machine
+// ---------------------------------------------------------------------------
+
+enum class BtHidReconnectState : u8
+{
+    Idle = 0,
+    Scheduled,
+    Connecting,
+    Connected,
+    Exhausted,
+    DisabledUnplugged,
+};
+
+struct BtHidReconnectConfig
+{
+    u32 initial_delay_ms;
+    u32 max_delay_ms;
+    u32 max_attempts; // 0 = unlimited
+};
+
+class BtHidReconnectBackoff
+{
+  public:
+    void Init(const BtHidReconnectConfig& cfg);
+    void Reset();
+
+    void OnLinkLost(u64 now_ms);
+    bool PollShouldReconnect(u64 now_ms);
+    void OnReconnectFailed(u64 now_ms);
+    void OnConnected();
+    void OnVirtualCableUnplug();
+
+    BtHidReconnectState State() const { return state_; }
+    u32 AttemptCount() const { return attempts_; }
+    u32 CurrentDelayMs() const { return current_delay_ms_; }
+    u64 NextRetryMs() const { return next_retry_ms_; }
+
+  private:
+    BtHidReconnectConfig cfg_ = {500u, 30000u, 8u};
+    BtHidReconnectState state_ = BtHidReconnectState::Idle;
+    u32 attempts_ = 0u;
+    u32 current_delay_ms_ = 500u;
+    u64 next_retry_ms_ = 0u;
+};
+
+// ---------------------------------------------------------------------------
+// Classic HID Dual-Channel Control (PSM 0x0011) + Interrupt (PSM 0x0013)
+// Protocol State Machine
+// ---------------------------------------------------------------------------
+
+enum class BtHidSessionState : u8
+{
+    Disconnected = 0,
+    ControlOpenOnly,
+    Active,
+    Suspended,
+    Unplugged,
+};
+
+enum class BtHidPendingControlOp : u8
+{
+    None = 0,
+    GetProtocol,
+    SetProtocol,
+    GetReport,
+    SetReport,
+};
+
+using BtHidChannelTxCallback = bool (*)(void* ctx, u16 acl_handle, u16 cid, u16 psm, const u8* sdu, u32 sdu_len);
+using BtHidInputReportCallback = void (*)(void* ctx, u16 acl_handle, const u8* report, u32 report_len);
+
+class BtHidClassicSession
+{
+  public:
+    void Init(u16 acl_handle, BtHidProtocolMode desired_protocol, const BtHidReconnectConfig& reconnect_cfg);
+    void Reset();
+
+    void SetTxCallback(BtHidChannelTxCallback cb, void* ctx);
+    void SetInputCallback(BtHidInputReportCallback cb, void* ctx);
+
+    /// Notify dual-channel L2CAP open/close events for PSM 0x0011 (Control) and PSM 0x0013 (Interrupt).
+    bool OnChannelOpened(u16 psm, u16 local_cid);
+    void OnChannelClosed(u16 psm, u64 now_ms);
+
+    /// Host-initiated Control-channel (PSM 0x0011) transactions.
+    bool RequestGetProtocol();
+    bool RequestSetProtocol(BtHidProtocolMode mode);
+    bool RequestGetReport(const HidpGetReportCmd& cmd);
+    bool RequestSetReport(u8 report_type, const u8* data, u32 data_len);
+
+    /// Host-initiated HID_CONTROL operations on Control channel.
+    bool SendSuspend();
+    bool SendExitSuspend();
+    bool SendVirtualCableUnplug();
+
+    /// Process incoming SDUs on Control (PSM 0x0011) or Interrupt (PSM 0x0013).
+    bool HandleControlSdu(const u8* sdu, u32 sdu_len);
+    bool HandleInterruptSdu(const u8* sdu, u32 sdu_len);
+
+    BtHidSessionState State() const { return state_; }
+    BtHidProtocolMode DesiredProtocol() const { return desired_protocol_; }
+    BtHidProtocolMode ActiveProtocol() const { return active_protocol_; }
+    BtHidPendingControlOp PendingControlOp() const { return pending_op_; }
+    u8 LastHandshakeResult() const { return last_handshake_; }
+    u16 ControlCid() const { return control_cid_; }
+    u16 InterruptCid() const { return interrupt_cid_; }
+    u64 ControlRxCount() const { return control_rx_; }
+    u64 InterruptRxCount() const { return interrupt_rx_; }
+
+    const u8* LastGetReportData() const { return last_get_report_; }
+    u32 LastGetReportLen() const { return last_get_report_len_; }
+
+    BtHidReconnectBackoff& Reconnect() { return reconnect_; }
+    const BtHidReconnectBackoff& Reconnect() const { return reconnect_; }
+
+  private:
+    bool SendControlPdu(const u8* pdu, u32 pdu_len);
+
+    u16 acl_handle_ = 0u;
+    u16 control_cid_ = 0u;
+    u16 interrupt_cid_ = 0u;
+    BtHidSessionState state_ = BtHidSessionState::Disconnected;
+    BtHidProtocolMode desired_protocol_ = BtHidProtocolMode::Report;
+    BtHidProtocolMode active_protocol_ = BtHidProtocolMode::Report;
+    BtHidProtocolMode pending_protocol_ = BtHidProtocolMode::Report;
+    BtHidPendingControlOp pending_op_ = BtHidPendingControlOp::None;
+    u8 last_handshake_ = kHidpHandshakeSuccessful;
+
+    BtHidChannelTxCallback tx_cb_ = nullptr;
+    void* tx_ctx_ = nullptr;
+    BtHidInputReportCallback input_cb_ = nullptr;
+    void* input_ctx_ = nullptr;
+
+    u8 last_get_report_[kBtHidMaxControlPayload] = {};
+    u32 last_get_report_len_ = 0u;
+    u64 control_rx_ = 0u;
+    u64 interrupt_rx_ = 0u;
+
+    BtHidReconnectBackoff reconnect_{};
+};
 
 } // namespace duetos::net::bluetooth

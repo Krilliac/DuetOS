@@ -612,16 +612,21 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
         switch (op)
         {
         case kOpIAdd:
-            r[i] = static_cast<u32>(ai + bi);
+            r[i] = a[i] + b[i];
             break;
         case kOpISub:
-            r[i] = static_cast<u32>(ai - bi);
+            r[i] = a[i] - b[i];
             break;
         case kOpIMul:
-            r[i] = static_cast<u32>(ai * bi);
+            r[i] = a[i] * b[i];
             break;
         case kOpSDiv:
-            r[i] = (bi == 0) ? 0u : static_cast<u32>(ai / bi);
+            if (bi == 0)
+                r[i] = 0u;
+            else if (a[i] == 0x80000000u && bi == -1)
+                r[i] = 0x80000000u;
+            else
+                r[i] = static_cast<u32>(ai / bi);
             break;
         case kOpUDiv:
             r[i] = (b[i] == 0) ? 0u : (a[i] / b[i]);
@@ -631,7 +636,7 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
             break;
         case kOpSMod:
         {
-            if (bi == 0)
+            if (bi == 0 || (a[i] == 0x80000000u && bi == -1))
             {
                 r[i] = 0;
                 break;
@@ -643,10 +648,13 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
             break;
         }
         case kOpSRem:
-            r[i] = (bi == 0) ? 0u : static_cast<u32>(ai % bi); // C remainder semantics
+            if (bi == 0 || (a[i] == 0x80000000u && bi == -1))
+                r[i] = 0u;
+            else
+                r[i] = static_cast<u32>(ai % bi); // C remainder semantics
             break;
         case kOpSNegate:
-            r[i] = static_cast<u32>(-ai);
+            r[i] = 0u - a[i];
             break;
         case kOpNot:
             r[i] = ~a[i];
@@ -798,6 +806,25 @@ void DoBinaryFloatOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_
     StoreResultComponents(ec, result_id, type_id, r, n);
 }
 
+constexpr u32 kInvalidPtrOffset = 0x00FFFFFFu;
+constexpr u32 kSampledBindingValidBit = 0x80000000u;
+constexpr u32 kSampledBindingInvalidBit = 0x40000000u;
+
+bool DecodeSampledBinding(const ExecContext& ec, u32 id, u32* dset_out, u32* dbind_out)
+{
+    if (id < ec.id_cap && (ec.sampled_binding[id] & kSampledBindingValidBit) != 0u)
+    {
+        if ((ec.sampled_binding[id] & kSampledBindingInvalidBit) != 0u)
+            return false;
+        *dset_out = (ec.sampled_binding[id] >> 8) & 0xFFu;
+        *dbind_out = ec.sampled_binding[id] & 0xFFu;
+        return true;
+    }
+    *dset_out = 0u;
+    *dbind_out = 0u;
+    return true;
+}
+
 struct ResolvedPtr
 {
     const u8* read_ptr;
@@ -827,6 +854,8 @@ ResolvedPtr ResolvePointer(ExecContext& ec, u32 ptr_id)
         const u32 packed = ec.scalar[ptr_id].bits;
         res.sc = static_cast<StorageClass>((packed >> 24) & 0xFFu);
         byte_offset = packed & 0x00FFFFFFu;
+        if (byte_offset == kInvalidPtrOffset)
+            return res;
     }
 
     const u8* ro_base = nullptr;
@@ -878,13 +907,28 @@ ResolvedPtr ResolvePointer(ExecContext& ec, u32 ptr_id)
         if (res.var_plus1 != 0)
         {
             const VariableRecord& v = p->variables[res.var_plus1 - 1u];
-            if (v.descriptor_set < Program::kMaxDescriptorSets && v.descriptor_binding < Program::kMaxBindingsPerSet)
+            const bool has_set = (v.descriptor_set != 0xFFFFFFFFu);
+            const bool has_bind = (v.descriptor_binding != 0xFFFFFFFFu);
+            if (has_set || has_bind)
             {
-                if (p->descriptor_data[v.descriptor_set][v.descriptor_binding] != nullptr)
+                const u32 dset = has_set ? v.descriptor_set : 0u;
+                const u32 dbind = has_bind ? v.descriptor_binding : 0u;
+                if (dset >= Program::kMaxDescriptorSets || dbind >= Program::kMaxBindingsPerSet)
                 {
-                    ro_base = p->descriptor_data[v.descriptor_set][v.descriptor_binding];
-                    rw_base = p->descriptor_rw_data[v.descriptor_set][v.descriptor_binding];
-                    limit = p->descriptor_data_size[v.descriptor_set][v.descriptor_binding];
+                    ro_base = nullptr;
+                    rw_base = nullptr;
+                    limit = 0u;
+                }
+                else if (p->descriptor_data[dset][dbind] != nullptr)
+                {
+                    // Descriptor buffers always start at offset 0 for this variable,
+                    // independent of its fallback offset inside p->uniform.bytes.
+                    if (byte_offset < v.storage_offset)
+                        return res;
+                    byte_offset -= v.storage_offset;
+                    ro_base = p->descriptor_data[dset][dbind];
+                    rw_base = p->descriptor_rw_data[dset][dbind];
+                    limit = p->descriptor_data_size[dset][dbind];
                 }
             }
         }
@@ -949,7 +993,10 @@ void DoLoad(ExecContext& ec, u32 type_id, u32 result_id, u32 ptr_id)
         {
             const u32 dset = (v.descriptor_set == 0xFFFFFFFFu) ? 0u : v.descriptor_set;
             const u32 dbind = (v.descriptor_binding == 0xFFFFFFFFu) ? 0u : v.descriptor_binding;
-            ec.sampled_binding[result_id] = (dset << 8) | (dbind & 0xFFu) | 0x80000000u;
+            if (dset < Program::kMaxDescriptorSets && dbind < Program::kMaxBindingsPerSet)
+                ec.sampled_binding[result_id] = (dset << 8) | dbind | kSampledBindingValidBit;
+            else
+                ec.sampled_binding[result_id] = kSampledBindingValidBit | kSampledBindingInvalidBit;
         }
     }
     const u32 n = ComponentCount(p, type_id);
@@ -989,13 +1036,26 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
 {
     // Resolve a pointer (OpVariable, OpFunctionParameter, or prior
     // OpAccessChain result) + chain of index ids into (storage<<24 | offset).
+    // Any out-of-bounds index or offset overflow encodes `kInvalidPtrOffset`
+    // so subsequent loads return 0 and stores are dropped instead of aliasing
+    // offset 0.
     Program* p = ec.prog;
-    if (base_ptr_id == 0 || base_ptr_id >= ec.id_cap)
-        return;
     StorageClass base_storage = StorageClass::Private;
+    u32 var_plus1 = 0;
+    auto store_invalid = [&]()
+    {
+        const u32 packed = (static_cast<u32>(base_storage) << 24) | kInvalidPtrOffset;
+        SetScalar(ec, result_id, type_id, packed);
+        if (result_id != 0 && result_id < ec.id_cap)
+            ec.var_index[result_id] = var_plus1;
+    };
+    if (base_ptr_id == 0 || base_ptr_id >= ec.id_cap)
+    {
+        store_invalid();
+        return;
+    }
     u32 offset = 0;
     u32 cur_type_id = 0;
-    u32 var_plus1 = 0;
     if (p->id_kinds[base_ptr_id] == IdKind::Variable)
     {
         var_plus1 = p->id_to_index[base_ptr_id] + 1u;
@@ -1012,19 +1072,29 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
         base_storage = static_cast<StorageClass>((packed_base >> 24) & 0xFFu);
         offset = packed_base & 0x00FFFFFFu;
         cur_type_id = ec.type_of[base_ptr_id];
+        if (offset == kInvalidPtrOffset)
+        {
+            store_invalid();
+            return;
+        }
     }
     else
     {
+        store_invalid();
         return;
     }
     // Strip the outer Pointer.
     if (const TypeRecord* tr = TypeOf(p, cur_type_id); tr != nullptr && tr->kind == TypeKind::Pointer)
         cur_type_id = tr->component_id;
+    u64 offset64 = offset;
     for (u32 k = 0; k < idx_count; ++k)
     {
         const TypeRecord* ct = TypeOf(p, cur_type_id);
         if (ct == nullptr)
-            break;
+        {
+            store_invalid();
+            return;
+        }
         const u32 idx_id = idx_ids[k];
         u32 idx = 0;
         if (idx_id < kMaxIds && p->id_kinds[idx_id] == IdKind::Constant)
@@ -1036,43 +1106,67 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
         case TypeKind::Struct:
         {
             if (idx >= ct->member_count)
+            {
+                store_invalid();
                 return;
-            u32 moff = ct->member_offsets[idx];
+            }
+            u64 moff = ct->member_offsets[idx];
             if (idx > 0 && moff == 0)
             {
                 for (u32 m = 0; m < idx; ++m)
                     moff += TypeByteSize(p, ct->members[m]);
             }
-            offset += moff;
+            offset64 += moff;
             cur_type_id = ct->members[idx];
             break;
         }
         case TypeKind::Vector:
         {
-            offset += idx * 4u; // 32-bit components
+            if (idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
+            offset64 += static_cast<u64>(idx) * 4u; // 32-bit components
             cur_type_id = ct->component_id;
             break;
         }
         case TypeKind::Array:
         {
-            const u32 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
-            offset += idx * elem_stride;
+            if (ct->component_count > 0 && idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
+            const u64 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
+            offset64 += static_cast<u64>(idx) * elem_stride;
             cur_type_id = ct->component_id;
             break;
         }
         case TypeKind::Matrix:
         {
+            if (idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
             const TypeRecord* col = TypeOf(p, ct->component_id);
-            const u32 col_size = (col != nullptr) ? col->component_count * 4u : 16u;
-            offset += idx * col_size;
+            const u64 col_size = (col != nullptr) ? static_cast<u64>(col->component_count) * 4u : 16u;
+            offset64 += static_cast<u64>(idx) * col_size;
             cur_type_id = ct->component_id;
             break;
         }
         default:
+            store_invalid();
+            return;
+        }
+        if (offset64 >= kInvalidPtrOffset)
+        {
+            store_invalid();
             return;
         }
     }
-    const u32 packed = (static_cast<u32>(base_storage) << 24) | (offset & 0x00FFFFFFu);
+    const u32 packed = (static_cast<u32>(base_storage) << 24) | static_cast<u32>(offset64);
     SetScalar(ec, result_id, type_id, packed);
     if (result_id != 0 && result_id < ec.id_cap)
         ec.var_index[result_id] = var_plus1;
@@ -1219,10 +1313,7 @@ void DoExtInst(ExecContext& ec, u32 type_id, u32 result_id, u32 sub_op, const u3
         break;
     case kGlslSAbs:
         for (u32 i = 0; i < n; ++i)
-        {
-            const i32 v = static_cast<i32>(a[i]);
-            r[i] = static_cast<u32>(v < 0 ? -v : v);
-        }
+            r[i] = ((a[i] & 0x80000000u) != 0u) ? (0u - a[i]) : a[i];
         StoreResultComponents(ec, result_id, type_id, r, n);
         break;
     case kGlslFloor:
@@ -1646,11 +1737,15 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
             break;
         case kOpSampledImage:
             // Combines a SampledImage from an Image + Sampler.
-            // Operands: (T, R, image, sampler). v0 just records
-            // the image id as the result — the executor's sample
-            // path looks at the texture-side bits.
+            // Operands: (T, R, image, sampler). Propagate the image's
+            // descriptor binding so OpImageSample* resolves the right
+            // (set, binding) slot cleanly.
             if (wc >= 4)
+            {
                 SetScalar(ec, rid, tid, w[3]);
+                if (rid != 0 && rid < ec.id_cap && w[3] < ec.id_cap)
+                    ec.sampled_binding[rid] = ec.sampled_binding[w[3]];
+            }
             break;
         case kOpImageQuerySize:
         case kOpImageQuerySizeLod:
@@ -1659,15 +1754,13 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
             {
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[3] < ec.id_cap && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
-                {
-                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
                 u32 w_dim = 0, h_dim = 0, d_dim = 0;
-                if (bound != 0)
-                    ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim);
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind))
+                {
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
+                        ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim);
+                }
                 u32 r3[3] = {w_dim, h_dim, d_dim};
                 StoreResultComponents(ec, rid, tid, r3, 3);
             }
@@ -1677,69 +1770,32 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpImageSampleExplicitLod:
         {
             // Operands: (T, R, sampled-image, coord, [ImageOperands, ...]).
-            // v0 texture-sample tier:
-            //   When descriptor binding (0, 0) is set, return a
-            //   procedural checkerboard sampled at the UV coord:
-            //   `tile = (u * 8) ^ (v * 8) > 0.5 ? white : grey`.
-            //   The pattern is visually distinct from the UV
-            //   gradient — proves the descriptor-set lookup
-            //   fired AND the sample fed a real coord.
-            //   Otherwise return the UV coord as (u, v, 0, 1) —
-            //   the "missing texture" diagnostic.
+            // Format-preserving 2D texture fetch via SampleImageSf32 (handles
+            // RGBA8, BGRA8, RGBA8_SRGB, RGB565, R8, RGBA32F, etc. with nearest
+            // & bilinear filtering and Repeat/MirroredRepeat/ClampToEdge/
+            // ClampToBorder wrap modes). Unbound, out-of-range, or invalid
+            // descriptor handles fail safely to opaque black (0, 0, 0, 1).
             if (wc >= 5)
             {
                 u32 coord_buf[4]{};
                 const u32 cn = LoadOperandComponents(ec, w[4], coord_buf, 4);
-                u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
+                u32 r4[4] = {0u, 0u, 0u, Sf32ToBits(::duetos::core::Sf32One())};
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[3] < ec.id_cap && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind) && cn >= 2)
                 {
-                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
-                if (bound != 0 && cn >= 2)
-                {
-                    // Real texture fetch via the descriptor handle.
-                    // Resolves through ImageView->Image->backing
-                    // (set up by VkBindImageMemory). The addressing
-                    // mode comes from the VkSampler the caller
-                    // attached at descriptor-update time (REPEAT /
-                    // MIRROR / CLAMP_TO_EDGE / CLAMP_TO_BORDER);
-                    // when no sampler is bound, falls back to
-                    // ClampToEdge — a defined, undisruptive default
-                    // for shaders that don't pin a sampler explicitly.
-                    const u64 sampler = LookupSampler(ec.prog, dset, dbind);
-                    const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
-                        ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
-                    const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
-                        ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler);
-                    const u8 filter = ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler);
-                    const u32 argb = ::duetos::subsystems::graphics::internal::SampleImageRgba8(
-                        bound, coord_buf[0], coord_buf[1], mode_u, mode_v, filter);
-                    // Decompose back to RGBA Sf32 components for
-                    // the shader: bits 16..23 = R, 8..15 = G, 0..7 = B,
-                    // 24..31 = A.
-                    const u8 R = static_cast<u8>((argb >> 16) & 0xFFu);
-                    const u8 G = static_cast<u8>((argb >> 8) & 0xFFu);
-                    const u8 B = static_cast<u8>(argb & 0xFFu);
-                    const u8 A = static_cast<u8>((argb >> 24) & 0xFFu);
-                    const Sf32 inv255 =
-                        ::duetos::core::Sf32Div(::duetos::core::Sf32One(), ::duetos::core::Sf32FromU32(255u));
-                    r4[0] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(R), inv255));
-                    r4[1] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(G), inv255));
-                    r4[2] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(B), inv255));
-                    r4[3] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(A), inv255));
-                }
-                else
-                {
-                    if (cn >= 1)
-                        r4[0] = coord_buf[0];
-                    if (cn >= 2)
-                        r4[1] = coord_buf[1];
-                    if (cn >= 3)
-                        r4[2] = coord_buf[2];
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
+                    {
+                        const u64 sampler = LookupSampler(ec.prog, dset, dbind);
+                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
+                            ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
+                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
+                            ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler);
+                        const u8 filter = ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler);
+                        (void)::duetos::subsystems::graphics::internal::SampleImageSf32(
+                            bound, coord_buf[0], coord_buf[1], r4, mode_u, mode_v, filter);
+                    }
                 }
                 StoreResultComponents(ec, rid, tid, r4, 4);
             }
@@ -1748,18 +1804,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpImageFetch:
         case kOpImageRead:
         {
-            // Unfiltered, integer-coordinate fetch from the bound
-            // (set 0, binding 0) image. Coordinates are signed
-            // integer scalars / vectors per spec; v0 supports 2D
-            // images so the first two components matter. The result
-            // is a 4-component vector; we unpack the BGRA8 backing
-            // into [0,1] floats — symmetric with the OpImageSample
-            // path. Out-of-bounds reads return (0,0,0,1) per spec
-            // (sampler-less reads have no border colour).
-            //
-            // Operands: (T, R, image, coord, [ImageOperands ...]).
-            // ImageOperands are accepted but ignored — v0 has no
-            // mip chain (LOD), no MS sample-select, no offsets.
+            // Unfiltered, integer-coordinate fetch from the bound image.
+            // Out-of-bounds or invalid-binding reads return (0, 0, 0, 1).
             if (wc >= 5)
             {
                 u32 coord_buf[4]{};
@@ -1767,26 +1813,18 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                 u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[3] < ec.id_cap && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind) && cn >= 1)
                 {
-                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
-                if (bound != 0 && cn >= 1)
-                {
-                    const i32 px = static_cast<i32>(coord_buf[0]);
-                    const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
-                    if (px >= 0 && py >= 0)
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
                     {
-                        // Format-aware fetch: returns four Sf32 bit
-                        // patterns directly, so HDR formats
-                        // (R32G32B32A32_SFLOAT) round-trip without
-                        // losing precision through a BGRA8 packing.
-                        // FetchTexel does the bounds check and falls
-                        // back to (0, 0, 0, 1) on OOB / no-backing.
-                        ::duetos::subsystems::graphics::internal::FetchTexel(bound, static_cast<u32>(px),
-                                                                             static_cast<u32>(py), r4);
+                        const i32 px = static_cast<i32>(coord_buf[0]);
+                        const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
+                        if (px >= 0 && py >= 0)
+                        {
+                            ::duetos::subsystems::graphics::internal::FetchTexel(bound, static_cast<u32>(px),
+                                                                                 static_cast<u32>(py), r4);
+                        }
                     }
                 }
                 StoreResultComponents(ec, rid, tid, r4, 4);
@@ -1796,11 +1834,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpImageWrite:
         {
             // Storage-image write — no result id. Operands:
-            // (image, coord, texel, [ImageOperands ...]). v0
-            // dispatches the pack to the bound image's `format`
-            // field via WriteTexel; HDR formats round-trip raw
-            // f32, UNORM formats clamp + scale per channel. OOB
-            // writes are silently dropped per spec.
+            // (image, coord, texel, [ImageOperands ...]). OOB writes and
+            // invalid descriptor bindings are silently dropped per spec.
             if (wc >= 4)
             {
                 u32 coord_buf[4]{};
@@ -1809,20 +1844,18 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                 (void)LoadOperandComponents(ec, w[3], texel_buf, 4);
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[1] < ec.id_cap && (ec.sampled_binding[w[1]] & 0x80000000u) != 0u)
+                if (DecodeSampledBinding(ec, w[1], &dset, &dbind) && cn >= 1)
                 {
-                    dset = (ec.sampled_binding[w[1]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[1]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
-                if (bound != 0 && cn >= 1)
-                {
-                    const i32 px = static_cast<i32>(coord_buf[0]);
-                    const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
-                    if (px >= 0 && py >= 0)
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
                     {
-                        ::duetos::subsystems::graphics::internal::WriteTexel(bound, static_cast<u32>(px),
-                                                                             static_cast<u32>(py), texel_buf);
+                        const i32 px = static_cast<i32>(coord_buf[0]);
+                        const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
+                        if (px >= 0 && py >= 0)
+                        {
+                            ::duetos::subsystems::graphics::internal::WriteTexel(bound, static_cast<u32>(px),
+                                                                                 static_cast<u32>(py), texel_buf);
+                        }
                     }
                 }
             }

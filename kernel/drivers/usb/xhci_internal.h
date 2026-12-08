@@ -21,6 +21,9 @@
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_quirks.h"
+#if defined(DUETOS_HOST_TEST) && defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 namespace duetos::drivers::usb::xhci::internal
 {
@@ -37,7 +40,10 @@ class XhciSpinLockGuard
     explicit XhciSpinLockGuard(XhciSpinLock& lock) : m_lock(lock)
     {
 #if defined(_MSC_VER) && !defined(__clang__)
-        m_lock.locked = 1u;
+        while (_InterlockedExchange(reinterpret_cast<volatile long*>(&m_lock.locked), 1L) != 0L)
+        {
+            _mm_pause();
+        }
 #else
         while (__atomic_exchange_n(&m_lock.locked, 1u, __ATOMIC_ACQUIRE) != 0u)
         {
@@ -47,7 +53,7 @@ class XhciSpinLockGuard
     ~XhciSpinLockGuard()
     {
 #if defined(_MSC_VER) && !defined(__clang__)
-        m_lock.locked = 0u;
+        (void)_InterlockedExchange(reinterpret_cast<volatile long*>(&m_lock.locked), 0L);
 #else
         __atomic_store_n(&m_lock.locked, 0u, __ATOMIC_RELEASE);
 #endif

@@ -109,6 +109,30 @@ u32 ReadLe32(const u8* p)
            (static_cast<u32>(p[3]) << 24u);
 }
 
+void WriteLe16(u8* p, u16 v)
+{
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8u) & 0xFFu);
+}
+
+void WriteLe32(u8* p, u32 v)
+{
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<u8>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<u8>((v >> 24u) & 0xFFu);
+}
+
+u16 MakeUac2Value(u8 control_selector, u8 channel)
+{
+    return static_cast<u16>((static_cast<u16>(control_selector) << 8u) | static_cast<u16>(channel));
+}
+
+u16 MakeUac2Index(u8 entity_id, u8 control_iface)
+{
+    return static_cast<u16>((static_cast<u16>(entity_id) << 8u) | static_cast<u16>(control_iface));
+}
+
 i16 ApplyAudioGain(i16 sample, u8 volume_pct, bool muted)
 {
     if (muted || volume_pct == 0u)
@@ -1162,6 +1186,552 @@ void UsbAudioSelfTest()
         arch::SerialWrite("[usb-audio-selftest] PASS (UAC1/UAC2 parser + Feature Unit + bounded S16 ring)\n");
     }
 #endif
+}
+
+// -------------------------------------------------------------------
+// UAC 2.0 Clock Control, Feature Unit Q8.8 Volume/Mute, & Isoch Pacer.
+// -------------------------------------------------------------------
+
+bool UsbAudioBuildClockFreqSetCur(u8 control_iface, u8 clock_source_id, u32 sample_rate_hz,
+                                  UsbAudioSetupPacket* out_setup, u8 out_payload[4])
+{
+    if (clock_source_id == 0u || sample_rate_hz == 0u || out_setup == nullptr || out_payload == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeOut;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2CsSamFreqControl, 0u);
+    out_setup->w_index = MakeUac2Index(clock_source_id, control_iface);
+    out_setup->w_length = 4u;
+    WriteLe32(out_payload, sample_rate_hz);
+    return true;
+}
+
+bool UsbAudioBuildClockFreqGetCur(u8 control_iface, u8 clock_source_id, UsbAudioSetupPacket* out_setup)
+{
+    if (clock_source_id == 0u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2CsSamFreqControl, 0u);
+    out_setup->w_index = MakeUac2Index(clock_source_id, control_iface);
+    out_setup->w_length = 4u;
+    return true;
+}
+
+bool UsbAudioDecodeClockFreqCur(const u8* payload, u32 len, u32* out_rate_hz)
+{
+    if (payload == nullptr || len < 4u || out_rate_hz == nullptr)
+        return false;
+    const u32 hz = ReadLe32(payload);
+    if (hz == 0u || hz > 0x7FFFFFFFu)
+        return false;
+    *out_rate_hz = hz;
+    return true;
+}
+
+bool UsbAudioBuildClockFreqGetRange(u8 control_iface, u8 clock_source_id, u16 max_len, UsbAudioSetupPacket* out_setup)
+{
+    if (clock_source_id == 0u || max_len < 2u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqRange;
+    out_setup->w_value = MakeUac2Value(kUac2CsSamFreqControl, 0u);
+    out_setup->w_index = MakeUac2Index(clock_source_id, control_iface);
+    out_setup->w_length = max_len;
+    return true;
+}
+
+bool UsbAudioParseClockFreqRange(const u8* buf, u32 len, UsbAudioClockRangeList* out)
+{
+    if (out == nullptr)
+        return false;
+    ZeroBytes(out, sizeof(*out));
+    if (buf == nullptr || len < 2u)
+        return false;
+
+    const u16 num_ranges = ReadLe16(buf);
+    if (num_ranges == 0u)
+        return false;
+
+    const u64 required_bytes = 2ULL + static_cast<u64>(num_ranges) * 12ULL;
+    if (required_bytes > static_cast<u64>(len))
+        return false;
+
+    u8 stored = 0u;
+    for (u16 i = 0u; i < num_ranges; ++i)
+    {
+        const u8* entry = buf + 2u + static_cast<u32>(i) * 12u;
+        const u32 d_min = ReadLe32(entry + 0u);
+        const u32 d_max = ReadLe32(entry + 4u);
+        const u32 d_res = ReadLe32(entry + 8u);
+
+        // UAC 2.0 Layout 3 frequencies are positive signed 32-bit values;
+        // continuous/stepped sub-ranges (dMAX > dMIN) must carry non-zero dRES.
+        if (d_min == 0u || d_min > 0x7FFFFFFFu || d_max > 0x7FFFFFFFu || d_res > 0x7FFFFFFFu || d_max < d_min)
+        {
+            ZeroBytes(out, sizeof(*out));
+            return false;
+        }
+        if (d_max > d_min && d_res == 0u)
+        {
+            ZeroBytes(out, sizeof(*out));
+            return false;
+        }
+
+        if (stored < kUsbAudioMaxClockSubRanges)
+        {
+            out->ranges[stored].min_hz = d_min;
+            out->ranges[stored].max_hz = d_max;
+            out->ranges[stored].res_hz = d_res;
+            ++stored;
+        }
+    }
+
+    out->valid = (stored > 0u);
+    out->total_sub_ranges = num_ranges;
+    out->stored_count = stored;
+    return out->valid;
+}
+
+u32 UsbAudioClockRangeSelectClosest(const UsbAudioClockRangeList& list, u32 target_hz)
+{
+    if (!list.valid || list.stored_count == 0u || target_hz == 0u)
+        return 0u;
+
+    u32 best_hz = 0u;
+    u32 best_dist = 0xFFFFFFFFu;
+
+    for (u8 i = 0u; i < list.stored_count && i < kUsbAudioMaxClockSubRanges; ++i)
+    {
+        const UsbAudioClockSubRange& r = list.ranges[i];
+        u32 cand = r.min_hz;
+        if (r.min_hz == r.max_hz || target_hz <= r.min_hz)
+        {
+            cand = r.min_hz;
+        }
+        else if (target_hz >= r.max_hz)
+        {
+            const u32 steps = (r.res_hz > 0u) ? ((r.max_hz - r.min_hz) / r.res_hz) : 0u;
+            cand = r.min_hz + steps * r.res_hz;
+        }
+        else if (r.res_hz > 0u)
+        {
+            const u32 steps = (target_hz - r.min_hz) / r.res_hz;
+            const u32 lo = r.min_hz + steps * r.res_hz;
+            cand = lo;
+            const u64 hi64 = static_cast<u64>(lo) + static_cast<u64>(r.res_hz);
+            if (hi64 <= static_cast<u64>(r.max_hz))
+            {
+                const u32 hi = static_cast<u32>(hi64);
+                const u32 d_lo = target_hz - lo;
+                const u32 d_hi = hi - target_hz;
+                if (d_hi < d_lo || (d_hi == d_lo && hi > lo))
+                    cand = hi;
+            }
+        }
+
+        const u32 dist = (cand >= target_hz) ? (cand - target_hz) : (target_hz - cand);
+        if (best_hz == 0u || dist < best_dist || (dist == best_dist && cand > best_hz))
+        {
+            best_hz = cand;
+            best_dist = dist;
+            if (best_dist == 0u)
+                break;
+        }
+    }
+
+    return best_hz;
+}
+
+bool UsbAudioParseClockFreqRangeAndSelect(const u8* buf, u32 len, u32 target_hz, u32* out_best_hz)
+{
+    if (out_best_hz == nullptr || target_hz == 0u)
+        return false;
+    *out_best_hz = 0u;
+
+    UsbAudioClockRangeList list{};
+    if (!UsbAudioParseClockFreqRange(buf, len, &list))
+        return false;
+    const u32 best = UsbAudioClockRangeSelectClosest(list, target_hz);
+    if (best == 0u)
+        return false;
+    *out_best_hz = best;
+    return true;
+}
+
+bool UsbAudioBuildClockValidGetCur(u8 control_iface, u8 clock_source_id, UsbAudioSetupPacket* out_setup)
+{
+    if (clock_source_id == 0u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2CsClockValidControl, 0u);
+    out_setup->w_index = MakeUac2Index(clock_source_id, control_iface);
+    out_setup->w_length = 1u;
+    return true;
+}
+
+bool UsbAudioDecodeClockValidCur(const u8* payload, u32 len, bool* out_valid)
+{
+    if (payload == nullptr || len < 1u || out_valid == nullptr)
+        return false;
+    if (payload[0] > 1u)
+        return false;
+    *out_valid = (payload[0] == 1u);
+    return true;
+}
+
+bool UsbAudioBuildClockSelectorSetCur(u8 control_iface, u8 clock_selector_id, u8 pin_index_1based,
+                                      UsbAudioSetupPacket* out_setup, u8 out_payload[1])
+{
+    if (clock_selector_id == 0u || pin_index_1based == 0u || out_setup == nullptr || out_payload == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeOut;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2CxClockSelectorControl, 0u);
+    out_setup->w_index = MakeUac2Index(clock_selector_id, control_iface);
+    out_setup->w_length = 1u;
+    out_payload[0] = pin_index_1based;
+    return true;
+}
+
+i16 UsbAudioEncodeVolumeQ8_8(i32 db_milli)
+{
+    const i64 scaled = static_cast<i64>(db_milli) * 256LL;
+    const i64 rounded = (scaled >= 0LL) ? ((scaled + 500LL) / 1000LL) : ((scaled - 500LL) / 1000LL);
+    if (rounded < static_cast<i64>(kUac2VolMinDbQ8_8))
+        return kUac2VolMinDbQ8_8;
+    if (rounded > static_cast<i64>(kUac2VolMaxDbQ8_8))
+        return kUac2VolMaxDbQ8_8;
+    return static_cast<i16>(rounded);
+}
+
+i32 UsbAudioDecodeVolumeMilliDb(i16 vol_q8_8)
+{
+    if (vol_q8_8 == kUac2VolSilenceQ8_8)
+        return -128000;
+    const i64 scaled = static_cast<i64>(vol_q8_8) * 1000LL;
+    const i64 rounded = (scaled >= 0LL) ? ((scaled + 128LL) / 256LL) : ((scaled - 128LL) / 256LL);
+    return static_cast<i32>(rounded);
+}
+
+i16 UsbAudioClampVolumeQ8_8(i16 vol_q8_8, i16 min_q8_8, i16 max_q8_8, u16 res_q8_8)
+{
+    i32 lo = static_cast<i32>(min_q8_8);
+    i32 hi = static_cast<i32>(max_q8_8);
+    if (lo > hi)
+    {
+        const i32 tmp = lo;
+        lo = hi;
+        hi = tmp;
+    }
+
+    i32 v = static_cast<i32>(vol_q8_8);
+    if (v < lo)
+        v = lo;
+    if (v > hi)
+        v = hi;
+
+    if (res_q8_8 > 0u)
+    {
+        const i32 res = static_cast<i32>(res_q8_8);
+        const i32 offset = v - lo;
+        const i32 steps = (offset + (res / 2)) / res;
+        v = lo + steps * res;
+        if (v > hi)
+            v = lo + ((hi - lo) / res) * res;
+        if (v < lo)
+            v = lo;
+    }
+
+    return static_cast<i16>(v);
+}
+
+i16 UsbAudioPercentToVolumeQ8_8(u8 volume_pct, i16 min_q8_8, i16 max_q8_8, u16 res_q8_8)
+{
+    const u8 pct = (volume_pct > 100u) ? 100u : volume_pct;
+    i32 lo = static_cast<i32>(min_q8_8);
+    i32 hi = static_cast<i32>(max_q8_8);
+    if (lo > hi)
+    {
+        const i32 tmp = lo;
+        lo = hi;
+        hi = tmp;
+    }
+
+    const i32 span = hi - lo;
+    const i32 raw = lo + (span * static_cast<i32>(pct) + 50) / 100;
+    return UsbAudioClampVolumeQ8_8(static_cast<i16>(raw), static_cast<i16>(lo), static_cast<i16>(hi), res_q8_8);
+}
+
+bool UsbAudioBuildFeatureMuteSetCur(u8 control_iface, u8 feature_unit_id, u8 channel, bool muted,
+                                    UsbAudioSetupPacket* out_setup, u8 out_payload[1])
+{
+    if (feature_unit_id == 0u || out_setup == nullptr || out_payload == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeOut;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2FuMuteControl, channel);
+    out_setup->w_index = MakeUac2Index(feature_unit_id, control_iface);
+    out_setup->w_length = 1u;
+    out_payload[0] = muted ? 1u : 0u;
+    return true;
+}
+
+bool UsbAudioBuildFeatureMuteGetCur(u8 control_iface, u8 feature_unit_id, u8 channel, UsbAudioSetupPacket* out_setup)
+{
+    if (feature_unit_id == 0u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2FuMuteControl, channel);
+    out_setup->w_index = MakeUac2Index(feature_unit_id, control_iface);
+    out_setup->w_length = 1u;
+    return true;
+}
+
+bool UsbAudioBuildFeatureVolumeSetCur(u8 control_iface, u8 feature_unit_id, u8 channel, i16 vol_q8_8, i16 min_q8_8,
+                                      i16 max_q8_8, u16 res_q8_8, UsbAudioSetupPacket* out_setup, u8 out_payload[2])
+{
+    if (feature_unit_id == 0u || out_setup == nullptr || out_payload == nullptr)
+        return false;
+    const i16 clamped = UsbAudioClampVolumeQ8_8(vol_q8_8, min_q8_8, max_q8_8, res_q8_8);
+    out_setup->bm_request_type = kUac2ReqTypeOut;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2FuVolumeControl, channel);
+    out_setup->w_index = MakeUac2Index(feature_unit_id, control_iface);
+    out_setup->w_length = 2u;
+    WriteLe16(out_payload, static_cast<u16>(clamped));
+    return true;
+}
+
+bool UsbAudioBuildFeatureVolumeGetCur(u8 control_iface, u8 feature_unit_id, u8 channel, UsbAudioSetupPacket* out_setup)
+{
+    if (feature_unit_id == 0u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqCur;
+    out_setup->w_value = MakeUac2Value(kUac2FuVolumeControl, channel);
+    out_setup->w_index = MakeUac2Index(feature_unit_id, control_iface);
+    out_setup->w_length = 2u;
+    return true;
+}
+
+bool UsbAudioBuildFeatureVolumeGetRange(u8 control_iface, u8 feature_unit_id, u8 channel, u16 max_len,
+                                        UsbAudioSetupPacket* out_setup)
+{
+    if (feature_unit_id == 0u || max_len < 2u || out_setup == nullptr)
+        return false;
+    out_setup->bm_request_type = kUac2ReqTypeIn;
+    out_setup->b_request = kUac2ReqRange;
+    out_setup->w_value = MakeUac2Value(kUac2FuVolumeControl, channel);
+    out_setup->w_index = MakeUac2Index(feature_unit_id, control_iface);
+    out_setup->w_length = max_len;
+    return true;
+}
+
+bool UsbAudioParseFeatureVolumeRange(const u8* buf, u32 len, i16* out_min_q8_8, i16* out_max_q8_8, u16* out_res_q8_8)
+{
+    if (buf == nullptr || len < 2u || out_min_q8_8 == nullptr || out_max_q8_8 == nullptr || out_res_q8_8 == nullptr)
+        return false;
+
+    const u16 num_ranges = ReadLe16(buf);
+    if (num_ranges == 0u)
+        return false;
+    const u64 required_bytes = 2ULL + static_cast<u64>(num_ranges) * 6ULL;
+    if (required_bytes > static_cast<u64>(len))
+        return false;
+
+    i16 overall_min = kUac2VolMaxDbQ8_8;
+    i16 overall_max = kUac2VolSilenceQ8_8;
+    u16 first_res = 0u;
+
+    for (u16 i = 0u; i < num_ranges; ++i)
+    {
+        const u8* e = buf + 2u + static_cast<u32>(i) * 6u;
+        const i16 w_min = static_cast<i16>(ReadLe16(e + 0u));
+        const i16 w_max = static_cast<i16>(ReadLe16(e + 2u));
+        const u16 w_res = ReadLe16(e + 4u);
+        if (w_max < w_min)
+            return false;
+        if (w_max > w_min && w_res == 0u)
+            return false;
+
+        if (i == 0u || w_min < overall_min)
+            overall_min = w_min;
+        if (i == 0u || w_max > overall_max)
+            overall_max = w_max;
+        if (i == 0u)
+            first_res = w_res;
+    }
+
+    *out_min_q8_8 = overall_min;
+    *out_max_q8_8 = overall_max;
+    *out_res_q8_8 = first_res;
+    return true;
+}
+
+bool UsbAudioIsochPacerInit(UsbAudioIsochPacer* pacer, UsbAudioIsochSpeed speed, u32 sample_rate_hz, u8 channels,
+                            u8 bytes_per_sample, u16 ep_max_packet_bytes)
+{
+    if (pacer == nullptr)
+        return false;
+    ZeroBytes(pacer, sizeof(*pacer));
+
+    if (sample_rate_hz < 8000u || sample_rate_hz > 768000u)
+        return false;
+    if (channels == 0u || channels > 8u || bytes_per_sample < 2u || bytes_per_sample > 4u)
+        return false;
+
+    const u32 pps = (speed == UsbAudioIsochSpeed::HighSpeed8000Hz) ? 8000u : 1000u;
+    const u32 bpf = static_cast<u32>(channels) * static_cast<u32>(bytes_per_sample);
+    const u32 nom_q16 = static_cast<u32>(((static_cast<u64>(sample_rate_hz) << 16u) + (pps / 2u)) / pps);
+    const u64 nom_q32 = ((static_cast<u64>(sample_rate_hz) << 32u) + (pps / 2u)) / pps;
+    if (nom_q16 == 0u)
+        return false;
+
+    const u32 min_q16 = static_cast<u32>((static_cast<u64>(nom_q16) * 95ULL) / 100ULL);
+    const u32 max_q16 = static_cast<u32>((static_cast<u64>(nom_q16) * 105ULL + 99ULL) / 100ULL);
+
+    pacer->initialized = true;
+    pacer->speed = speed;
+    pacer->sample_rate_hz = sample_rate_hz;
+    pacer->channels = channels;
+    pacer->bytes_per_sample = bytes_per_sample;
+    pacer->ep_max_packet_bytes = ep_max_packet_bytes;
+    pacer->packets_per_sec = pps;
+    pacer->bytes_per_frame = bpf;
+    pacer->nominal_q16_16 = nom_q16;
+    pacer->active_q16_16 = nom_q16;
+    pacer->min_q16_16 = (min_q16 == 0u) ? 1u : min_q16;
+    pacer->max_q16_16 = max_q16;
+    pacer->active_q32_32 = nom_q32;
+    pacer->frac_accum_q32 = 0ULL;
+    pacer->nominal_rem = 0u;
+    pacer->using_feedback = false;
+    return true;
+}
+
+bool UsbAudioIsochDecodeFeedback10_14(const u8* buf, u32 len, u32* out_q16_16)
+{
+    if (buf == nullptr || len < 3u || out_q16_16 == nullptr)
+        return false;
+    const u32 q10_14 = ReadLe24(buf);
+    if (q10_14 == 0u)
+        return false;
+    *out_q16_16 = q10_14 << 2u;
+    return true;
+}
+
+bool UsbAudioIsochDecodeFeedback16_16(const u8* buf, u32 len, u32* out_q16_16)
+{
+    if (buf == nullptr || len < 4u || out_q16_16 == nullptr)
+        return false;
+    const u32 q16_16 = ReadLe32(buf);
+    if (q16_16 == 0u)
+        return false;
+    *out_q16_16 = q16_16;
+    return true;
+}
+
+bool UsbAudioIsochApplyFeedback(UsbAudioIsochPacer* pacer, const u8* fb_bytes, u32 fb_len)
+{
+    if (pacer == nullptr || !pacer->initialized || fb_bytes == nullptr)
+        return false;
+
+    u32 fb_q16 = 0u;
+    const bool decoded = (pacer->speed == UsbAudioIsochSpeed::HighSpeed8000Hz)
+                             ? UsbAudioIsochDecodeFeedback16_16(fb_bytes, fb_len, &fb_q16)
+                             : UsbAudioIsochDecodeFeedback10_14(fb_bytes, fb_len, &fb_q16);
+    if (!decoded || fb_q16 < pacer->min_q16_16 || fb_q16 > pacer->max_q16_16)
+    {
+        ++pacer->feedback_rejected;
+        return false;
+    }
+
+    const i64 delta = static_cast<i64>(fb_q16) - static_cast<i64>(pacer->nominal_q16_16);
+    const i64 ppm = (delta * 1000000LL) / static_cast<i64>(pacer->nominal_q16_16);
+
+    pacer->active_q16_16 = fb_q16;
+    pacer->active_q32_32 = static_cast<u64>(fb_q16) << 16u;
+    pacer->using_feedback = true;
+    pacer->last_drift_ppm = static_cast<i32>(ppm);
+    ++pacer->feedback_updates;
+    return true;
+}
+
+bool UsbAudioIsochPlanPacket(UsbAudioIsochPacer* pacer, u32 ring_buffered_frames, u32 ring_capacity_frames,
+                             UsbAudioIsochPacketPlan* out_plan)
+{
+    if (pacer == nullptr || !pacer->initialized || out_plan == nullptr)
+        return false;
+    ZeroBytes(out_plan, sizeof(*out_plan));
+
+    u32 frames = 0u;
+    if (!pacer->using_feedback)
+    {
+        const u64 acc = static_cast<u64>(pacer->nominal_rem) + static_cast<u64>(pacer->sample_rate_hz);
+        frames = static_cast<u32>(acc / static_cast<u64>(pacer->packets_per_sec));
+        pacer->nominal_rem = static_cast<u32>(acc % static_cast<u64>(pacer->packets_per_sec));
+        pacer->frac_accum_q32 =
+            (static_cast<u64>(pacer->nominal_rem) << 32u) / static_cast<u64>(pacer->packets_per_sec);
+    }
+    else
+    {
+        const u64 sum = pacer->frac_accum_q32 + pacer->active_q32_32;
+        frames = static_cast<u32>(sum >> 32u);
+        pacer->frac_accum_q32 = sum & 0xFFFFFFFFULL;
+    }
+
+    const u32 mps_max_frames = (pacer->ep_max_packet_bytes > 0u)
+                                   ? (static_cast<u32>(pacer->ep_max_packet_bytes) / pacer->bytes_per_frame)
+                                   : 0u;
+
+    if (ring_capacity_frames > 0u)
+    {
+        const u32 clamped_buf =
+            (ring_buffered_frames > ring_capacity_frames) ? ring_capacity_frames : ring_buffered_frames;
+        // High watermark (>= 75% full): nudge +1 frame to drain before overrun.
+        if (static_cast<u64>(clamped_buf) * 4ULL >= static_cast<u64>(ring_capacity_frames) * 3ULL)
+        {
+            const u32 nudged = frames + 1u;
+            const bool fits_mps = (mps_max_frames == 0u || nudged <= mps_max_frames);
+            if (fits_mps && nudged <= clamped_buf)
+            {
+                frames = nudged;
+                out_plan->overrun_guard_active = true;
+                ++pacer->overrun_adjustments;
+            }
+        }
+        // Low watermark (<= 25% full): clamp or trim -1 frame to prevent underrun.
+        else if (static_cast<u64>(clamped_buf) * 4ULL <= static_cast<u64>(ring_capacity_frames))
+        {
+            if (clamped_buf < frames)
+            {
+                frames = clamped_buf;
+                out_plan->underrun_guard_active = true;
+                ++pacer->underrun_adjustments;
+            }
+            else if (frames > 1u)
+            {
+                --frames;
+                out_plan->underrun_guard_active = true;
+                ++pacer->underrun_adjustments;
+            }
+        }
+    }
+
+    if (mps_max_frames > 0u && frames > mps_max_frames)
+    {
+        frames = mps_max_frames;
+        out_plan->clamped_to_mps = true;
+    }
+
+    out_plan->frame_count = frames;
+    out_plan->byte_count = frames * pacer->bytes_per_frame;
+    ++pacer->packets_planned;
+    pacer->total_frames_planned += frames;
+    return true;
 }
 
 } // namespace duetos::drivers::usb

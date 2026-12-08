@@ -739,6 +739,7 @@ __declspec(dllexport) LSTATUS RegSetValueExW(HANDLE hKey, const wchar_t16* name,
 #define RRF_RT_REG_MULTI_SZ 0x00000020UL
 #define RRF_RT_REG_QWORD 0x00000040UL
 #define RRF_RT_ANY 0x0000FFFFUL
+#define RRF_NOEXPAND 0x10000000UL
 #define RRF_ZEROONFAILURE 0x20000000UL
 
 static DWORD rrf_bit_for_type(DWORD type)
@@ -764,12 +765,148 @@ static DWORD rrf_bit_for_type(DWORD type)
     }
 }
 
-// GAP: RRF_NOEXPAND is irrelevant here because we never expand — a
-// REG_EXPAND_SZ value is returned with its %VAR% tokens intact, matching
-// RRF_NOEXPAND semantics whether or not the caller asked for them.
+typedef struct
+{
+    const char* name;
+    const char* value;
+} AdvEnvVar;
+
+static const AdvEnvVar k_adv_env_vars[] = {
+    {"SystemRoot", "C:\\Windows"},
+    {"WINDIR", "C:\\Windows"},
+    {"SystemDrive", "C:"},
+    {"COMSPEC", "C:\\Windows\\System32\\cmd.exe"},
+    {"TEMP", "C:\\Temp"},
+    {"TMP", "C:\\Temp"},
+    {"USERNAME", "user"},
+    {"USERPROFILE", "C:\\Users\\user"},
+    {"COMPUTERNAME", "DUETOS"},
+    {"ProgramFiles", "C:\\Program Files"},
+    {"APPDATA", "C:\\Users\\user\\AppData\\Roaming"},
+};
+
+static wchar_t16 adv_rd_u16_le(const unsigned char* bytes, DWORD char_idx)
+{
+    const DWORD off = char_idx * 2u;
+    return (wchar_t16)((unsigned int)bytes[off] | ((unsigned int)bytes[off + 1u] << 8u));
+}
+
+static void adv_wr_u16_le(unsigned char* bytes, DWORD char_idx, wchar_t16 v)
+{
+    const DWORD off = char_idx * 2u;
+    bytes[off] = (unsigned char)(v & 0xFFu);
+    bytes[off + 1u] = (unsigned char)((v >> 8u) & 0xFFu);
+}
+
+static const char* adv_lookup_env_token_le16(const unsigned char* src_bytes, DWORD start_char, DWORD len)
+{
+    if (!src_bytes || len == 0u || len >= 64u)
+    {
+        return (const char*)0;
+    }
+    char narrow[64];
+    for (DWORD i = 0u; i < len; ++i)
+    {
+        const wchar_t16 ch = adv_rd_u16_le(src_bytes, start_char + i);
+        if (ch >= 0x80u)
+        {
+            return (const char*)0;
+        }
+        narrow[i] = (char)ch;
+    }
+    narrow[len] = '\0';
+    for (DWORD i = 0u; i < (DWORD)(sizeof(k_adv_env_vars) / sizeof(k_adv_env_vars[0])); ++i)
+    {
+        if (duet_sec_strieq_a(narrow, k_adv_env_vars[i].name))
+        {
+            return k_adv_env_vars[i].value;
+        }
+    }
+    return (const char*)0;
+}
+
+/* Expand %VAR% environment tokens in a UTF-16LE REG_EXPAND_SZ byte buffer.
+ * Unknown %TOKEN% sequences are preserved verbatim per Win32 contract.
+ * Returns total byte length written (including NUL terminator). */
+static DWORD adv_expand_reg_sz_w(const unsigned char* src_bytes, DWORD src_cb, unsigned char* dst_bytes, DWORD dst_cap)
+{
+    const DWORD src_chars = src_cb / 2u;
+    const DWORD dst_chars_cap = dst_cap / 2u;
+    if (dst_chars_cap == 0u)
+    {
+        return 0u;
+    }
+    DWORD in_pos = 0u;
+    DWORD out_pos = 0u;
+    while (in_pos < src_chars)
+    {
+        const wchar_t16 cur = adv_rd_u16_le(src_bytes, in_pos);
+        if (cur == 0u)
+        {
+            break;
+        }
+        if (cur == (wchar_t16)'%')
+        {
+            DWORD close = in_pos + 1u;
+            while (close < src_chars)
+            {
+                const wchar_t16 c = adv_rd_u16_le(src_bytes, close);
+                if (c == 0u || c == (wchar_t16)'%')
+                {
+                    break;
+                }
+                ++close;
+            }
+            if (close < src_chars && adv_rd_u16_le(src_bytes, close) == (wchar_t16)'%' && close > in_pos + 1u)
+            {
+                const char* val = adv_lookup_env_token_le16(src_bytes, in_pos + 1u, close - (in_pos + 1u));
+                if (val != (const char*)0)
+                {
+                    for (DWORD k = 0u; val[k] != '\0' && out_pos + 1u < dst_chars_cap; ++k)
+                    {
+                        adv_wr_u16_le(dst_bytes, out_pos++, (wchar_t16)(unsigned char)val[k]);
+                    }
+                    in_pos = close + 1u;
+                    continue;
+                }
+            }
+        }
+        if (out_pos + 1u < dst_chars_cap)
+        {
+            adv_wr_u16_le(dst_bytes, out_pos++, cur);
+        }
+        ++in_pos;
+    }
+    adv_wr_u16_le(dst_bytes, out_pos++, 0u);
+    return out_pos * 2u;
+}
+
+static void adv_zero_caller_buf(DWORD dwFlags, void* pvData, DWORD* pcbData)
+{
+    if ((dwFlags & RRF_ZEROONFAILURE) != 0u && pvData != (void*)0 && pcbData != (DWORD*)0)
+    {
+        unsigned char* b = (unsigned char*)pvData;
+        for (DWORD i = 0u; i < *pcbData; ++i)
+        {
+            b[i] = 0u;
+        }
+    }
+}
+
 __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKey, const wchar_t16* lpValue,
                                            DWORD dwFlags, DWORD* pdwType, void* pvData, DWORD* pcbData)
 {
+    const DWORD wanted = dwFlags & RRF_RT_ANY;
+    const int no_expand = (dwFlags & RRF_NOEXPAND) != 0u;
+    /* Win32 contract: requesting RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND
+     * (unless RRF_RT_ANY is specified) is invalid because automatic expansion
+     * converts REG_EXPAND_SZ to REG_SZ. */
+    if (!no_expand && wanted != RRF_RT_ANY && (wanted & RRF_RT_REG_EXPAND_SZ) != 0u)
+    {
+        adv_zero_caller_buf(dwFlags, pvData, pcbData);
+        return ERROR_INVALID_PARAMETER;
+    }
+
     HANDLE key = hkey;
     HANDLE opened = (HANDLE)0;
 
@@ -777,7 +914,10 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     {
         const LSTATUS st = RegOpenKeyExW(hkey, lpSubKey, 0, 0, &opened);
         if (st != ERROR_SUCCESS)
+        {
+            adv_zero_caller_buf(dwFlags, pvData, pcbData);
             return st;
+        }
         key = opened;
     }
 
@@ -786,48 +926,77 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     DWORD type = REG_NONE;
     LSTATUS st = RegQueryValueExW(key, lpValue, (DWORD*)0, &type, scratch, &scratch_cb);
     if (opened != (HANDLE)0)
-        RegCloseKey(opened);
-    if (st != ERROR_SUCCESS)
-        return st;
-
-    const DWORD wanted = dwFlags & RRF_RT_ANY;
-    if (wanted != 0 && (wanted & rrf_bit_for_type(type)) == 0)
     {
-        if ((dwFlags & RRF_ZEROONFAILURE) != 0 && pvData != (void*)0 && pcbData != (DWORD*)0)
-        {
-            unsigned char* b = (unsigned char*)pvData;
-            for (DWORD i = 0; i < *pcbData; ++i)
-                b[i] = 0;
-        }
+        RegCloseKey(opened);
+    }
+    if (st != ERROR_SUCCESS)
+    {
+        adv_zero_caller_buf(dwFlags, pvData, pcbData);
+        return st;
+    }
+
+    unsigned char expanded[512];
+    unsigned char* active_buf = scratch;
+    DWORD active_cap = (DWORD)sizeof(scratch);
+    DWORD out_cb = scratch_cb;
+
+    if (type == REG_EXPAND_SZ && !no_expand)
+    {
+        out_cb = adv_expand_reg_sz_w(scratch, scratch_cb, expanded, (DWORD)sizeof(expanded));
+        active_buf = expanded;
+        active_cap = (DWORD)sizeof(expanded);
+        type = REG_SZ;
+    }
+
+    if (wanted != 0u && (wanted & rrf_bit_for_type(type)) == 0u)
+    {
+        adv_zero_caller_buf(dwFlags, pvData, pcbData);
         return ERROR_UNSUPPORTED_TYPE;
     }
 
-    DWORD out_cb = scratch_cb;
     if (type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ)
     {
-        const int terminated = (out_cb >= 2 && scratch[out_cb - 1] == 0 && scratch[out_cb - 2] == 0);
-        if (!terminated && out_cb + 2 <= (DWORD)sizeof(scratch))
+        const int terminated = (out_cb >= 2u && active_buf[out_cb - 1u] == 0u && active_buf[out_cb - 2u] == 0u);
+        if (!terminated && out_cb + 2u <= active_cap)
         {
-            scratch[out_cb] = 0;
-            scratch[out_cb + 1] = 0;
-            out_cb += 2;
+            active_buf[out_cb] = 0u;
+            active_buf[out_cb + 1u] = 0u;
+            out_cb += 2u;
         }
     }
 
     if (pdwType != (DWORD*)0)
+    {
         *pdwType = type;
+    }
     if (pcbData == (DWORD*)0)
+    {
         return ERROR_SUCCESS;
+    }
 
     const DWORD cap = *pcbData;
     *pcbData = out_cb;
     if (pvData == (void*)0)
+    {
         return ERROR_SUCCESS;
+    }
     if (cap < out_cb)
+    {
+        if ((dwFlags & RRF_ZEROONFAILURE) != 0u)
+        {
+            unsigned char* b = (unsigned char*)pvData;
+            for (DWORD i = 0u; i < cap; ++i)
+            {
+                b[i] = 0u;
+            }
+        }
         return ERROR_MORE_DATA;
+    }
     unsigned char* dst = (unsigned char*)pvData;
-    for (DWORD i = 0; i < out_cb; ++i)
-        dst[i] = scratch[i];
+    for (DWORD i = 0u; i < out_cb; ++i)
+    {
+        dst[i] = active_buf[i];
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1774,6 +1943,7 @@ typedef struct
     unsigned char sub_count; /* 0..2 for the entries we carry */
     DWORD subs[2];
     const char* account; /* canonical account name */
+    const char* alias;   /* optional alternate Win32/SCM alias (NULL if none) */
     const char* domain;  /* canonical domain name */
     DWORD use;           /* SID_NAME_USE */
 } DUETOS_WELL_KNOWN_SID;
@@ -1783,31 +1953,73 @@ typedef struct
 #define SidTypeDomain 3UL
 #define SidTypeAlias 4UL
 #define SidTypeWellKnownGroup 5UL
+#define SidTypeLabel 10UL
 
 static const DUETOS_WELL_KNOWN_SID k_well_known_sids[] = {
-    {0, 0, 1, {0, 0}, "NULL SID", "", SidTypeWellKnownGroup},                          /* S-1-0-0 */
-    {1, 1, 1, {0, 0}, "Everyone", "", SidTypeWellKnownGroup},                          /* S-1-1-0 */
-    {2, 2, 1, {0, 0}, "LOCAL", "", SidTypeWellKnownGroup},                             /* S-1-2-0 */
-    {3, 3, 1, {0, 0}, "CREATOR OWNER", "", SidTypeWellKnownGroup},                     /* S-1-3-0 */
-    {4, 3, 1, {1, 0}, "CREATOR GROUP", "", SidTypeWellKnownGroup},                     /* S-1-3-1 */
-    {7, 5, 0, {0, 0}, "NT AUTHORITY", "", SidTypeDomain},                              /* S-1-5   */
-    {9, 5, 1, {2, 0}, "NETWORK", "NT AUTHORITY", SidTypeWellKnownGroup},               /* S-1-5-2 */
-    {10, 5, 1, {3, 0}, "BATCH", "NT AUTHORITY", SidTypeWellKnownGroup},                /* S-1-5-3 */
-    {11, 5, 1, {4, 0}, "INTERACTIVE", "NT AUTHORITY", SidTypeWellKnownGroup},          /* S-1-5-4 */
-    {12, 5, 1, {6, 0}, "SERVICE", "NT AUTHORITY", SidTypeWellKnownGroup},              /* S-1-5-6 */
-    {13, 5, 1, {7, 0}, "ANONYMOUS LOGON", "NT AUTHORITY", SidTypeWellKnownGroup},      /* S-1-5-7 */
-    {16, 5, 1, {10, 0}, "SELF", "NT AUTHORITY", SidTypeWellKnownGroup},                /* S-1-5-10 */
-    {17, 5, 1, {11, 0}, "Authenticated Users", "NT AUTHORITY", SidTypeWellKnownGroup}, /* S-1-5-11 */
-    {18, 5, 1, {12, 0}, "RESTRICTED", "NT AUTHORITY", SidTypeWellKnownGroup},          /* S-1-5-12 */
-    {22, 5, 1, {18, 0}, "SYSTEM", "NT AUTHORITY", SidTypeWellKnownGroup},              /* S-1-5-18 */
-    {23, 5, 1, {19, 0}, "LOCAL SERVICE", "NT AUTHORITY", SidTypeWellKnownGroup},       /* S-1-5-19 */
-    {24, 5, 1, {20, 0}, "NETWORK SERVICE", "NT AUTHORITY", SidTypeWellKnownGroup},     /* S-1-5-20 */
-    {26, 5, 2, {32, 544}, "Administrators", "BUILTIN", SidTypeAlias},                  /* S-1-5-32-544 */
-    {27, 5, 2, {32, 545}, "Users", "BUILTIN", SidTypeAlias},                           /* S-1-5-32-545 */
-    {28, 5, 2, {32, 546}, "Guests", "BUILTIN", SidTypeAlias},                          /* S-1-5-32-546 */
+    {0, 0, 1, {0, 0}, "NULL SID", (const char*)0, "", SidTypeWellKnownGroup},                     /* S-1-0-0 */
+    {1, 1, 1, {0, 0}, "Everyone", "World", "", SidTypeWellKnownGroup},                            /* S-1-1-0 */
+    {2, 2, 1, {0, 0}, "LOCAL", (const char*)0, "", SidTypeWellKnownGroup},                        /* S-1-2-0 */
+    {3, 3, 1, {0, 0}, "CREATOR OWNER", (const char*)0, "", SidTypeWellKnownGroup},                /* S-1-3-0 */
+    {4, 3, 1, {1, 0}, "CREATOR GROUP", (const char*)0, "", SidTypeWellKnownGroup},                /* S-1-3-1 */
+    {7, 5, 0, {0, 0}, "NT AUTHORITY", (const char*)0, "", SidTypeDomain},                         /* S-1-5   */
+    {9, 5, 1, {2, 0}, "NETWORK", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},          /* S-1-5-2 */
+    {10, 5, 1, {3, 0}, "BATCH", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},           /* S-1-5-3 */
+    {11, 5, 1, {4, 0}, "INTERACTIVE", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},     /* S-1-5-4 */
+    {12, 5, 1, {6, 0}, "SERVICE", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},         /* S-1-5-6 */
+    {13, 5, 1, {7, 0}, "ANONYMOUS LOGON", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup}, /* S-1-5-7 */
+    {16, 5, 1, {10, 0}, "SELF", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},           /* S-1-5-10 */
+    {17,
+     5,
+     1,
+     {11, 0},
+     "Authenticated Users",
+     "AuthenticatedUsers",
+     "NT AUTHORITY",
+     SidTypeWellKnownGroup},                                                                         /* S-1-5-11 */
+    {18, 5, 1, {12, 0}, "RESTRICTED", (const char*)0, "NT AUTHORITY", SidTypeWellKnownGroup},        /* S-1-5-12 */
+    {22, 5, 1, {18, 0}, "SYSTEM", "LocalSystem", "NT AUTHORITY", SidTypeWellKnownGroup},             /* S-1-5-18 */
+    {23, 5, 1, {19, 0}, "LOCAL SERVICE", "LocalService", "NT AUTHORITY", SidTypeWellKnownGroup},     /* S-1-5-19 */
+    {24, 5, 1, {20, 0}, "NETWORK SERVICE", "NetworkService", "NT AUTHORITY", SidTypeWellKnownGroup}, /* S-1-5-20 */
+    {26, 5, 2, {32, 544}, "Administrators", (const char*)0, "BUILTIN", SidTypeAlias},                /* S-1-5-32-544 */
+    {27, 5, 2, {32, 545}, "Users", (const char*)0, "BUILTIN", SidTypeAlias},                         /* S-1-5-32-545 */
+    {28, 5, 2, {32, 546}, "Guests", (const char*)0, "BUILTIN", SidTypeAlias},                        /* S-1-5-32-546 */
+    {29, 5, 2, {32, 547}, "Power Users", "PowerUsers", "BUILTIN", SidTypeAlias},                     /* S-1-5-32-547 */
+    {33, 5, 2, {32, 551}, "Backup Operators", "BackupOperators", "BUILTIN", SidTypeAlias},           /* S-1-5-32-551 */
+    {36, 5, 2, {32, 555}, "Remote Desktop Users", "RemoteDesktopUsers", "BUILTIN", SidTypeAlias},    /* S-1-5-32-555 */
+    {66, 16, 1, {4096, 0}, "Low Mandatory Level", (const char*)0, "Mandatory Label", SidTypeLabel},  /* S-1-16-4096 */
+    {67, 16, 1, {8192, 0}, "Medium Mandatory Level", (const char*)0, "Mandatory Label", SidTypeLabel}, /* S-1-16-8192 */
+    {68, 16, 1, {12288, 0}, "High Mandatory Level", (const char*)0, "Mandatory Label", SidTypeLabel}, /* S-1-16-12288 */
+    {69,
+     16,
+     1,
+     {16384, 0},
+     "System Mandatory Level",
+     (const char*)0,
+     "Mandatory Label",
+     SidTypeLabel}, /* S-1-16-16384 */
 };
 
 #define DUETOS_WELL_KNOWN_SID_COUNT ((DWORD)(sizeof(k_well_known_sids) / sizeof(k_well_known_sids[0])))
+
+typedef struct
+{
+    unsigned short type; /* domain-relative WELL_KNOWN_SID_TYPE */
+    DWORD rid;
+    const char* account;
+    DWORD use;
+} DUETOS_DOMAIN_REL_SID;
+
+static const DWORD k_local_domain_subs[4] = {21, 1, 1, 1}; /* S-1-5-21-1-1-1 */
+
+static const DUETOS_DOMAIN_REL_SID k_domain_rel_sids[] = {
+    {38, 500u, "Administrator", SidTypeUser},  /* WinAccountAdministratorSid */
+    {39, 501u, "Guest", SidTypeUser},          /* WinAccountGuestSid */
+    {41, 512u, "Domain Admins", SidTypeGroup}, /* WinAccountDomainAdminsSid */
+    {45, 513u, "Domain Users", SidTypeGroup},  /* WinAccountDomainUsersSid */
+    {46, 514u, "Domain Guests", SidTypeGroup}, /* WinAccountDomainGuestsSid */
+};
+
+#define DUETOS_DOMAIN_REL_SID_COUNT ((DWORD)(sizeof(k_domain_rel_sids) / sizeof(k_domain_rel_sids[0])))
 
 /* Write a SID with the given authority + sub-authorities into
  * `buf`, which must have room for 8 + 4*count bytes. */
@@ -1835,22 +2047,18 @@ static int sid_bytes_equal(const unsigned char* a, const unsigned char* b, DWORD
     for (DWORD i = 0; i < n; ++i)
     {
         if (a[i] != b[i])
+        {
             return 0;
+        }
     }
     return 1;
 }
 
-/* CreateWellKnownSid — emit the constant SID for `type`.
- *
- * pDomainSid is only consulted for the domain-relative types
- * (WinAccountAdministratorSid and above), which DuetOS has no
- * domain to build; those are refused rather than answered wrong. */
-// GAP: only the machine-independent well-known types are carried; the
-// domain-relative ones (WELL_KNOWN_SID_TYPE >= WinAccountAdministratorSid)
-// fail with ERROR_INVALID_PARAMETER because DuetOS is not domain-joined.
+/* CreateWellKnownSid — emit machine-independent well-known SIDs and
+ * domain-relative SIDs (appending the standard RID onto pDomainSid when
+ * supplied, or onto the local DUETOS machine domain S-1-5-21-1-1-1). */
 __declspec(dllexport) BOOL CreateWellKnownSid(DWORD WellKnownSidType, void* pDomainSid, void* pSid, DWORD* cbSid)
 {
-    (void)pDomainSid;
     if (cbSid == (DWORD*)0)
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1859,7 +2067,9 @@ __declspec(dllexport) BOOL CreateWellKnownSid(DWORD WellKnownSidType, void* pDom
     for (DWORD i = 0; i < DUETOS_WELL_KNOWN_SID_COUNT; ++i)
     {
         if (k_well_known_sids[i].type != (unsigned short)WellKnownSidType)
+        {
             continue;
+        }
         const DWORD need = 8u + 4u * (DWORD)k_well_known_sids[i].sub_count;
         const DWORD cap = *cbSid;
         *cbSid = need;
@@ -1870,6 +2080,49 @@ __declspec(dllexport) BOOL CreateWellKnownSid(DWORD WellKnownSidType, void* pDom
         }
         sid_emit((unsigned char*)pSid, k_well_known_sids[i].authority, k_well_known_sids[i].sub_count,
                  k_well_known_sids[i].subs);
+        return 1;
+    }
+    for (DWORD i = 0; i < DUETOS_DOMAIN_REL_SID_COUNT; ++i)
+    {
+        if (k_domain_rel_sids[i].type != (unsigned short)WellKnownSidType)
+        {
+            continue;
+        }
+        unsigned char dom_buf[DUET_SID_MAX_BYTES];
+        const unsigned char* dom = dom_buf;
+        unsigned char dom_subs = 4u;
+        if (pDomainSid != (void*)0)
+        {
+            if (!duet_sec_sid_is_valid(pDomainSid))
+            {
+                adv_set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            const unsigned char* raw = (const unsigned char*)pDomainSid;
+            if (raw[1] >= 15u)
+            {
+                adv_set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            dom = raw;
+            dom_subs = raw[1];
+        }
+        else
+        {
+            sid_emit(dom_buf, 5u, 4u, k_local_domain_subs);
+        }
+        const DWORD need = 8u + 4u * ((DWORD)dom_subs + 1u);
+        const DWORD cap = *cbSid;
+        *cbSid = need;
+        if (pSid == (void*)0 || cap < need)
+        {
+            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        unsigned char* out = (unsigned char*)pSid;
+        duet_sec_copy(out, dom, 8u + 4u * (DWORD)dom_subs);
+        out[1] = (unsigned char)(dom_subs + 1u);
+        duet_sec_wr32(out + 8u + 4u * (DWORD)dom_subs, k_domain_rel_sids[i].rid);
         return 1;
     }
     adv_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1884,7 +2137,9 @@ static BOOL lookup_emit_w(const char* src, wchar_t16* dst, DWORD* cch)
 {
     DWORD len = 0;
     while (src[len] != 0)
+    {
         ++len;
+    }
     if (cch == (DWORD*)0)
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1898,37 +2153,61 @@ static BOOL lookup_emit_w(const char* src, wchar_t16* dst, DWORD* cch)
         return 0;
     }
     for (DWORD i = 0; i < len; ++i)
+    {
         dst[i] = (wchar_t16)(unsigned char)src[i];
+    }
     dst[len] = 0;
     *cch = len;
     return 1;
 }
 
-static int lookup_name_matches(const wchar_t16* w, const char* a)
+static int lookup_span_matches(const wchar_t16* w, DWORD wlen, const char* a)
 {
+    if (a == (const char*)0)
+    {
+        return 0;
+    }
     DWORD i = 0;
-    for (; a[i] != 0; ++i)
+    for (; i < wlen && a[i] != 0; ++i)
     {
         wchar_t16 lw = w[i];
         char la = a[i];
         if (lw >= 'A' && lw <= 'Z')
+        {
             lw = (wchar_t16)(lw + ('a' - 'A'));
+        }
         if (la >= 'A' && la <= 'Z')
+        {
             la = (char)(la + ('a' - 'A'));
+        }
         if (lw != (wchar_t16)(unsigned char)la)
+        {
             return 0;
+        }
     }
-    return w[i] == 0;
+    return i == wlen && a[i] == 0;
 }
 
-/* LookupAccountSidW — SID to (account, domain, use).
- *
- * Resolves the local user's SID and every entry in the well-known
- * table; anything else is ERROR_NONE_MAPPED, which is the correct
- * Win32 answer for a SID this machine does not know. */
-// GAP: the account database is the single local user plus the well-known
-// table — there is no directory to search, so a SID from another machine
-// maps to nothing.
+static int lookup_domain_compatible(const wchar_t16* dom, DWORD dom_len, const char* expected_domain)
+{
+    if (dom_len == 0u)
+    {
+        return 1;
+    }
+    if (dom_len == 1u && dom[0] == (wchar_t16)'.')
+    {
+        return 1;
+    }
+    if (expected_domain && expected_domain[0] != '\0' && lookup_span_matches(dom, dom_len, expected_domain))
+    {
+        return 1;
+    }
+    return 0;
+}
+
+/* LookupAccountSidW — SID to (account, domain, use) across the local
+ * machine accounts (user + domain-relative built-ins) and the extended
+ * well-known SID table; unknown SIDs return ERROR_NONE_MAPPED. */
 __declspec(dllexport) BOOL LookupAccountSidW(const wchar_t16* lpSystemName, void* Sid, wchar_t16* Name, DWORD* cchName,
                                              wchar_t16* ReferencedDomainName, DWORD* cchReferencedDomainName,
                                              DWORD* peUse)
@@ -1946,7 +2225,7 @@ __declspec(dllexport) BOOL LookupAccountSidW(const wchar_t16* lpSystemName, void
     const char* domain = (const char*)0;
     DWORD use = SidTypeUser;
 
-    /* The local user first — it is the SID callers actually hold. */
+    /* Local machine accounts (S-1-5-21-1-1-1-<RID>). */
     unsigned char local[DUETOS_LOCAL_USER_SID_BYTES];
     sid_emit(local, 5, 5, k_local_user_subs);
     if (sid_len == sizeof(local) && sid_bytes_equal(s, local, sizeof(local)))
@@ -1955,17 +2234,36 @@ __declspec(dllexport) BOOL LookupAccountSidW(const wchar_t16* lpSystemName, void
         domain = k_local_domain;
         use = SidTypeUser;
     }
-    else
+    else if (sid_len == sizeof(local) && sid_bytes_equal(s, local, 8u + 4u * 4u))
+    {
+        const DWORD rid = duet_sec_rd32(s + 8u + 4u * 4u);
+        for (DWORD i = 0; i < DUETOS_DOMAIN_REL_SID_COUNT; ++i)
+        {
+            if (k_domain_rel_sids[i].rid == rid)
+            {
+                account = k_domain_rel_sids[i].account;
+                domain = k_local_domain;
+                use = k_domain_rel_sids[i].use;
+                break;
+            }
+        }
+    }
+
+    if (account == (const char*)0)
     {
         unsigned char wk[8 + 4 * 2];
         for (DWORD i = 0; i < DUETOS_WELL_KNOWN_SID_COUNT; ++i)
         {
             const DWORD n = 8u + 4u * (DWORD)k_well_known_sids[i].sub_count;
             if (sid_len != n)
+            {
                 continue;
+            }
             sid_emit(wk, k_well_known_sids[i].authority, k_well_known_sids[i].sub_count, k_well_known_sids[i].subs);
             if (!sid_bytes_equal(s, wk, n))
+            {
                 continue;
+            }
             account = k_well_known_sids[i].account;
             domain = k_well_known_sids[i].domain;
             use = k_well_known_sids[i].use;
@@ -1979,16 +2277,18 @@ __declspec(dllexport) BOOL LookupAccountSidW(const wchar_t16* lpSystemName, void
         return 0;
     }
     if (peUse != (DWORD*)0)
+    {
         *peUse = use;
-    /* Both out-params are sized before either is written, so a
-     * caller probing with two NULL buffers learns both sizes. */
+    }
     const BOOL name_ok = lookup_emit_w(account, Name, cchName);
     const BOOL domain_ok = lookup_emit_w(domain, ReferencedDomainName, cchReferencedDomainName);
     return (name_ok && domain_ok) ? 1 : 0;
 }
 
-/* LookupAccountNameW — the inverse mapping. */
-// GAP: same single-user account database as LookupAccountSidW.
+/* LookupAccountNameW — inverse mapping supporting unqualified names,
+ * canonical aliases (LocalSystem, AuthenticatedUsers, LocalService,
+ * NetworkService, Administrators, Users, Everyone), and DOMAIN\Account
+ * / .\Account forms. */
 __declspec(dllexport) BOOL LookupAccountNameW(const wchar_t16* lpSystemName, const wchar_t16* lpAccountName, void* Sid,
                                               DWORD* cbSid, wchar_t16* ReferencedDomainName,
                                               DWORD* cchReferencedDomainName, DWORD* peUse)
@@ -2000,41 +2300,101 @@ __declspec(dllexport) BOOL LookupAccountNameW(const wchar_t16* lpSystemName, con
         return 0;
     }
 
-    unsigned char authority;
-    unsigned char count;
-    const DWORD* subs;
-    const char* domain;
-    DWORD use;
-
-    if (lookup_name_matches(lpAccountName, k_local_user))
+    /* Split optional "DOMAIN\Account" prefix. */
+    const wchar_t16* dom_part = (const wchar_t16*)0;
+    DWORD dom_len = 0u;
+    const wchar_t16* acct_part = lpAccountName;
+    DWORD total_len = 0u;
+    DWORD slash_idx = 0xFFFFFFFFu;
+    while (lpAccountName[total_len] != 0u)
     {
-        authority = 5;
-        count = 5;
-        subs = k_local_user_subs;
+        if (lpAccountName[total_len] == (wchar_t16)'\\' && slash_idx == 0xFFFFFFFFu)
+        {
+            slash_idx = total_len;
+        }
+        ++total_len;
+    }
+    DWORD acct_len = total_len;
+    if (slash_idx != 0xFFFFFFFFu)
+    {
+        dom_part = lpAccountName;
+        dom_len = slash_idx;
+        acct_part = lpAccountName + slash_idx + 1u;
+        acct_len = total_len - (slash_idx + 1u);
+    }
+
+    unsigned char authority = 0u;
+    unsigned char count = 0u;
+    DWORD subs_storage[5] = {0u, 0u, 0u, 0u, 0u};
+    const char* domain = (const char*)0;
+    DWORD use = SidTypeUser;
+    int matched = 0;
+
+    if (lookup_span_matches(acct_part, acct_len, k_local_user) &&
+        lookup_domain_compatible(dom_part, dom_len, k_local_domain))
+    {
+        authority = 5u;
+        count = 5u;
+        for (DWORD k = 0u; k < 5u; ++k)
+        {
+            subs_storage[k] = k_local_user_subs[k];
+        }
         domain = k_local_domain;
         use = SidTypeUser;
+        matched = 1;
     }
-    else
+
+    if (!matched)
     {
-        DWORD hit = DUETOS_WELL_KNOWN_SID_COUNT;
-        for (DWORD i = 0; i < DUETOS_WELL_KNOWN_SID_COUNT; ++i)
+        for (DWORD i = 0; i < DUETOS_DOMAIN_REL_SID_COUNT; ++i)
         {
-            if (lookup_name_matches(lpAccountName, k_well_known_sids[i].account))
+            if (lookup_span_matches(acct_part, acct_len, k_domain_rel_sids[i].account) &&
+                lookup_domain_compatible(dom_part, dom_len, k_local_domain))
             {
-                hit = i;
+                authority = 5u;
+                count = 5u;
+                for (DWORD k = 0u; k < 4u; ++k)
+                {
+                    subs_storage[k] = k_local_domain_subs[k];
+                }
+                subs_storage[4] = k_domain_rel_sids[i].rid;
+                domain = k_local_domain;
+                use = k_domain_rel_sids[i].use;
+                matched = 1;
                 break;
             }
         }
-        if (hit == DUETOS_WELL_KNOWN_SID_COUNT)
+    }
+
+    if (!matched)
+    {
+        for (DWORD i = 0; i < DUETOS_WELL_KNOWN_SID_COUNT; ++i)
         {
-            adv_set_last_error(ERROR_NONE_MAPPED);
-            return 0;
+            const int name_hit = lookup_span_matches(acct_part, acct_len, k_well_known_sids[i].account) ||
+                                 lookup_span_matches(acct_part, acct_len, k_well_known_sids[i].alias);
+            if (!name_hit)
+            {
+                continue;
+            }
+            if (!lookup_domain_compatible(dom_part, dom_len, k_well_known_sids[i].domain))
+            {
+                continue;
+            }
+            authority = k_well_known_sids[i].authority;
+            count = k_well_known_sids[i].sub_count;
+            subs_storage[0] = k_well_known_sids[i].subs[0];
+            subs_storage[1] = k_well_known_sids[i].subs[1];
+            domain = k_well_known_sids[i].domain;
+            use = k_well_known_sids[i].use;
+            matched = 1;
+            break;
         }
-        authority = k_well_known_sids[hit].authority;
-        count = k_well_known_sids[hit].sub_count;
-        subs = k_well_known_sids[hit].subs;
-        domain = k_well_known_sids[hit].domain;
-        use = k_well_known_sids[hit].use;
+    }
+
+    if (!matched)
+    {
+        adv_set_last_error(ERROR_NONE_MAPPED);
+        return 0;
     }
 
     const DWORD need = 8u + 4u * (DWORD)count;
@@ -2045,9 +2405,11 @@ __declspec(dllexport) BOOL LookupAccountNameW(const wchar_t16* lpSystemName, con
         adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    sid_emit((unsigned char*)Sid, authority, count, subs);
+    sid_emit((unsigned char*)Sid, authority, count, subs_storage);
     if (peUse != (DWORD*)0)
+    {
         *peUse = use;
+    }
     return lookup_emit_w(domain, ReferencedDomainName, cchReferencedDomainName);
 }
 
@@ -2237,106 +2599,301 @@ __declspec(dllexport) DWORD EnableTraceEx2(unsigned long long trace_handle, cons
 }
 
 /* ==================================================================
- * ETW / WMI trace provider surface
- *
- * DuetOS has no event-tracing session infrastructure, and on
- * Windows that is a state these APIs are specified for: a provider
- * registers, asks whether anyone is listening, is told "enable
- * level 0", and emits nothing. Every function below implements
- * that state honestly rather than failing — a provider that gets
- * ERROR_SUCCESS + level 0 takes exactly the code path it takes on
- * a Windows box with no trace session running.
- *
- * The one thing that must never happen here is claiming a session
- * IS enabled, which would send providers down their emit path to
- * a logger handle that cannot accept events.
+ * Classic ETW / WMI trace provider registry backed by in-process
+ * `DuetEtwState` (shared with StartTraceW / ControlTraceW /
+ * EnableTraceEx2 / EventRegister / EventWrite).
  * ================================================================== */
 
-// GAP: no ETW session infrastructure exists, so a provider registered here
-// can never be enabled by an external controller and its events are never
-// recorded. Revisit if DuetOS grows a trace session manager.
+#define ADV_WMI_MAX_REGS DUET_ETW_MAX_PROVIDERS
+#define ADV_ETW_TRAITS_CAP 64u
+
+typedef struct AdvWmiTraceReg
+{
+    int active;
+    unsigned long long reg_handle;
+    unsigned long long etw_provider_handle;
+    unsigned char control_guid[16];
+    DWORD guid_count;
+    void* request_address;
+    void* request_context;
+    DWORD traits_len;
+    unsigned char traits[ADV_ETW_TRAITS_CAP];
+} AdvWmiTraceReg;
+
+static AdvWmiTraceReg g_adv_wmi_regs[ADV_WMI_MAX_REGS];
+static unsigned long long g_adv_next_wmi_handle = 0xE7700001ULL;
+
+static AdvWmiTraceReg* adv_find_wmi_reg(unsigned long long handle)
+{
+    if (handle == 0ULL)
+    {
+        return (AdvWmiTraceReg*)0;
+    }
+    for (DWORD i = 0u; i < ADV_WMI_MAX_REGS; ++i)
+    {
+        if (g_adv_wmi_regs[i].active && g_adv_wmi_regs[i].reg_handle == handle)
+        {
+            return &g_adv_wmi_regs[i];
+        }
+    }
+    return (AdvWmiTraceReg*)0;
+}
+
 __declspec(dllexport) DWORD RegisterTraceGuidsW(void* RequestAddress, void* RequestContext, const void* ControlGuid,
                                                 DWORD GuidCount, void* TraceGuidReg, const wchar_t16* MofImagePath,
                                                 const wchar_t16* MofResourceName,
                                                 unsigned long long* RegistrationHandle)
 {
-    (void)RequestAddress;
-    (void)RequestContext;
-    (void)ControlGuid;
     (void)MofImagePath;
     (void)MofResourceName;
-    /* TRACE_GUID_REGISTRATION is { LPCGUID Guid; TRACEHANDLE RegHandle; }
-     * = 16 bytes on x64. Zero each RegHandle: "registered, not
-     * enabled" is what the caller must observe. */
+    if (ControlGuid == (const void*)0 || RegistrationHandle == (unsigned long long*)0)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    *RegistrationHandle = 0ULL;
+
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+    {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    AdvWmiTraceReg* slot = (AdvWmiTraceReg*)0;
+    for (DWORD i = 0u; i < ADV_WMI_MAX_REGS; ++i)
+    {
+        if (!g_adv_wmi_regs[i].active)
+        {
+            slot = &g_adv_wmi_regs[i];
+            break;
+        }
+    }
+    if (!slot)
+    {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    unsigned long long etw_h = 0ULL;
+    const DWORD rc = duet_etw_register(st, ControlGuid, (DuetEtwEnableCallback)0, RequestContext, &etw_h);
+    if (rc != ERROR_SUCCESS)
+    {
+        return rc;
+    }
+
+    duet_sec_zero(slot, sizeof(*slot));
+    slot->active = 1;
+    slot->reg_handle = g_adv_next_wmi_handle++;
+    slot->etw_provider_handle = etw_h;
+    duet_sec_copy(slot->control_guid, ControlGuid, 16u);
+    slot->guid_count = GuidCount;
+    slot->request_address = RequestAddress;
+    slot->request_context = RequestContext;
+
+    /* TRACE_GUID_REGISTRATION is { LPCGUID Guid; TRACEHANDLE RegHandle; } = 16 bytes on x64. */
     if (TraceGuidReg != (void*)0)
     {
         unsigned char* p = (unsigned char*)TraceGuidReg;
-        for (DWORD i = 0; i < GuidCount; ++i)
-            *(unsigned long long*)(p + i * 16 + 8) = 0ULL;
+        for (DWORD i = 0u; i < GuidCount; ++i)
+        {
+            *(unsigned long long*)(p + i * 16u + 8u) = slot->reg_handle;
+        }
     }
-    if (RegistrationHandle != (unsigned long long*)0)
-        *RegistrationHandle = 0ULL;
+    *RegistrationHandle = slot->reg_handle;
     return ERROR_SUCCESS;
 }
 
 __declspec(dllexport) DWORD UnregisterTraceGuids(unsigned long long RegistrationHandle)
 {
-    (void)RegistrationHandle;
+    AdvWmiTraceReg* slot = adv_find_wmi_reg(RegistrationHandle);
+    if (!slot)
+    {
+        return ERROR_INVALID_HANDLE;
+    }
+    DuetEtwState* st = adv_get_etw_state();
+    if (st && slot->etw_provider_handle != 0ULL)
+    {
+        (void)duet_etw_unregister(st, slot->etw_provider_handle);
+    }
+    duet_sec_zero(slot, sizeof(*slot));
     return ERROR_SUCCESS;
 }
 
-/* GetTraceEnableLevel / GetTraceEnableFlags — 0 is the documented
- * "no controller has enabled this provider" answer, and it is the
- * truth here. Providers gate their emit path on it. */
+/* Query live enable level from active in-process ETW sessions (matching either
+ * a session handle directly or a classic RegisterTraceGuidsW handle). */
 __declspec(dllexport) unsigned char GetTraceEnableLevel(unsigned long long TraceHandle)
 {
-    (void)TraceHandle;
-    return 0;
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st || TraceHandle == 0ULL)
+    {
+        return 0u;
+    }
+    DuetEtwSession* ses = duet_etw_find_session(st, TraceHandle, (const char*)0);
+    if (ses)
+    {
+        unsigned char max_lvl = 0u;
+        for (uint32_t f = 0u; f < DUET_ETW_MAX_FILTERS; ++f)
+        {
+            if (ses->filters[f].active && ses->filters[f].level > max_lvl)
+            {
+                max_lvl = ses->filters[f].level;
+            }
+        }
+        return max_lvl;
+    }
+    AdvWmiTraceReg* reg = adv_find_wmi_reg(TraceHandle);
+    if (!reg)
+    {
+        return 0u;
+    }
+    unsigned char best = 0u;
+    for (uint32_t s = 0u; s < DUET_ETW_MAX_SESSIONS; ++s)
+    {
+        if (!st->sessions[s].active)
+        {
+            continue;
+        }
+        for (uint32_t f = 0u; f < DUET_ETW_MAX_FILTERS; ++f)
+        {
+            if (st->sessions[s].filters[f].active &&
+                duet_sec_memeq(st->sessions[s].filters[f].provider_guid, reg->control_guid, 16u) &&
+                st->sessions[s].filters[f].level > best)
+            {
+                best = st->sessions[s].filters[f].level;
+            }
+        }
+    }
+    return best;
 }
 
+/* Query live enable flags (low 32 bits of MatchAnyKeyword) from active
+ * in-process ETW sessions. */
 __declspec(dllexport) DWORD GetTraceEnableFlags(unsigned long long TraceHandle)
 {
-    (void)TraceHandle;
-    return 0;
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st || TraceHandle == 0ULL)
+    {
+        return 0u;
+    }
+    DuetEtwSession* ses = duet_etw_find_session(st, TraceHandle, (const char*)0);
+    if (ses)
+    {
+        DWORD combined = 0u;
+        for (uint32_t f = 0u; f < DUET_ETW_MAX_FILTERS; ++f)
+        {
+            if (ses->filters[f].active)
+            {
+                combined |= (DWORD)(ses->filters[f].match_any & 0xFFFFFFFFULL);
+            }
+        }
+        return combined;
+    }
+    AdvWmiTraceReg* reg = adv_find_wmi_reg(TraceHandle);
+    if (!reg)
+    {
+        return 0u;
+    }
+    DWORD combined = 0u;
+    for (uint32_t s = 0u; s < DUET_ETW_MAX_SESSIONS; ++s)
+    {
+        if (!st->sessions[s].active)
+        {
+            continue;
+        }
+        for (uint32_t f = 0u; f < DUET_ETW_MAX_FILTERS; ++f)
+        {
+            if (st->sessions[s].filters[f].active &&
+                duet_sec_memeq(st->sessions[s].filters[f].provider_guid, reg->control_guid, 16u))
+            {
+                combined |= (DWORD)(st->sessions[s].filters[f].match_any & 0xFFFFFFFFULL);
+            }
+        }
+    }
+    return combined;
 }
 
-/* GetTraceLoggerHandle — extracts the logger handle from a
- * WNODE_HEADER handed to the provider's enable callback. That
- * callback never fires here, so any buffer a caller passes cannot
- * be one we produced; Win32 specifies INVALID_HANDLE_VALUE plus a
- * last-error for that failure. */
+/* Extract the 64-bit HistoricalContext logger handle from WNODE_HEADER (+8)
+ * when it references a valid active in-process ETW session. */
 __declspec(dllexport) unsigned long long GetTraceLoggerHandle(void* Buffer)
 {
-    (void)Buffer;
-    adv_set_last_error(ERROR_INVALID_PARAMETER);
-    return (unsigned long long)-1LL; /* INVALID_HANDLE_VALUE */
+    if (Buffer == (void*)0)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return (unsigned long long)-1LL;
+    }
+    const uint8_t* pb = (const uint8_t*)Buffer;
+    const uint32_t buf_sz = duet_sec_rd32(pb);
+    if (buf_sz < 48u)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return (unsigned long long)-1LL;
+    }
+    const unsigned long long h =
+        (unsigned long long)duet_sec_rd32(pb + 8u) | ((unsigned long long)duet_sec_rd32(pb + 12u) << 32);
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st || h == 0ULL || duet_etw_find_session(st, h, (const char*)0) == (DuetEtwSession*)0)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return (unsigned long long)-1LL;
+    }
+    return h;
 }
 
-/* TraceMessage — with no enabled session there is nothing to write,
- * and ERROR_SUCCESS is what Windows returns when a provider emits
- * to a logger nobody is consuming. The variadic argument list is
- * intentionally never walked. */
+/* Record a trace message into the matching active in-process ETW session ring
+ * without unsafely walking untyped variadic arguments. */
 __declspec(dllexport) DWORD TraceMessage(unsigned long long LoggerHandle, DWORD MessageFlags, const void* MessageGuid,
                                          unsigned short MessageNumber, ...)
 {
-    (void)LoggerHandle;
-    (void)MessageFlags;
-    (void)MessageGuid;
-    (void)MessageNumber;
+    DuetEtwState* st = adv_get_etw_state();
+    if (!st)
+    {
+        return ERROR_SUCCESS;
+    }
+    DuetEtwSession* ses = duet_etw_find_session(st, LoggerHandle, (const char*)0);
+    if (!ses)
+    {
+        return ERROR_INVALID_HANDLE;
+    }
+    DuetEtwEventDescriptor desc;
+    duet_sec_zero(&desc, sizeof(desc));
+    desc.Id = MessageNumber;
+    desc.Opcode = (uint8_t)(MessageFlags & 0xFFu);
+    desc.Level = 4u; /* TRACE_LEVEL_INFORMATION */
+    if (MessageGuid != (const void*)0)
+    {
+        for (uint32_t p = 0u; p < DUET_ETW_MAX_PROVIDERS; ++p)
+        {
+            if (st->providers[p].active && duet_sec_memeq(st->providers[p].guid, MessageGuid, 16u))
+            {
+                return duet_etw_write_transfer(st, st->providers[p].handle, &desc, (const void*)0, (const void*)0, 0u,
+                                               (const DuetEtwDataDescriptor*)0, adv_now_ns);
+            }
+        }
+    }
     return ERROR_SUCCESS;
 }
 
-/* EventSetInformation — sets provider traits on a registration
- * handle. Accepting the call is correct for an unenabled provider;
- * there is no enabled session whose behaviour the traits could
- * change. */
+/* Store bounded provider traits (e.g. EventProviderSetTraits) on a live
+ * EventRegister or RegisterTraceGuidsW handle. */
 __declspec(dllexport) DWORD EventSetInformation(unsigned long long RegHandle, int InformationClass,
                                                 void* EventInformation, DWORD InformationLength)
 {
-    (void)RegHandle;
     (void)InformationClass;
-    (void)EventInformation;
-    (void)InformationLength;
+    if (InformationLength > 0u && EventInformation == (void*)0)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    DuetEtwState* st = adv_get_etw_state();
+    AdvWmiTraceReg* wmi = adv_find_wmi_reg(RegHandle);
+    const int is_etw_prov = (st != (DuetEtwState*)0 && duet_etw_find_provider(st, RegHandle) != (DuetEtwProvider*)0);
+    if (!wmi && !is_etw_prov)
+    {
+        return ERROR_INVALID_HANDLE;
+    }
+    if (wmi && EventInformation != (void*)0 && InformationLength > 0u)
+    {
+        const DWORD copy_len = (InformationLength < ADV_ETW_TRAITS_CAP) ? InformationLength : ADV_ETW_TRAITS_CAP;
+        duet_sec_copy(wmi->traits, EventInformation, copy_len);
+        wmi->traits_len = copy_len;
+    }
     return ERROR_SUCCESS;
 }
 

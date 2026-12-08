@@ -8,11 +8,15 @@
 #include "acpi/acpi.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
+#endif
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "time/timekeeper.h"
+#endif
 
 namespace duetos::acpi
 {
@@ -49,6 +53,46 @@ constinit u16 g_data_port = kDefaultEcDataPort;
 constinit u8 g_ec_gpe_bit = 0;
 constinit bool g_has_ec_gpe = false;
 constinit char g_ec_dev_path[64] = {};
+constinit EcQueryEventRouter g_ec_event_router{};
+
+#if defined(DUETOS_HOST_TEST)
+using HostInbFn = u8 (*)(u16);
+using HostOutbFn = void (*)(u16, u8);
+using HostNowNsFn = u64 (*)();
+constinit HostInbFn g_host_inb = nullptr;
+constinit HostOutbFn g_host_outb = nullptr;
+constinit HostNowNsFn g_host_now_ns = nullptr;
+#endif
+
+u8 EcInb(u16 port)
+{
+#if defined(DUETOS_HOST_TEST)
+    return (g_host_inb != nullptr) ? g_host_inb(port) : 0xFFu;
+#else
+    return arch::Inb(port);
+#endif
+}
+
+void EcOutb(u16 port, u8 val)
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_outb != nullptr)
+    {
+        g_host_outb(port, val);
+    }
+#else
+    arch::Outb(port, val);
+#endif
+}
+
+u64 EcNowNs()
+{
+#if defined(DUETOS_HOST_TEST)
+    return (g_host_now_ns != nullptr) ? g_host_now_ns() : 0ULL;
+#else
+    return time::MonotonicNs();
+#endif
+}
 
 void CopyPath(char* dst, u32 cap, const char* src)
 {
@@ -109,18 +153,18 @@ bool StrEq(const char* a, const char* b)
 
 u8 EcStatus()
 {
-    return arch::Inb(g_cmd_port);
+    return EcInb(g_cmd_port);
 }
 
 // Spin until (status & mask) == want, or the deadline elapses.
 bool EcWait(u8 mask, u8 want)
 {
-    const u64 deadline = time::MonotonicNs() + kEcTimeoutNs;
+    const u64 deadline = EcNowNs() + kEcTimeoutNs;
     while ((EcStatus() & mask) != want)
     {
-        if (time::MonotonicNs() >= deadline)
+        if (EcNowNs() >= deadline)
             return false;
-        arch::Inb(0x80); // ~1 µs IO-port delay
+        (void)EcInb(0x80); // ~1 µs IO-port delay
     }
     return true;
 }
@@ -131,13 +175,13 @@ bool EcReadByte(u8 addr, u8* out)
         return false;
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_cmd_port, kEcCmdRead);
+    EcOutb(g_cmd_port, kEcCmdRead);
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_data_port, addr);
+    EcOutb(g_data_port, addr);
     if (!EcWait(kEcObf, kEcObf))
         return false;
-    *out = arch::Inb(g_data_port);
+    *out = EcInb(g_data_port);
     return true;
 }
 
@@ -147,13 +191,13 @@ bool EcWriteByte(u8 addr, u8 val)
         return false;
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_cmd_port, kEcCmdWrite);
+    EcOutb(g_cmd_port, kEcCmdWrite);
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_data_port, addr);
+    EcOutb(g_data_port, addr);
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_data_port, val);
+    EcOutb(g_data_port, val);
     if (!EcWait(kEcIbf, 0))
         return false;
     return true;
@@ -178,10 +222,10 @@ bool EcReadQueryByteImpl(u8* out)
         return false;
     if (!EcWait(kEcIbf, 0))
         return false;
-    arch::Outb(g_cmd_port, kEcCmdQuery);
+    EcOutb(g_cmd_port, kEcCmdQuery);
     if (!EcWait(kEcObf, kEcObf))
         return false;
-    *out = arch::Inb(g_data_port);
+    *out = EcInb(g_data_port);
     return true;
 }
 
@@ -341,7 +385,7 @@ void AcpiEcInit()
         // Drain any stale OBF byte so the first real transaction
         // starts from a known state. Bounded; ignore the result.
         if ((EcStatus() & kEcObf) != 0)
-            (void)arch::Inb(g_data_port);
+            (void)EcInb(g_data_port);
         KLOG_INFO_2V("acpi/ec", "embedded controller present", "cmd", g_cmd_port, "data", g_data_port);
         arch::SerialWrite("[acpi/ec] EC present (source=");
         arch::SerialWrite(source);
@@ -455,27 +499,108 @@ bool AcpiEcDispatchPendingQuery()
         }
     }
 
+    bool aml_evaluated = false;
     if (eval_path == nullptr)
     {
         // Firmware emitted a query whose method isn't in the
         // namespace. Not fatal — some firmwares emit spurious
         // events. Log once per distinct query so a real shape
         // surfaces. Caller still sees "we drained a byte" via
-        // `q != 0`, but no method ran.
-        KLOG_ONCE_WARN_V("acpi/ec", "EC query has no matching _Qxx method; ignoring", q);
-        return true;
+        // `q != 0`, and registered power-policy handlers still
+        // receive the classified event subject to storm limits.
+        KLOG_ONCE_WARN_V("acpi/ec", "EC query has no matching _Qxx method; routing policy only", q);
+    }
+    else
+    {
+        AmlValue result;
+        if (!AmlEvaluate(eval_path, nullptr, 0, &result).has_value())
+        {
+            // AML evaluation faulted. Log + continue draining; the
+            // EC has more events queued and we don't want to wedge
+            // the SCI handler on one bad method.
+            KLOG_WARN_V("acpi/ec", "AML evaluation of EC _Qxx method failed; continuing policy route", q);
+        }
+        else
+        {
+            aml_evaluated = true;
+        }
     }
 
-    AmlValue result;
-    if (!AmlEvaluate(eval_path, nullptr, 0, &result).has_value())
+    const EcQueryEnqueueStatus enq = g_ec_event_router.Enqueue(q, EcNowNs(), aml_evaluated);
+    if (enq == EcQueryEnqueueStatus::StormThrottled)
     {
-        // AML evaluation faulted. Log + continue draining; the
-        // EC has more events queued and we don't want to wedge
-        // the SCI handler on one bad method.
-        KLOG_WARN_V("acpi/ec", "AML evaluation of EC _Qxx method failed; ignoring", q);
+        KLOG_ONCE_WARN_V("acpi/ec", "EC _Qxx event storm throttled", q);
+    }
+    else if (enq == EcQueryEnqueueStatus::Enqueued)
+    {
+        (void)g_ec_event_router.Drain(1u);
     }
     return true;
 }
+
+EcQueryEventRouter& AcpiEcEventRouter()
+{
+    return g_ec_event_router;
+}
+
+bool AcpiEcRegisterEventHandler(const char* name, EcQueryEventKind kind, bool match_all, EcQueryHandlerFn fn, void* ctx)
+{
+    return g_ec_event_router.RegisterHandler(name, kind, match_all, fn, ctx);
+}
+
+bool AcpiEcUnregisterEventHandler(const char* name)
+{
+    return g_ec_event_router.UnregisterHandler(name);
+}
+
+bool AcpiEcBindQueryCode(u8 query_code, EcQueryEventKind kind)
+{
+    return g_ec_event_router.BindQueryCode(query_code, kind);
+}
+
+void AcpiEcSetStormPolicy(const EcStormPolicy& policy)
+{
+    g_ec_event_router.SetStormPolicy(policy);
+}
+
+EcQueryEnqueueStatus AcpiEcInjectQueryEvent(u8 query_code, u64 timestamp_ns, bool aml_evaluated)
+{
+    return g_ec_event_router.Enqueue(query_code, timestamp_ns, aml_evaluated);
+}
+
+u32 AcpiEcDrainEventQueue(u32 max_events)
+{
+    return g_ec_event_router.Drain(max_events);
+}
+
+EcQueryRouterStats AcpiEcEventStats()
+{
+    return g_ec_event_router.Stats();
+}
+
+#if defined(DUETOS_HOST_TEST)
+void AcpiEcResetForHostTest()
+{
+    g_inited = false;
+    g_present = false;
+    g_cmd_port = kDefaultEcCmdPort;
+    g_data_port = kDefaultEcDataPort;
+    g_ec_gpe_bit = 0u;
+    g_has_ec_gpe = false;
+    g_ec_dev_path[0] = '\0';
+    g_host_inb = nullptr;
+    g_host_outb = nullptr;
+    g_host_now_ns = nullptr;
+    g_ec_event_router.Reset();
+}
+
+void AcpiEcSetHostHooksForHostTest(u8 (*inb_fn)(u16 port), void (*outb_fn)(u16 port, u8 val), u64 (*now_ns_fn)())
+{
+    g_host_inb = inb_fn;
+    g_host_outb = outb_fn;
+    g_host_now_ns = now_ns_fn;
+}
+#endif
 
 void AcpiEcSelfTest()
 {
@@ -522,6 +647,32 @@ void AcpiEcSelfTest()
         static const u8 kTrunc[] = {0x47, 0x01, 0x62};
         if (AmlParseCrsIoPorts(kTrunc, sizeof(kTrunc), ports, 4, &count))
             core::Panic("acpi/ec", "selftest: truncated _CRS accepted");
+    }
+
+    // Exercise EC _Qxx event classification, storm throttling, and re-entrancy guard.
+    {
+        EcQueryEventRouter r{};
+        EcStormPolicy pol{};
+        pol.max_events_per_window = 2u;
+        pol.window_ns = 1000ULL;
+        pol.cooldown_ns = 5000ULL;
+        pol.max_dispatch_per_drain = 4u;
+        r.SetStormPolicy(pol);
+        if (r.Classify(0x11u) != EcQueryEventKind::BrightnessUp ||
+            r.Classify(0x40u) != EcQueryEventKind::LidStateChange || r.Classify(0x50u) != EcQueryEventKind::ThermalTrip)
+        {
+            core::Panic("acpi/ec", "selftest: default _Qxx classification mismatch");
+        }
+        if (r.Enqueue(0x20u, 100ULL) != EcQueryEnqueueStatus::Enqueued ||
+            r.Enqueue(0x30u, 200ULL) != EcQueryEnqueueStatus::Enqueued ||
+            r.Enqueue(0x40u, 300ULL) != EcQueryEnqueueStatus::StormThrottled)
+        {
+            core::Panic("acpi/ec", "selftest: _Qxx storm throttling failed");
+        }
+        if (r.Drain(4u) != 2u || r.Stats().storm_dropped != 1ULL)
+        {
+            core::Panic("acpi/ec", "selftest: _Qxx drain/stats mismatch");
+        }
     }
 
     arch::SerialWrite("[acpi/ec] selftest PASS (ec=");

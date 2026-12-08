@@ -1,5 +1,6 @@
 #pragma once
 
+#include "acpi/ec.h"
 #include "util/types.h"
 
 /*
@@ -303,6 +304,202 @@ bool AcpiHasLidSwitch();
 bool AcpiBacklightLevels(u32* levels, u32 cap, u32* count);
 bool AcpiBacklightGet(u32* level);
 bool AcpiBacklightSet(u32 level);
+
+// ---------------------------------------------------------------------------
+// ACPI EC `_Qxx` -> Power-Policy Routing.
+// ---------------------------------------------------------------------------
+
+enum class AcpiPowerActionKind : u8
+{
+    None = 0,
+    RefreshBattery,
+    RefreshAcAdapter,
+    RefreshLidAndWake,
+    EvaluateThermalTrip,
+    StepBrightnessUp,
+    StepBrightnessDown,
+    DispatchHotkey,
+};
+
+constexpr const char* AcpiPowerActionName(AcpiPowerActionKind action)
+{
+    switch (action)
+    {
+    case AcpiPowerActionKind::RefreshBattery:
+        return "refresh-battery";
+    case AcpiPowerActionKind::RefreshAcAdapter:
+        return "refresh-ac";
+    case AcpiPowerActionKind::RefreshLidAndWake:
+        return "refresh-lid";
+    case AcpiPowerActionKind::EvaluateThermalTrip:
+        return "thermal-trip";
+    case AcpiPowerActionKind::StepBrightnessUp:
+        return "brightness-up";
+    case AcpiPowerActionKind::StepBrightnessDown:
+        return "brightness-down";
+    case AcpiPowerActionKind::DispatchHotkey:
+        return "hotkey";
+    case AcpiPowerActionKind::None:
+        break;
+    }
+    return "none";
+}
+
+constexpr AcpiPowerActionKind AcpiMapEcEventToPowerAction(EcQueryEventKind kind)
+{
+    switch (kind)
+    {
+    case EcQueryEventKind::BatteryThreshold:
+        return AcpiPowerActionKind::RefreshBattery;
+    case EcQueryEventKind::AcAdapterChange:
+        return AcpiPowerActionKind::RefreshAcAdapter;
+    case EcQueryEventKind::LidStateChange:
+        return AcpiPowerActionKind::RefreshLidAndWake;
+    case EcQueryEventKind::ThermalTrip:
+        return AcpiPowerActionKind::EvaluateThermalTrip;
+    case EcQueryEventKind::BrightnessUp:
+        return AcpiPowerActionKind::StepBrightnessUp;
+    case EcQueryEventKind::BrightnessDown:
+        return AcpiPowerActionKind::StepBrightnessDown;
+    case EcQueryEventKind::Hotkey:
+        return AcpiPowerActionKind::DispatchHotkey;
+    case EcQueryEventKind::Unknown:
+        break;
+    }
+    return AcpiPowerActionKind::None;
+}
+
+struct AcpiPowerEventRoutingStats
+{
+    u64 total_routed = 0ULL;
+    u64 battery_refreshes = 0ULL;
+    u64 ac_refreshes = 0ULL;
+    u64 lid_refreshes = 0ULL;
+    u64 thermal_trips = 0ULL;
+    u64 brightness_up = 0ULL;
+    u64 brightness_down = 0ULL;
+    u64 hotkeys = 0ULL;
+    u64 unknown_events = 0ULL;
+    u8 last_query_code = 0u;
+    AcpiPowerActionKind last_action = AcpiPowerActionKind::None;
+};
+
+struct AcpiPowerRouteCallbacks
+{
+    void (*on_battery)(u8 query_code, void* ctx) = nullptr;
+    void (*on_ac)(u8 query_code, void* ctx) = nullptr;
+    void (*on_lid)(u8 query_code, void* ctx) = nullptr;
+    void (*on_thermal)(u8 query_code, void* ctx) = nullptr;
+    void (*on_brightness)(i32 delta_steps, u8 query_code, void* ctx) = nullptr;
+    void (*on_hotkey)(u8 query_code, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+/// Pure freestanding router mapping an EC `_Qxx` event into an ACPI power
+/// action, updating counters and invoking any registered policy callback.
+inline AcpiPowerActionKind AcpiPowerRouteEcEvent(const EcQueryEvent& ev, AcpiPowerEventRoutingStats* stats,
+                                                 const AcpiPowerRouteCallbacks* callbacks = nullptr)
+{
+    const AcpiPowerActionKind action = AcpiMapEcEventToPowerAction(ev.kind);
+    if (stats != nullptr)
+    {
+        ++stats->total_routed;
+        stats->last_query_code = ev.query_code;
+        stats->last_action = action;
+    }
+
+    switch (action)
+    {
+    case AcpiPowerActionKind::RefreshBattery:
+        if (stats != nullptr)
+        {
+            ++stats->battery_refreshes;
+        }
+        if (callbacks != nullptr && callbacks->on_battery != nullptr)
+        {
+            callbacks->on_battery(ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::RefreshAcAdapter:
+        if (stats != nullptr)
+        {
+            ++stats->ac_refreshes;
+        }
+        if (callbacks != nullptr && callbacks->on_ac != nullptr)
+        {
+            callbacks->on_ac(ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::RefreshLidAndWake:
+        if (stats != nullptr)
+        {
+            ++stats->lid_refreshes;
+        }
+        if (callbacks != nullptr && callbacks->on_lid != nullptr)
+        {
+            callbacks->on_lid(ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::EvaluateThermalTrip:
+        if (stats != nullptr)
+        {
+            ++stats->thermal_trips;
+        }
+        if (callbacks != nullptr && callbacks->on_thermal != nullptr)
+        {
+            callbacks->on_thermal(ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::StepBrightnessUp:
+        if (stats != nullptr)
+        {
+            ++stats->brightness_up;
+        }
+        if (callbacks != nullptr && callbacks->on_brightness != nullptr)
+        {
+            callbacks->on_brightness(1, ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::StepBrightnessDown:
+        if (stats != nullptr)
+        {
+            ++stats->brightness_down;
+        }
+        if (callbacks != nullptr && callbacks->on_brightness != nullptr)
+        {
+            callbacks->on_brightness(-1, ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::DispatchHotkey:
+        if (stats != nullptr)
+        {
+            ++stats->hotkeys;
+        }
+        if (callbacks != nullptr && callbacks->on_hotkey != nullptr)
+        {
+            callbacks->on_hotkey(ev.query_code, callbacks->ctx);
+        }
+        break;
+    case AcpiPowerActionKind::None:
+        if (stats != nullptr)
+        {
+            ++stats->unknown_events;
+        }
+        break;
+    }
+    return action;
+}
+
+/// Install the ACPI power-policy subscriber on `AcpiEcEventRouter()`. When
+/// `callbacks == nullptr`, uses read-only kernel ACPI battery/AC/lid/thermal
+/// refresh callbacks.
+bool AcpiPowerInstallEcRouting(const AcpiPowerRouteCallbacks* callbacks = nullptr);
+bool AcpiPowerUninstallEcRouting();
+AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats();
+
+#if defined(DUETOS_HOST_TEST)
+void AcpiPowerResetRoutingForHostTest();
+#endif
 
 /// Boot self-test: exercises the namespace scan + decode path and
 /// asserts graceful "absent" behaviour on platforms (QEMU) with no

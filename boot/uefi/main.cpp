@@ -736,6 +736,345 @@ AcpiRsdpInfo ProbeAcpiRsdp(EFI_SYSTEM_TABLE* st)
 }
 
 // ---------------------------------------------------------------
+// Read-only UEFI S3 FACS & low-1 MiB waking-vector readiness probe.
+// Inspects RSDP -> XSDT/RSDT -> FADT -> FACS with strict length &
+// checksum verification and scans the UEFI memory map for a safe
+// < 0xA0000 4 KiB wake page (preferring 0x9000) without mutating
+// firmware tables or DuetosBootInfo ABI layout.
+// ---------------------------------------------------------------
+
+constexpr UINT32 kAcpiMaxProbeTableBytes = 16u * 1024u * 1024u;
+constexpr UINT64 kAcpiMaxProbePhysAddr = 1ULL << 48;
+constexpr UINT64 kUefiWakePreferredPage = 0x9000ULL;
+constexpr UINT64 kUefiWakeMinPage = 0x9000ULL;
+constexpr UINT64 kUefiWakeLowCeiling = 0xA0000ULL;
+
+struct UefiS3ProbeInfo
+{
+    bool fadt_found;
+    bool facs_found;
+    bool facs_supports_64bit;
+    bool fadt_s0ix_capable;
+    bool fadt_hw_reduced;
+    bool wake_page_found;
+    UINT8 facs_version;
+    UINT32 facs_flags;
+    UINT32 facs_hw_sig;
+    UINT32 wake_page_mem_type;
+    UINT64 fadt_phys;
+    UINT64 facs_phys;
+    UINT64 wake_page_phys;
+};
+
+UINT32 ReadLe32(const UINT8* p)
+{
+    return static_cast<UINT32>(p[0]) | (static_cast<UINT32>(p[1]) << 8u) | (static_cast<UINT32>(p[2]) << 16u) |
+           (static_cast<UINT32>(p[3]) << 24u);
+}
+
+UINT64 ReadLe64(const UINT8* p)
+{
+    return static_cast<UINT64>(ReadLe32(p)) | (static_cast<UINT64>(ReadLe32(p + 4u)) << 32u);
+}
+
+bool AcpiProbeRangeValid(UINT64 addr, UINT64 len)
+{
+    return addr != 0ULL && len > 0ULL && addr < kAcpiMaxProbePhysAddr && len <= (kAcpiMaxProbePhysAddr - addr);
+}
+
+bool VerifyAcpiSdtReadOnly(UINT64 phys, const char* sig4, UINT32 min_len, UINT32* out_len)
+{
+    if (sig4 == nullptr || out_len == nullptr || !AcpiProbeRangeValid(phys, 36ULL))
+    {
+        return false;
+    }
+    const auto* raw = reinterpret_cast<const UINT8*>(phys);
+    for (UINT32 i = 0u; i < 4u; ++i)
+    {
+        if (raw[i] != static_cast<UINT8>(sig4[i]))
+        {
+            return false;
+        }
+    }
+    const UINT32 len = ReadLe32(raw + 4u);
+    if (len < 36u || len < min_len || len > kAcpiMaxProbeTableBytes || !AcpiProbeRangeValid(phys, len))
+    {
+        return false;
+    }
+    UINT8 sum = 0u;
+    for (UINT32 i = 0u; i < len; ++i)
+    {
+        sum = static_cast<UINT8>(sum + raw[i]);
+    }
+    if (sum != 0u)
+    {
+        return false;
+    }
+    *out_len = len;
+    return true;
+}
+
+bool FindFadtFromRsdp(const AcpiRsdpInfo& acpi, UINT64* out_fadt_phys, UINT32* out_fadt_len)
+{
+    if (!acpi.present)
+    {
+        return false;
+    }
+    constexpr UINT32 kMaxSdtEntries = 256u;
+    if (acpi.is_v2 && acpi.copy_len >= 36u)
+    {
+        const UINT64 xsdt_phys = ReadLe64(acpi.bytes + 24u);
+        UINT32 xsdt_len = 0u;
+        if (VerifyAcpiSdtReadOnly(xsdt_phys, "XSDT", 36u, &xsdt_len))
+        {
+            const auto* xsdt = reinterpret_cast<const UINT8*>(xsdt_phys);
+            UINT32 count = (xsdt_len - 36u) / 8u;
+            if (count > kMaxSdtEntries)
+            {
+                count = kMaxSdtEntries;
+            }
+            for (UINT32 i = 0u; i < count; ++i)
+            {
+                const UINT64 entry_phys = ReadLe64(xsdt + 36u + static_cast<UINTN>(i) * 8u);
+                UINT32 fadt_len = 0u;
+                if (VerifyAcpiSdtReadOnly(entry_phys, "FACP", 44u, &fadt_len))
+                {
+                    *out_fadt_phys = entry_phys;
+                    *out_fadt_len = fadt_len;
+                    return true;
+                }
+            }
+        }
+    }
+
+    const UINT64 rsdt_phys = static_cast<UINT64>(ReadLe32(acpi.bytes + 16u));
+    UINT32 rsdt_len = 0u;
+    if (VerifyAcpiSdtReadOnly(rsdt_phys, "RSDT", 36u, &rsdt_len))
+    {
+        const auto* rsdt = reinterpret_cast<const UINT8*>(rsdt_phys);
+        UINT32 count = (rsdt_len - 36u) / 4u;
+        if (count > kMaxSdtEntries)
+        {
+            count = kMaxSdtEntries;
+        }
+        for (UINT32 i = 0u; i < count; ++i)
+        {
+            const UINT64 entry_phys = static_cast<UINT64>(ReadLe32(rsdt + 36u + static_cast<UINTN>(i) * 4u));
+            UINT32 fadt_len = 0u;
+            if (VerifyAcpiSdtReadOnly(entry_phys, "FACP", 44u, &fadt_len))
+            {
+                *out_fadt_phys = entry_phys;
+                *out_fadt_len = fadt_len;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const char* WakeMemTypeLabel(UINT32 efi_type, bool found)
+{
+    if (!found)
+    {
+        return "none";
+    }
+    switch (efi_type)
+    {
+    case EfiConventionalMemory:
+    case EfiBootServicesCode:
+    case EfiBootServicesData:
+        return "avail";
+    case EfiACPIMemoryNVS:
+        return "nvs";
+    case EfiReservedMemoryType:
+        return "reserved";
+    default:
+        return "other";
+    }
+}
+
+bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* out_type)
+{
+    bool pref_found = false;
+    UINT32 pref_type = 0u;
+    UINT32 pref_prio = 0u;
+
+    bool avail_found = false;
+    UINT64 best_avail = 0ULL;
+    UINT32 best_avail_type = 0u;
+
+    bool nvs_found = false;
+    UINT64 best_nvs = 0ULL;
+    UINT32 best_nvs_type = 0u;
+
+    for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    {
+        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+        if (d->NumberOfPages == 0ULL)
+        {
+            continue;
+        }
+        UINT32 prio = 0u;
+        if (d->Type == EfiConventionalMemory || d->Type == EfiBootServicesCode || d->Type == EfiBootServicesData)
+        {
+            prio = 2u;
+        }
+        else if (d->Type == EfiACPIMemoryNVS || d->Type == EfiReservedMemoryType)
+        {
+            prio = 1u;
+        }
+        else
+        {
+            continue;
+        }
+
+        const UINT64 d_start = d->PhysicalStart;
+        const UINT64 d_bytes = d->NumberOfPages * kPageSize;
+        if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
+        {
+            continue;
+        }
+        const UINT64 d_end = d_start + d_bytes;
+        UINT64 lo = (d_start < kUefiWakeMinPage) ? kUefiWakeMinPage : d_start;
+        lo = AlignUp(lo, kPageSize);
+        UINT64 hi = (d_end > kUefiWakeLowCeiling) ? kUefiWakeLowCeiling : d_end;
+        hi = hi & ~(kPageSize - 1ULL);
+        if (lo >= hi)
+        {
+            continue;
+        }
+
+        if (lo <= kUefiWakePreferredPage && (kUefiWakePreferredPage + kPageSize) <= hi && prio > pref_prio)
+        {
+            pref_found = true;
+            pref_type = d->Type;
+            pref_prio = prio;
+        }
+        if (prio == 2u)
+        {
+            if (!avail_found || lo < best_avail)
+            {
+                avail_found = true;
+                best_avail = lo;
+                best_avail_type = d->Type;
+            }
+        }
+        else
+        {
+            if (!nvs_found || lo < best_nvs)
+            {
+                nvs_found = true;
+                best_nvs = lo;
+                best_nvs_type = d->Type;
+            }
+        }
+    }
+
+    if (pref_found)
+    {
+        *out_page = kUefiWakePreferredPage;
+        *out_type = pref_type;
+        return true;
+    }
+    if (avail_found)
+    {
+        *out_page = best_avail;
+        *out_type = best_avail_type;
+        return true;
+    }
+    if (nvs_found)
+    {
+        *out_page = best_nvs;
+        *out_type = best_nvs_type;
+        return true;
+    }
+    return false;
+}
+
+UefiS3ProbeInfo ProbeUefiS3Readiness(const AcpiRsdpInfo& acpi, const MemoryMapBuffer& mm)
+{
+    UefiS3ProbeInfo info{};
+    info.wake_page_found = ProbeLowMemWakePage(mm, &info.wake_page_phys, &info.wake_page_mem_type);
+
+    UINT64 fadt_phys = 0ULL;
+    UINT32 fadt_len = 0u;
+    if (!FindFadtFromRsdp(acpi, &fadt_phys, &fadt_len))
+    {
+        return info;
+    }
+    info.fadt_found = true;
+    info.fadt_phys = fadt_phys;
+
+    const auto* fadt = reinterpret_cast<const UINT8*>(fadt_phys);
+    const UINT8 fadt_rev = fadt[8u];
+    if (fadt_len >= 116u)
+    {
+        const UINT32 fadt_flags = ReadLe32(fadt + 112u);
+        info.fadt_hw_reduced = (fadt_flags & (1u << 20u)) != 0u;
+        info.fadt_s0ix_capable = (fadt_flags & (1u << 21u)) != 0u;
+    }
+
+    const UINT64 legacy_facs = static_cast<UINT64>(ReadLe32(fadt + 36u));
+    const UINT64 x_facs = (fadt_rev >= 2u && fadt_len >= 140u) ? ReadLe64(fadt + 132u) : 0ULL;
+    const UINT64 facs_phys = (x_facs != 0ULL) ? x_facs : legacy_facs;
+    if (!AcpiProbeRangeValid(facs_phys, 64ULL))
+    {
+        return info;
+    }
+
+    const auto* facs = reinterpret_cast<const UINT8*>(facs_phys);
+    if (facs[0] != static_cast<UINT8>('F') || facs[1] != static_cast<UINT8>('A') ||
+        facs[2] != static_cast<UINT8>('C') || facs[3] != static_cast<UINT8>('S'))
+    {
+        return info;
+    }
+    const UINT32 facs_len = ReadLe32(facs + 4u);
+    if (facs_len < 64u || facs_len > kPageSize || !AcpiProbeRangeValid(facs_phys, facs_len))
+    {
+        return info;
+    }
+
+    info.facs_found = true;
+    info.facs_phys = facs_phys;
+    info.facs_hw_sig = ReadLe32(facs + 8u);
+    info.facs_flags = ReadLe32(facs + 20u);
+    info.facs_version = facs[32u];
+    info.facs_supports_64bit = (info.facs_version >= 1u) && ((info.facs_flags & (1u << 1u)) != 0u);
+    return info;
+}
+
+void LogUefiS3Readiness(const UefiS3ProbeInfo& s3)
+{
+    Com1Write("[uefi/s3] facs=");
+    Com1Write(s3.facs_found ? "yes" : "no");
+    Com1Write(" ver=");
+    Com1WriteHex(s3.facs_version);
+    Com1Write(" hw_sig=");
+    Com1WriteHex(s3.facs_hw_sig);
+    Com1Write(" wake64=");
+    Com1Write(s3.facs_supports_64bit ? "yes" : "no");
+    Com1Write(" s0ix=");
+    Com1Write(s3.fadt_s0ix_capable ? "yes" : "no");
+    Com1Write(" wake_page=");
+    Com1WriteHex(s3.wake_page_found ? s3.wake_page_phys : 0ULL);
+    Com1Write(" type=");
+    Com1Write(WakeMemTypeLabel(s3.wake_page_mem_type, s3.wake_page_found));
+    Com1Write(" ready=");
+    if (s3.facs_found && s3.wake_page_found)
+    {
+        Com1Write("yes\r\n");
+    }
+    else if (s3.fadt_s0ix_capable)
+    {
+        Com1Write("s0ix\r\n");
+    }
+    else
+    {
+        Com1Write("no\r\n");
+    }
+}
+
+// ---------------------------------------------------------------
 // Locate magic-tagged DuetosUefiEntryHeader in the loaded image.
 // ---------------------------------------------------------------
 
@@ -1400,6 +1739,11 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         Com1Write("[uefi-b3] pre-ExitBootServices GetMemoryMap sizing FAIL\r\n");
         Halt();
     }
+
+    // Strictly read-only ACPI RSDP -> XSDT/RSDT -> FADT -> FACS & low-1 MiB
+    // waking-vector readiness check logged before ExitBootServices.
+    const UefiS3ProbeInfo s3_probe = ProbeUefiS3Readiness(acpi, final_mm);
+    LogUefiS3Readiness(s3_probe);
 
 #if (defined(DUETOS_DEBUG) || (defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1)) && !defined(NDEBUG)
     Com1Write("[uefi-b3] page tables ready; pml4=");

@@ -89,47 +89,51 @@ bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c)
 namespace
 {
 
-// Does inline-level element `node`'s subtree TRANSITIVELY contain a
+// Does inline-level element `root`'s subtree TRANSITIVELY contain a
 // block-level box? Per CSS box generation, a block box nested inside an
 // inline box forces the inline box to be split around the block (the
-// "block-in-inline" case). This predicate lets the parent's
-// formatting-context decision treat such an inline child as
-// block-breaking even though the child itself is inline-level. Skips
-// display:none subtrees (they generate no box).
-//
-// Recursion is bounded by the shared native-stack guard (web/stack_guard.h),
-// NOT by Arena::kMaxNodes as this comment used to claim: 4096 frames were
-// never going to fit a 128 KiB kstack-arena slot, and JS appendChild can
-// build a chain that deep (the HTML parser's 256-level Builder::kMaxDepth,
-// which is what actually held in practice, does not bound the DOM).
-// GAP: below the guard the predicate reports "no block descendant", so a
-// pathologically deep inline nest lays out without the block-in-inline
-// split — a visual degradation, never a fault.
-bool ContainsBlockDescendant(const LayoutCtx& ctx, const Node* node, u32 depth)
+// "block-in-inline" case). Uses an O(1)-stack iterative DOM walk via
+// `firstChild`/`nextSibling`/`parent` links so deep inline chains (>512
+// nested <span>s created via JS appendChild) are classified accurately
+// without touching the native C++ stack. Skips display:none subtrees.
+bool ContainsBlockDescendant(const LayoutCtx& ctx, const Node* root)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (root == nullptr)
     {
         return false;
     }
-    for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+    constexpr u32 kMaxWalkSteps = 16384u;
+    u32 steps = 0;
+    const Node* cur = root->firstChild;
+    while (cur != nullptr && cur != root && steps < kMaxWalkSteps)
     {
-        if (c->kind != NodeKind::Element)
+        ++steps;
+        bool descend = false;
+        if (cur->kind == NodeKind::Element)
         {
+            const ComputedStyle* cs = StyleOf(ctx, cur);
+            if (cs != nullptr && cs->display != Display::None)
+            {
+                if (IsBlockLevelChild(ctx, cur))
+                {
+                    return true;
+                }
+                descend = (cur->firstChild != nullptr);
+            }
+        }
+        if (descend)
+        {
+            cur = cur->firstChild;
             continue;
         }
-        const ComputedStyle* cs = StyleOf(ctx, c);
-        if (cs == nullptr || cs->display == Display::None)
+        while (cur != nullptr && cur != root)
         {
-            continue;
-        }
-        if (IsBlockLevelChild(ctx, c))
-        {
-            return true;
-        }
-        // Recurse only through inline-level element children.
-        if (ContainsBlockDescendant(ctx, c, depth + 1))
-        {
-            return true;
+            if (cur->nextSibling != nullptr)
+            {
+                cur = cur->nextSibling;
+                break;
+            }
+            cur = cur->parent;
         }
     }
     return false;
@@ -156,7 +160,7 @@ bool BreaksInlineFlow(const LayoutCtx& ctx, const Node* c)
     {
         return false;
     }
-    return ContainsBlockDescendant(ctx, c, 0);
+    return ContainsBlockDescendant(ctx, c);
 }
 
 // Does the half-open sibling range [first, stopBefore) hold any inline-
@@ -285,8 +289,8 @@ i32 LayoutImage(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, i32 x,
 
 // Compute the (dx, dy) visual offset for `position: relative` or `position: sticky`.
 void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s, i32 borderX, i32 borderY,
-                                   i32 borderBoxW, i32 borderBoxH, i32 cbX, i32 cbWidth, i32 cbHeight, i32& dxOut,
-                                   i32& dyOut)
+                                   i32 borderBoxW, i32 borderBoxH, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight,
+                                   i32& dxOut, i32& dyOut)
 {
     dxOut = 0;
     dyOut = 0;
@@ -326,10 +330,11 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
             }
             if (cbHeight >= 0)
             {
-                const i32 maxY = SatSub(cbHeight, borderBoxH);
-                if (targetY > maxY && maxY >= borderY)
+                const i32 cbBottom = SatAdd(cbY, cbHeight);
+                const i32 maxY = SatSub(cbBottom, borderBoxH);
+                if (targetY > maxY)
                 {
-                    targetY = maxY;
+                    targetY = (maxY >= borderY) ? maxY : borderY;
                 }
             }
         }
@@ -339,6 +344,10 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
             if (targetY > maxY)
             {
                 targetY = maxY;
+            }
+            if (cbHeight >= 0 && targetY < cbY)
+            {
+                targetY = (cbY <= borderY) ? cbY : borderY;
             }
         }
 
@@ -350,9 +359,9 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
                 targetX = minX;
             }
             const i32 maxX = SatSub(cbRight, borderBoxW);
-            if (targetX > maxX && maxX >= borderX)
+            if (targetX > maxX)
             {
-                targetX = maxX;
+                targetX = (maxX >= borderX) ? maxX : borderX;
             }
         }
         else if (!s.right.IsAuto())
@@ -362,9 +371,9 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
             {
                 targetX = maxX;
             }
-            if (targetX < cbX && cbX <= borderX)
+            if (targetX < cbX)
             {
-                targetX = cbX;
+                targetX = (cbX <= borderX) ? cbX : borderX;
             }
         }
 
@@ -493,6 +502,46 @@ u32 ParseColspanAttr(const Node* cell)
         return 1;
     }
     return val;
+}
+
+// Parse an HTML `rowspan` attribute clamped to [1, maxRows]. Per HTML5 §4.9.11,
+// `rowspan="0"` spans all remaining rows in the table (`maxRows`).
+u32 ParseRowspanAttr(const Node* cell, u32 maxRows)
+{
+    if (cell == nullptr || maxRows <= 1u)
+    {
+        return 1u;
+    }
+    const char* attr = cell->GetAttr("rowspan");
+    if (attr == nullptr)
+    {
+        return 1u;
+    }
+    while (*attr != '\0' && IsWhitespaceByte(*attr))
+    {
+        ++attr;
+    }
+    u32 val = 0;
+    bool any = false;
+    while (*attr >= '0' && *attr <= '9')
+    {
+        any = true;
+        val = val * 10u + static_cast<u32>(*attr - '0');
+        if (val > maxRows)
+        {
+            val = maxRows;
+        }
+        ++attr;
+    }
+    if (!any)
+    {
+        return 1u;
+    }
+    if (val == 0u)
+    {
+        return maxRows;
+    }
+    return (val > maxRows) ? maxRows : val;
 }
 
 bool NodeHasTag(const Node* n, const char* tag)
@@ -828,8 +877,17 @@ i32 LayoutBlockInInline(LayoutCtx& ctx, const Node* inlineEl, const ComputedStyl
 // box's top margin), not their sum. Returns the y of this box's bottom
 // border edge; reports this box's own bottom margin back through
 // `*carryMargin` for the next sibling to collapse against.
+i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight, i32 originY,
+                      const char* linkHref, i32* carryMargin);
+
 i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 originY, const char* linkHref,
                 i32* carryMargin)
+{
+    return LayoutBlockWithCb(ctx, node, cbX, 0, cbWidth, -1, originY, linkHref, carryMargin);
+}
+
+i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight, i32 originY,
+                      const char* linkHref, i32* carryMargin)
 {
     // Native-stack guard for the LayoutBlock <-> LayoutBlockInInline mutual
     // recursion, which descends once per DOM level with a large frame. Tree
@@ -898,7 +956,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
             const i32 boxH = ClampNonNegPx(SatSub(boxEndY, boxStartY));
             i32 dx = 0;
             i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, cbX, boxStartY, cbWidth, boxH, cbX, cbWidth, -1, dx, dy);
+            ComputeRelativeOrStickyOffset(ctx, s, cbX, boxStartY, cbWidth, boxH, cbX, cbY, cbWidth, cbHeight, dx, dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
         }
     };
@@ -957,7 +1015,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
             i32 dx = 0;
             i32 dy = 0;
             ComputeRelativeOrStickyOffset(ctx, s, SatAdd(cbX, mLeft), imgY, (imgW > 0 ? imgW : kDefaultImgW), h, cbX,
-                                          cbWidth, -1, dx, dy);
+                                          cbY, cbWidth, cbHeight, dx, dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
             if (s.hasZIndex)
             {
@@ -1127,6 +1185,21 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
             // plain space (inline content does not collapse through).
             topCollapsedThrough = CollapseMargins(incomingTop, FirstChildTopMargin(ctx, node, cbWidth));
         }
+        // Precompute definite child containing-block height (when this block has
+        // an explicit `height`) so `position: sticky` / percentage-height
+        // children can clamp cleanly within this containing block.
+        const i32 childMinH = (s.minHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.minHeight.value) : 0;
+        const i32 childMaxH = (s.maxHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.maxHeight.value) : kMaxLayoutPx;
+        i32 childCbH = -1;
+        if (s.height.kind == LengthKind::Px)
+        {
+            childCbH = ClampMinMaxPx(ClampNonNegPx(s.height.value), childMinH, childMaxH);
+        }
+        else if (s.height.kind == LengthKind::Percent && cbHeight >= 0)
+        {
+            childCbH = ClampMinMaxPx(ClampNonNegPx(ResolvePercentPx(s.height.value, cbHeight)), childMinH, childMaxH);
+        }
+        const i32 childCbY = SatAdd(contentTop, topCollapsedThrough);
         const Node* inlineStart = nullptr; // first sibling of the pending inline run
         for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
         {
@@ -1148,7 +1221,8 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
                 {
                     // A genuine block-level child: lay it out directly.
                     ++ctx.depth;
-                    childY = LayoutBlock(ctx, c, contentX, contentW, childY, selfHref, &childCarry);
+                    childY = LayoutBlockWithCb(ctx, c, contentX, childCbY, contentW, childCbH, childY, selfHref,
+                                               &childCarry);
                     --ctx.depth;
                 }
                 else
@@ -1219,7 +1293,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
 
     // Resolved content height: explicit height wins, else measured, then clamp
     // by min-height / max-height.
-    i32 finalContentH = ClampNonNegPx(ResolveLength(s.height, 0, contentHeight));
+    i32 finalContentH = ClampNonNegPx(ResolveLength(s.height, (cbHeight >= 0 ? cbHeight : 0), contentHeight));
     const i32 minH = (s.minHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.minHeight.value) : 0;
     const i32 maxH = (s.maxHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.maxHeight.value) : kMaxLayoutPx;
     finalContentH = ClampMinMaxPx(finalContentH, minH, maxH);
@@ -1267,7 +1341,8 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     {
         i32 relDx = 0;
         i32 relDy = 0;
-        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, cbX, cbWidth, -1, relDx, relDy);
+        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, cbX, cbY, cbWidth, cbHeight,
+                                      relDx, relDy);
         ShiftItemRange(ctx, elemStart, ctx.out->count, relDx, relDy);
     }
 
@@ -1316,8 +1391,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             i32 dx = 0;
             i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, fr.contentW, fr.contentH, 0, cbWidth, cbHeight, dx,
-                                          dy);
+            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, fr.contentW, fr.contentH, 0, 0, cbWidth, cbHeight,
+                                          dx, dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
         }
         return fr;
@@ -1331,8 +1406,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             i32 dx = 0;
             i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, gr.contentW, gr.contentH, 0, cbWidth, cbHeight, dx,
-                                          dy);
+            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, gr.contentW, gr.contentH, 0, 0, cbWidth, cbHeight,
+                                          dx, dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
         }
         return gr;
@@ -1346,8 +1421,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             i32 dx = 0;
             i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, tr.contentW, tr.contentH, 0, cbWidth, cbHeight, dx,
-                                          dy);
+            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, tr.contentW, tr.contentH, 0, 0, cbWidth, cbHeight,
+                                          dx, dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
         }
         return tr;
@@ -1471,7 +1546,9 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                     if (IsBlockLevelChild(ctx, c))
                     {
                         ++ctx.depth;
-                        childY = LayoutBlock(ctx, c, contentX, contentW, childY, selfHref, &childCarry);
+                        const i32 fixedChildCbH = (forcedContentH >= 0) ? ClampNonNegPx(forcedContentH) : -1;
+                        childY = LayoutBlockWithCb(ctx, c, contentX, contentTop, contentW, fixedChildCbH, childY,
+                                                   selfHref, &childCarry);
                         --ctx.depth;
                     }
                     else
@@ -1534,7 +1611,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
     {
         i32 relDx = 0;
         i32 relDy = 0;
-        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, 0, cbWidth, cbHeight, relDx,
+        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, 0, 0, cbWidth, cbHeight, relDx,
                                       relDy);
         ShiftItemRange(ctx, elemStart, ctx.out->count, relDx, relDy);
     }
@@ -2534,6 +2611,7 @@ struct TableCellInfo
     u32 row = 0;
     u32 col = 0;
     u32 colspan = 1;
+    u32 rowspan = 1;
     i32 pTop = 0;
     i32 pRight = 0;
     i32 pBot = 0;
@@ -2818,7 +2896,9 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
         }
     }
 
-    // Collect cells across all rows and compute column count honoring colspan.
+    // Collect cells across all rows and compute column count honoring both
+    // `colspan` and `rowspan` via an arena-backed occupancy grid.
+    u8* occupied = (numRows > 0u) ? ArenaArray<u8>(ctx.arena, numRows * kMaxGridTracks) : nullptr;
     u32 cellCount = 0;
     u32 numCols = 0;
     for (u32 r = 0; r < numRows; ++r)
@@ -2839,14 +2919,34 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
             {
                 continue;
             }
-            u32 span = ParseColspanAttr(c);
+            while (colCursor < kMaxGridTracks && occupied != nullptr && occupied[r * kMaxGridTracks + colCursor] != 0u)
+            {
+                ++colCursor;
+            }
             if (colCursor >= kMaxGridTracks)
             {
                 break;
             }
+            u32 span = ParseColspanAttr(c);
             if (colCursor + span > kMaxGridTracks)
             {
                 span = kMaxGridTracks - colCursor;
+            }
+            const u32 remRows = numRows - r;
+            u32 rspan = (occupied != nullptr) ? ParseRowspanAttr(c, remRows) : 1u;
+            if (rspan > remRows)
+            {
+                rspan = remRows;
+            }
+            if (occupied != nullptr)
+            {
+                for (u32 dr = 0; dr < rspan; ++dr)
+                {
+                    for (u32 dc = 0; dc < span; ++dc)
+                    {
+                        occupied[(r + dr) * kMaxGridTracks + (colCursor + dc)] = 1u;
+                    }
+                }
             }
             TableCellInfo& ci = cells[cellCount++];
             ci.node = c;
@@ -2854,6 +2954,7 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
             ci.row = r;
             ci.col = colCursor;
             ci.colspan = span;
+            ci.rowspan = rspan;
             const i32 basisW = definiteW ? tableW : availW;
             ci.pTop = PaddingPx(cs->padding.top, basisW);
             ci.pRight = PaddingPx(cs->padding.right, basisW);
@@ -3024,16 +3125,28 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
         curX = SatAdd(curX, SatAdd(colW[c], colSpacing));
     }
 
-    // Lay out each row, compute row height, stretch cells to row height, and
-    // translate cells into place.
-    i32 curY = 0;
+    // Allocate per-row geometry & background/border slot arrays.
+    i32* rowH = ArenaArray<i32>(ctx.arena, numRows);
+    i32* rowY = ArenaArray<i32>(ctx.arena, numRows);
+    u32* rowBgSlots = ArenaArray<u32>(ctx.arena, numRows);
+    u32* rowBorderSlots = ArenaArray<u32>(ctx.arena, numRows);
+    if (rowH == nullptr || rowY == nullptr || rowBgSlots == nullptr || rowBorderSlots == nullptr)
+    {
+        ctx.arena.Rewind(arenaMark);
+        return finishTable(definiteW ? tableW : ClampMinMaxPx(0, minW, maxW),
+                           definiteH ? tableH : ClampMinMaxPx(0, minH, maxH));
+    }
+
+    // Pass A0: reserve all row backgrounds/borders BEFORE cells (CSS2 §17.5.1
+    // table layer order so a `rowspan` cell from row r is never overdrawn by
+    // row r+1's background) and seed explicit row heights.
     for (u32 r = 0; r < numRows; ++r)
     {
         const Node* rowNode = rowNodes[r];
         const ComputedStyle* rcs = StyleOf(ctx, rowNode);
-
-        u32 rowBgSlot = kNoDisplaySlot;
-        u32 rowBorderSlot = kNoDisplaySlot;
+        rowBgSlots[r] = kNoDisplaySlot;
+        rowBorderSlots[r] = kNoDisplaySlot;
+        rowH[r] = (rcs != nullptr && rcs->height.kind == LengthKind::Px) ? ClampNonNegPx(rcs->height.value) : 0;
         if (rcs != nullptr)
         {
             if (rcs->backgroundColor.a != 0)
@@ -3046,7 +3159,7 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
                 rbg.node = rowNode;
                 if (PushItem(ctx, rbg))
                 {
-                    rowBgSlot = ctx.out->count - 1;
+                    rowBgSlots[r] = ctx.out->count - 1;
                 }
             }
             const ResolvedBorders rrb = ResolveBorders(*rcs);
@@ -3059,13 +3172,16 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
                 rbd.node = rowNode;
                 if (PushItem(ctx, rbd))
                 {
-                    rowBorderSlot = ctx.out->count - 1;
+                    rowBorderSlots[r] = ctx.out->count - 1;
                 }
             }
         }
+    }
 
-        i32 rowH = (rcs != nullptr && rcs->height.kind == LengthKind::Px) ? ClampNonNegPx(rcs->height.value) : 0;
-
+    // Pass A1: lay out all cells at provisional (0, 0) in visual row order and
+    // record single-row cell contributions to `rowH[]`.
+    for (u32 r = 0; r < numRows; ++r)
+    {
         for (u32 i = 0; i < cellCount; ++i)
         {
             if (cells[i].row != r)
@@ -3096,49 +3212,85 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
             ci.bgSlot = br.bgSlot;
             ci.borderSlot = br.borderSlot;
             ci.borderBoxH = SatAdd(br.contentH, cellVChrome);
-            if (ci.borderBoxH > rowH)
+            if (ci.rowspan == 1u && ci.borderBoxH > rowH[r])
             {
-                rowH = ci.borderBoxH;
+                rowH[r] = ci.borderBoxH;
             }
         }
+    }
 
-        // Stretch cells to the resolved row height and shift into final row position.
-        for (u32 i = 0; i < cellCount; ++i)
+    // Pass B: expand spanned rows evenly whenever a `rowspan > 1` cell needs
+    // more vertical space than the sum of its spanned rows + inter-row spacing.
+    for (u32 i = 0; i < cellCount; ++i)
+    {
+        const TableCellInfo& ci = cells[i];
+        if (ci.rowspan <= 1u)
         {
-            if (cells[i].row != r)
+            continue;
+        }
+        i64 sumSpanH = static_cast<i64>(rowSpacing) * static_cast<i64>(ci.rowspan - 1u);
+        for (u32 k = 0; k < ci.rowspan; ++k)
+        {
+            sumSpanH += static_cast<i64>(rowH[ci.row + k]);
+        }
+        if (static_cast<i64>(ci.borderBoxH) > sumSpanH)
+        {
+            const i64 extra = static_cast<i64>(ci.borderBoxH) - sumSpanH;
+            for (u32 k = 0; k < ci.rowspan; ++k)
             {
-                continue;
+                const i64 share = (extra * static_cast<i64>(k + 1u)) / static_cast<i64>(ci.rowspan) -
+                                  (extra * static_cast<i64>(k)) / static_cast<i64>(ci.rowspan);
+                rowH[ci.row + k] = SatAdd(rowH[ci.row + k], ClampNonNegPx(share));
             }
-            const TableCellInfo& ci = cells[i];
-            if (ci.borderBoxH < rowH)
-            {
-                const i32 padH = ClampNonNegPx(SatSub(rowH, SatAdd(ci.bTop, ci.bBot)));
-                if (ci.bgSlot != kNoDisplaySlot && ci.bgSlot < ctx.out->count)
-                {
-                    ctx.out->items[ci.bgSlot].rect.h = padH;
-                }
-                if (ci.borderSlot != kNoDisplaySlot && ci.borderSlot < ctx.out->count)
-                {
-                    ctx.out->items[ci.borderSlot].rect.h = rowH;
-                }
-            }
-            ShiftItemRange(ctx, ci.startItem, ci.endItem, SatAdd(contentX, colX[ci.col]), SatAdd(contentTop, curY));
         }
+    }
 
-        if (rowBgSlot != kNoDisplaySlot && rowBgSlot < ctx.out->count)
+    // Pass C: compute final `rowY[]`, backfill row backgrounds/borders, stretch
+    // cells to their full spanned height, and shift cells into final position.
+    i32 curY = 0;
+    for (u32 r = 0; r < numRows; ++r)
+    {
+        rowY[r] = curY;
+        if (rowBgSlots[r] != kNoDisplaySlot && rowBgSlots[r] < ctx.out->count)
         {
-            ctx.out->items[rowBgSlot].rect = Rect{contentX, SatAdd(contentTop, curY), tableW, rowH};
+            ctx.out->items[rowBgSlots[r]].rect = Rect{contentX, SatAdd(contentTop, curY), tableW, rowH[r]};
         }
-        if (rowBorderSlot != kNoDisplaySlot && rowBorderSlot < ctx.out->count)
+        if (rowBorderSlots[r] != kNoDisplaySlot && rowBorderSlots[r] < ctx.out->count)
         {
-            ctx.out->items[rowBorderSlot].rect = Rect{contentX, SatAdd(contentTop, curY), tableW, rowH};
+            ctx.out->items[rowBorderSlots[r]].rect = Rect{contentX, SatAdd(contentTop, curY), tableW, rowH[r]};
         }
-
-        curY = SatAdd(curY, rowH);
+        curY = SatAdd(curY, rowH[r]);
         if (r + 1 < numRows)
         {
             curY = SatAdd(curY, rowSpacing);
         }
+    }
+
+    for (u32 i = 0; i < cellCount; ++i)
+    {
+        const TableCellInfo& ci = cells[i];
+        i32 spanH = 0;
+        for (u32 k = 0; k < ci.rowspan; ++k)
+        {
+            spanH = SatAdd(spanH, rowH[ci.row + k]);
+            if (k + 1 < ci.rowspan)
+            {
+                spanH = SatAdd(spanH, rowSpacing);
+            }
+        }
+        if (ci.borderBoxH < spanH)
+        {
+            const i32 padH = ClampNonNegPx(SatSub(spanH, SatAdd(ci.bTop, ci.bBot)));
+            if (ci.bgSlot != kNoDisplaySlot && ci.bgSlot < ctx.out->count)
+            {
+                ctx.out->items[ci.bgSlot].rect.h = padH;
+            }
+            if (ci.borderSlot != kNoDisplaySlot && ci.borderSlot < ctx.out->count)
+            {
+                ctx.out->items[ci.borderSlot].rect.h = spanH;
+            }
+        }
+        ShiftItemRange(ctx, ci.startItem, ci.endItem, SatAdd(contentX, colX[ci.col]), SatAdd(contentTop, rowY[ci.row]));
     }
 
     const i32 finalH = definiteH ? tableH : ClampMinMaxPx(ClampNonNegPx(curY), minH, maxH);
@@ -3283,7 +3435,7 @@ DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewpor
     const u32 availBytes = (arena.Capacity() > arena.BytesUsed()) ? (arena.Capacity() - arena.BytesUsed()) : 0u;
     const u32 reserveBytes = (availBytes / 2u < 32768u) ? (availBytes / 2u) : 32768u;
     const u32 budgetBytes = (availBytes > reserveBytes) ? (availBytes - reserveBytes) : availBytes;
-    while (cap > 64u && static_cast<u64>(cap) * sizeof(DisplayItem) > static_cast<u64>(budgetBytes))
+    while (cap > 64u && static_cast<u64>(cap) * static_cast<u64>(sizeof(DisplayItem)) > static_cast<u64>(budgetBytes))
     {
         cap /= 2u;
     }

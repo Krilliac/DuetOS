@@ -23,6 +23,14 @@ namespace duetos::web::js
 
 using namespace duetos::core;
 
+// Bounds-checked string length narrowing (`usize` -> `u32`) for MSVC `/W4 /WX`
+// and Clang `-Wconversion` cleanliness.
+static u32 StrLenU32(const char* s)
+{
+    const duetos::usize len = duetos::core::StrLen(s);
+    return len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<u32>(len);
+}
+
 // ----------------------- string helpers -----------------------
 
 JsString* MakeString(Arena& a, const char* s, u32 n)
@@ -138,8 +146,8 @@ JsValue MakeErrorObject(Interp& I, const char* name, const char* msg)
     o->proto = I.errorProto ? I.errorProto : I.objectProto;
     const char* n = name ? name : "Error";
     const char* m = msg ? msg : "";
-    JsString* ns = MakeString(I.arena, n, duetos::core::StrLen(n));
-    JsString* ms = MakeString(I.arena, m, duetos::core::StrLen(m));
+    JsString* ns = MakeString(I.arena, n, StrLenU32(n));
+    JsString* ms = MakeString(I.arena, m, StrLenU32(m));
     if (!ns || !ms)
         return JsValue::Undefined();
     if (!ObjSet(o, I.arena, "name", 4, JsValue::Str(ns)))
@@ -235,7 +243,7 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
             hintText = "number";
         else if (hint == PrimHint::String)
             hintText = "string";
-        JsString* hintStr = MakeString(I.arena, hintText, duetos::core::StrLen(hintText));
+        JsString* hintStr = MakeString(I.arena, hintText, StrLenU32(hintText));
         if (!hintStr)
             return Err{ErrorCode::OutOfMemory};
         JsValue arg = JsValue::Str(hintStr);
@@ -265,7 +273,7 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
     for (u32 i = 0; i < 2; ++i)
     {
         const char* name = order[i];
-        u32 nameLen = duetos::core::StrLen(name);
+        u32 nameLen = StrLenU32(name);
         JS_TRY_ASSIGN(JsValue method, GetMember(I, v, name, nameLen));
         if (!method.IsCallable())
             continue;
@@ -409,7 +417,7 @@ Result<JsString*> ToJsStringResult(Interp& I, const JsValue& v)
         return prim.as.str;
     }
     char buf[256];
-    u32 n = ValueToChars(prim, buf, sizeof(buf));
+    u32 n = ValueToChars(prim, buf, static_cast<u32>(sizeof(buf)));
     JsString* s = MakeString(I.arena, buf, n);
     if (!s)
         return Err{ErrorCode::OutOfMemory};
@@ -441,7 +449,7 @@ JsString* ToJsString(Interp& I, const JsValue& v)
     if (prim.type == JsType::String)
         return prim.as.str;
     char buf[256];
-    u32 n = ValueToChars(prim, buf, sizeof(buf));
+    u32 n = ValueToChars(prim, buf, static_cast<u32>(sizeof(buf)));
     return MakeString(I.arena, buf, n);
 }
 
@@ -620,7 +628,7 @@ static void TrimJsSpace(const char* s, u32 len, u32& i, u32& e)
 
 static bool SliceEqLit(const char* s, u32 len, const char* lit)
 {
-    u32 n = duetos::core::StrLen(lit);
+    u32 n = StrLenU32(lit);
     if (len != n)
         return false;
     for (u32 i = 0; i < n; ++i)

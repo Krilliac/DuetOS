@@ -753,10 +753,12 @@ recompose. Four themes ship:
   rasterizer (DuetOS v0/v1 vertex format, Gouraud-shaded,
   TriangleList/Strip/Fan + Z-test) remains the path for any
   pipeline that doesn't supply parseable SPIR-V or uses a
-  topology other than TriangleList. Still gated: varying
-  interpolation to the fragment shader, perspective-correct
-  attribute math, texture sampling, descriptor-set-driven
-  uniform reads — see [Vulkan ICD](../subsystems/Vulkan-ICD.md).
+  topology other than TriangleList. Wave 24 added perspective-correct
+  (`1/w`) varying interpolation (up to 8 `vec4` `Location` outputs),
+  multi-set descriptor-set UBO reads, nearest/bilinear 2D texture
+  sampling (`OpImageSampleImplicitLod`/`ExplicitLod` with wrap modes),
+  and `R8G8B8A8_SRGB`/`R5G6B5_UNORM_PACK16` format support
+  (`test_vulkan_varying_tex_wave24`); see [Vulkan ICD](../subsystems/Vulkan-ICD.md).
 - **Damage tracking promotes to a disjoint-rect list at present
   time.** `FramebufferAddDamage` accumulates a single union bbox
   per the existing `DamageRect::Extend` math, but `FramebufferPresent`
@@ -773,6 +775,12 @@ recompose. Four themes ship:
 
 - **AMD `amd::Bringup` P0 Safety Gate (`amd_gpu.{h,cpp}`, `amd_ip_discovery.h`):** Permits `mmCP_RB0_*` ring programming ONLY on verified `Gfx9`, `Gfx10`, and `Gfx10_3` when not in `SafeMode`. `Gfx11` (RDNA 3), `Gfx12` (RDNA 4 incl. RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `hw-safe=1`/`nomodeset` fail closed immediately (`ErrorCode::Unsupported`, zero `mmCP_RB0_*` writes, zero DMA allocations), keeping the UEFI GOP framebuffer usable. `ProbeIpDiscovery` maps only a temporary 4 KiB window at VRAM top (`BAR0 + BAR0_size - 64 KiB`) so >4 GiB BARs never exhaust the MMIO arena.
 - **Intel iGPU (`intel_display`, `intel_forcewake`, `intel_ggtt`, `intel_gpu*`) & NVIDIA (`nvidia_gpu`, `nvidia_gsp_fw`):** Extended Gen9–Xe2 / Meteor/Arrow/Lunar Lake forcewake/GGTT/display/power coverage and bounded NVIDIA MMIO/GSP staging + read-only `gpu_telemetry.{h,cpp}` contracts (`test_gpu_safety_wave23`, `test_gpu_fw_telemetry_wave23`, `test_intel_igpu_power_wave23`; unproven on physical GPU silicon).
+
+## Wave 24 GPU Queue/RPC Encoders, Display Modeset & Vulkan/D3D11/OpenGL32 Depth
+
+- **AMD IP Discovery Offset Resolution & PM4/SDMA Ring Encoders (`amd_ip_discovery.h`, `amd_gpu*.{h,cpp}`):** Adds overflow/bounds-checked `ResolveIpRegisterByteOffset` & `ResolveAmdIpBases` (GC/SDMA0..3/DCN/PSP/NBIO/SMUIO) with read-only `[hw-probe] amd_ip` logging, plus full PM4 Type-3 (`NOP`/`IB`/`RELEASE_MEM`/`ACQUIRE_MEM`/`WAIT_REG_MEM`/`COPY_DATA`/`SET_*_REG`) and SDMA v5/v6 ring encoders (`test_amd_ip_pm4_sdma_wave24`). `amd::Bringup` remains strictly fail-closed on GFX11/GFX12 until physical silicon recon.
+- **NVIDIA GSP RPC Multi-Page `cmdq`/`msgq` & WPR2/Radix-3/LibOS (`nvidia_gsp_rpc.{h,cpp}`, `nvidia_gpu.{h,cpp}`):** Adds 4 KiB page-wrapping multi-page `GspMsgQueue`/`GspDualQueue` framing with 64-bit XOR checksums, Turing–Blackwell GB203 (>4 GiB VRAM) `GspWpr2Meta` + 3-level `GspRadix3Builder` + `GspLibosBootArgs`, and 8 typed RPC codecs (`test_nvidia_gsp_rpc_wave24`). `nvidia::Probe` stays strictly observation-only on physical hardware.
+- **Intel Gen12+/Xe2 GuC CTB/LRC & DP/HDMI Modeset/HPD (`intel_guc.{h,cpp}`, `display_connector.{h,cpp}`, `intel_gpu_cmds.{h,cpp}`, `intel_display.{h,cpp}`, `modeset.{h,cpp}`):** Adds `XY_FAST_COPY_BLT`, `MI_FLUSH_DW`/`MI_SEMAPHORE_WAIT`/`MI_ARB_CHECK`, GuC H2G/G2H CTB ring & ADS/LRC validators across Gen12–Xe2 Battlemage, DPCD CR+EQ link-training state machine, Pipe/Transcoder/HDMI AVI InfoFrame planners, and 4-connector HPD failover (`test_intel_guc_modeset_wave24`; software-verified only, physical GPU silicon unproven).
 
 ## Related Pages
 

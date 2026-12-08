@@ -2,6 +2,7 @@
 
 #include "drivers/gpu/gpu.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
+#include "drivers/gpu/intel_guc.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -174,6 +175,12 @@ bool IntelSafeModeEnabled();
 /// section, and returns false for invalid/unavailable/timed-out hardware so
 /// the caller can take its unchanged CPU fallback.
 bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width, u32 height, u32 argb);
+
+/// Read-only query of GuC submission capabilities and ADS layout for `g`.
+/// Performs zero MMIO writes and always respects `IntelSafeModeEnabled()`.
+/// Returns true iff `g` is a verified Gen12+/Xe/Xe2 Intel GPU with GuC
+/// submission support.
+bool IntelQueryGucCaps(const GpuInfo& g, GucArchProfile* out_profile, GucAdsLayout* out_ads);
 
 /// Run the v0 probe: liveness reads + arch decode. Populates
 /// `g.probe_reg`, `g.mmio_live`, and `g.arch` in-place. Safe even

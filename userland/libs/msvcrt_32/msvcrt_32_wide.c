@@ -68,17 +68,49 @@ __declspec(dllexport) wchar_t16* wcsrchr(const wchar_t16* s, wchar_t16 c)
     return (wchar_t16*)last;
 }
 
-static wchar_t16 msvcrt32_wfold(wchar_t16 c)
+/* Case conversion across ASCII and the full Latin-1 Supplement
+ * (U+00C0..U+00FF), preserving the non-letter math signs U+00D7 ('×')
+ * and U+00F7 ('÷'), preserving U+00DF ('ß') under 1:1 BMP wint_t
+ * semantics, and pairing U+00FF ('ÿ') <-> U+0178 ('Ÿ'). */
+__declspec(dllexport) wchar_t16 towlower(wchar_t16 c)
 {
-    /* ASCII-only fold, consistent with kernel32_32's CompareStringW
-     * and with GetACP reporting a single-byte code page. */
-    if (c >= 'A' && c <= 'Z')
-        return (wchar_t16)(c + ('a' - 'A'));
+    if (c >= (wchar_t16)'A' && c <= (wchar_t16)'Z')
+    {
+        return (wchar_t16)(c + (wchar_t16)('a' - 'A'));
+    }
+    if (c >= 0x00C0u && c <= 0x00DEu && c != 0x00D7u)
+    {
+        return (wchar_t16)(c + 0x0020u);
+    }
+    if (c == 0x0178u)
+    {
+        return 0x00FFu;
+    }
     return c;
 }
 
-// GAP: ASCII-only case folding - accented and non-Latin characters
-// compare case-sensitively. Same limit as kernel32_32's CompareStringW.
+__declspec(dllexport) wchar_t16 towupper(wchar_t16 c)
+{
+    if (c >= (wchar_t16)'a' && c <= (wchar_t16)'z')
+    {
+        return (wchar_t16)(c - (wchar_t16)('a' - 'A'));
+    }
+    if (c >= 0x00E0u && c <= 0x00FEu && c != 0x00F7u)
+    {
+        return (wchar_t16)(c - 0x0020u);
+    }
+    if (c == 0x00FFu)
+    {
+        return 0x0178u;
+    }
+    return c;
+}
+
+static wchar_t16 msvcrt32_wfold(wchar_t16 c)
+{
+    return towlower(c);
+}
+
 __declspec(dllexport) int _wcsicmp(const wchar_t16* a, const wchar_t16* b)
 {
     for (size_t i = 0;; ++i)
@@ -86,9 +118,13 @@ __declspec(dllexport) int _wcsicmp(const wchar_t16* a, const wchar_t16* b)
         const wchar_t16 x = msvcrt32_wfold(a[i]);
         const wchar_t16 y = msvcrt32_wfold(b[i]);
         if (x != y)
+        {
             return x < y ? -1 : 1;
+        }
         if (x == 0)
+        {
             return 0;
+        }
     }
 }
 
@@ -99,9 +135,13 @@ __declspec(dllexport) int _wcsnicmp(const wchar_t16* a, const wchar_t16* b, size
         const wchar_t16 x = msvcrt32_wfold(a[i]);
         const wchar_t16 y = msvcrt32_wfold(b[i]);
         if (x != y)
+        {
             return x < y ? -1 : 1;
+        }
         if (x == 0)
+        {
             return 0;
+        }
     }
     return 0;
 }

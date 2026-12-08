@@ -39,12 +39,49 @@ FORCE=0
 is_device_like_path()
 {
     local p="$1"
-    case "${p}" in
-    /dev/*|*PhysicalDrive*|\\\\.\\*|\\\\?\\*)
+    local lower="${p,,}"
+    case "${lower}" in
+    /dev|/dev/*|*physicaldrive*|\\\\.\\*|\\\\?\\*|//./*|//?/*)
         return 0
         ;;
     esac
     return 1
+}
+
+strip_trailing_slashes()
+{
+    local p="$1"
+    while [[ "${#p}" -gt 1 && "${p}" == */ ]]; do
+        p="${p%/}"
+    done
+    printf '%s\n' "${p}"
+}
+
+check_ancestors_not_device()
+{
+    local p="$1"
+    local cur="${p}"
+    while [[ ! -e "${cur}" && ! -L "${cur}" ]]; do
+        local parent
+        parent="$(dirname -- "${cur}")"
+        if [[ "${parent}" == "${cur}" ]]; then
+            break
+        fi
+        cur="${parent}"
+    done
+    if [[ -e "${cur}" || -L "${cur}" ]]; then
+        if is_device_like_path "${cur}" || [[ -b "${cur}" || -c "${cur}" || -p "${cur}" ]]; then
+            return 1
+        fi
+        if [[ -d "${cur}" ]]; then
+            local resolved
+            resolved="$(cd "${cur}" && pwd -P)"
+            if is_device_like_path "${resolved}"; then
+                return 1
+            fi
+        fi
+    fi
+    return 0
 }
 
 while [[ $# -gt 0 ]]; do
@@ -100,12 +137,21 @@ if is_device_like_path "${OUT_DIR}"; then
     echo "error: refusing device-like --out-dir: ${OUT_DIR}" >&2
     exit 2
 fi
-if [[ -b "${OUT_DIR}" ]]; then
+OUT_DIR_CHECK="$(strip_trailing_slashes "${OUT_DIR}")"
+if is_device_like_path "${OUT_DIR_CHECK}"; then
+    echo "error: refusing device-like --out-dir: ${OUT_DIR}" >&2
+    exit 2
+fi
+if [[ -b "${OUT_DIR_CHECK}" || -c "${OUT_DIR_CHECK}" ]]; then
     echo "error: refusing block-device --out-dir: ${OUT_DIR}" >&2
     exit 2
 fi
-if [[ -L "${OUT_DIR}" || ( -e "${OUT_DIR}" && ! -d "${OUT_DIR}" ) ]]; then
+if [[ -L "${OUT_DIR_CHECK}" || -p "${OUT_DIR_CHECK}" || -S "${OUT_DIR_CHECK}" || ( -e "${OUT_DIR_CHECK}" && ! -d "${OUT_DIR_CHECK}" ) ]]; then
     echo "error: refusing non-directory or symlink --out-dir: ${OUT_DIR}" >&2
+    exit 2
+fi
+if ! check_ancestors_not_device "${OUT_DIR_CHECK}"; then
+    echo "error: refusing device-like --out-dir ancestor: ${OUT_DIR}" >&2
     exit 2
 fi
 
@@ -118,27 +164,37 @@ all|node|main|generic|probe)
     ;;
 esac
 
-if [[ ! "${SIZE_MIB}" =~ ^[0-9]+$ ]] || (( SIZE_MIB < 64 || SIZE_MIB > 4096 )); then
+if [[ ! "${SIZE_MIB}" =~ ^[0-9]+$ ]] || (( 10#${SIZE_MIB} < 64 || 10#${SIZE_MIB} > 4096 )); then
     echo "error: --size-mib must be an integer from 64 through 4096" >&2
     exit 2
 fi
-if [[ ! "${LOG_PARTITION_MIB}" =~ ^[0-9]+$ ]] || (( LOG_PARTITION_MIB < 4 || LOG_PARTITION_MIB > 64 )); then
+SIZE_MIB=$((10#${SIZE_MIB}))
+if [[ ! "${LOG_PARTITION_MIB}" =~ ^[0-9]+$ ]] || (( 10#${LOG_PARTITION_MIB} < 4 || 10#${LOG_PARTITION_MIB} > 64 )); then
     echo "error: --log-partition-mib must be an integer from 4 through 64" >&2
     exit 2
 fi
+LOG_PARTITION_MIB=$((10#${LOG_PARTITION_MIB}))
 if (( SIZE_MIB - LOG_PARTITION_MIB - 2 < 32 )); then
     echo "error: --size-mib ${SIZE_MIB} with --log-partition-mib ${LOG_PARTITION_MIB} leaves less than 32 MiB for the ESP" >&2
     exit 2
 fi
 
-if is_device_like_path "${KERNEL}" || [[ -b "${KERNEL}" || ! -f "${KERNEL}" ]]; then
+if is_device_like_path "${KERNEL}" || [[ -b "${KERNEL}" || -c "${KERNEL}" || -p "${KERNEL}" || -S "${KERNEL}" || ! -f "${KERNEL}" ]]; then
     echo "error: kernel ELF not found: ${KERNEL}" >&2
+    exit 2
+fi
+if ! check_ancestors_not_device "${KERNEL}"; then
+    echo "error: refusing device-like kernel path: ${KERNEL}" >&2
     exit 2
 fi
 
 if [[ -n "${UEFI_DIRECT}" ]]; then
-    if is_device_like_path "${UEFI_DIRECT}" || [[ -b "${UEFI_DIRECT}" || ! -f "${UEFI_DIRECT}" ]]; then
+    if is_device_like_path "${UEFI_DIRECT}" || [[ -b "${UEFI_DIRECT}" || -c "${UEFI_DIRECT}" || -p "${UEFI_DIRECT}" || -S "${UEFI_DIRECT}" || ! -f "${UEFI_DIRECT}" ]]; then
         echo "error: UEFI direct loader not found: ${UEFI_DIRECT}" >&2
+        exit 2
+    fi
+    if ! check_ancestors_not_device "${UEFI_DIRECT}"; then
+        echo "error: refusing device-like UEFI direct loader path: ${UEFI_DIRECT}" >&2
         exit 2
     fi
 fi
@@ -148,8 +204,8 @@ if [[ ! -x "${BUILDER}" && ! -f "${BUILDER}" ]]; then
     exit 2
 fi
 
-mkdir -p -- "${OUT_DIR}"
-OUT_DIR="$(cd "${OUT_DIR}" && pwd -P)"
+mkdir -p -- "${OUT_DIR_CHECK}"
+OUT_DIR="$(cd "${OUT_DIR_CHECK}" && pwd -P)"
 
 # Re-check resolved canonical directory against device roots.
 if is_device_like_path "${OUT_DIR}"; then
@@ -171,11 +227,11 @@ esac
 # non-regular target aborts cleanly without leaving partial sibling images.
 for prof in "${PROFILES_TO_BUILD[@]}"; do
     target="${OUT_DIR}/duetos-${prof}.img"
-    if is_device_like_path "${target}" || [[ -b "${target}" ]]; then
+    if is_device_like_path "${target}" || [[ -b "${target}" || -c "${target}" ]]; then
         echo "error: refusing device-like output target: ${target}" >&2
         exit 2
     fi
-    if [[ -L "${target}" || ( -e "${target}" && ! -f "${target}" ) ]]; then
+    if [[ -L "${target}" || -p "${target}" || -S "${target}" || ( -e "${target}" && ! -f "${target}" ) ]]; then
         echo "error: refusing non-regular output target: ${target}" >&2
         exit 2
     fi

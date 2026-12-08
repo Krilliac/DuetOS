@@ -156,8 +156,10 @@ struct ImageRecord
     // DuetOS-internal format id. Maps to the same numbering as
     // VkGetPhysicalDeviceFormatProperties:
     //   0 = B8G8R8A8_UNORM (default), 1 = R8G8B8A8_UNORM,
-    //   2 = R8_UNORM,       3 = R8G8_UNORM,
-    //   4 = R16_UNORM,      5 = R32G32B32A32_SFLOAT.
+    //   2 = R8_UNORM,                 3 = R8G8_UNORM,
+    //   4 = R16_UNORM,                5 = R32G32B32A32_SFLOAT,
+    //   6 = R8G8B8_UNORM,             7 = B8G8R8_UNORM,
+    //   8 = R8G8B8A8_SRGB,            9 = R5G6B5_UNORM_PACK16.
     // Drives texel-byte-stride + per-channel unpack/pack at sample
     // and storage-image read/write time. Defaults to 0 for any
     // legacy caller that goes through `VkCreateImage` without a
@@ -184,7 +186,9 @@ inline constexpr u32 kVkFormatR16Unorm = 4u;
 inline constexpr u32 kVkFormatR32G32B32A32Sfloat = 5u;
 inline constexpr u32 kVkFormatR8G8B8Unorm = 6u;
 inline constexpr u32 kVkFormatB8G8R8Unorm = 7u;
-inline constexpr u32 kVkFormatMaxRecognised = 7u;
+inline constexpr u32 kVkFormatR8G8B8A8Srgb = 8u;
+inline constexpr u32 kVkFormatR5G6B5UnormPack16 = 9u;
+inline constexpr u32 kVkFormatMaxRecognised = 9u;
 
 inline bool IsRecognisedImageFormat(u32 format)
 {
@@ -393,7 +397,8 @@ struct CmdRecord
     u32 attachment_count;
     u32 rect_count;
     VkCommandBuffer secondary_cb;
-    VkDescriptorSet descriptor_set; // first set on the BindDescriptorSets op
+    VkDescriptorSet descriptor_set; // set handle on the BindDescriptorSets op
+    u32 descriptor_set_index;       // target descriptor set slot (first_set + i)
 };
 
 inline constexpr u32 kCmdTapeInitialCapacity = 32;
@@ -701,7 +706,8 @@ struct RasterState
     u32 fb_w;
     u32 fb_h;
     VkPipeline bound_pipeline;            // pipeline handle bound at the last `BindPipeline` op (0 if none)
-    VkDescriptorSet bound_descriptor_set; // first set bound at the last `BindDescriptorSets` op (0 if none)
+    VkDescriptorSet bound_descriptor_set; // set 0 bound at the last `BindDescriptorSets` op (0 if none)
+    VkDescriptorSet bound_descriptor_sets[spirv::Program::kMaxDescriptorSets];
     // Multi-binding vertex buffers. binding N's buffer + offset
     // sit in slots[N]. v0 supports 4 bindings; legacy
     // single-binding callers use slot 0 (the existing
@@ -780,6 +786,15 @@ enum class SamplerAddressMode : u8
 /// nearest-neighbour sample a VkSampler whose `magFilter` is
 /// `VkFilter::Nearest` and the executor passes 0 here.
 u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits,
+                     SamplerAddressMode mode_u = SamplerAddressMode::ClampToEdge,
+                     SamplerAddressMode mode_v = SamplerAddressMode::ClampToEdge, u8 filter = 1u);
+
+/// Format-preserving 2D texture sample into four linear Sf32 RGBA bit
+/// patterns (`out_rgba_sf32[0..3]`). Decodes `R8G8B8A8_SRGB` to linear
+/// before bilinear filtering and preserves HDR / 16-bit / RGB565
+/// precision. Returns true on success; on lookup failure or invalid
+/// handle writes opaque black `(0, 0, 0, 1)` and returns false.
+bool SampleImageSf32(u64 resource_handle, u32 u_bits, u32 v_bits, u32 out_rgba_sf32[4],
                      SamplerAddressMode mode_u = SamplerAddressMode::ClampToEdge,
                      SamplerAddressMode mode_v = SamplerAddressMode::ClampToEdge, u8 filter = 1u);
 

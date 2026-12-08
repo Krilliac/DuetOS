@@ -115,4 +115,441 @@ bool AcpiEcReadQueryByte(u8* query);
 /// full burst from the GPE worker.
 bool AcpiEcDispatchPendingQuery();
 
+// ---------------------------------------------------------------------------
+// Structured EC `_Qxx` event classification, bounded queue, re-entrancy guard,
+// dispatch registry, and rate-limited storm protection.
+// ---------------------------------------------------------------------------
+
+enum class EcQueryEventKind : u8
+{
+    Unknown = 0,
+    BatteryThreshold = 1,
+    AcAdapterChange = 2,
+    LidStateChange = 3,
+    ThermalTrip = 4,
+    BrightnessUp = 5,
+    BrightnessDown = 6,
+    Hotkey = 7,
+};
+
+constexpr const char* EcQueryEventKindName(EcQueryEventKind kind)
+{
+    switch (kind)
+    {
+    case EcQueryEventKind::BatteryThreshold:
+        return "battery-threshold";
+    case EcQueryEventKind::AcAdapterChange:
+        return "ac-adapter";
+    case EcQueryEventKind::LidStateChange:
+        return "lid-state";
+    case EcQueryEventKind::ThermalTrip:
+        return "thermal-trip";
+    case EcQueryEventKind::BrightnessUp:
+        return "brightness-up";
+    case EcQueryEventKind::BrightnessDown:
+        return "brightness-down";
+    case EcQueryEventKind::Hotkey:
+        return "hotkey";
+    case EcQueryEventKind::Unknown:
+        break;
+    }
+    return "unknown";
+}
+
+/// Default platform-neutral classification for common EC `_Qxx` event codes.
+/// OEM-specific codes can be remapped at runtime via `EcQueryEventRouter::BindQueryCode`.
+constexpr EcQueryEventKind AcpiEcClassifyDefaultQueryCode(u8 query_code)
+{
+    if (query_code == 0u)
+    {
+        return EcQueryEventKind::Unknown;
+    }
+    if (query_code == 0x10u)
+    {
+        return EcQueryEventKind::BrightnessDown;
+    }
+    if (query_code == 0x11u)
+    {
+        return EcQueryEventKind::BrightnessUp;
+    }
+    if (query_code >= 0x20u && query_code <= 0x22u)
+    {
+        return EcQueryEventKind::AcAdapterChange;
+    }
+    if (query_code >= 0x30u && query_code <= 0x32u)
+    {
+        return EcQueryEventKind::BatteryThreshold;
+    }
+    if (query_code == 0x40u || query_code == 0x41u)
+    {
+        return EcQueryEventKind::LidStateChange;
+    }
+    if (query_code >= 0x50u && query_code <= 0x52u)
+    {
+        return EcQueryEventKind::ThermalTrip;
+    }
+    if (query_code >= 0x60u && query_code <= 0x7Fu)
+    {
+        return EcQueryEventKind::Hotkey;
+    }
+    return EcQueryEventKind::Unknown;
+}
+
+inline constexpr u32 kEcQueryQueueCapacity = 32u;
+inline constexpr u32 kEcQueryMaxHandlers = 16u;
+inline constexpr u32 kEcQueryMaxBindings = 32u;
+inline constexpr u32 kEcStormDefaultLimitPerWindow = 16u;
+inline constexpr u64 kEcStormDefaultWindowNs = 1000ULL * 1000ULL * 1000ULL;
+inline constexpr u64 kEcStormDefaultCooldownNs = 5000ULL * 1000ULL * 1000ULL;
+
+struct EcQueryEvent
+{
+    u8 query_code = 0u;
+    EcQueryEventKind kind = EcQueryEventKind::Unknown;
+    u64 timestamp_ns = 0ULL;
+    bool aml_evaluated = false;
+};
+
+enum class EcQueryEnqueueStatus : u8
+{
+    Enqueued = 0,
+    IgnoredZero,
+    StormThrottled,
+    QueueFull,
+};
+
+struct EcStormPolicy
+{
+    u32 max_events_per_window = kEcStormDefaultLimitPerWindow;
+    u64 window_ns = kEcStormDefaultWindowNs;
+    u64 cooldown_ns = kEcStormDefaultCooldownNs;
+    u32 max_dispatch_per_drain = 16u;
+};
+
+struct EcQueryRouterStats
+{
+    u64 enqueued = 0ULL;
+    u64 dispatched = 0ULL;
+    u64 storm_dropped = 0ULL;
+    u64 storm_activations = 0ULL;
+    u64 queue_overflow_dropped = 0ULL;
+    u64 reentrant_blocked = 0ULL;
+    u32 pending_depth = 0u;
+    bool storm_active = false;
+};
+
+using EcQueryHandlerFn = void (*)(const EcQueryEvent& ev, void* ctx);
+
+class EcQueryEventRouter
+{
+  public:
+    constexpr EcQueryEventRouter() = default;
+
+    void Reset()
+    {
+        m_policy = EcStormPolicy{};
+        for (u32 i = 0u; i < kEcQueryQueueCapacity; ++i)
+        {
+            m_queue[i] = EcQueryEvent{};
+        }
+        m_head = 0u;
+        m_count = 0u;
+        for (u32 i = 0u; i < kEcQueryMaxHandlers; ++i)
+        {
+            m_handlers[i] = HandlerSlot{};
+        }
+        m_handler_count = 0u;
+        for (u32 i = 0u; i < kEcQueryMaxBindings; ++i)
+        {
+            m_bindings[i] = CodeBinding{};
+        }
+        m_binding_count = 0u;
+        m_window_start_ns = 0ULL;
+        m_window_count = 0u;
+        m_storm_active = false;
+        m_storm_cooldown_until_ns = 0ULL;
+        m_dispatching = false;
+        m_stats = EcQueryRouterStats{};
+    }
+
+    void SetStormPolicy(const EcStormPolicy& policy)
+    {
+        m_policy = policy;
+        if (m_policy.window_ns == 0ULL)
+        {
+            m_policy.window_ns = kEcStormDefaultWindowNs;
+        }
+        if (m_policy.max_dispatch_per_drain == 0u)
+        {
+            m_policy.max_dispatch_per_drain = 1u;
+        }
+    }
+
+    EcStormPolicy StormPolicy() const { return m_policy; }
+
+    bool BindQueryCode(u8 query_code, EcQueryEventKind kind)
+    {
+        if (query_code == 0u)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < m_binding_count; ++i)
+        {
+            if (m_bindings[i].query_code == query_code)
+            {
+                m_bindings[i].kind = kind;
+                return true;
+            }
+        }
+        if (m_binding_count >= kEcQueryMaxBindings)
+        {
+            return false;
+        }
+        m_bindings[m_binding_count++] = CodeBinding{query_code, kind};
+        return true;
+    }
+
+    EcQueryEventKind Classify(u8 query_code) const
+    {
+        if (query_code == 0u)
+        {
+            return EcQueryEventKind::Unknown;
+        }
+        for (u32 i = 0u; i < m_binding_count; ++i)
+        {
+            if (m_bindings[i].query_code == query_code)
+            {
+                return m_bindings[i].kind;
+            }
+        }
+        return AcpiEcClassifyDefaultQueryCode(query_code);
+    }
+
+    bool RegisterHandler(const char* name, EcQueryEventKind kind, bool match_all, EcQueryHandlerFn fn,
+                         void* ctx = nullptr)
+    {
+        if (name == nullptr || name[0] == '\0' || fn == nullptr)
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < m_handler_count; ++i)
+        {
+            if (NamesEqual(m_handlers[i].name, name))
+            {
+                m_handlers[i] = HandlerSlot{name, kind, match_all, fn, ctx};
+                return true;
+            }
+        }
+        if (m_handler_count >= kEcQueryMaxHandlers)
+        {
+            return false;
+        }
+        m_handlers[m_handler_count++] = HandlerSlot{name, kind, match_all, fn, ctx};
+        return true;
+    }
+
+    bool UnregisterHandler(const char* name)
+    {
+        if (name == nullptr || name[0] == '\0')
+        {
+            return false;
+        }
+        for (u32 i = 0u; i < m_handler_count; ++i)
+        {
+            if (NamesEqual(m_handlers[i].name, name))
+            {
+                for (u32 j = i + 1u; j < m_handler_count; ++j)
+                {
+                    m_handlers[j - 1u] = m_handlers[j];
+                }
+                --m_handler_count;
+                m_handlers[m_handler_count] = HandlerSlot{};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    EcQueryEnqueueStatus Enqueue(u8 query_code, u64 now_ns, bool aml_evaluated = false)
+    {
+        if (query_code == 0u)
+        {
+            return EcQueryEnqueueStatus::IgnoredZero;
+        }
+
+        if (m_storm_active)
+        {
+            if (now_ns >= m_storm_cooldown_until_ns)
+            {
+                m_storm_active = false;
+                m_window_start_ns = now_ns;
+                m_window_count = 0u;
+            }
+            else
+            {
+                ++m_stats.storm_dropped;
+                SyncStats();
+                return EcQueryEnqueueStatus::StormThrottled;
+            }
+        }
+
+        if (m_window_count == 0u || now_ns < m_window_start_ns || (now_ns - m_window_start_ns) >= m_policy.window_ns)
+        {
+            m_window_start_ns = now_ns;
+            m_window_count = 0u;
+        }
+        ++m_window_count;
+
+        if (m_policy.max_events_per_window > 0u && m_window_count > m_policy.max_events_per_window)
+        {
+            m_storm_active = true;
+            m_storm_cooldown_until_ns =
+                (m_policy.cooldown_ns > (~0ULL - now_ns)) ? ~0ULL : (now_ns + m_policy.cooldown_ns);
+            ++m_stats.storm_activations;
+            ++m_stats.storm_dropped;
+            SyncStats();
+            return EcQueryEnqueueStatus::StormThrottled;
+        }
+
+        if (m_count >= kEcQueryQueueCapacity)
+        {
+            ++m_stats.queue_overflow_dropped;
+            SyncStats();
+            return EcQueryEnqueueStatus::QueueFull;
+        }
+
+        const u32 tail = (m_head + m_count) % kEcQueryQueueCapacity;
+        m_queue[tail] = EcQueryEvent{query_code, Classify(query_code), now_ns, aml_evaluated};
+        ++m_count;
+        ++m_stats.enqueued;
+        SyncStats();
+        return EcQueryEnqueueStatus::Enqueued;
+    }
+
+    u32 Drain(u32 max_events = 16u)
+    {
+        if (m_dispatching)
+        {
+            ++m_stats.reentrant_blocked;
+            SyncStats();
+            return 0u;
+        }
+        if (m_count == 0u || max_events == 0u)
+        {
+            return 0u;
+        }
+
+        const u32 cap = (max_events < m_policy.max_dispatch_per_drain) ? max_events : m_policy.max_dispatch_per_drain;
+        m_dispatching = true;
+        u32 handled = 0u;
+        while (handled < cap && m_count > 0u)
+        {
+            const EcQueryEvent ev = m_queue[m_head];
+            m_head = (m_head + 1u) % kEcQueryQueueCapacity;
+            --m_count;
+            ++handled;
+            ++m_stats.dispatched;
+
+            // Snapshot handler count so registration changes during dispatch
+            // stay bounded within the active array.
+            const u32 n = m_handler_count;
+            for (u32 i = 0u; i < n && i < kEcQueryMaxHandlers; ++i)
+            {
+                const HandlerSlot h = m_handlers[i];
+                if (h.fn != nullptr && (h.match_all || h.kind == ev.kind))
+                {
+                    h.fn(ev, h.ctx);
+                }
+            }
+        }
+        m_dispatching = false;
+        SyncStats();
+        return handled;
+    }
+
+    EcQueryRouterStats Stats() const
+    {
+        EcQueryRouterStats out = m_stats;
+        out.pending_depth = m_count;
+        out.storm_active = m_storm_active;
+        return out;
+    }
+
+    u32 PendingCount() const { return m_count; }
+
+    u32 HandlerCount() const { return m_handler_count; }
+
+    bool IsStormActive() const { return m_storm_active; }
+
+    bool IsDispatching() const { return m_dispatching; }
+
+  private:
+    struct HandlerSlot
+    {
+        const char* name = nullptr;
+        EcQueryEventKind kind = EcQueryEventKind::Unknown;
+        bool match_all = false;
+        EcQueryHandlerFn fn = nullptr;
+        void* ctx = nullptr;
+    };
+
+    struct CodeBinding
+    {
+        u8 query_code = 0u;
+        EcQueryEventKind kind = EcQueryEventKind::Unknown;
+    };
+
+    static bool NamesEqual(const char* a, const char* b)
+    {
+        if (a == nullptr || b == nullptr)
+        {
+            return false;
+        }
+        while (*a != '\0' && *a == *b)
+        {
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    }
+
+    void SyncStats()
+    {
+        m_stats.pending_depth = m_count;
+        m_stats.storm_active = m_storm_active;
+    }
+
+    EcStormPolicy m_policy{};
+    EcQueryEvent m_queue[kEcQueryQueueCapacity]{};
+    u32 m_head = 0u;
+    u32 m_count = 0u;
+    HandlerSlot m_handlers[kEcQueryMaxHandlers]{};
+    u32 m_handler_count = 0u;
+    CodeBinding m_bindings[kEcQueryMaxBindings]{};
+    u32 m_binding_count = 0u;
+    u64 m_window_start_ns = 0ULL;
+    u32 m_window_count = 0u;
+    bool m_storm_active = false;
+    u64 m_storm_cooldown_until_ns = 0ULL;
+    bool m_dispatching = false;
+    EcQueryRouterStats m_stats{};
+};
+
+/// Module-global EC `_Qxx` event router driven by `AcpiEcDispatchPendingQuery`.
+EcQueryEventRouter& AcpiEcEventRouter();
+
+bool AcpiEcRegisterEventHandler(const char* name, EcQueryEventKind kind, bool match_all, EcQueryHandlerFn fn,
+                                void* ctx = nullptr);
+bool AcpiEcUnregisterEventHandler(const char* name);
+bool AcpiEcBindQueryCode(u8 query_code, EcQueryEventKind kind);
+void AcpiEcSetStormPolicy(const EcStormPolicy& policy);
+EcQueryEnqueueStatus AcpiEcInjectQueryEvent(u8 query_code, u64 timestamp_ns, bool aml_evaluated = false);
+u32 AcpiEcDrainEventQueue(u32 max_events = 16u);
+EcQueryRouterStats AcpiEcEventStats();
+
+#if defined(DUETOS_HOST_TEST)
+void AcpiEcResetForHostTest();
+void AcpiEcSetHostHooksForHostTest(u8 (*inb_fn)(u16 port), void (*outb_fn)(u16 port, u8 val), u64 (*now_ns_fn)());
+#endif
+
 } // namespace duetos::acpi

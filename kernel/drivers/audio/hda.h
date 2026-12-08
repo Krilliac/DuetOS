@@ -2,6 +2,7 @@
 
 #include "drivers/audio/audio.h"
 #include "drivers/audio/hda_codec_quirks.h"
+#include "drivers/audio/hda_hdmi.h"
 #include "drivers/audio/hda_jack.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -259,8 +260,53 @@ struct BdlEntry
 /// SET_POWER_STATE — verb 0x705. Payload 0x00 brings an AFG or widget to D0.
 ::duetos::core::Result<void> CodecSetPowerState(const AudioControllerInfo& a, u8 codec, u8 node, u8 power_state);
 
-/// GET_PIN_SENSE — verb 0xF09. Bit 31 (0x80000000) reports jack presence.
+/// GET_PIN_SENSE — verb 0xF09. Bit 31 (0x80000000) reports jack presence;
+/// bit 30 (0x40000000) reports ELD Valid (ELDV) on HDMI/DP digital pins.
 u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
+
+/// HDMI/DP Digital Converter & DIP InfoFrame verb wrappers (HDA 1.0a + ECN).
+::duetos::core::Result<void> CodecSetDigiConvert1(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetDigiConvert2(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetDigiConvert3(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetConverterChanCount(const AudioControllerInfo& a, u8 codec, u8 node, u8 channels);
+::duetos::core::Result<void> CodecSetHdmiChanSlot(const AudioControllerInfo& a, u8 codec, u8 pin_node, u8 payload);
+::duetos::core::Result<void> CodecSetUnsolEnable(const AudioControllerInfo& a, u8 codec, u8 pin_node, bool enable,
+                                                 u8 tag);
+
+/// Read the raw ELD v2 buffer from an HDMI/DP pin widget via
+/// `GET_HDMI_DIP_SIZE` (`0xF2E`, selector `0x08`) and `GET_HDMI_ELD_DATA`
+/// (`0xF2F`). Fails closed on zero-length or truncated buffers.
+::duetos::core::Result<void> CodecReadEld(const AudioControllerInfo& a, u8 codec, u8 pin_node, u8* out_buf, u32 max_len,
+                                          u32* out_len);
+
+/// Program an HDMI CEA-861 Audio InfoFrame into a pin widget's DIP buffer
+/// (`SET_HDMI_DIP_XMIT` disable -> `DIP_INDEX=0` -> `DIP_DATA` -> `DIP_XMIT`
+/// best-effort). Validates header and checksum before writing.
+::duetos::core::Result<void> CodecWriteAudioInfoFrame(const AudioControllerInfo& a, u8 codec, u8 pin_node,
+                                                      const u8* frame, u32 len);
+
+/// Discovered connected HDMI/DisplayPort output path (PD=1, optional ELDV=1).
+struct HdmiOutputPath
+{
+    u8 codec;
+    u8 dac_node;
+    u8 pin_node;
+    bool eld_valid;
+    HdaDefaultDevice target;
+};
+
+/// Discover the best connected HDMI/DisplayPort digital output path without
+/// altering analog Speaker/HpOut selection in `FindFirstOutputPath()`.
+::duetos::core::Result<HdmiOutputPath> FindFirstHdmiOutputPath();
+
+/// Bring up an HDMI/DP digital output path: D0 power state, converter format,
+/// converter channel count, Digital Converter Control (DIG1/DIG2/DIG3),
+/// `SET_HDMI_CHAN_SLOT` channel map, CEA-861 Audio InfoFrame DIP, pin unmute
+/// and `OUT_EN`, stream tag binding, and unsolicited PD/ELDV notification.
+::duetos::core::Result<void> ConfigureHdmiOutputPath(const AudioControllerInfo& a, u8 codec, u8 dac_node, u8 pin_node,
+                                                     u8 stream_tag, u16 format,
+                                                     HdaChannelLayout layout = HdaChannelLayout::Stereo2_0,
+                                                     bool keep_alive = true);
 
 /// Re-poll GET_PIN_SENSE across all wired analog jacks in the jack inventory
 /// and refresh their cached presence bits. Safe to call after hot-plugging

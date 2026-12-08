@@ -129,12 +129,16 @@ const SelfPortrait& SelfthinkLatestPortrait()
 SelfPortrait SelfPortraitSnapshot()
 {
     SelfPortrait p = {};
-    p.tick_taken = ::duetos::time::TickCount();
 
     // CPU + memory + box arithmetic via the canonical single-source-
     // of-truth resmon snapshot. Reused so derived percentages match
     // what `resmon`, `top`, and `free` print on the same boot.
+    // Sample `resmon` BEFORE `tick_taken` so a timer tick landing
+    // between the two `TickCount()` reads cannot make
+    // `tick_taken < resmon.uptime_ticks` (a real backward tick
+    // regression still triggers `SelfthinkSelfTest()`).
     p.resmon = ResmonSample();
+    p.tick_taken = ::duetos::time::TickCount();
 
     // Scheduler — additional surface beyond what resmon copies.
     const auto sched_stats = ::duetos::sched::SchedStatsRead();

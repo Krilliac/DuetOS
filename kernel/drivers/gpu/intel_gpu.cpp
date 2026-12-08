@@ -16,6 +16,7 @@
 #include "drivers/gpu/intel_ggtt.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
+#include "drivers/gpu/intel_guc.h"
 #include "loader/firmware_loader.h"
 #include "log/klog.h"
 #include "mm/dma.h"
@@ -301,6 +302,23 @@ bool IntelSafeModeEnabled()
            ::duetos::core::CmdlineMatches(cmdline, "nomodeset", "1");
 }
 
+bool IntelQueryGucCaps(const GpuInfo& g, GucArchProfile* out_profile, GucAdsLayout* out_ads)
+{
+    if (g.vendor_id != kVendorIntel)
+        return false;
+    const GucArchProfile prof = GucProfileForDevice(g.device_id);
+    if (!prof.guc_submission_supported)
+        return false;
+    GucAdsLayout ads{};
+    if (!GucAdsBuildLayout(g.device_id, &ads))
+        return false;
+    if (out_profile != nullptr)
+        *out_profile = prof;
+    if (out_ads != nullptr)
+        *out_ads = ads;
+    return true;
+}
+
 void Probe(GpuInfo& g)
 {
     if (g.mmio_virt == nullptr)
@@ -381,6 +399,21 @@ void Probe(GpuInfo& g)
     // own trace ring records every attempt).
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "guc.bin");
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "huc.bin");
+
+    // Read-only GuC capability & ADS layout summary (zero MMIO writes).
+    {
+        GucArchProfile guc_prof{};
+        GucAdsLayout guc_ads{};
+        if (IntelQueryGucCaps(g, &guc_prof, &guc_ads))
+        {
+            arch::SerialWrite("[gpu/intel/guc] caps abi=");
+            arch::SerialWriteHex(guc_prof.abi_major);
+            arch::SerialWrite(" ads_bytes=");
+            arch::SerialWriteHex(guc_ads.total_bytes);
+            arch::SerialWrite(" ccs=");
+            arch::SerialWrite(guc_prof.supports_compute_class ? "yes\n" : "no\n");
+        }
+    }
 
     // Slice 5: detect connected panels by reading their EDID over GMBUS + DP-AUX.
     // Real-HW only — gated on !intel_safe and verified Intel generation.

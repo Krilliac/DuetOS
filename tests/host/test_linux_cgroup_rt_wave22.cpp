@@ -65,7 +65,7 @@ struct HostTestEnv
 {
     duetos::core::Process* current_proc = nullptr;
     duetos::u64 current_tid = 0ULL;
-    duetos::u64 sandbox_denials = 0ULL;
+    duetos::u64 denied_count = 0ULL;
     duetos::core::Cap last_denied_cap = duetos::core::kCapNone;
     duetos::i64 process_ref_balance = 0;
     bool fail_fd_prepare = false;
@@ -78,7 +78,7 @@ struct HostTestEnv
     {
         current_proc = nullptr;
         current_tid = 0ULL;
-        sandbox_denials = 0ULL;
+        denied_count = 0ULL;
         last_denied_cap = duetos::core::kCapNone;
         process_ref_balance = 0;
         fail_fd_prepare = false;
@@ -217,9 +217,9 @@ void ProcessRelease(Process* p)
 
 u64 RecordSandboxDenial(Cap cap)
 {
-    ++g_env.sandbox_denials;
+    ++g_env.denied_count;
     g_env.last_denied_cap = cap;
-    return g_env.sandbox_denials;
+    return g_env.denied_count;
 }
 
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
@@ -424,7 +424,7 @@ void TestCgroupCapabilityGatesAndErrors()
     EXPECT_EQ(LinuxCgroupMkdir(sandbox.get(), "/sys/fs/cgroup/w22_denied"), kEACCES);
     EXPECT_EQ(LinuxCgroupRmdir(sandbox.get(), "/sys/fs/cgroup/w22_caps"), kEACCES);
     EXPECT_EQ(LinuxCgroupOpen(nullptr, "/sys/fs/cgroup", kO_RDONLY), kEACCES);
-    EXPECT_TRUE(g_env.sandbox_denials >= 6ULL);
+    EXPECT_TRUE(g_env.denied_count >= 6ULL);
 
     // Ordinary `kCapFsWrite` process: may read, MUST be denied (-EACCES) on ALL
     // cgroup mutations (mkdir, rmdir, mutating open, write on any control file).
@@ -829,10 +829,10 @@ void TestLinuxSchedRtSyscalls()
     EXPECT_EQ(ts.tv_nsec, static_cast<i64>(sched::rt::kRtDefaultRrQuantumTicks * kLinuxDefaultTickNs));
 
     prio = 50;
-    const u64 denials_before = g_env.sandbox_denials;
+    const u64 denials_before = g_env.denied_count;
     EXPECT_EQ(DoSchedSetscheduler(0ULL, static_cast<u64>(kLinuxSchedFifo), UserAddr(&prio)), kEPERM);
     EXPECT_EQ(DoSchedSetscheduler(0ULL, static_cast<u64>(kLinuxSchedRr), UserAddr(&prio)), kEPERM);
-    EXPECT_EQ(g_env.sandbox_denials, denials_before + 2ULL);
+    EXPECT_EQ(g_env.denied_count, denials_before + 2ULL);
 
     // Invalid priorities & policies return -EINVAL even without privilege.
     prio = 0;

@@ -31,6 +31,26 @@ inline constexpr u16 kAmdViFirstIsolatedDomainId = 2u;
 inline constexpr u32 kAmdViMaxIsolatedDomains = 32u;
 inline constexpr u32 kAmdViMaxDeviceUnityRegions = 16u;
 
+// AMD-Vi DTE Qword 2 Interrupt Remapping bitfields (AMD IOMMU Spec §2.2.2 Table 7).
+inline constexpr u32 kAmdViDteQ2IntTabLenShift = 1u; // bits 4:1 (DTE 132:129)
+inline constexpr u64 kAmdViDteQ2IntTabLenMask = 0xFULL << kAmdViDteQ2IntTabLenShift;
+inline constexpr u64 kAmdViDteQ2Ig = 1ULL << 5u;                          // bit 5 (DTE 133): Ignore Unmapped
+inline constexpr u64 kAmdViDteQ2IntTableRootMask = 0x000FFFFFFFFFFFC0ULL; // bits 51:6 (DTE 179:134, 64B-aligned)
+inline constexpr u32 kAmdViDteQ2IntCtlShift = 59u;                        // bits 60:59 (DTE 188:187)
+inline constexpr u64 kAmdViDteQ2IntCtlMask = 0x3ULL << kAmdViDteQ2IntCtlShift;
+inline constexpr u64 kAmdViDteQ2IrFieldMask =
+    amdvi::kDteQ2Iv | kAmdViDteQ2IntTabLenMask | kAmdViDteQ2Ig | kAmdViDteQ2IntTableRootMask | kAmdViDteQ2IntCtlMask;
+
+inline constexpr u8 kAmdViDteIntCtlAbort = 0u;   // 00b: target abort interrupts
+inline constexpr u8 kAmdViDteIntCtlForward = 1u; // 01b: forward interrupts unmapped
+inline constexpr u8 kAmdViDteIntCtlRemap = 2u;   // 10b: map via per-device IRT
+inline constexpr u8 kAmdViMaxIntTabLen = 11u;    // 2^11 = 2048 entries max per spec
+
+inline constexpr u32 kAmdViMaxManagedIrteEntries = 512u;
+inline constexpr u32 kAmdViMsiBaseAddr = 0xFEE00000U;
+inline constexpr u32 kAmdViMsiBaseMask = 0xFFF00000U;
+inline constexpr u32 kAmdViMsiIndexMask = 0x7FFU; // bits 10:0 index up to 2048 IRT entries
+
 struct AmdViIommuInfo
 {
     u64 register_base_phys; // Physical MMIO base from IVHD
@@ -237,12 +257,34 @@ u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bo
 ::duetos::core::Result<void> AmdViUnmapDevicePagesWithOps(const PageTableMemOps& ops, AmdViDeviceDomain& domain,
                                                           u64 iova, u32 page_count);
 
+/// Recursively free all frames owned by an isolated 4-level AMD-Vi I/O page
+/// table tree. Safe no-op if `ops.free_frame == nullptr` or `pml4_phys == 0`.
+void AmdViFreeIoPtTreeWithOps(const PageTableMemOps& ops, u64 pml4_phys);
+
+/// Tear down an isolated AMD-Vi device domain by `domain_id`: detaches the
+/// device DTE to `detach_mode` (`FailClosed` or `RestoreDefault`), clears the
+/// domain slot for reuse, optionally returns the detached `devid` / `pml4_phys`
+/// so callers can flush hardware before reclaiming frames, and frees the I/O PT
+/// tree when `ops.free_frame != nullptr`.
+::duetos::core::Result<void> AmdViDestroyDeviceDomainWithOps(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table,
+                                                             u32 dte_entries, const AmdViPagingState& paging,
+                                                             AmdViDeviceDomain* domains, u32 max_domains, u16 domain_id,
+                                                             IommuDetachMode detach_mode = IommuDetachMode::FailClosed,
+                                                             u16* detached_devid_out = nullptr,
+                                                             u64* detached_pml4_out = nullptr);
+
 /// Kernel-wired per-device isolation domain helpers (flush DevTab + IOTLB via Command Buffer).
 ::duetos::core::Result<u16> AmdViAssignDeviceDomain(u16 devid, u16 pci_segment = 0);
 ::duetos::core::Result<void> AmdViMapDevicePages(u16 devid, u64 iova, u64 phys, u32 page_count, bool ir = true,
                                                  bool iw = true);
 ::duetos::core::Result<void> AmdViUnmapDevicePages(u16 devid, u64 iova, u32 page_count);
+::duetos::core::Result<void> AmdViMapDeviceDomainPages(u16 domain_id, u64 iova, u64 phys, u32 page_count,
+                                                       bool ir = true, bool iw = true);
+::duetos::core::Result<void> AmdViUnmapDeviceDomainPages(u16 domain_id, u64 iova, u32 page_count);
+::duetos::core::Result<void> AmdViDestroyDeviceDomain(u16 domain_id,
+                                                      IommuDetachMode detach_mode = IommuDetachMode::FailClosed);
 const AmdViDeviceDomain* AmdViLookupDeviceDomain(u16 devid);
+const AmdViDeviceDomain* AmdViLookupDeviceDomainById(u16 domain_id);
 
 /// Pure AMD-Vi Interrupt Remapping Table Entry (IRTE) encoders & decoders:
 ///   - 4-byte legacy IRTE (AMD IOMMU Spec §2.2.5.1, Table 20)
@@ -251,6 +293,96 @@ const AmdViDeviceDomain* AmdViLookupDeviceDomain(u16 devid);
 [[nodiscard]] AmdViIrteConfig DecodeAmdViIrte4B(u32 raw);
 [[nodiscard]] AmdViIrte16B EncodeAmdViIrte16B(const AmdViIrteConfig& cfg);
 [[nodiscard]] AmdViIrteConfig DecodeAmdViIrte16B(const AmdViIrte16B& irte);
+
+/// DTE Interrupt Remapping configuration (Qword 2 fields: IV, IntTabLen, IG,
+/// IntTableRootPtr, IntCtl).
+struct AmdViDteIntRemapConfig
+{
+    bool iv = false;
+    u8 int_tab_len = 0; // log2(entries) in [0, 11] => 1..2048 entries
+    bool ignore_unmapped = false;
+    u64 int_table_root_phys = 0; // 64-byte aligned physical base (< 2^52)
+    u8 int_ctl = kAmdViDteIntCtlAbort;
+};
+
+/// Program/decode only the Interrupt Remapping fields in DTE Qword 2, preserving
+/// DMA translation (Qwords 0/1) and legacy pass-through bits (InitPass/NMI/LINT).
+::duetos::core::Result<void> AmdViProgramDteIntrRemap(amdvi::AmdViDte* dte, const AmdViDteIntRemapConfig& cfg);
+[[nodiscard]] AmdViDteIntRemapConfig AmdViDecodeDteIntrRemap(const amdvi::AmdViDte& dte);
+
+/// Build an AMD-Vi `INVALIDATE_INTERRUPT_TABLE` (opcode 0x05) command descriptor.
+[[nodiscard]] amdvi::AmdViCommand AmdViMakeCmdInvalidateIntTable(u16 device_id);
+
+/// Enqueue `INVALIDATE_INTERRUPT_TABLE(device_id)` + `COMPLETION_WAIT` on one
+/// AMD-Vi Command Buffer ring and await completion when `wait_hw_ready`.
+::duetos::core::Result<void> AmdViInvalidateInterruptTable(AmdViIommuInfo& info, u16 device_id,
+                                                           bool wait_hw_ready = true);
+
+/// Flush the cached Interrupt Remapping Table for `device_id` across every
+/// enabled AMD-Vi IOMMU.
+void AmdViFlushAllInterruptTables(u16 device_id, bool wait_hw_ready = true);
+
+/// AMD-Vi MSI & IOAPIC payload helpers targeting a per-device IRT index.
+[[nodiscard]] u32 AmdViEncodeMsiAddress(u32 apic_base = kAmdViMsiBaseAddr);
+[[nodiscard]] u32 AmdViEncodeMsiDataForIrte(u16 irte_index);
+[[nodiscard]] u64 AmdViEncodeIoapicRteForIrte(u16 irte_index, bool level_trigger = false, bool active_low = false,
+                                              bool masked = false);
+
+enum class AmdViIrteMode : u8
+{
+    Legacy4B = 0u,
+    Ga16B = 1u,
+};
+
+/// Fixed-capacity freestanding manager for a per-device AMD-Vi Interrupt
+/// Remapping Table (4-byte legacy or 16-byte GA/x2APIC mode), with DTE config
+/// generation, `INVALIDATE_INTERRUPT_TABLE` command building, and MSI vector
+/// remapping lookup.
+class AmdViIntrRemapTable
+{
+  public:
+    static constexpr u32 kBitmapWords = kAmdViMaxManagedIrteEntries / 64u;
+
+    ::duetos::core::Result<void> Init4B(u32* entries_virt, u64 table_phys, u32 num_entries, u16 device_id);
+    ::duetos::core::Result<void> Init16B(AmdViIrte16B* entries_virt, u64 table_phys, u32 num_entries, u16 device_id);
+    void Reset();
+
+    [[nodiscard]] ::duetos::core::Result<u16> AllocSlot();
+    [[nodiscard]] ::duetos::core::Result<u16> AllocContiguous(u32 count);
+    ::duetos::core::Result<void> ProgramSlot(u16 index, const AmdViIrteConfig& cfg);
+    [[nodiscard]] ::duetos::core::Result<u16> AllocAndProgram(const AmdViIrteConfig& cfg);
+    ::duetos::core::Result<void> FreeSlot(u16 index);
+    [[nodiscard]] ::duetos::core::Result<AmdViIrteConfig> ReadSlot(u16 index) const;
+
+    [[nodiscard]] AmdViDteIntRemapConfig MakeDteConfig(bool enable_remap = true, bool ignore_unmapped = false) const;
+    ::duetos::core::Result<void> ProgramDte(amdvi::AmdViDte* dte, bool enable_remap = true,
+                                            bool ignore_unmapped = false) const;
+    [[nodiscard]] ::duetos::core::Result<AmdViIrteConfig> LookupMsiVector(u32 msi_addr_lo, u32 msi_data) const;
+    [[nodiscard]] amdvi::AmdViCommand MakeInvalidateCommand() const;
+
+    [[nodiscard]] bool Initialized() const { return initialized_; }
+    [[nodiscard]] AmdViIrteMode Mode() const { return mode_; }
+    [[nodiscard]] u16 DeviceId() const { return device_id_; }
+    [[nodiscard]] u32 Capacity() const { return capacity_; }
+    [[nodiscard]] u8 IntTabLen() const { return int_tab_len_; }
+    [[nodiscard]] u32 AllocatedCount() const { return allocated_count_; }
+    [[nodiscard]] bool IsAllocated(u16 index) const;
+    [[nodiscard]] u64 TablePhys() const { return table_phys_; }
+
+  private:
+    ::duetos::core::Result<void> InitCommon(u64 table_phys, u32 num_entries, u16 device_id, AmdViIrteMode mode);
+
+    u32* entries_4b_ = nullptr;
+    AmdViIrte16B* entries_16b_ = nullptr;
+    u64 table_phys_ = 0ULL;
+    u32 capacity_ = 0u;
+    u32 allocated_count_ = 0u;
+    u16 device_id_ = 0u;
+    u8 int_tab_len_ = 0u;
+    AmdViIrteMode mode_ = AmdViIrteMode::Legacy4B;
+    bool initialized_ = false;
+    u64 alloc_bitmap_[kBitmapWords]{};
+};
 
 /// Validate whether an AMD-Vi unit supports Interrupt Remapping (and optionally
 /// x2APIC `EFR.XTSup` and 128-bit Guest APIC IRTEs `EFR.GASup`).

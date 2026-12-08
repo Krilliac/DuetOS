@@ -29,6 +29,12 @@ bool StrEqZ(const char* a, const char* b)
     return duetos::core::StrEqual(a, b);
 }
 
+u32 StrLenU32(const char* s)
+{
+    const duetos::usize len = duetos::core::StrLen(s);
+    return len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<u32>(len);
+}
+
 // Format an unsigned count as decimal into `out`; returns chars.
 u32 WriteDec(u32 v, char* out)
 {
@@ -55,8 +61,8 @@ bool CheckCase(const char* src, const char* expectVal, const char* expectConsole
     char resultBuf[256];
     char consoleBuf[512];
     EvalConfig cfg;
-    Result<void> r = JsEvalToString(src, duetos::core::StrLen(src), resultBuf, sizeof(resultBuf), consoleBuf,
-                                    sizeof(consoleBuf), cfg);
+    Result<void> r = JsEvalToString(src, StrLenU32(src), resultBuf, static_cast<u32>(sizeof(resultBuf)), consoleBuf,
+                                    static_cast<u32>(sizeof(consoleBuf)), cfg);
     if (!r)
     {
         ::duetos::arch::SerialWrite("[js-dbg] eval-err src=<");
@@ -95,7 +101,7 @@ bool CheckErr(const char* src, ErrorCode want, const EvalConfig& cfg)
 {
     JsValue v = JsValue::Undefined();
     char consoleBuf[64];
-    Result<void> r = JsEval(src, duetos::core::StrLen(src), &v, consoleBuf, sizeof(consoleBuf), cfg);
+    Result<void> r = JsEval(src, StrLenU32(src), &v, consoleBuf, static_cast<u32>(sizeof(consoleBuf)), cfg);
     bool ok = !r && r.error() == want;
     if (!ok)
     {
@@ -500,6 +506,19 @@ void JsSelfTest()
                   "/(?<=\\$)\\d+/.exec('$42')[0] + ',' + /(?<!\\$)\\d+/.exec('99')[0] + ',' + "
                   "/(\\w+)-\\1/.test('ha-ha') + ',' + /^\\p{L}+\\p{N}+$/u.test('abc123');",
                   "true,false,42,99,true,true", nullptr));
+
+    // ---- Wave 24: ES2019-ES2023 Array/String/Object builtins & canonical index checks ----
+    // W24-1. Array.prototype.{at, flat, flatMap, findLast, findLastIndex} + String.prototype.at.
+    run(CheckCase("[10,20,30].at(-1) + ',' + 'abc'.at(-2) + ',' + "
+                  "[1,[2,[3]]].flat(2).join('-') + ',' + "
+                  "[1,2].flatMap(x => [x, x*10]).join(',') + ',' + "
+                  "[1,4,2,4,3].findLast(x => x > 2) + ',' + [1,4,2,4,3].findLastIndex(x => x === 4);",
+                  "30,b,1-2-3,1,10,2,20,3,3", nullptr));
+    // W24-2. Object.fromEntries, Object.hasOwn (incl. canonical index), and Object.is.
+    run(CheckCase("var o = Object.fromEntries([['a', 1], ['b', 2]]); "
+                  "o.a + ',' + Object.hasOwn(o, 'b') + ',' + Object.hasOwn(o, 'toString') + ',' + "
+                  "Object.hasOwn([9], '0px') + ',' + Object.is(NaN, NaN);",
+                  "1,true,false,false,true", nullptr));
 
     char numBuf[12];
 

@@ -178,7 +178,7 @@ u64 TssCurrentRsp0()
 {
     return 0;
 }
-u32 SmpCpusOnline()
+u64 SmpCpusOnline()
 {
     return 1;
 }
@@ -241,12 +241,12 @@ void AcpiSleepWriteControl(u8, u8) {}
 
 namespace duetos::core
 {
-void Panic(const char*, const char*)
+[[noreturn]] void Panic(const char*, const char*)
 {
     ++g_hw.panic_calls;
     std::abort();
 }
-void PanicWithValue(const char*, const char*, u64)
+[[noreturn]] void PanicWithValue(const char*, const char*, u64)
 {
     ++g_hw.panic_calls;
     std::abort();

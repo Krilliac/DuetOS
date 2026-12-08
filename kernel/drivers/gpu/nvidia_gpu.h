@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/nvidia_gsp_rpc.h"
 #include "mm/dma.h" // GspRpcRing embeds mm::DmaBuffer
 #include "util/result.h"
 #include "util/types.h"
@@ -185,6 +186,41 @@ u64 VramSizeBytes();
 
 /// Cached `NvidiaBootId` decoded during the most recent `Probe`.
 NvidiaBootId LastBootId();
+
+/// Map a decoded `NvidiaArchFamily` to the corresponding WPR2 policy arch.
+constexpr GspWpr2Arch GspWpr2ArchFromFamily(NvidiaArchFamily family)
+{
+    switch (family)
+    {
+    case NvidiaArchFamily::Turing:
+        return GspWpr2Arch::Turing;
+    case NvidiaArchFamily::Ampere:
+        return GspWpr2Arch::Ampere;
+    case NvidiaArchFamily::Ada:
+        return GspWpr2Arch::Ada;
+    case NvidiaArchFamily::Hopper:
+        return GspWpr2Arch::Hopper;
+    case NvidiaArchFamily::Blackwell:
+        return GspWpr2Arch::Blackwell;
+    case NvidiaArchFamily::PreTuring:
+    case NvidiaArchFamily::Unknown:
+    default:
+        return GspWpr2Arch::Unknown;
+    }
+}
+
+/// True iff `Probe` computed a valid read-only WPR2 layout summary for a
+/// Turing/Ampere/Ada/Hopper/Blackwell GPU.
+bool HasWpr2Summary();
+
+/// Cached read-only `GspWpr2Meta` layout summary computed during the most
+/// recent `Probe`. Zeroed if unavailable.
+GspWpr2Meta LastWpr2Summary();
+
+/// Compute and emit a read-only `[hw-probe]` WPR2 layout summary line for
+/// Turing/Ampere/Ada/Hopper/Blackwell silicon using only decoded chip identity
+/// and VRAM size. Zero MMIO access.
+bool LogWpr2HwProbeSummary(const NvidiaBootId& boot_id, u64 vram_bytes, GspWpr2Meta* out_meta = nullptr);
 
 /// Encode an RPC header + payload into a ring slot. Pure; no hardware.
 ::duetos::core::Result<void> GspRpcEncode(u8* slot, u32 slot_bytes, u32 function, const u8* payload, u32 payload_len,

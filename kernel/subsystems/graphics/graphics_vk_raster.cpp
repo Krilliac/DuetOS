@@ -13,7 +13,8 @@
  *     target (pixels land in the live framebuffer) or an
  *     image-backed render target (a non-scanout VkImage bound to
  *     host-visible memory in any recognised format — BGRA8,
- *     RGBA8, R8, R8G8, R16, RGBA32F, RGB8, BGR8).
+ *     RGBA8, R8, R8G8, R16, RGBA32F, RGB8, BGR8, RGBA8_SRGB,
+ *     R5G6B5_UNORM_PACK16).
  *   - Topologies: PointList (0), LineList (1), LineStrip (2),
  *     TriangleList (3), TriangleStrip (4), TriangleFan (5).
  *   - Per-vertex colour interpolation (Gouraud shading) for
@@ -388,7 +389,7 @@ void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st
         }
         if (x0 == x1 && y0 == y1)
             break;
-        const i32 e2 = err << 1;
+        const i32 e2 = err * 2;
         if (e2 > -dy)
         {
             err -= dy;

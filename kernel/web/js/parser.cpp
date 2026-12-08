@@ -9,6 +9,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/kstack.h"
 #include "web/js/engine.h"
+#include "web/stack_guard.h"
 
 /*
  * DuetOS — kernel/web/js: precedence-climbing (Pratt) parser.
@@ -126,19 +127,11 @@ struct ParseRecurseGuard
 // when the coarse depth backstop is exceeded. Callers MUST bail to nullptr.
 bool ParseStackExhausted(Parser& p)
 {
-#if defined(__clang__) || defined(__GNUC__)
-    const u64 fr = reinterpret_cast<u64>(__builtin_frame_address(0));
-    if (fr >= mm::kKernelStackArenaBase && fr < mm::kKernelStackArenaBase + mm::kKernelStackArenaBytes)
+    if (duetos::web::WebStackExhausted(kJsStackGuardMargin))
     {
-        const u64 offInSlot = (fr - mm::kKernelStackArenaBase) % mm::kKernelStackSlotBytes;
-        const u64 floor = mm::kKernelStackGuardPages * mm::kPageSize + kJsStackGuardMargin;
-        if (offInSlot <= floor)
-        {
-            p.Fail("parse nesting too deep (stack guard)");
-            return true;
-        }
+        p.Fail("parse nesting too deep (stack guard)");
+        return true;
     }
-#endif
     if (p.parseDepth >= kMaxParseDepth)
     {
         p.Fail("parse nesting too deep");
@@ -633,9 +626,9 @@ AstNode* ParsePrimary(Parser& p)
         }
         else
         {
-            bool isInt;
-            i64 iv;
-            Sf32 fv;
+            bool isInt = false;
+            i64 iv = 0;
+            Sf32 fv = duetos::core::Sf32Zero();
             if (!ParseNumberText(tk.start, tk.len, isInt, iv, fv))
             {
                 p.Fail("invalid numeric literal");
@@ -1155,7 +1148,7 @@ AstNode* ParseFor(Parser& p)
     }
     else if (p.Is(Tok::KwVar) || p.Is(Tok::KwLet) || p.Is(Tok::KwConst))
     {
-        u8 dk = p.Is(Tok::KwVar) ? 0 : (p.Is(Tok::KwLet) ? 1 : 2);
+        const u8 dk = static_cast<u8>(p.Is(Tok::KwVar) ? 0u : (p.Is(Tok::KwLet) ? 1u : 2u));
         // Peek for for-in: `for (let x in ...)` — GAP.
         if (p.Peek(1).kind == Tok::Ident && p.Peek(2).kind == Tok::KwIn)
         {

@@ -950,6 +950,13 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
             ps_st.samp[i] = pipe->ps_samp[i];
     }
 
+    /* Direct3D top-left fill rule (area > 0 = CW in Y-down screen space):
+     * include boundary pixels (e == 0) only on top (dy == 0 && dx > 0) or
+     * left (dy < 0) edges so shared quad diagonals are never double-blended. */
+    const int tl0 = ((sy2 < sy1) || (sy2 == sy1 && sx2 > sx1)) ? 1 : 0;
+    const int tl1 = ((sy0 < sy2) || (sy0 == sy2 && sx0 > sx2)) ? 1 : 0;
+    const int tl2 = ((sy1 < sy0) || (sy1 == sy0 && sx1 > sx0)) ? 1 : 0;
+
     for (int y = min_y; y <= max_y; ++y)
     {
         float py = (float)y + 0.5f;
@@ -961,6 +968,8 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
             float e1 = (sx2 - px_f) * (sy0 - py) - (sy2 - py) * (sx0 - px_f);
             float e2 = (sx0 - px_f) * (sy1 - py) - (sy0 - py) * (sx1 - px_f);
             if (e0 < 0.0f || e1 < 0.0f || e2 < 0.0f)
+                continue;
+            if ((e0 == 0.0f && !tl0) || (e1 == 0.0f && !tl1) || (e2 == 0.0f && !tl2))
                 continue;
 
             float b0 = e0 * inv_area;

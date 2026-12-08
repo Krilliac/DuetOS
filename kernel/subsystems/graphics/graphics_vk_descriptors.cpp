@@ -319,38 +319,51 @@ VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_po
 {
     (void)bind_point;
     (void)layout;
-    (void)first_set;
     if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
     if (set_count > 0 && sets == nullptr)
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 cbslot = SlotOf(cb, kCmdBufBase);
-    if (!PoolIsLiveForCaller(g_cmdbuf_pool, cbslot, caller) || g_cmdbuf_data[cbslot].state != CbState::Recording)
+    VkDescriptorSet validated[spirv::Program::kMaxDescriptorSets]{};
+    u32 validated_idx[spirv::Program::kMaxDescriptorSets]{};
+    u32 emit_count = 0;
     {
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return VkResult::ErrorInitializationFailed;
-    }
-    // Validate every handle up front to catch a stale-handle bug
-    // at record time rather than at submit replay.
-    for (u32 i = 0; i < set_count; ++i)
-    {
-        if (!HandleInRange(sets[i], kDescSetBase) ||
-            !PoolIsLiveForCaller(g_desc_set_pool, SlotOf(sets[i], kDescSetBase), caller))
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 cbslot = SlotOf(cb, kCmdBufBase);
+        if (!PoolIsLiveForCaller(g_cmdbuf_pool, cbslot, caller) || g_cmdbuf_data[cbslot].state != CbState::Recording)
         {
             sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
         }
+        // Validate every handle up front to catch a stale-handle bug
+        // at record time rather than at submit replay.
+        for (u32 i = 0; i < set_count; ++i)
+        {
+            if (!HandleInRange(sets[i], kDescSetBase) ||
+                !PoolIsLiveForCaller(g_desc_set_pool, SlotOf(sets[i], kDescSetBase), caller))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+            if (first_set < spirv::Program::kMaxDescriptorSets && i < spirv::Program::kMaxDescriptorSets - first_set &&
+                emit_count < spirv::Program::kMaxDescriptorSets)
+            {
+                validated[emit_count] = sets[i];
+                validated_idx[emit_count] = first_set + i;
+                ++emit_count;
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
-    const VkDescriptorSet first_ds = (set_count > 0) ? sets[0] : 0;
-    sync::SpinLockRelease(g_vk_lock, flags);
-    if (set_count > 0)
+    for (u32 i = 0; i < emit_count; ++i)
     {
         CmdRecord op{};
         op.op = CmdOp::BindDescriptorSets;
-        op.descriptor_set = first_ds;
-        return AppendOp(cb, op);
+        op.descriptor_set = validated[i];
+        op.descriptor_set_index = validated_idx[i];
+        const VkResult r = AppendOp(cb, op);
+        if (r != VkResult::Success)
+            return r;
     }
     return VkResult::Success;
 }

@@ -59,6 +59,26 @@ inline constexpr u16 kL2capMaxMtu = 1024u;
 inline constexpr u32 kL2capMaxDynamicChannels = 16u;
 inline constexpr u32 kL2capMaxFixedHandlers = 8u;
 inline constexpr u32 kL2capMaxPsmHandlers = 8u;
+inline constexpr u32 kL2capMaxLeReasmSlots = 4u;
+
+// Configuration Option Types for ERTM & FCS (Vol 3 Part A §5.4, §5.5)
+inline constexpr u8 kL2capOptRfc = 0x04u;
+inline constexpr u8 kL2capOptFcs = 0x05u;
+
+inline constexpr u8 kL2capModeBasic = 0x00u;
+inline constexpr u8 kL2capModeErtm = 0x03u;
+inline constexpr u8 kL2capModeStreaming = 0x04u;
+
+inline constexpr u8 kL2capFcsNone = 0x00u;
+inline constexpr u8 kL2capFcs16Bit = 0x01u;
+
+// ERTM sliding-window & framing bounds (Vol 3 Part A §3.3, §8.6)
+inline constexpr u8 kL2capErtmSeqMod = 64u;
+inline constexpr u8 kL2capErtmSeqMask = 0x3Fu;
+inline constexpr u8 kL2capErtmMaxTxWindow = 8u;
+inline constexpr u16 kL2capErtmMaxPduPayload = 256u;
+inline constexpr u16 kL2capErtmMaxSduBytes = 1024u;
+inline constexpr u16 kL2capCrc16ReflectedPoly = 0xA001u; // CRC-16/IBM (0x8005 reflected)
 
 // ---------------------------------------------------------------------------
 // Signaling Command Codes (Vol 3 Part A §4)
@@ -157,6 +177,222 @@ bool L2capDecodeLeKFrameFirst(const u8* buf, u32 buf_len, u16 max_mps, u16 max_m
 bool L2capEncodeLeKFrameCont(u16 cid, const u8* payload, u16 payload_len, u16 max_mps, u8* out, u32 out_cap,
                              u32* out_len);
 bool L2capDecodeLeKFrameCont(const u8* buf, u32 buf_len, u16 max_mps, L2capLeKFrame* out);
+
+/// Compute the number of LE K-frames required to send `sdu_len` bytes under `mps` (returns 0 if mps < 23).
+u32 L2capLeCreditFramesNeeded(u16 sdu_len, u16 mps);
+
+// ---------------------------------------------------------------------------
+// Standalone LE Credit-Based SDU Reassembler (Vol 3 Part A §3.4.3, §10.1)
+// ---------------------------------------------------------------------------
+
+enum class L2capLeReasmStatus : u8
+{
+    NeedMore = 0,
+    Complete,
+    ErrorProtocol, // MPS/MTU/length violation -> peer channel MUST disconnect
+    ErrorNoCredit, // Received K-frame with 0 local credits -> MUST disconnect
+};
+
+class L2capLeCreditReassembler
+{
+  public:
+    void Reset(u16 local_cid, u16 local_mtu, u16 local_mps, u16 initial_credits);
+
+    /// Add peer flow-control credits. Returns false if total would exceed 65535 (credit overflow).
+    bool AddLocalCredits(u16 credits);
+
+    /// Ingest one L2CAP LE K-frame PDU. On `Complete`, `SduData()`/`SduLength()` hold the reassembled SDU.
+    L2capLeReasmStatus IngestPdu(const u8* pdu, u32 pdu_len);
+
+    bool InProgress() const { return active_; }
+    u16 LocalCredits() const { return local_credits_; }
+    const u8* SduData() const { return buf_; }
+    u16 SduLength() const { return completed_len_; }
+
+  private:
+    u16 local_cid_ = 0u;
+    u16 local_mtu_ = kL2capLeMinMtu;
+    u16 local_mps_ = kL2capLeMinMps;
+    u16 local_credits_ = 0u;
+    bool active_ = false;
+    u16 expected_len_ = 0u;
+    u16 received_len_ = 0u;
+    u16 completed_len_ = 0u;
+    u8 buf_[kL2capMaxMtu] = {};
+};
+
+// ---------------------------------------------------------------------------
+// Enhanced Retransmission Mode (ERTM) Codecs & Sliding-Window State Machine
+// (Vol 3 Part A §3.3, §5.4, §8.6)
+// ---------------------------------------------------------------------------
+
+enum class L2capErtmSar : u8
+{
+    Unsegmented = 0x00u,
+    Start = 0x01u,
+    End = 0x02u,
+    Continuation = 0x03u,
+};
+
+enum class L2capErtmSuperFunc : u8
+{
+    Rr = 0x00u,
+    Rej = 0x01u,
+    Rnr = 0x02u,
+    Srej = 0x03u,
+};
+
+struct L2capRfcOption
+{
+    u8 mode;
+    u8 tx_window_size;
+    u8 max_transmit;
+    u16 retransmit_timeout_ms;
+    u16 monitor_timeout_ms;
+    u16 max_pdu_size;
+};
+
+struct L2capErtmIFrame
+{
+    u16 cid;
+    u8 tx_seq;  // 0..63
+    u8 req_seq; // 0..63
+    bool final_bit;
+    L2capErtmSar sar;
+    u16 sdu_length; // valid when sar == Start
+    const u8* payload;
+    u16 payload_length;
+    bool has_fcs;
+    u16 fcs;
+};
+
+struct L2capErtmSFrame
+{
+    u16 cid;
+    L2capErtmSuperFunc func;
+    bool poll_bit;
+    bool final_bit;
+    u8 req_seq; // 0..63
+    bool has_fcs;
+    u16 fcs;
+};
+
+/// 16-bit L2CAP FCS: CRC-16/IBM (poly 0x8005 reflected 0xA001, init 0x0000).
+u16 L2capCrc16Fcs(const u8* data, u32 len);
+
+bool L2capEncodeRfcOption(const L2capRfcOption& opt, u8* out, u32 out_cap, u32* out_len);
+bool L2capDecodeRfcOption(const u8* buf, u32 buf_len, L2capRfcOption* out);
+
+bool L2capEncodeErtmIFrame(const L2capErtmIFrame& frame, u16 max_mps, u16 max_mtu, u8* out, u32 out_cap, u32* out_len);
+bool L2capDecodeErtmIFrame(const u8* buf, u32 buf_len, u16 max_mps, u16 max_mtu, bool expect_fcs, L2capErtmIFrame* out);
+
+bool L2capEncodeErtmSFrame(const L2capErtmSFrame& frame, u8* out, u32 out_cap, u32* out_len);
+bool L2capDecodeErtmSFrame(const u8* buf, u32 buf_len, bool expect_fcs, L2capErtmSFrame* out);
+
+struct L2capErtmConfig
+{
+    u16 local_cid;
+    u16 remote_cid;
+    u8 tx_window;
+    u8 max_transmit;
+    u16 mps;
+    u16 mtu;
+    bool use_fcs;
+    bool use_srej;
+    bool auto_ack;
+};
+
+using L2capErtmTxCallback = bool (*)(void* ctx, const u8* pdu, u32 pdu_len);
+using L2capErtmSduCallback = void (*)(void* ctx, const u8* sdu, u32 sdu_len);
+
+class L2capErtmChannel
+{
+  public:
+    bool Init(const L2capErtmConfig& cfg);
+    void Reset();
+
+    void SetTxCallback(L2capErtmTxCallback cb, void* ctx);
+    void SetSduCallback(L2capErtmSduCallback cb, void* ctx);
+
+    /// Segment (if > MPS) and transmit an SDU into the sliding TX window.
+    bool SendSdu(const u8* sdu, u16 sdu_len);
+
+    /// Transmit an explicit S-frame (RR / RNR / REJ / SREJ) carrying current ReqSeq.
+    bool SendSFrame(L2capErtmSuperFunc func, bool poll_bit, bool final_bit);
+
+    /// Toggle local flow-control busy state (emits RNR when true, RR when false).
+    bool SetLocalBusy(bool busy);
+
+    /// Retransmit oldest unacknowledged I-frame on retransmission timer expiry.
+    /// Marks channel failed and returns false when `max_transmit` is exceeded.
+    bool OnRetransmitTimeout();
+
+    /// Process one incoming ERTM L2CAP PDU (I-frame or S-frame) with FCS verification.
+    bool HandleRxPdu(const u8* pdu, u32 pdu_len);
+
+    u8 NextTxSeq() const { return next_tx_seq_; }
+    u8 ExpectedAckSeq() const { return expected_ack_seq_; }
+    u8 ExpectedTxSeq() const { return expected_tx_seq_; }
+    u8 UnackedCount() const;
+    bool IsRemoteBusy() const { return remote_busy_; }
+    bool IsLocalBusy() const { return local_busy_; }
+    bool IsFailed() const { return failed_; }
+
+    u64 FcsErrors() const { return fcs_errors_; }
+    u64 Retransmits() const { return retransmits_; }
+    u64 DuplicateFrames() const { return duplicate_frames_; }
+    u64 OutOfOrderFrames() const { return out_of_order_frames_; }
+    u64 TxFrames() const { return tx_frames_; }
+    u64 RxFrames() const { return rx_frames_; }
+
+  private:
+    struct TxSlot
+    {
+        bool live;
+        u8 tx_seq;
+        L2capErtmSar sar;
+        u16 sdu_len;
+        u16 payload_len;
+        u8 tx_count;
+        u8 payload[kL2capErtmMaxPduPayload];
+    };
+
+    TxSlot* FindTxSlot(u8 seq);
+    TxSlot* AllocTxSlot();
+    bool TransmitSlot(TxSlot& slot);
+    bool ProcessAckSeq(u8 req_seq);
+    bool RetransmitFrom(u8 start_seq, bool single_only);
+
+    bool configured_ = false;
+    bool failed_ = false;
+    L2capErtmConfig cfg_ = {};
+
+    L2capErtmTxCallback tx_cb_ = nullptr;
+    void* tx_ctx_ = nullptr;
+    L2capErtmSduCallback sdu_cb_ = nullptr;
+    void* sdu_ctx_ = nullptr;
+
+    u8 next_tx_seq_ = 0u;
+    u8 expected_ack_seq_ = 0u;
+    u8 expected_tx_seq_ = 0u;
+    bool remote_busy_ = false;
+    bool local_busy_ = false;
+    bool rej_sent_ = false;
+
+    TxSlot tx_slots_[kL2capErtmMaxTxWindow] = {};
+
+    bool rx_reasm_active_ = false;
+    u16 rx_reasm_expected_ = 0u;
+    u16 rx_reasm_received_ = 0u;
+    u8 rx_reasm_buf_[kL2capErtmMaxSduBytes] = {};
+
+    u64 fcs_errors_ = 0u;
+    u64 retransmits_ = 0u;
+    u64 duplicate_frames_ = 0u;
+    u64 out_of_order_frames_ = 0u;
+    u64 tx_frames_ = 0u;
+    u64 rx_frames_ = 0u;
+};
 
 // ---------------------------------------------------------------------------
 // Signaling Packet Structures & Codecs
@@ -334,6 +570,8 @@ struct L2capChannel
     u64 rx_frames;
     u64 rx_bytes;
     u64 tx_frames;
+    bool le_reasm_active;
+    u8 le_reasm_slot;
 };
 
 using L2capSduCallback = void (*)(void* ctx, u16 acl_handle, u16 local_cid, u16 psm, const u8* sdu, u32 sdu_len);
@@ -347,6 +585,11 @@ class L2capMux
     void SetTxCallback(L2capTxCallback cb, void* ctx);
     void SetMaxMtu(u16 max_mtu);
     u16 MaxMtu() const { return max_mtu_; }
+
+    /// Enable multi-segment LE Credit-Based K-frame TX segmentation and RX reassembly.
+    /// Defaults to false on Reset() to preserve single-PDU strict rejection behavior.
+    void SetLeCreditSegmentationEnabled(bool enabled) { le_credit_seg_enabled_ = enabled; }
+    bool LeCreditSegmentationEnabled() const { return le_credit_seg_enabled_; }
 
     /// Register a handler for a fixed CID (< 0x0040, excluding 0x0001/0x0005 signaling).
     bool RegisterFixedHandler(u16 cid, L2capSduCallback cb, void* ctx);
@@ -386,8 +629,19 @@ class L2capMux
     u32 ChannelCount() const;
     const L2capChannel* ChannelAt(u32 index) const;
     u64 DroppedFrames() const { return dropped_frames_; }
+    u64 LeCreditOverflowDisconnects() const { return le_credit_overflow_disconnects_; }
 
   private:
+    struct LeReasmSlot
+    {
+        bool live;
+        u16 acl_handle;
+        u16 local_cid;
+        u16 expected_len;
+        u16 received_len;
+        u8 buf[kL2capMaxMtu];
+    };
+
     struct FixedEntry
     {
         bool live;
@@ -411,6 +665,8 @@ class L2capMux
     L2capChannel* FindChannelBySigId(u16 acl_handle, u8 sig_id);
     const PsmEntry* FindPsmHandler(u16 psm) const;
     const FixedEntry* FindFixedHandler(u16 cid) const;
+    bool AllocLeReasmSlot(u16 acl_handle, u16 local_cid, u8* out_slot);
+    void ReleaseLeReasmSlot(L2capChannel& ch);
 
     bool SendSignaling(u16 acl_handle, u16 sig_cid, const u8* sig_pkt, u32 sig_len);
     bool HandleAclSignaling(u16 acl_handle, const u8* payload, u16 len);
@@ -420,11 +676,14 @@ class L2capMux
     void* tx_ctx_ = nullptr;
     u16 max_mtu_ = kL2capMaxMtu;
     u8 next_sig_id_ = 1u;
+    bool le_credit_seg_enabled_ = false;
     u64 dropped_frames_ = 0;
+    u64 le_credit_overflow_disconnects_ = 0;
 
     L2capChannel channels_[kL2capMaxDynamicChannels] = {};
     FixedEntry fixed_handlers_[kL2capMaxFixedHandlers] = {};
     PsmEntry psm_handlers_[kL2capMaxPsmHandlers] = {};
+    LeReasmSlot le_reasm_slots_[kL2capMaxLeReasmSlots] = {};
 };
 
 /// Global kernel L2CAP multiplexer singleton (zero-initialized in BSS).

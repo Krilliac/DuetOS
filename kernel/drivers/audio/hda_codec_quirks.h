@@ -424,7 +424,59 @@ struct HdaPinCandidate
     HdaPinConfigDefault config;
     bool jack_present_known;
     bool jack_present;
+    bool eld_valid; // bit 30 of GET_PIN_SENSE for HDMI/DP digital pins
 };
+
+/// True iff the pin candidate represents a wired HDMI/DisplayPort digital
+/// audio output pin (either on a GPU HDMI/DP codec or a DigitalOtherOut/SpdifOut
+/// pin with a physical connection).
+inline constexpr bool HdaIsHdmiDpPin(const HdaPinConfigDefault& cfg, u32 codec_vendor_id)
+{
+    if (cfg.port_connectivity == HdaPortConnectivity::NoPhysicalConn)
+        return false;
+    if (HdaIsGpuHdmiCodec(codec_vendor_id))
+        return HdaIsDigitalOutputDevice(cfg.default_device) || cfg.default_device == HdaDefaultDevice::LineOut;
+    return cfg.default_device == HdaDefaultDevice::DigitalOtherOut;
+}
+
+/// Select the best connected HDMI/DisplayPort digital output pin from
+/// `candidates[0..count-1]`. Requires `jack_present_known && jack_present`
+/// (PD=1), prefers pins with `eld_valid == true` (ELDV=1) and `DigitalOtherOut`
+/// over S/PDIF, and skips analog or disconnected pins.
+/// Returns index in `[0, count)` or `-1` when no connected HDMI/DP sink exists.
+inline constexpr i32 HdaSelectHdmiOutputCandidate(const HdaPinCandidate* candidates, u32 count)
+{
+    if (candidates == nullptr || count == 0u)
+        return -1;
+
+    i32 best_idx = -1;
+    u32 best_score = 0u;
+
+    for (u32 i = 0u; i < count; ++i)
+    {
+        const HdaPinCandidate& c = candidates[i];
+        if (c.converter_node == 0u || c.pin_node == 0u)
+            continue;
+        if (!HdaIsHdmiDpPin(c.config, c.codec_vendor_id))
+            continue;
+        if (!c.jack_present_known || !c.jack_present)
+            continue;
+
+        u32 score = c.eld_valid ? 200u : 100u;
+        if (c.config.default_device == HdaDefaultDevice::DigitalOtherOut)
+            score += 20u;
+        if (HdaIsGpuHdmiCodec(c.codec_vendor_id))
+            score += 10u;
+
+        if (score > best_score)
+        {
+            best_score = score;
+            best_idx = static_cast<i32>(i);
+        }
+    }
+
+    return best_idx;
+}
 
 /// Select the best output pin from `candidates[0..count-1]` using jack-sense
 /// (`GET_PIN_SENSE` bit 31) and codec classification:

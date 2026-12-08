@@ -45,6 +45,7 @@ bool g_brought_up = false;
 bool g_cp_microcode_loaded = false;
 bool g_amd_safe_mode = false;
 AmdIpDiscoveryTable g_ip_discovery = {};
+AmdIpResolvedBases g_ip_resolved = {};
 
 // The CP ring buffer is owned for the lifetime of the boot on
 // success. On failure the buffer is freed before this slot is
@@ -174,6 +175,29 @@ void LogIpBlockVersion(const char* label, const AmdIpDiscoveryTable& tbl, u16 in
     arch::SerialWriteHex(e.revision);
 }
 
+void LogResolvedIpBase(const char* label, const AmdIpResolvedBlock& blk, u64 mmio_size)
+{
+    if (!blk.present)
+        return;
+    arch::SerialWrite(" ");
+    arch::SerialWrite(label);
+    arch::SerialWrite("=");
+    arch::SerialWriteHex(blk.major);
+    arch::SerialWrite(".");
+    arch::SerialWriteHex(blk.minor);
+    arch::SerialWrite(".");
+    arch::SerialWriteHex(blk.rev);
+    if (blk.num_segments > 0u)
+    {
+        u64 seg0_byte_off = 0u;
+        if (ResolveIpRegisterByteOffset(blk, 0u, 0u, mmio_size, &seg0_byte_off).has_value())
+        {
+            arch::SerialWrite("@");
+            arch::SerialWriteHex(seg0_byte_off);
+        }
+    }
+}
+
 } // namespace
 
 void SetSafeMode(bool enabled)
@@ -244,6 +268,11 @@ bool IsSafeMode()
 const AmdIpDiscoveryTable& LastIpDiscovery()
 {
     return g_ip_discovery;
+}
+
+const AmdIpResolvedBases& LastResolvedIpBases()
+{
+    return g_ip_resolved;
 }
 
 void Probe(GpuInfo& g)
@@ -339,6 +368,7 @@ void Probe(GpuInfo& g)
     // unmaps it, so giant >4 GiB VRAM BARs stay completely safe.
     if (g.mmio_live && g.mmio_phys != 0u && g.mmio_size >= kAmdIpDiscoveryVramOffsetFromTop)
     {
+        g_ip_resolved = {};
         auto disc = ProbeIpDiscovery(g, &g_ip_discovery);
         if (disc.has_value())
         {
@@ -351,6 +381,25 @@ void Probe(GpuInfo& g)
             LogIpBlockVersion("dcn", g_ip_discovery, g_ip_discovery.dcn_index);
             LogIpBlockVersion("psp", g_ip_discovery, g_ip_discovery.psp_index);
             arch::SerialWrite("\n");
+
+            // Pure read-only dynamic IP register base resolution (ZERO MMIO writes).
+            auto resolved = ResolveAmdIpBases(g_ip_discovery, probe_bytes, &g_ip_resolved);
+            if (resolved.has_value())
+            {
+                static constexpr const char* kSdmaLabels[kAmdIpMaxSdmaInstances] = {"sdma0", "sdma1", "sdma2", "sdma3"};
+                arch::SerialWrite("[hw-probe] amd_ip gen=");
+                arch::SerialWrite(AmdIpGfxGenName(g_ip_resolved.gfx_gen));
+                arch::SerialWrite(" bar5=");
+                arch::SerialWriteHex(probe_bytes);
+                LogResolvedIpBase("gc", g_ip_resolved.gc, probe_bytes);
+                for (u8 s = 0u; s < static_cast<u8>(kAmdIpMaxSdmaInstances); ++s)
+                    LogResolvedIpBase(kSdmaLabels[s], g_ip_resolved.sdma[s], probe_bytes);
+                LogResolvedIpBase("dcn", g_ip_resolved.dcn, probe_bytes);
+                LogResolvedIpBase("psp", g_ip_resolved.psp, probe_bytes);
+                LogResolvedIpBase("nbio", g_ip_resolved.nbio, probe_bytes);
+                LogResolvedIpBase("smuio", g_ip_resolved.smuio, probe_bytes);
+                arch::SerialWrite("\n");
+            }
         }
     }
 
@@ -703,6 +752,7 @@ void ResetStateForTest()
     g_cp_microcode_loaded = false;
     g_amd_safe_mode = false;
     g_ip_discovery = {};
+    g_ip_resolved = {};
 }
 #endif
 

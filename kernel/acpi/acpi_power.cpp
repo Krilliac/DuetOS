@@ -103,6 +103,51 @@ bool HasNamespaceSuffix(const char* suffix, bool allow_name)
     return false;
 }
 
+constinit AcpiPowerEventRoutingStats g_power_routing_stats{};
+constinit AcpiPowerRouteCallbacks g_power_route_callbacks{};
+constinit bool g_power_has_custom_callbacks = false;
+
+void DefaultKernelOnBattery(u8 /*query_code*/, void*)
+{
+    AcpiBatteryReading reading{};
+    (void)AcpiReadBattery(&reading);
+}
+
+void DefaultKernelOnAc(u8 /*query_code*/, void*)
+{
+    bool online = false;
+    (void)AcpiReadAcOnline(&online);
+}
+
+void DefaultKernelOnLid(u8 /*query_code*/, void*)
+{
+    bool open = false;
+    (void)AcpiReadLid(&open);
+}
+
+void DefaultKernelOnThermal(u8 /*query_code*/, void*)
+{
+    u32 deci_k = 0u;
+    (void)AcpiReadThermalZoneDeciK(&deci_k);
+}
+
+const AcpiPowerRouteCallbacks g_default_kernel_power_callbacks{
+    &DefaultKernelOnBattery,
+    &DefaultKernelOnAc,
+    &DefaultKernelOnLid,
+    &DefaultKernelOnThermal,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void AcpiPowerEcEventTrampoline(const EcQueryEvent& ev, void*)
+{
+    const AcpiPowerRouteCallbacks* cbs =
+        g_power_has_custom_callbacks ? &g_power_route_callbacks : &g_default_kernel_power_callbacks;
+    (void)AcpiPowerRouteEcEvent(ev, &g_power_routing_stats, cbs);
+}
+
 } // namespace
 
 bool AcpiReadBattery(AcpiBatteryReading* out)
@@ -306,6 +351,44 @@ bool AcpiBacklightSet(u32 level)
     return AmlEvaluate(path, &arg, 1, &r).has_value();
 }
 
+bool AcpiPowerInstallEcRouting(const AcpiPowerRouteCallbacks* callbacks)
+{
+    if (callbacks != nullptr)
+    {
+        g_power_route_callbacks = *callbacks;
+        g_power_has_custom_callbacks = true;
+    }
+    else
+    {
+        g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+        g_power_has_custom_callbacks = false;
+    }
+    return AcpiEcRegisterEventHandler("acpi/power", EcQueryEventKind::Unknown, /*match_all=*/true,
+                                      &AcpiPowerEcEventTrampoline, nullptr);
+}
+
+bool AcpiPowerUninstallEcRouting()
+{
+    g_power_has_custom_callbacks = false;
+    g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+    return AcpiEcUnregisterEventHandler("acpi/power");
+}
+
+AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats()
+{
+    return g_power_routing_stats;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void AcpiPowerResetRoutingForHostTest()
+{
+    (void)AcpiEcUnregisterEventHandler("acpi/power");
+    g_power_routing_stats = AcpiPowerEventRoutingStats{};
+    g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+    g_power_has_custom_callbacks = false;
+}
+#endif
+
 void AcpiPowerSelfTest()
 {
     // Verify pure _TMP deci-Kelvin and _BIX decode helpers deterministically.
@@ -338,6 +421,17 @@ void AcpiPowerSelfTest()
 
     if (have_bat && b.percent != 255 && b.percent > 100)
         core::PanicWithValue("acpi/power", "selftest: battery percent out of range", b.percent);
+
+    // Verify EC _Qxx -> power-action routing deterministically.
+    AcpiPowerEventRoutingStats rt{};
+    if (AcpiPowerRouteEcEvent(EcQueryEvent{0x30u, EcQueryEventKind::BatteryThreshold, 1ULL, true}, &rt) !=
+            AcpiPowerActionKind::RefreshBattery ||
+        AcpiPowerRouteEcEvent(EcQueryEvent{0x11u, EcQueryEventKind::BrightnessUp, 2ULL, true}, &rt) !=
+            AcpiPowerActionKind::StepBrightnessUp ||
+        rt.battery_refreshes != 1ULL || rt.brightness_up != 1ULL || rt.total_routed != 2ULL)
+    {
+        core::PanicWithValue("acpi/power", "selftest: EC power routing mismatch", rt.total_routed);
+    }
 
     arch::SerialWrite("[acpi/power] selftest PASS (battery=");
     arch::SerialWrite(have_bat ? "read" : "absent");

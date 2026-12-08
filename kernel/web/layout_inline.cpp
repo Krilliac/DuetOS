@@ -69,38 +69,73 @@ const Node* NearestElement(const Node* n)
     return n;
 }
 
-// Collect inline runs from `parent`'s inline subtree into `runs[]`
-// (bounded by `cap`); returns the count produced. Inline elements
-// contribute their text children carrying the element's own style.
-// display:none subtrees are skipped. (GAP: inline images.)
-u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedStyle* inheritedStyle,
-                      const char* inheritedHref, InlineRun* runs, u32 cap, u32 count, u32 depth)
+// One frame on the iterative inline-collection workstack (arena-allocated and
+// reclaimed by LayoutInline / LayoutInlineSiblings via Arena::Rewind).
+struct InlineWalkFrame
 {
-    // The `count >= cap` break below bounds the number of RUNS collected,
-    // not the descent: a deep chain of empty elements (<span><span>...)
-    // emits no runs at all, so `count` never grows and the recursion runs
-    // the full DOM depth — bounded only by Arena::kMaxNodes (4096), which a
-    // page can reach via JS appendChild. Guard the native stack too.
-    // GAP: text below the depth guard is not collected into runs, so it does
-    // not render — a visual degradation, never a fault.
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    const Node* nextChild = nullptr;
+    const ComputedStyle* style = nullptr;
+    const char* href = nullptr;
+};
+
+// Collect inline runs from `parent`'s inline subtree into `runs[]`
+// (bounded by `cap`); returns the count produced. Uses an iterative
+// arena-backed workstack (O(1) native C++ stack space) so deep inline chains
+// (e.g. >512 nested <span>s created via JS appendChild) collect all text runs
+// cleanly without approaching the kstack guard page. display:none subtrees are
+// skipped. (GAP: inline images.)
+u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedStyle* inheritedStyle,
+                      const char* inheritedHref, InlineRun* runs, u32 cap, u32 count)
+{
+    if (parent == nullptr || parent->firstChild == nullptr || count >= cap)
     {
         return count;
     }
-    for (const Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
+
+    const u32 mark = ctx.arena.BytesUsed();
+    const u32 avail = (ctx.arena.Capacity() > mark) ? (ctx.arena.Capacity() - mark) : 0u;
+    u32 stackCap = 1024u;
+    const u32 maxByBudget = avail / (static_cast<u32>(sizeof(InlineWalkFrame)) * 4u);
+    if (maxByBudget < stackCap)
     {
-        if (count >= cap)
+        stackCap = maxByBudget;
+    }
+    if (stackCap < 16u)
+    {
+        stackCap = 16u;
+    }
+    InlineWalkFrame* stack = ArenaArray<InlineWalkFrame>(ctx.arena, stackCap);
+    if (stack == nullptr)
+    {
+        ctx.arena.Rewind(mark);
+        return count;
+    }
+
+    constexpr u32 kMaxInlineWalkSteps = 16384u;
+    u32 steps = 0;
+    u32 top = 0;
+    stack[top++] = InlineWalkFrame{parent->firstChild, inheritedStyle, inheritedHref};
+
+    while (top > 0u && count < cap && steps < kMaxInlineWalkSteps)
+    {
+        InlineWalkFrame& f = stack[top - 1u];
+        const Node* c = f.nextChild;
+        if (c == nullptr)
         {
-            break;
+            --top;
+            continue;
         }
+        f.nextChild = c->nextSibling;
+        ++steps;
+
         if (c->kind == NodeKind::Text)
         {
             if (c->text != nullptr && c->text[0] != '\0')
             {
                 runs[count].text = c->text;
                 runs[count].len = static_cast<u32>(duetos::core::StrLen(c->text));
-                runs[count].style = inheritedStyle;
-                runs[count].href = inheritedHref;
+                runs[count].style = f.style;
+                runs[count].href = f.href;
                 // Hit-test back-ref: the nearest element ancestor of this
                 // text node owns the run (nullptr for anonymous content).
                 runs[count].node = NearestElement(c->parent);
@@ -114,7 +149,7 @@ u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedSt
             {
                 continue;
             }
-            const ComputedStyle* childStyle = (cs != nullptr) ? cs : inheritedStyle;
+            const ComputedStyle* childStyle = (cs != nullptr) ? cs : f.style;
             // An inline <a href> in the descent sets the link for its
             // subtree; a nested <a> (illegal HTML, but be defensive) just
             // shadows the outer one. Non-anchor elements keep the
@@ -122,11 +157,16 @@ u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedSt
             const char* childHref = AnchorHref(c);
             if (childHref == nullptr)
             {
-                childHref = inheritedHref;
+                childHref = f.href;
             }
-            count = CollectInlineRuns(ctx, c, childStyle, childHref, runs, cap, count, depth + 1);
+            if (c->firstChild != nullptr && top < stackCap)
+            {
+                stack[top++] = InlineWalkFrame{c->firstChild, childStyle, childHref};
+            }
         }
     }
+
+    ctx.arena.Rewind(mark);
     return count;
 }
 
@@ -143,9 +183,29 @@ struct LineFrag
 
 // Flush the accumulated line fragments at vertical `y`, applying `align`
 // across [contentX, contentX+contentW). `lineW` is the used width.
+// Per CSS Text §7.1, `text-align: justify` distributes leftover width across
+// inter-fragment gaps on wrapped (non-last) lines with >= 2 fragments while
+// leaving the final/forced-break line left-aligned.
 void FlushLine(LayoutCtx& ctx, LineFrag* frags, u32 nFrags, i32 contentX, i32 contentW, i32 lineW, i32 y,
-               TextAlign align)
+               TextAlign align, bool isLastLine)
 {
+    if (align == TextAlign::Justify && !isLastLine && nFrags >= 2u)
+    {
+        const LineFrag& lastF = frags[nFrags - 1u];
+        const i32 inkEnd = SatAdd(lastF.x, lastF.w);
+        const i32 extra = SatSub(contentW, inkEnd);
+        if (extra > 0)
+        {
+            const i64 gaps = static_cast<i64>(nFrags - 1u);
+            for (u32 i = 0; i < nFrags; ++i)
+            {
+                const LineFrag& f = frags[i];
+                const i32 fragShift = ClampLayoutPx((static_cast<i64>(extra) * static_cast<i64>(i)) / gaps);
+                EmitTextRun(ctx, *f.run, f.start, f.len, SatAdd(contentX, SatAdd(f.x, fragShift)), y);
+            }
+            return;
+        }
+    }
     i32 shift = 0;
     if (align == TextAlign::Center)
     {
@@ -214,9 +274,8 @@ u32 CollectInlineSiblings(const LayoutCtx& ctx, const ComputedStyle* inheritedSt
             {
                 childHref = inheritedHref;
             }
-            // Sibling slice: each inline element begins a fresh descent, so
-            // this is depth 0 for CollectInlineRuns' own guard.
-            count = CollectInlineRuns(ctx, c, childStyle, childHref, runs, cap, count, 0);
+            // Sibling slice: collect each inline element's subtree iteratively.
+            count = CollectInlineRuns(ctx, c, childStyle, childHref, runs, cap, count);
         }
     }
     return count;
@@ -256,13 +315,13 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
     };
     refreshBand(0);
 
-    auto finishLine = [&]()
+    auto finishLine = [&](bool isLastLine)
     {
         if (lineHeight == 0)
         {
             lineHeight = LineHeightPx(parentStyle);
         }
-        FlushLine(ctx, frags, nFrags, lineLeft, ClampNonNegPx(SatSub(lineRight, lineLeft)), penX, y, align);
+        FlushLine(ctx, frags, nFrags, lineLeft, ClampNonNegPx(SatSub(lineRight, lineLeft)), penX, y, align, isLastLine);
         y = SatAdd(y, lineHeight);
         penX = 0;
         nFrags = 0;
@@ -275,6 +334,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
         const InlineRun& run = runs[ri];
         const ComputedStyle& rs = *run.style;
         const bool pre = (rs.whiteSpace == WhiteSpace::Pre);
+        const bool nowrap = (rs.whiteSpace == WhiteSpace::Nowrap);
         const i32 rlh = LineHeightPx(rs);
         if (rlh > lineHeight)
         {
@@ -309,27 +369,27 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 if (i < run.len && run.text[i] == '\n')
                 {
                     ++i; // consume newline
-                    finishLine();
+                    finishLine(true);
                     lineHeight = rlh;
                     refreshBand(lineHeight);
                 }
                 continue;
             }
 
-            // Normal white-space: skip runs of whitespace (collapse to a
-            // single advance only when a word already sits on the line).
+            // Normal / nowrap white-space: skip runs of whitespace (collapse to
+            // a single advance only when a word already sits on the line).
             if (IsWhitespaceByte(run.text[i]))
             {
                 while (i < run.len && IsWhitespaceByte(run.text[i]))
                 {
                     ++i;
                 }
-                if (nFrags > 0 && i < run.len)
+                if (nFrags > 0 && (i < run.len || (nowrap && ri + 1u < nRuns)))
                 {
-                    // A single inter-word space, if it fits; otherwise the
-                    // next word's fit check will wrap.
+                    // A single inter-word space: always advance under `nowrap`,
+                    // else advance only if it fits so the next word wraps cleanly.
                     const i32 spaceW = ctx.metrics.AdvanceFor(1, rs.fontSize);
-                    if (SatAdd(penX, spaceW) <= lineAvailW)
+                    if (nowrap || SatAdd(penX, spaceW) <= lineAvailW)
                     {
                         penX = SatAdd(penX, spaceW);
                     }
@@ -346,17 +406,17 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             const u32 wordLen = wordEnd - i;
             const i32 wordW = ctx.metrics.AdvanceFor(wordLen, rs.fontSize);
 
-            if (SatAdd(penX, wordW) > lineAvailW && penX > 0)
+            if (!nowrap && SatAdd(penX, wordW) > lineAvailW && penX > 0)
             {
                 // Doesn't fit and the line isn't empty: wrap first.
-                finishLine();
+                finishLine(false);
                 lineHeight = rlh;
                 refreshBand(lineHeight);
             }
 
             // If an empty line is narrowed by floats and even this word won't
             // fit, drop past the encroaching float(s) until it fits or floats clear.
-            if (penX == 0)
+            if (!nowrap && penX == 0)
             {
                 for (u32 dropGuard = 0; dropGuard <= ctx.floatCount; ++dropGuard)
                 {
@@ -378,9 +438,9 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             }
 
             const i32 curLineAvailW = ClampNonNegPx(SatSub(lineRight, lineLeft));
-            if (wordW <= curLineAvailW)
+            if (nowrap || wordW <= curLineAvailW)
             {
-                // Whole word fits on a (possibly fresh) line.
+                // Whole word fits on a (possibly fresh) line (or nowrap forbids breaking).
                 if (nFrags < kMaxFragsPerLine)
                 {
                     frags[nFrags] = LineFrag{&run, i, wordLen, penX, wordW};
@@ -410,7 +470,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     }
                     if (penX > 0)
                     {
-                        finishLine();
+                        finishLine(false);
                         lineHeight = rlh;
                         refreshBand(lineHeight);
                     }
@@ -424,7 +484,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     chunkStart += take;
                     if (chunkStart < wordEnd)
                     {
-                        finishLine();
+                        finishLine(false);
                         lineHeight = rlh;
                         refreshBand(lineHeight);
                     }
@@ -436,7 +496,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
 
     if (nFrags > 0 || penX > 0)
     {
-        finishLine();
+        finishLine(true);
     }
 
     return y;
@@ -469,7 +529,7 @@ i32 LayoutInline(LayoutCtx& ctx, const Node* parent, const ComputedStyle& parent
         {
             selfHref = parentHref;
         }
-        const u32 nRuns = CollectInlineRuns(ctx, parent, &parentStyle, selfHref, runs, kMaxRuns, 0, 0);
+        const u32 nRuns = CollectInlineRuns(ctx, parent, &parentStyle, selfHref, runs, kMaxRuns, 0);
         if (nRuns != 0)
         {
             result = LayInlineRuns(ctx, runs, nRuns, parentStyle, contentX, contentW, originY);

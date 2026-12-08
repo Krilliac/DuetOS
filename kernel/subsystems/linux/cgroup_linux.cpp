@@ -26,6 +26,8 @@ namespace
 inline constexpr i64 kErrNoEnt = -2;
 inline constexpr i64 kErrSrch = -3;
 inline constexpr i64 kErrBadf = -9;
+inline constexpr i64 kErrAgain = -11;
+inline constexpr i64 kErrNoMem = -12;
 inline constexpr i64 kErrAcces = -13;
 inline constexpr i64 kErrFault = -14;
 inline constexpr i64 kErrExist = -17;
@@ -34,6 +36,7 @@ inline constexpr i64 kErrIsDir = -21;
 inline constexpr i64 kErrInval = -22;
 inline constexpr i64 kErrNFile = -23;
 inline constexpr i64 kErrMFile = -24;
+inline constexpr i64 kErrNoSpc = -28;
 inline constexpr i64 kErrRange = -34;
 inline constexpr i64 kErrNameTooLong = -36;
 
@@ -73,6 +76,7 @@ struct CgroupLinuxSpinLock
 };
 
 constinit CgroupLinuxSpinLock g_getdents_lock = {};
+constinit CgroupLinuxSpinLock g_ext_lock = {};
 
 class CgroupLinuxLockGuard
 {
@@ -111,6 +115,7 @@ class CgroupLinuxLockGuard
 };
 #else
 constinit sync::SpinLock g_getdents_lock = {};
+constinit sync::SpinLock g_ext_lock = {};
 using CgroupLinuxLockGuard = sync::SpinLockGuard;
 #endif
 
@@ -118,6 +123,80 @@ using CgroupLinuxLockGuard = sync::SpinLockGuard;
 constinit proc::cgroup::CgroupFsDirEntry g_getdents_entries[proc::cgroup::kCgroupFsMaxDirEntries] = {};
 constinit proc::cgroup::CgroupTable g_selftest_table = {};
 constinit proc::cgroup::CgroupFsDirEntry g_selftest_dir_entries[proc::cgroup::kCgroupFsMaxDirEntries] = {};
+
+enum class ExtControlFile : u8
+{
+    None = 0,
+    MemoryEvents = 1,
+    PidsEvents = 2,
+    IoMax = 3,
+};
+
+struct CgroupExtendedState
+{
+    LinuxCgroupMemoryEvents mem_events;
+    LinuxCgroupPidsEvents pids_events;
+    LinuxCgroupIoRule io_rules[kLinuxCgroupIoMaxRules];
+};
+
+constinit CgroupExtendedState g_ext_states[proc::cgroup::kCgroupMaxNodes] = {};
+
+inline constexpr u64 kMaxU64Val = 0xFFFFFFFFFFFFFFFFULL;
+inline constexpr u64 kMaxU32Val = 0xFFFFFFFFULL;
+
+struct ExtSliceWriter
+{
+    char* dst;
+    usize dst_cap;
+    u64 offset;
+    u64 total;
+    usize written;
+
+    void PutChar(char ch)
+    {
+        if (dst != nullptr && total >= offset && written < dst_cap)
+        {
+            dst[written] = ch;
+            ++written;
+        }
+        ++total;
+    }
+
+    void PutStr(const char* s)
+    {
+        if (s == nullptr)
+        {
+            return;
+        }
+        for (usize i = 0u; s[i] != '\0'; ++i)
+        {
+            PutChar(s[i]);
+        }
+    }
+
+    void PutU64(u64 val)
+    {
+        char digits[24];
+        u32 n = 0u;
+        if (val == 0ULL)
+        {
+            digits[n++] = '0';
+        }
+        else
+        {
+            while (val > 0ULL && n < static_cast<u32>(sizeof(digits)))
+            {
+                digits[n++] = static_cast<char>('0' + static_cast<u8>(val % 10ULL));
+                val /= 10ULL;
+            }
+        }
+        while (n > 0u)
+        {
+            --n;
+            PutChar(digits[n]);
+        }
+    }
+};
 
 constexpr u32 LinuxOpenStatusFlags(u64 flags)
 {
@@ -405,6 +484,517 @@ u32 PackDirent64Record(u8* dst, u64 dst_cap, u64 d_ino, i64 d_off, u8 d_type, co
     return rec_len;
 }
 
+i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, usize len);
+
+void ResetExtStateForId(u32 cgroup_id)
+{
+    if (cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    g_ext_states[cgroup_id] = CgroupExtendedState{};
+}
+
+bool SliceEqLocal(const char* s, usize len, const char* lit)
+{
+    if (s == nullptr || lit == nullptr)
+    {
+        return false;
+    }
+    for (usize i = 0u; i < len; ++i)
+    {
+        if (lit[i] == '\0' || s[i] != lit[i])
+        {
+            return false;
+        }
+    }
+    return lit[len] == '\0';
+}
+
+bool ParseStrictDecU64(const char* s, usize len, u64 max_val, u64* out_val, i64* out_err)
+{
+    if (s == nullptr || len == 0u || out_val == nullptr || out_err == nullptr)
+    {
+        if (out_err != nullptr)
+        {
+            *out_err = kErrInval;
+        }
+        return false;
+    }
+    u64 acc = 0ULL;
+    for (usize i = 0u; i < len; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            *out_err = kErrInval;
+            return false;
+        }
+        const u64 d = static_cast<u64>(static_cast<u8>(s[i]) - static_cast<u8>('0'));
+        if (max_val < d || (max_val - d) / 10ULL < acc)
+        {
+            *out_err = kErrRange;
+            return false;
+        }
+        acc = acc * 10ULL + d;
+    }
+    *out_val = acc;
+    *out_err = 0;
+    return true;
+}
+
+bool SplitExtendedControlFile(const char* rel_path, char (&out_parent)[proc::cgroup::kCgroupFsMaxPath],
+                              ExtControlFile* out_kind)
+{
+    if (rel_path == nullptr || out_kind == nullptr)
+    {
+        return false;
+    }
+    *out_kind = ExtControlFile::None;
+    const usize len = StrLenBounded(rel_path, proc::cgroup::kCgroupFsMaxPath);
+    if (len == 0u || len >= proc::cgroup::kCgroupFsMaxPath || rel_path[len - 1u] == '/')
+    {
+        return false;
+    }
+    usize slash = 0u;
+    bool has_slash = false;
+    for (usize i = 0u; i < len; ++i)
+    {
+        if (rel_path[i] == '/')
+        {
+            slash = i;
+            has_slash = true;
+        }
+    }
+    const char* leaf = has_slash ? (rel_path + slash + 1u) : rel_path;
+    ExtControlFile kind = ExtControlFile::None;
+    if (StrEqLocal(leaf, "memory.events"))
+    {
+        kind = ExtControlFile::MemoryEvents;
+    }
+    else if (StrEqLocal(leaf, "pids.events"))
+    {
+        kind = ExtControlFile::PidsEvents;
+    }
+    else if (StrEqLocal(leaf, "io.max"))
+    {
+        kind = ExtControlFile::IoMax;
+    }
+    else
+    {
+        return false;
+    }
+    if (!has_slash || slash == 0u)
+    {
+        out_parent[0] = '/';
+        out_parent[1] = '\0';
+    }
+    else
+    {
+        for (usize i = 0u; i < slash; ++i)
+        {
+            out_parent[i] = rel_path[i];
+        }
+        out_parent[slash] = '\0';
+    }
+    *out_kind = kind;
+    return true;
+}
+
+bool ResolveExtendedControlFile(const char* rel_path, ExtControlFile* out_kind, u32* out_cgroup_id)
+{
+    char parent_rel[proc::cgroup::kCgroupFsMaxPath];
+    ExtControlFile kind = ExtControlFile::None;
+    if (!SplitExtendedControlFile(rel_path, parent_rel, &kind))
+    {
+        return false;
+    }
+    proc::cgroup::CgroupFsResolvedPath parent_res{};
+    if (proc::cgroup::CgroupFsResolvePath(nullptr, parent_rel, &parent_res) != 0 ||
+        parent_res.type != proc::cgroup::CgroupFsNodeType::Directory ||
+        parent_res.cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return false;
+    }
+    if (out_kind != nullptr)
+    {
+        *out_kind = kind;
+    }
+    if (out_cgroup_id != nullptr)
+    {
+        *out_cgroup_id = parent_res.cgroup_id;
+    }
+    return true;
+}
+
+void SerializeExtendedControlFileLocked(u32 cgroup_id, ExtControlFile kind, ExtSliceWriter& w)
+{
+    const CgroupExtendedState& st = g_ext_states[cgroup_id];
+    switch (kind)
+    {
+    case ExtControlFile::MemoryEvents:
+        w.PutStr("low ");
+        w.PutU64(st.mem_events.low);
+        w.PutStr("\nhigh ");
+        w.PutU64(st.mem_events.high);
+        w.PutStr("\nmax ");
+        w.PutU64(st.mem_events.max);
+        w.PutStr("\noom ");
+        w.PutU64(st.mem_events.oom);
+        w.PutStr("\noom_kill ");
+        w.PutU64(st.mem_events.oom_kill);
+        w.PutChar('\n');
+        break;
+
+    case ExtControlFile::PidsEvents:
+        w.PutStr("max ");
+        w.PutU64(st.pids_events.max);
+        w.PutChar('\n');
+        break;
+
+    case ExtControlFile::IoMax:
+        for (u32 i = 0u; i < kLinuxCgroupIoMaxRules; ++i)
+        {
+            const LinuxCgroupIoRule& r = st.io_rules[i];
+            if (!r.in_use)
+            {
+                continue;
+            }
+            w.PutU64(static_cast<u64>(r.dev_major));
+            w.PutChar(':');
+            w.PutU64(static_cast<u64>(r.dev_minor));
+            w.PutStr(" rbps=");
+            if (r.rbps == kLinuxCgroupIoUnlimited)
+            {
+                w.PutStr("max");
+            }
+            else
+            {
+                w.PutU64(r.rbps);
+            }
+            w.PutStr(" wbps=");
+            if (r.wbps == kLinuxCgroupIoUnlimited)
+            {
+                w.PutStr("max");
+            }
+            else
+            {
+                w.PutU64(r.wbps);
+            }
+            w.PutStr(" riops=");
+            if (r.riops == kLinuxCgroupIoUnlimited)
+            {
+                w.PutStr("max");
+            }
+            else
+            {
+                w.PutU64(r.riops);
+            }
+            w.PutStr(" wiops=");
+            if (r.wiops == kLinuxCgroupIoUnlimited)
+            {
+                w.PutStr("max");
+            }
+            else
+            {
+                w.PutU64(r.wiops);
+            }
+            w.PutChar('\n');
+        }
+        break;
+
+    case ExtControlFile::None:
+        break;
+    }
+}
+
+u64 MeasureExtendedControlFileSize(u32 cgroup_id, ExtControlFile kind)
+{
+    ExtSliceWriter w{};
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    SerializeExtendedControlFileLocked(cgroup_id, kind, w);
+    return w.total;
+}
+
+i64 ReadExtendedControlFile(u32 cgroup_id, ExtControlFile kind, u64 offset, char* dst, usize count)
+{
+    ExtSliceWriter w{};
+    w.dst = dst;
+    w.dst_cap = count;
+    w.offset = offset;
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    SerializeExtendedControlFileLocked(cgroup_id, kind, w);
+    return static_cast<i64>(w.written);
+}
+
+bool FillExtendedStatBuffer(u32 cgroup_id, ExtControlFile kind, u8* out_stat_144)
+{
+    if (out_stat_144 == nullptr || kind == ExtControlFile::None)
+    {
+        return false;
+    }
+    const bool writable = (kind == ExtControlFile::IoMax);
+    const u32 perm = writable ? proc::cgroup::kCgroupFsModeRwFile : proc::cgroup::kCgroupFsModeRoFile;
+    const u64 ino_tag = 0x40ULL + static_cast<u64>(kind);
+    const u64 st_ino = kCgroupFileInoBase + (static_cast<u64>(cgroup_id) << 8u) + ino_tag;
+    const u64 sz = MeasureExtendedControlFileSize(cgroup_id, kind);
+    FillStatRaw(out_stat_144, st_ino, 1ULL, kStatModeReg | perm, sz);
+    return true;
+}
+
+bool NextExtToken(const char* data, usize len, usize* cursor, const char** out_tok, usize* out_len)
+{
+    usize pos = *cursor;
+    while (pos < len && IsAsciiSpaceLocal(data[pos]))
+    {
+        ++pos;
+    }
+    if (pos >= len)
+    {
+        *cursor = pos;
+        return false;
+    }
+    const usize start = pos;
+    while (pos < len && !IsAsciiSpaceLocal(data[pos]))
+    {
+        ++pos;
+    }
+    *out_tok = data + start;
+    *out_len = pos - start;
+    *cursor = pos;
+    return true;
+}
+
+i64 ApplyIoMaxWrite(u32 cgroup_id, const char* data, usize len)
+{
+    if (cgroup_id >= proc::cgroup::kCgroupMaxNodes || data == nullptr || len == 0u ||
+        len > static_cast<usize>(proc::cgroup::kCgroupFsMaxWriteLen))
+    {
+        return kErrInval;
+    }
+    for (usize i = 0u; i < len; ++i)
+    {
+        const u8 b = static_cast<u8>(data[i]);
+        if (b == 0u || b == 0x7Fu || (b < 0x20u && !IsAsciiSpaceLocal(data[i])))
+        {
+            return kErrInval;
+        }
+    }
+
+    usize cursor = 0u;
+    const char* dev_tok = nullptr;
+    usize dev_len = 0u;
+    if (!NextExtToken(data, len, &cursor, &dev_tok, &dev_len))
+    {
+        return kErrInval;
+    }
+
+    // Parse "<major>:<minor>".
+    usize colon = dev_len;
+    for (usize i = 0u; i < dev_len; ++i)
+    {
+        if (dev_tok[i] == ':')
+        {
+            if (colon != dev_len)
+            {
+                return kErrInval;
+            }
+            colon = i;
+        }
+    }
+    if (colon == 0u || colon + 1u >= dev_len)
+    {
+        return kErrInval;
+    }
+    u64 major_u64 = 0ULL;
+    u64 minor_u64 = 0ULL;
+    i64 err = 0;
+    if (!ParseStrictDecU64(dev_tok, colon, kMaxU32Val, &major_u64, &err))
+    {
+        return err;
+    }
+    if (!ParseStrictDecU64(dev_tok + colon + 1u, dev_len - (colon + 1u), kMaxU32Val, &minor_u64, &err))
+    {
+        return err;
+    }
+
+    bool set_rbps = false;
+    bool set_wbps = false;
+    bool set_riops = false;
+    bool set_wiops = false;
+    u64 val_rbps = kLinuxCgroupIoUnlimited;
+    u64 val_wbps = kLinuxCgroupIoUnlimited;
+    u64 val_riops = kLinuxCgroupIoUnlimited;
+    u64 val_wiops = kLinuxCgroupIoUnlimited;
+
+    const char* kv_tok = nullptr;
+    usize kv_len = 0u;
+    u32 kv_count = 0u;
+    while (NextExtToken(data, len, &cursor, &kv_tok, &kv_len))
+    {
+        usize eq = kv_len;
+        for (usize i = 0u; i < kv_len; ++i)
+        {
+            if (kv_tok[i] == '=')
+            {
+                eq = i;
+                break;
+            }
+        }
+        if (eq == 0u || eq + 1u >= kv_len)
+        {
+            return kErrInval;
+        }
+        const char* val_s = kv_tok + eq + 1u;
+        const usize val_len = kv_len - (eq + 1u);
+        u64 parsed = kLinuxCgroupIoUnlimited;
+        if (!SliceEqLocal(val_s, val_len, "max"))
+        {
+            if (!ParseStrictDecU64(val_s, val_len, kMaxU64Val - 1ULL, &parsed, &err))
+            {
+                return err;
+            }
+        }
+        if (SliceEqLocal(kv_tok, eq, "rbps"))
+        {
+            if (set_rbps)
+            {
+                return kErrInval;
+            }
+            set_rbps = true;
+            val_rbps = parsed;
+        }
+        else if (SliceEqLocal(kv_tok, eq, "wbps"))
+        {
+            if (set_wbps)
+            {
+                return kErrInval;
+            }
+            set_wbps = true;
+            val_wbps = parsed;
+        }
+        else if (SliceEqLocal(kv_tok, eq, "riops"))
+        {
+            if (set_riops)
+            {
+                return kErrInval;
+            }
+            set_riops = true;
+            val_riops = parsed;
+        }
+        else if (SliceEqLocal(kv_tok, eq, "wiops"))
+        {
+            if (set_wiops)
+            {
+                return kErrInval;
+            }
+            set_wiops = true;
+            val_wiops = parsed;
+        }
+        else
+        {
+            return kErrInval;
+        }
+        ++kv_count;
+    }
+    if (kv_count == 0u)
+    {
+        return kErrInval;
+    }
+
+    const u32 dev_major = static_cast<u32>(major_u64);
+    const u32 dev_minor = static_cast<u32>(minor_u64);
+
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    LinuxCgroupIoRule* rules = g_ext_states[cgroup_id].io_rules;
+    LinuxCgroupIoRule* slot = nullptr;
+    for (u32 i = 0u; i < kLinuxCgroupIoMaxRules; ++i)
+    {
+        if (rules[i].in_use && rules[i].dev_major == dev_major && rules[i].dev_minor == dev_minor)
+        {
+            slot = &rules[i];
+            break;
+        }
+        if (!rules[i].in_use && slot == nullptr)
+        {
+            slot = &rules[i];
+        }
+    }
+    if (slot == nullptr)
+    {
+        return kErrNoSpc;
+    }
+    if (!slot->in_use)
+    {
+        *slot = LinuxCgroupIoRule{
+            .in_use = true,
+            .dev_major = dev_major,
+            .dev_minor = dev_minor,
+            .rbps = kLinuxCgroupIoUnlimited,
+            .wbps = kLinuxCgroupIoUnlimited,
+            .riops = kLinuxCgroupIoUnlimited,
+            .wiops = kLinuxCgroupIoUnlimited,
+            .throttled_ops = 0ULL,
+        };
+    }
+    if (set_rbps)
+    {
+        slot->rbps = val_rbps;
+    }
+    if (set_wbps)
+    {
+        slot->wbps = val_wbps;
+    }
+    if (set_riops)
+    {
+        slot->riops = val_riops;
+    }
+    if (set_wiops)
+    {
+        slot->wiops = val_wiops;
+    }
+    if (slot->rbps == kLinuxCgroupIoUnlimited && slot->wbps == kLinuxCgroupIoUnlimited &&
+        slot->riops == kLinuxCgroupIoUnlimited && slot->wiops == kLinuxCgroupIoUnlimited)
+    {
+        *slot = LinuxCgroupIoRule{};
+    }
+    return static_cast<i64>(len);
+}
+
+void RecordPidsMaxEventChain(u32 cgroup_id)
+{
+    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+    u32 chain_len = 0u;
+    u32 cur = cgroup_id;
+    for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
+    {
+        if (cur >= proc::cgroup::kCgroupMaxNodes)
+        {
+            break;
+        }
+        proc::cgroup::CgroupNodeSnapshot snap{};
+        if (!proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
+        {
+            break;
+        }
+        chain[chain_len++] = cur;
+        if (cur == proc::cgroup::kCgroupRootId)
+        {
+            break;
+        }
+        cur = snap.parent_id;
+    }
+    if (chain_len == 0u)
+    {
+        return;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < chain_len; ++i)
+    {
+        ++g_ext_states[chain[i]].pids_events.max;
+    }
+}
+
 i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, usize len)
 {
     if (len == 0u)
@@ -414,6 +1004,17 @@ i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, us
     if (kernel_src == nullptr || len > static_cast<usize>(proc::cgroup::kCgroupFsMaxWriteLen))
     {
         return kErrInval;
+    }
+
+    ExtControlFile ext_kind = ExtControlFile::None;
+    u32 ext_cg_id = proc::cgroup::kCgroupInvalidId;
+    if (ResolveExtendedControlFile(rel_path, &ext_kind, &ext_cg_id))
+    {
+        if (ext_kind == ExtControlFile::IoMax)
+        {
+            return ApplyIoMaxWrite(ext_cg_id, kernel_src, len);
+        }
+        return kErrAcces; // memory.events and pids.events are read-only
     }
 
     proc::cgroup::CgroupFsResolvedPath resolved{};
@@ -442,7 +1043,12 @@ i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, us
         {
             return kErrSrch;
         }
-        return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
+        const i64 wr_rc = proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
+        if (wr_rc == kErrAgain)
+        {
+            RecordPidsMaxEventChain(resolved.cgroup_id);
+        }
+        return wr_rc;
     }
 
     return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
@@ -574,7 +1180,18 @@ i64 LinuxCgroupOpen(core::Process* p, const char* canon_path, u64 flags)
     const i64 stat_rc = proc::cgroup::CgroupFsStat(nullptr, rel_path, &st);
     if (stat_rc != 0)
     {
-        if (stat_rc == kErrNoEnt && wants_creat)
+        ExtControlFile ext_kind = ExtControlFile::None;
+        u32 ext_cg_id = proc::cgroup::kCgroupInvalidId;
+        if (stat_rc == kErrNoEnt && ResolveExtendedControlFile(rel_path, &ext_kind, &ext_cg_id))
+        {
+            st.type = proc::cgroup::CgroupFsNodeType::File;
+            st.control_file = proc::cgroup::CgroupFsControlFile::None;
+            st.cgroup_id = ext_cg_id;
+            st.writable = (ext_kind == ExtControlFile::IoMax);
+            st.mode = st.writable ? proc::cgroup::kCgroupFsModeRwFile : proc::cgroup::kCgroupFsModeRoFile;
+            st.size = static_cast<u32>(MeasureExtendedControlFileSize(ext_cg_id, ext_kind));
+        }
+        else if (stat_rc == kErrNoEnt && wants_creat)
         {
             if (!can_mutate)
             {
@@ -582,7 +1199,10 @@ i64 LinuxCgroupOpen(core::Process* p, const char* canon_path, u64 flags)
             }
             return kErrAcces;
         }
-        return stat_rc;
+        else
+        {
+            return stat_rc;
+        }
     }
 
     if (wants_creat && wants_excl)
@@ -675,7 +1295,15 @@ i64 LinuxCgroupRmdir(core::Process* p, const char* canon_path)
     {
         return path_rc;
     }
-    return proc::cgroup::CgroupFsRmdir(nullptr, rel_path);
+    proc::cgroup::CgroupFsResolvedPath pre_res{};
+    const bool had_id = (proc::cgroup::CgroupFsResolvePath(nullptr, rel_path, &pre_res) == 0 &&
+                         pre_res.type == proc::cgroup::CgroupFsNodeType::Directory);
+    const i64 rm_rc = proc::cgroup::CgroupFsRmdir(nullptr, rel_path);
+    if (rm_rc == 0 && had_id)
+    {
+        ResetExtStateForId(pre_res.cgroup_id);
+    }
+    return rm_rc;
 }
 
 bool LinuxCgroupFillStatBuffer(const proc::cgroup::CgroupFsStatInfo& info, u8* out_stat_144)
@@ -711,6 +1339,12 @@ i64 LinuxCgroupStatToBuf(const char* canon_path, u8* out_stat_144)
     const i64 rc = proc::cgroup::CgroupFsStat(nullptr, rel_path, &info);
     if (rc != 0)
     {
+        ExtControlFile ext_kind = ExtControlFile::None;
+        u32 ext_cg_id = proc::cgroup::kCgroupInvalidId;
+        if (rc == kErrNoEnt && ResolveExtendedControlFile(rel_path, &ext_kind, &ext_cg_id))
+        {
+            return FillExtendedStatBuffer(ext_cg_id, ext_kind, out_stat_144) ? 0 : kErrInval;
+        }
         return rc;
     }
     return LinuxCgroupFillStatBuffer(info, out_stat_144) ? 0 : kErrInval;
@@ -738,6 +1372,12 @@ i64 LinuxCgroupFstatToBuf(const core::Process::LinuxFd& snap, u8* out_stat_144)
     }
     if (rc == kErrNoEnt)
     {
+        ExtControlFile ext_kind = ExtControlFile::None;
+        u32 ext_cg_id = proc::cgroup::kCgroupInvalidId;
+        if (ResolveExtendedControlFile(rel_path, &ext_kind, &ext_cg_id))
+        {
+            return FillExtendedStatBuffer(ext_cg_id, ext_kind, out_stat_144) ? 0 : kErrInval;
+        }
         // Open descriptor whose backing cgroup directory was removed: keep
         // fstat(2) POSIX-valid with st_nlink == 0.
         const bool is_dir = (snap.vfs_subkind == kLinuxCgroupSubkindDir);
@@ -813,6 +1453,13 @@ i64 LinuxCgroupReadKernel(const core::Process::LinuxFd& snap, u64 offset, void* 
         return kErrInval;
     }
     const u64 to_read = (count > kCgroupMaxReadChunk) ? kCgroupMaxReadChunk : count;
+    ExtControlFile ext_kind = ExtControlFile::None;
+    u32 ext_cg_id = proc::cgroup::kCgroupInvalidId;
+    if (ResolveExtendedControlFile(rel_path, &ext_kind, &ext_cg_id))
+    {
+        return ReadExtendedControlFile(ext_cg_id, ext_kind, offset, static_cast<char*>(kernel_dst),
+                                       static_cast<usize>(to_read));
+    }
     return proc::cgroup::CgroupFsRead(nullptr, rel_path, offset, static_cast<char*>(kernel_dst),
                                       static_cast<usize>(to_read));
 }
@@ -1085,7 +1732,186 @@ bool LinuxCgroupAttachChildOnFork(u32 parent_pid, u32 child_pid)
         return true;
     }
     const proc::cgroup::CgroupStatus st = proc::cgroup::CgroupForkPid(parent_pid, child_pid);
+    if (st == proc::cgroup::CgroupStatus::PidsLimitExceeded)
+    {
+        const u32 cg_id = proc::cgroup::CgroupLookupPid(parent_pid);
+        if (cg_id != proc::cgroup::kCgroupInvalidId)
+        {
+            RecordPidsMaxEventChain(cg_id);
+        }
+        return false;
+    }
     return st == proc::cgroup::CgroupStatus::Ok || st == proc::cgroup::CgroupStatus::NotFound;
+}
+
+void LinuxCgroupResetExtendedStateForTest()
+{
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < proc::cgroup::kCgroupMaxNodes; ++i)
+    {
+        g_ext_states[i] = CgroupExtendedState{};
+    }
+}
+
+i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pressure)
+{
+    bool high_hit = false;
+    const proc::cgroup::CgroupStatus st = proc::cgroup::CgroupChargeMemory(cgroup_id, bytes, &high_hit);
+    if (out_high_pressure != nullptr)
+    {
+        *out_high_pressure = high_hit;
+    }
+    if (st == proc::cgroup::CgroupStatus::Ok)
+    {
+        if (high_hit)
+        {
+            u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+            u32 chain_len = 0u;
+            u32 cur = cgroup_id;
+            for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
+            {
+                proc::cgroup::CgroupNodeSnapshot snap{};
+                if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
+                {
+                    break;
+                }
+                chain[chain_len++] = cur;
+                if (cur == proc::cgroup::kCgroupRootId)
+                {
+                    break;
+                }
+                cur = snap.parent_id;
+            }
+            if (chain_len > 0u)
+            {
+                CgroupLinuxLockGuard guard(g_ext_lock);
+                for (u32 i = 0u; i < chain_len; ++i)
+                {
+                    ++g_ext_states[chain[i]].mem_events.high;
+                }
+            }
+        }
+        return 0;
+    }
+    if (st == proc::cgroup::CgroupStatus::MemoryLimitExceeded)
+    {
+        u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+        u32 chain_len = 0u;
+        u32 cur = cgroup_id;
+        for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
+        {
+            proc::cgroup::CgroupNodeSnapshot snap{};
+            if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
+            {
+                break;
+            }
+            chain[chain_len++] = cur;
+            if (cur == proc::cgroup::kCgroupRootId)
+            {
+                break;
+            }
+            cur = snap.parent_id;
+        }
+        if (chain_len > 0u)
+        {
+            CgroupLinuxLockGuard guard(g_ext_lock);
+            for (u32 i = 0u; i < chain_len; ++i)
+            {
+                ++g_ext_states[chain[i]].mem_events.max;
+                ++g_ext_states[chain[i]].mem_events.oom;
+            }
+        }
+        return kErrNoMem;
+    }
+    if (st == proc::cgroup::CgroupStatus::NotFound)
+    {
+        return kErrNoEnt;
+    }
+    return kErrInval;
+}
+
+i64 LinuxCgroupUnchargeMemory(u32 cgroup_id, u64 bytes)
+{
+    const proc::cgroup::CgroupStatus st = proc::cgroup::CgroupUnchargeMemory(cgroup_id, bytes);
+    if (st == proc::cgroup::CgroupStatus::Ok)
+    {
+        return 0;
+    }
+    if (st == proc::cgroup::CgroupStatus::NotFound)
+    {
+        return kErrNoEnt;
+    }
+    return kErrInval;
+}
+
+bool LinuxCgroupGetMemoryEvents(u32 cgroup_id, LinuxCgroupMemoryEvents* out)
+{
+    if (out == nullptr || cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return false;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    *out = g_ext_states[cgroup_id].mem_events;
+    return true;
+}
+
+bool LinuxCgroupGetPidsEvents(u32 cgroup_id, LinuxCgroupPidsEvents* out)
+{
+    if (out == nullptr || cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return false;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    *out = g_ext_states[cgroup_id].pids_events;
+    return true;
+}
+
+bool LinuxCgroupEvaluateIoThrottle(u32 cgroup_id, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes_in_window,
+                                   u64 iops_in_window)
+{
+    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+    u32 chain_len = 0u;
+    u32 cur = cgroup_id;
+    for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
+    {
+        proc::cgroup::CgroupNodeSnapshot snap{};
+        if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
+        {
+            break;
+        }
+        chain[chain_len++] = cur;
+        if (cur == proc::cgroup::kCgroupRootId)
+        {
+            break;
+        }
+        cur = snap.parent_id;
+    }
+    if (chain_len == 0u)
+    {
+        return true;
+    }
+
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < chain_len; ++i)
+    {
+        LinuxCgroupIoRule* rules = g_ext_states[chain[i]].io_rules;
+        for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+        {
+            if (!rules[r].in_use || rules[r].dev_major != dev_major || rules[r].dev_minor != dev_minor)
+            {
+                continue;
+            }
+            const u64 bps_lim = is_write ? rules[r].wbps : rules[r].rbps;
+            const u64 iops_lim = is_write ? rules[r].wiops : rules[r].riops;
+            if ((bps_lim != kLinuxCgroupIoUnlimited && bytes_in_window > bps_lim) ||
+                (iops_lim != kLinuxCgroupIoUnlimited && iops_in_window > iops_lim))
+            {
+                ++rules[r].throttled_ops;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void CgroupLinuxSelfTest()

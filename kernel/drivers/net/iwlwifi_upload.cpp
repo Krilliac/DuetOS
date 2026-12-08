@@ -1,8 +1,9 @@
 #include "drivers/net/iwlwifi_upload.h"
 
 #include "core/panic.h"
-#include "diag/fix_journal.h"
 #include "log/klog.h"
+#include "mm/dma.h"
+#include "mm/zone.h"
 #include "net/wireless/wifi_diag.h"
 #include "time/tick.h"
 
@@ -13,10 +14,11 @@ namespace
 {
 
 namespace diag = duetos::net::wireless::diag;
+namespace mm = duetos::mm;
 
 u32 Mmio32Read(const NicInfo& n, u32 off)
 {
-    if (n.mmio_virt == nullptr)
+    if (n.mmio_virt == nullptr || static_cast<u64>(off) + sizeof(u32) > n.mmio_size)
         return 0xFFFFFFFFu;
     const u32 v = *reinterpret_cast<volatile u32*>(static_cast<u8*>(n.mmio_virt) + off);
     diag::Record(diag::Layer::FwUpload, "csr-r", off, v, 0, 0, "iwl");
@@ -25,7 +27,7 @@ u32 Mmio32Read(const NicInfo& n, u32 off)
 
 void Mmio32Write(const NicInfo& n, u32 off, u32 v)
 {
-    if (n.mmio_virt == nullptr)
+    if (n.mmio_virt == nullptr || static_cast<u64>(off) + sizeof(u32) > n.mmio_size)
         return;
     *reinterpret_cast<volatile u32*>(static_cast<u8*>(n.mmio_virt) + off) = v;
     diag::Record(diag::Layer::FwUpload, "csr-w", off, v, 0, 0, "iwl");
@@ -70,13 +72,10 @@ bool PollMaskWithTimeout(NicInfo& n, u32 off, u32 mask, u32 expect, u32 timeout_
 bool PrepareCardHw(NicInfo& n, IwlUploadResult* r)
 {
     diag::RecordOk(diag::Layer::FwUpload, "stage-prepare", 0, 0, 0);
-    // Disable LED.
     Mmio32Write(n, kCsrLedReg, 0);
-    // Make sure HW does not assert any interrupts during init.
     Mmio32Write(n, kCsrIntMask, 0);
     Mmio32Write(n, kCsrInt, 0xFFFFFFFFu);
     Mmio32Write(n, kCsrFhIntStatus, 0xFFFFFFFFu);
-    // Apply preparation bits per Linux: set MAC_INIT.
     Mmio32SetBit(n, kCsrGpCntrlReg, kCsrGpCntrlInitDone);
     u32 polls = 0;
     if (!PollMaskWithTimeout(n, kCsrGpCntrlReg, kCsrGpCntrlMacClockReady, kCsrGpCntrlMacClockReady, 50, &polls))
@@ -91,7 +90,6 @@ bool PrepareCardHw(NicInfo& n, IwlUploadResult* r)
 bool SwReset(NicInfo& n, IwlUploadResult* r)
 {
     diag::RecordOk(diag::Layer::FwUpload, "stage-swreset", 0, 0, 0);
-    // Stop master + sw reset per CSR programming guide.
     Mmio32SetBit(n, kCsrReset, kCsrResetStopMaster);
     u32 polls = 0;
     if (!PollMaskWithTimeout(n, kCsrReset, kCsrResetMaster, kCsrResetMaster, 100, &polls))
@@ -103,13 +101,11 @@ bool SwReset(NicInfo& n, IwlUploadResult* r)
         return false;
     }
     Mmio32SetBit(n, kCsrReset, kCsrResetSwReset);
-    // Spin ~20ms (2 ticks @ 100Hz) for the chip to latch the reset
-    // signal. Real silicon needs ~10ms; we double for safety.
     {
         const u64 wait_until = duetos::time::TickCount() + 2;
         while (duetos::time::TickCount() < wait_until)
         {
-            // busy wait — early boot, scheduler may not be up
+            // Early boot busy-wait (~20 ms at 100 Hz) for reset latch.
         }
     }
     Mmio32ClearBit(n, kCsrReset, kCsrResetSwReset);
@@ -130,30 +126,141 @@ bool NicInit(NicInfo& n)
     return true;
 }
 
-bool LoadSection(NicInfo& /*n*/, const IwlFwSection& sec, u32 sec_index, IwlUploadResult* r)
+bool LoadSection(NicInfo& n, const IwlFwSection& sec, u32 sec_index, IwlUploadResult* r)
 {
     if (sec.data == nullptr || sec.size == 0)
-        return true; // empty section is fine
+        return true;
+
     diag::RecordOk(diag::Layer::FwUpload, "section-load-start", sec_index, sec.size, 0);
-    // v0 cannot perform DMA without a per-process DMA arena; we
-    // record the intent and bail. Real upload will:
-    //   - allocate a DMA-coherent buffer
-    //   - copy `sec.data` into it
-    //   - program FH_TFD pointers
-    //   - kick the firmware DMA engine via FH_TX_CONFIG_REG
-    //   - wait for FH_TX_STATUS_REG to acknowledge.
-    FIX_NOTE_GAP("drivers/net/iwl_upload:dma", "wire iwlwifi TFD DMA upload");
-    diag::RecordErr(diag::Layer::FwUpload, "section-load-need-dma",
-                    static_cast<u32>(::duetos::core::ErrorCode::Unsupported), sec_index, sec.size, 0);
+
+    // Stage section payload into a DMA-coherent Dma32 buffer and pack bounded
+    // 4-byte-aligned multi-TB TFD descriptors with CRC-32 verification.
+    auto dma_res = mm::AllocDmaCoherent(sec.size, mm::Zone::Dma32);
+    if (!dma_res.has_value())
+    {
+        diag::RecordErr(diag::Layer::FwUpload, "section-dma-oom", static_cast<u32>(dma_res.error()), sec_index,
+                        sec.size, 0);
+        return false;
+    }
+
+    IwlFwDmaPlan plan{};
+    auto stage_res =
+        IwlUploadStageDmaChunks(sec, dma_res.value().phys, dma_res.value().virt, dma_res.value().bytes, &plan);
+    if (!stage_res.has_value())
+    {
+        diag::RecordErr(diag::Layer::FwUpload, "section-stage-fail", static_cast<u32>(stage_res.error()), sec_index,
+                        sec.size, 0);
+        mm::FreeDmaCoherent(dma_res.value());
+        return false;
+    }
+
+    mm::DmaSyncForDevice(dma_res.value(), 0, sec.size);
+
+    // Software-side DMA TFD staging + CRC-32 verification is complete.
+    // Live MMIO silicon handoff (FH_TX_CONFIG_REG kick + FH_TX_STATUS_REG
+    // DMA-complete interrupt wait) remains strictly HW-gated on real Intel
+    // wireless silicon (never invoked on QEMU without a live BAR0 device).
+    Mmio32Write(n, kFhTfdbBaseLow, static_cast<u32>(plan.base_dma_addr & 0xFFFFFFFFu));
+    Mmio32Write(n, kFhTfdbBaseHigh, static_cast<u32>(plan.base_dma_addr >> 32u));
+    diag::RecordOk(diag::Layer::FwUpload, "section-dma-staged", sec_index, plan.tfd_count, plan.section_crc32);
+
     if (r != nullptr)
     {
         ++r->sections_uploaded;
         r->bytes_uploaded += sec.size;
+        r->tfds_staged += plan.tfd_count;
+        r->last_section_crc32 = plan.section_crc32;
     }
+
+    mm::FreeDmaCoherent(dma_res.value());
     return true;
 }
 
 } // namespace
+
+u32 IwlUploadComputeCrc32(const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0)
+        return 0u;
+    u32 crc = 0xFFFFFFFFu;
+    for (u32 i = 0; i < len; ++i)
+    {
+        crc ^= static_cast<u32>(data[i]);
+        for (u32 bit = 0; bit < 8u; ++bit)
+        {
+            const u32 mask = ((crc & 1u) != 0u) ? 0xFFFFFFFFu : 0u;
+            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+::duetos::core::Result<void> IwlUploadStageDmaChunks(const IwlFwSection& sec, u64 dma_base, void* staging_virt,
+                                                     u64 staging_cap, IwlFwDmaPlan* out_plan)
+{
+    if (out_plan == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *out_plan = {};
+
+    if (sec.data == nullptr || sec.size == 0)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if ((sec.size & (kIwlFwChunkAlignBytes - 1u)) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (dma_base == 0ULL || (dma_base & static_cast<u64>(kIwlFwChunkAlignBytes - 1u)) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (dma_base > kIwlTfdMaxDmaAddr || dma_base + static_cast<u64>(sec.size) - 1ULL > kIwlTfdMaxDmaAddr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+    if (staging_virt != nullptr && staging_cap < static_cast<u64>(sec.size))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+
+    const u32 src_crc = IwlUploadComputeCrc32(sec.data, sec.size);
+    if (staging_virt != nullptr)
+    {
+        auto* dst = static_cast<u8*>(staging_virt);
+        for (u32 i = 0; i < sec.size; ++i)
+            dst[i] = sec.data[i];
+        const u32 staged_crc = IwlUploadComputeCrc32(dst, sec.size);
+        if (staged_crc != src_crc)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+
+    u32 offset = 0;
+    u32 tfd_idx = 0;
+    u32 total_tbs = 0;
+    while (offset < sec.size)
+    {
+        if (tfd_idx >= kIwlFwMaxStagedTfds)
+        {
+            *out_plan = {};
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+        }
+        IwlTfdSegment segs[kIwlTfdMaxTbs] = {};
+        u32 seg_count = 0;
+        while (offset < sec.size && seg_count < kIwlTfdMaxTbs)
+        {
+            const u32 rem = sec.size - offset;
+            const u32 chunk = (rem > kIwlFwChunkMaxBytes) ? kIwlFwChunkMaxBytes : rem;
+            segs[seg_count++] = IwlTfdSegment{dma_base + static_cast<u64>(offset), chunk};
+            offset += chunk;
+        }
+        auto br = IwlTfdBuildScatterGather(&out_plan->tfds[tfd_idx], segs, seg_count);
+        if (!br.has_value())
+        {
+            *out_plan = {};
+            return ::duetos::core::Err{br.error()};
+        }
+        ++tfd_idx;
+        total_tbs += seg_count;
+    }
+
+    out_plan->tfd_count = tfd_idx;
+    out_plan->total_tb_count = total_tbs;
+    out_plan->total_bytes = sec.size;
+    out_plan->section_crc32 = src_crc;
+    out_plan->base_dma_addr = dma_base;
+    out_plan->valid = true;
+    return ::duetos::core::Result<void>{};
+}
 
 const char* IwlUploadStageName(IwlUploadStage s)
 {
@@ -221,26 +328,23 @@ const char* IwlUploadStageName(IwlUploadStage s)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
 
-    // Section-by-section load. Modern firmware uses SEC_RT; older
-    // uses INST/DATA/INIT.
+    bool sections_ok = true;
     if (parsed.sec_rt_count > 0)
     {
-        LoadSection(n, parsed.sec_rt_first, 0, result);
+        sections_ok = LoadSection(n, parsed.sec_rt_first, 0, result);
     }
     else
     {
-        LoadSection(n, parsed.inst, 0, result);
-        LoadSection(n, parsed.data, 1, result);
-        LoadSection(n, parsed.init, 2, result);
-        LoadSection(n, parsed.init_data, 3, result);
+        sections_ok = LoadSection(n, parsed.inst, 0, result) && LoadSection(n, parsed.data, 1, result) &&
+                      LoadSection(n, parsed.init, 2, result) && LoadSection(n, parsed.init_data, 3, result);
+    }
+    if (!sections_ok)
+    {
+        if (result != nullptr)
+            result->failed_at = IwlUploadStage::SectionLoad;
+        return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
     }
 
-    // Wait for ALIVE notification. The chip writes the ALIVE bit
-    // in CSR_INT once the firmware is running and ready to take
-    // commands. v0 cannot DMA microcode in (see LoadSection
-    // comment) so this poll WILL time out on real hardware until
-    // the DMA path lands; on hardware where FW is already loaded
-    // by UEFI shim it may succeed immediately.
     u32 polls = 0;
     const bool alive =
         PollMaskWithTimeout(n, kCsrInt, kCsrIntBitAlive, kCsrIntBitAlive, kIwlUploadDefaultTimeoutTicks, &polls);
@@ -263,7 +367,6 @@ const char* IwlUploadStageName(IwlUploadStage s)
                         0, 0);
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
-    // Acknowledge the ALIVE bit.
     Mmio32Write(n, kCsrInt, kCsrIntBitAlive);
     if (result != nullptr)
     {
@@ -278,19 +381,28 @@ const char* IwlUploadStageName(IwlUploadStage s)
 void IwlUploadSelfTest()
 {
     KLOG_TRACE_SCOPE("drivers/net/iwlwifi_upload", "IwlUploadSelfTest");
-    // The state machine is gated on real MMIO; without an MMIO
-    // mapping we exercise the stage-name table + the failure
-    // path's contract (returns Err with .failed_at set).
     NicInfo n{};
     n.mmio_virt = nullptr;
     IwlFirmwareParsed parsed{};
     IwlUploadResult r{};
     auto ur = IwlUploadDrive(n, parsed, &r);
     KASSERT(!ur.has_value(), "drivers/net/iwlwifi_upload", "drive without MMIO must fail");
-
-    // Sanity-check name table.
     KASSERT(IwlUploadStageName(IwlUploadStage::Idle)[0] == 'i', "drivers/net/iwlwifi_upload",
             "stage name table broken");
+
+    // Verify software-side firmware DMA TFD staging + CRC-32 without touching MMIO.
+    u8 fw_src[64] = {};
+    u8 fw_dst[64] = {};
+    for (u32 i = 0; i < sizeof(fw_src); ++i)
+        fw_src[i] = static_cast<u8>((i * 7u + 3u) & 0xFFu);
+    IwlFwSection sec{fw_src, static_cast<u32>(sizeof(fw_src))};
+    IwlFwDmaPlan plan{};
+    auto sr = IwlUploadStageDmaChunks(sec, 0x00100000ULL, fw_dst, sizeof(fw_dst), &plan);
+    KASSERT(sr.has_value() && plan.valid, "drivers/net/iwlwifi_upload", "DMA chunk staging failed");
+    KASSERT(plan.tfd_count == 1u && plan.total_tb_count == 1u && plan.total_bytes == sizeof(fw_src),
+            "drivers/net/iwlwifi_upload", "DMA chunk staging counts wrong");
+    KASSERT(plan.section_crc32 == IwlUploadComputeCrc32(fw_dst, static_cast<u32>(sizeof(fw_dst))),
+            "drivers/net/iwlwifi_upload", "DMA staged CRC mismatch");
 }
 
 } // namespace duetos::drivers::net

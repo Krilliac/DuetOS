@@ -27,6 +27,8 @@ u64 g_bar1_phys = 0;
 u64 g_bar1_size = 0;
 u64 g_vram_bytes = 0;
 NvidiaBootId g_boot_id = {};
+bool g_wpr2_valid = false;
+GspWpr2Meta g_wpr2_summary = {};
 
 u32 Mmio32(const GpuInfo& g, u64 offset)
 {
@@ -362,6 +364,59 @@ NvidiaBootId LastBootId()
     return g_boot_id;
 }
 
+bool HasWpr2Summary()
+{
+    return g_wpr2_valid;
+}
+
+GspWpr2Meta LastWpr2Summary()
+{
+    return g_wpr2_summary;
+}
+
+bool LogWpr2HwProbeSummary(const NvidiaBootId& boot_id, u64 vram_bytes, GspWpr2Meta* out_meta)
+{
+    if (!boot_id.valid || vram_bytes == 0u)
+        return false;
+
+    const GspWpr2Arch wpr_arch = GspWpr2ArchFromFamily(boot_id.family);
+    if (wpr_arch == GspWpr2Arch::Unknown)
+        return false;
+
+    GspWpr2Config cfg{};
+    cfg.arch = wpr_arch;
+    cfg.fb_size = vram_bytes;
+    cfg.gsp_fw_size = kGspWpr2DefaultFwEstimateBytes;
+
+    GspWpr2Meta meta{};
+    if (!GspComputeWpr2Meta(cfg, &meta).has_value())
+        return false;
+
+    if (out_meta != nullptr)
+        *out_meta = meta;
+
+    arch::SerialWrite("[hw-probe] nvidia_wpr2 arch=");
+    arch::SerialWrite(boot_id.arch_name != nullptr ? boot_id.arch_name : "nvidia-gsp");
+    arch::SerialWrite(" rev=");
+    arch::SerialWriteHex(meta.revision);
+    arch::SerialWrite(" vram=");
+    arch::SerialWriteHex(meta.fb_size);
+    arch::SerialWrite(" wpr2_start=");
+    arch::SerialWriteHex(meta.gsp_fw_wpr_start);
+    arch::SerialWrite(" wpr2_end=");
+    arch::SerialWriteHex(meta.gsp_fw_wpr_end);
+    arch::SerialWrite(" frts=");
+    arch::SerialWriteHex(meta.frts_offset);
+    arch::SerialWrite(" elf=");
+    arch::SerialWriteHex(meta.gsp_fw_offset);
+    arch::SerialWrite(" heap=");
+    arch::SerialWriteHex(meta.gsp_fw_heap_offset);
+    arch::SerialWrite(" non_wpr=");
+    arch::SerialWriteHex(meta.non_wpr_heap_offset);
+    arch::SerialWrite("\n");
+    return true;
+}
+
 ::duetos::core::Result<void> GspRpcEncode(u8* slot, u32 slot_bytes, u32 function, const u8* payload, u32 payload_len,
                                           u32 sequence)
 {
@@ -631,6 +686,12 @@ void Probe(GpuInfo& g)
     g.probe_reg = boot0;
     g.mmio_live = (boot0 != 0xFFFFFFFFu);
     g.arch = g_boot_id.arch_name;
+
+    // Pure read-only WPR2 layout summary in `[hw-probe]` (zero MMIO writes).
+    g_wpr2_valid = false;
+    g_wpr2_summary = {};
+    const u64 probe_vram = NvidiaSelectVramEndBytes(g_vram_bytes, g_bar1_size);
+    g_wpr2_valid = LogWpr2HwProbeSummary(g_boot_id, probe_vram, &g_wpr2_summary);
 
     // Firmware probes are advisory. Run them unconditionally so an
     // operator sees whether per-arch GSP firmware is staged.
@@ -980,6 +1041,8 @@ bool GspStructuralSelfTest()
 void NvidiaGspSelfTest()
 {
     if (!GspStructuralSelfTest())
+        return;
+    if (!GspRpcSelfTest())
         return;
 
     const u64 n = GpuCount();

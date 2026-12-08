@@ -206,7 +206,19 @@ class LinuxFdAsyncPoolsContractTests(unittest.TestCase):
                     "WaitWithDeadline",
                 )
                 self.assertNotIn("PosixMqPin", body)
-                self.assertNotIn("LinuxFdAcquiredRelease", body)
+                self.assertNotRegex(body, r"LinuxFdAcquiredRelease\s*\(\s*&acquired\b")
+                if signature == r"i64\s+DoMqTimedsend":
+                    releases = re.findall(r"LinuxFdAcquiredRelease\s*\([^)]*\)", body)
+                    self.assertEqual(releases, ["LinuxFdAcquiredRelease(&owner_fd)"])
+                    ordered(
+                        self,
+                        body,
+                        "LinuxFdAcquire(target.Get(), fire_notify.owner_mqd",
+                        "owner_fd.snapshot.generation == fire_notify.owner_fd_generation",
+                        "LinuxFdAcquiredRelease(&owner_fd)",
+                    )
+                else:
+                    self.assertNotIn("LinuxFdAcquiredRelease", body)
                 self.assertNotRegex(body, r"\blinux_fds\s*\[")
 
     def test_copy_file_range_serializes_exact_ofds_and_commits_by_generation(self) -> None:
@@ -228,8 +240,20 @@ class LinuxFdAsyncPoolsContractTests(unittest.TestCase):
         self.assertNotIn("DoClose", body)
 
     def test_validation_and_root_handle_open_use_receipts(self) -> None:
+        self.assertIn(
+            "~LinuxFdAcquiredGuard() { core::LinuxFdAcquiredRelease(acquired); }",
+            self.source["mq"],
+        )
         notify = function_body(self.source["mq"], r"i64\s+DoMqNotify")
-        ordered(self, notify, "LinuxFdAcquire", "LinuxFdAcquiredRelease")
+        ordered(
+            self,
+            notify,
+            "LinuxFdAcquire",
+            "LinuxFdAcquiredGuard acquired_guard",
+            "acquired.snapshot.first_cluster",
+            "acquired.snapshot.generation",
+        )
+        self.assertNotRegex(notify, r"LinuxFdAcquiredRelease\s*\(\s*&acquired\b")
         fstatfs = function_body(self.source["extra"], r"i64\s+DoFstatfs")
         ordered(self, fstatfs, "LinuxFdAcquire", "CopyToUser", "LinuxFdAcquiredRelease")
         open_handle = function_body(self.source["extra"], r"i64\s+DoOpenByHandleAt")

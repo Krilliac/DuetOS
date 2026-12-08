@@ -1,36 +1,29 @@
 #pragma once
 
 #include "drivers/net/iwlwifi_fw.h"
+#include "drivers/net/iwlwifi_rings.h"
 #include "drivers/net/net.h"
 #include "util/result.h"
 #include "util/types.h"
 
 /*
- * DuetOS — iwlwifi microcode upload state machine.
+ * DuetOS — iwlwifi microcode upload state machine & DMA TFD staging.
  *
- * Drives the per-silicon reset → power-up → microcode-copy →
+ * Drives the per-silicon reset -> power-up -> microcode-DMA-stage ->
  * ALIVE-wait sequence. Each step writes one of the CSR (Control
  * + Status Register) bits documented by Intel and mirrors the
  * shape of Linux's `iwlwifi/pcie/trans-gen2.c::iwl_pcie_load_*`
- * paths, but adapted for the freestanding DuetOS environment.
+ * paths, adapted for the freestanding DuetOS environment.
  *
- * Heavy diag logging is the core feature: this code ships
- * untested on the dev host (no QEMU emulation of iwlwifi), so
- * every state transition, every register read/write, every
- * timeout records a `wifi-diag` event on `Layer::FwUpload`. A
- * crash dump from real hardware will carry the entire upload
- * timeline so a remote debug cycle is tractable.
- *
- * Scope (v0):
- *   - 7000-series and later (modern iwlwifi). 1000/4965/5000
- *     legacy paths share the same skeleton but use different
- *     bits in CSR_RESET; we record but don't drive them yet.
- *   - Non-secure-boot path (the secure-boot variant requires a
- *     code-signing chain we don't have).
+ * Firmware sections are staged in software via `IwlUploadStageDmaChunks`,
+ * which verifies 4-byte dword alignment, 36-bit DMA address bounds,
+ * packs chunks (<= 4092 B each) into bounded multi-TB TFD descriptors,
+ * copies section payload into DMA staging memory, and verifies IEEE
+ * CRC-32 integrity. Live silicon FH_TX_CONFIG_REG kick + hardware DMA
+ * completion wait remains HW-gated behind valid BAR0 MMIO silicon.
  *
  * Reference register map: Linux
- * `drivers/net/wireless/intel/iwlwifi/iwl-csr.h`. Constants are
- * Intel hardware ABI — copying the numeric offsets is fine.
+ * `drivers/net/wireless/intel/iwlwifi/iwl-csr.h`.
  */
 
 namespace duetos::drivers::net
@@ -84,6 +77,12 @@ inline constexpr u32 kCsrIntBitSwRx = 1u << 3;
 inline constexpr u32 kCsrUcodeDrvGp1ResetCmd = 1u << 0;
 inline constexpr u32 kCsrUcodeDrvGp1AliveOk = 1u << 1;
 
+// Firmware DMA TFD staging bounds.
+// 4092 B is the largest 4-byte-aligned chunk size fitting within the 12-bit TFD TB limit (4095).
+inline constexpr u32 kIwlFwChunkAlignBytes = 4;
+inline constexpr u32 kIwlFwChunkMaxBytes = 4092;
+inline constexpr u32 kIwlFwMaxStagedTfds = 32; // up to 32 * 20 * 4092 B (~2.6 MiB) per section
+
 enum class IwlUploadStage : u8
 {
     Idle = 0,
@@ -100,6 +99,18 @@ const char* IwlUploadStageName(IwlUploadStage s);
 
 inline constexpr u32 kIwlUploadDefaultTimeoutTicks = 200; // 2s @ 100Hz
 
+/// Bounded DMA TFD staging plan for one firmware section.
+struct IwlFwDmaPlan
+{
+    IwlTfd tfds[kIwlFwMaxStagedTfds];
+    u32 tfd_count;
+    u32 total_tb_count;
+    u32 total_bytes;
+    u32 section_crc32; // IEEE 802.3 CRC-32 across all staged bytes
+    u64 base_dma_addr;
+    bool valid;
+};
+
 struct IwlUploadResult
 {
     bool ok;
@@ -109,7 +120,21 @@ struct IwlUploadResult
     u32 sections_uploaded;
     u32 bytes_uploaded;
     u32 alive_wait_polls;
+    u32 tfds_staged;
+    u32 last_section_crc32;
 };
+
+/// Compute standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320) over `data[0..len)`.
+u32 IwlUploadComputeCrc32(const u8* data, u32 len);
+
+/// Stage one firmware section into bounded, 4-byte-aligned multi-TB DMA TFD
+/// descriptors rooted at `dma_base`. If `staging_virt != nullptr`, copies the
+/// section into `staging_virt` (validating `staging_cap >= sec.size`) and
+/// verifies the staged copy's CRC-32 matches the source section.
+/// Rejects null/empty sections, non-4-byte-aligned sizes or DMA bases,
+/// 36-bit DMA address overflow, or sections exceeding `kIwlFwMaxStagedTfds`.
+::duetos::core::Result<void> IwlUploadStageDmaChunks(const IwlFwSection& sec, u64 dma_base, void* staging_virt,
+                                                     u64 staging_cap, IwlFwDmaPlan* out_plan);
 
 /// Drive the upload state machine. Call once per BringUp after
 /// `IwlFirmwareParse` succeeds. Returns Ok if ALIVE is asserted

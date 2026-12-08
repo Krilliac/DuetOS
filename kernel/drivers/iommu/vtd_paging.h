@@ -132,6 +132,21 @@ struct VtdDeviceDomain
 ::duetos::core::Result<void> VtdUnmapDevicePagesWithOps(const PageTableMemOps& ops, VtdDeviceDomain& domain, u64 iova,
                                                         u32 page_count);
 
+/// Recursively free all frames owned by an isolated VT-d SLPT tree (3-level or
+/// 4-level). Safe no-op if `ops.free_frame == nullptr` or `slpt_root_phys == 0`.
+void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 agaw_levels);
+
+/// Tear down an isolated VT-d device domain by `domain_id`: detaches the device
+/// CTE to `detach_mode` (`FailClosed` or `RestoreDefault`), clears the domain
+/// slot for reuse, optionally returns the detached SLPT root/levels so callers
+/// can flush hardware before reclaiming frames, and frees the SLPT tree when
+/// `ops.free_frame != nullptr`.
+::duetos::core::Result<void> VtdDestroyDeviceDomainWithOps(const PageTableMemOps& ops, VtdPagingState& state,
+                                                           VtdDeviceDomain* domains, u32 max_domains, u16 domain_id,
+                                                           IommuDetachMode detach_mode = IommuDetachMode::FailClosed,
+                                                           u64* detached_root_out = nullptr,
+                                                           u32* detached_agaw_out = nullptr);
+
 /// Allocate the root + context + identity/unity page tables and wire them
 /// together. Idempotent: a second call returns the same VtdPagingState.
 ::duetos::core::Result<VtdPagingState> VtdPagingInit();
@@ -142,13 +157,19 @@ struct VtdDeviceDomain
 /// Software walk against the live kernel VT-d paging state.
 ::duetos::core::Result<u64> VtdWalk(u8 bus, u8 dev, u8 func, u64 iova);
 
-/// Kernel-wired per-device isolation domain assignment + page map/unmap
-/// (flushes hardware context cache + IOTLB after table updates).
+/// Kernel-wired per-device isolation domain assignment, page map/unmap, and
+/// teardown (flushes hardware context cache + IOTLB after table updates).
 ::duetos::core::Result<u16> VtdAssignDeviceDomain(u8 bus, u8 dev, u8 func, u16 segment = 0);
 ::duetos::core::Result<void> VtdMapDevicePages(u8 bus, u8 dev, u8 func, u64 iova, u64 phys, u32 page_count,
                                                bool read = true, bool write = true);
 ::duetos::core::Result<void> VtdUnmapDevicePages(u8 bus, u8 dev, u8 func, u64 iova, u32 page_count);
+::duetos::core::Result<void> VtdMapDeviceDomainPages(u16 domain_id, u64 iova, u64 phys, u32 page_count,
+                                                     bool read = true, bool write = true);
+::duetos::core::Result<void> VtdUnmapDeviceDomainPages(u16 domain_id, u64 iova, u32 page_count);
+::duetos::core::Result<void> VtdDestroyDeviceDomain(u16 domain_id,
+                                                    IommuDetachMode detach_mode = IommuDetachMode::FailClosed);
 const VtdDeviceDomain* VtdLookupDeviceDomain(u8 bus, u8 dev, u8 func);
+const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id);
 
 /// Boot-time self-test. Emits `[vtd-paging-selftest] PASS`.
 void VtdPagingSelfTest();

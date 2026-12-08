@@ -20,12 +20,35 @@ class ApBootstrapStackContract(unittest.TestCase):
         )
 
     def test_trampoline_receives_exact_arena_top(self) -> None:
+        # Initial AP bringup computes the exact top of the guarded arena slot,
+        # saves it in g_ap_bootstrap_stack_tops[cpu_id], and publishes it to the
+        # trampoline parameter block.
         self.assertRegex(
             SMP,
-            r"TrampU64At\s*\(\s*kOffStack\s*\)\s*=\s*"
+            r"const\s+u64\s+stack_top\s*=\s*"
             r"reinterpret_cast<u64>\s*\(\s*stack\s*\+\s*"
-            r"mm::kKernelStackUsableBytes\s*\)",
+            r"mm::kKernelStackUsableBytes\s*\)\s*;\s*"
+            r"g_ap_bootstrap_stack_tops\s*\[\s*cpu_id\s*\]\s*=\s*stack_top\s*;\s*"
+            r"TrampU64At\s*\(\s*kOffStack\s*\)\s*=\s*stack_top\s*;",
         )
+        # S3 resume reuses the persisted per-AP guarded-arena top and refuses
+        # a zero/uninitialized entry before publishing kOffStack.
+        self.assertRegex(
+            SMP,
+            r"const\s+u64\s+stack_top\s*=\s*g_ap_bootstrap_stack_tops\s*\[\s*cpu_id\s*\]\s*;\s*"
+            r"if\s*\(\s*ap_pcpu\s*==\s*nullptr\s*\|\|\s*stack_top\s*==\s*0\s*\)",
+        )
+        # Every runtime write to g_ap_bootstrap_stack_tops and TrampU64At(kOffStack)
+        # must source from stack_top so no heap stack can be smuggled in on any path.
+        self.assertRegex(
+            SMP,
+            r"constinit\s+u64\s+g_ap_bootstrap_stack_tops\s*\[\s*acpi::kMaxCpus\s*\]\s*=\s*\{\s*\}\s*;",
+        )
+        top_writes = re.findall(r"(?<!u64 )g_ap_bootstrap_stack_tops\s*\[[^\]]+\]\s*=\s*([^;]+);", SMP)
+        self.assertEqual([w.strip() for w in top_writes], ["stack_top"])
+        tramp_writes = re.findall(r"TrampU64At\s*\(\s*kOffStack\s*\)\s*=\s*([^;]+);", SMP)
+        self.assertGreaterEqual(len(tramp_writes), 2)
+        self.assertTrue(all(rhs.strip() == "stack_top" for rhs in tramp_writes))
 
     def test_heap_bootstrap_stack_cannot_return(self) -> None:
         self.assertNotRegex(SMP, r"KMalloc\s*\(\s*kApStackBytes\s*\)")

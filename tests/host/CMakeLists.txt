@@ -2642,25 +2642,23 @@ target_link_libraries(test_engine_loader_launchers PRIVATE Threads::Threads)
 # Wave 6 FAT32 LFN mkdir/create, raw-SFN collision avoidance (1..999 tails),
 # >64-char basenames / >128-char nested paths, 0xE5 interior slot reuse,
 # directory cluster-chain growth, and concurrent seqlock lookup vs writer TSan.
-# Uses GCC/Clang atomic builtins in fat32_lookup.cpp / fat32_read.cpp, so
-# register on the Unix/Clang host lanes (ASan+UBSan and TSan).
+add_host_test(fat32_lfn_mkdir)
+target_compile_definitions(
+    test_fat32_lfn_mkdir
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_KDBG_OFF=1
+)
+target_sources(
+    test_fat32_lfn_mkdir
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+)
 if(NOT MSVC)
-    add_host_test(fat32_lfn_mkdir)
-    target_compile_definitions(
-        test_fat32_lfn_mkdir
-        PRIVATE
-            DUETOS_HOST_TEST=1
-            DUETOS_KDBG_OFF=1
-    )
-    target_sources(
-        test_fat32_lfn_mkdir
-        PRIVATE
-            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
-            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
-            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
-            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
-            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
-    )
     set_source_files_properties(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
@@ -2669,8 +2667,8 @@ if(NOT MSVC)
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
         PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
     )
-    target_link_libraries(test_fat32_lfn_mkdir PRIVATE Threads::Threads)
 endif()
+target_link_libraries(test_fat32_lfn_mkdir PRIVATE Threads::Threads)
 
 # Win32 per-process heap allocator (kernel/subsystems/win32/heap.{h,cpp}):
 # 80 MiB default-heap cap, strictly ascending free-list insertion, prev/next/
@@ -2933,9 +2931,6 @@ target_sources(
 
 # Wave 13: per-target off-screen depth, multi-format 0..7 raster/clear/copy/blit,
 # SPIR-V compute workgroup barriers & real atomics, and 2x2-quad derivatives.
-# Uses production Vulkan kernel TUs with GCC/Clang atomics and freestanding
-# compiler builtins (same Unix/Clang host lane as the other whole-TU kernel tests).
-if(NOT MSVC)
 add_host_test(vulkan_spirv_wave13)
 target_compile_definitions(test_vulkan_spirv_wave13 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
@@ -2956,7 +2951,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
 target_link_libraries(test_vulkan_spirv_wave13 PRIVATE Threads::Threads)
-endif()
 
 # Wave 14: DuetFS self-test stack/wedge fix + root-boot pivot helpers.
 add_host_test(duetfs_root_wave14)
@@ -3807,6 +3801,7 @@ target_sources(
     test_gpu_fw_telemetry_wave23
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gsp_rpc.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gsp_fw.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gfx_fw.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_cp_ucode.cpp"
@@ -3950,6 +3945,196 @@ target_sources(
     test_intel_igpu_power_wave23
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+)
+
+# Wave 24 Track 4: Web Engine / JS MSVC portability & remaining CSS/Layout/JS depth.
+add_host_test(web_depth_wave24)
+target_compile_definitions(test_web_depth_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_web_depth_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_depth_wave24 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Wave 24 Track 6: AMD GPU Dynamic IP Discovery offset resolution, PM4 & SDMA v5/v6 encoders/rings, & GFX11/GFX12 fail-closed gate.
+add_host_test(amd_ip_pm4_sdma_wave24)
+target_compile_definitions(test_amd_ip_pm4_sdma_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_amd_ip_pm4_sdma_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gpu_cmds.cpp"
+)
+
+# Wave 24 Track 7: NVIDIA GSP RPC multi-page wrap cmdq/msgq, WPR2/Radix-3, LibOS boot args & typed RPC codecs.
+add_host_test(nvidia_gsp_rpc_wave24)
+target_compile_definitions(test_nvidia_gsp_rpc_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_nvidia_gsp_rpc_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gsp_rpc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/nvidia_gsp_fw.cpp"
+)
+
+# Wave 24 Track 8: Intel Gen12+/Xe2 BLT/MI cmds, GuC CTB/ADS/LRC, DPCD CR+EQ, Pipe/HDMI timing & multi-monitor HPD.
+add_host_test(intel_guc_modeset_wave24)
+target_compile_definitions(test_intel_guc_modeset_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_guc_modeset_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+)
+
+# Wave 24 Track 9: IOMMU intremap tables/MSI/IOAPIC encoding & per-device DMA isolation domains (VT-d + AMD-Vi).
+add_host_test(iommu_intremap_domains_wave24)
+target_compile_definitions(test_iommu_intremap_domains_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_iommu_intremap_domains_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+
+# Wave 24 Track 10: UEFI S3 FACS waking-vector planner, S0ix Modern Standby state machine & ACPI EC _Qxx power routing.
+add_host_test(power_s0ix_uefi_s3_wave24)
+target_compile_definitions(test_power_s0ix_uefi_s3_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_power_s0ix_uefi_s3_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/s0ix_state.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/acpi_power.cpp"
+)
+
+# Wave 24 Track 11: Wi-Fi DMA Multi-TB TFD / Legacy32+Modern64 RBD / RX Drain / FW DMA Staging + WPA3-SAE (P-256 / H2E) & EAPOL.
+add_host_test(wifi_dma_wpa3_sae_wave24)
+target_compile_definitions(
+    test_wifi_dma_wpa3_sae_wave24
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_include_directories(
+    test_wifi_dma_wpa3_sae_wave24
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_wifi_dma_wpa3_sae_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi_rings.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi_upload.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wpa3_sae.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_wifi_dma_wpa3_sae_wave24 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Wave 24 Track 12: Bluetooth 4.2-5.4 Depth (L2CAP LE Credit/ERTM, Classic HID Dual-Channel/NKRO/Mouse/Gamepad, A2DP AVDTP v1.3/AAC/Pacer).
+add_host_test(bt_l2cap_hid_a2dp_wave24)
+target_compile_definitions(test_bt_l2cap_hid_a2dp_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_l2cap_hid_a2dp_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/l2cap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/a2dp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+
+# Wave 24 Track 13: Vulkan SPIR-V perspective-correct varyings, descriptor-set UBOs,
+# 2D texture sampling (Nearest/Bilinear, wrap modes), RGBA8_SRGB/RGB565 formats,
+# and OOB UBO/sampler fail-safe handling.
+add_host_test(vulkan_varying_tex_wave24)
+target_compile_definitions(test_vulkan_varying_tex_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vulkan_varying_tex_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_vulkan_varying_tex_wave24 PRIVATE Threads::Threads)
+
+# Wave 24 Track 14: D3D11 & OpenGL32 software shader/rasterizer depth.
+add_host_test(d3d11_opengl32_wave24)
+target_compile_definitions(test_d3d11_opengl32_wave24 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 24 Track 15: HDA HDMI/DP (ELD v2, DIG1/2/3, Audio InfoFrame, channel slots, PCM resampler/downmixer) & UAC 2.0 clock/volume/isoch pacer.
+add_host_test(hda_hdmi_uac2_wave24)
+target_compile_definitions(test_hda_hdmi_uac2_wave24 PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(
+    test_hda_hdmi_uac2_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+)
+
+# Wave 24 Track 16: Win32/PE32 GAP closures, Linux cgroup v2 events/io.max & splice policy,
+# x86_64 ICH9 RCBA SPIBAR & AMD Zen Tctl->Tdie, and hybrid/X3D scheduler placement + validator.
+add_host_test(win32_linux_sched_hw_wave24)
+target_compile_definitions(test_win32_linux_sched_hw_wave24 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_win32_linux_sched_hw_wave24
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/cgroup_linux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup_fs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
 )
 
 

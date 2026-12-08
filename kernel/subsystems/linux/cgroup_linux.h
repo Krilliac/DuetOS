@@ -154,4 +154,239 @@ bool LinuxSchedRtSelfTestStep();
 /// `KBP_PROBE_V(ProbeId::kBootSelftestFail, 0x2203u)` on failure.
 void CgroupLinuxSelfTest();
 
+// ===========================================================================
+// Wave 24 Depth: cgroup v2 `memory.events`, `pids.events`, & `io.max`
+// ===========================================================================
+
+inline constexpr u32 kLinuxCgroupIoMaxRules = 4u;
+inline constexpr u64 kLinuxCgroupIoUnlimited = 0xFFFFFFFFFFFFFFFFULL;
+
+struct LinuxCgroupMemoryEvents
+{
+    u64 low;
+    u64 high;
+    u64 max;
+    u64 oom;
+    u64 oom_kill;
+};
+
+struct LinuxCgroupPidsEvents
+{
+    u64 max;
+};
+
+struct LinuxCgroupIoRule
+{
+    bool in_use;
+    u32 dev_major;
+    u32 dev_minor;
+    u64 rbps;  // bytes/sec read limit (kLinuxCgroupIoUnlimited == "max")
+    u64 wbps;  // bytes/sec write limit
+    u64 riops; // read IOPS limit
+    u64 wiops; // write IOPS limit
+    u64 throttled_ops;
+};
+
+/// Reset the sidecar `memory.events` / `pids.events` / `io.max` accounting
+/// tables. Intended for isolated host tests.
+void LinuxCgroupResetExtendedStateForTest();
+
+/// Charge `bytes` against `cgroup_id` in the unified global cgroup table and
+/// update hierarchical `memory.events` counters (`high` on `memory.high`
+/// soft-pressure crossings; `max` + `oom` on `memory.max` hard rejections).
+/// Returns 0 on success or negative Linux errno (`-ENOMEM`, `-ENOENT`, `-EINVAL`).
+i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pressure = nullptr);
+
+/// Uncharge `bytes` from `cgroup_id` in the unified global cgroup table.
+/// Returns 0 on success or negative Linux errno.
+i64 LinuxCgroupUnchargeMemory(u32 cgroup_id, u64 bytes);
+
+/// Snapshot accumulated `memory.events` pressure/OOM counters for `cgroup_id`.
+bool LinuxCgroupGetMemoryEvents(u32 cgroup_id, LinuxCgroupMemoryEvents* out);
+
+/// Snapshot accumulated `pids.events` limit-hit counters for `cgroup_id`.
+bool LinuxCgroupGetPidsEvents(u32 cgroup_id, LinuxCgroupPidsEvents* out);
+
+/// Evaluate an I/O request against `cgroup_id` and its entire ancestor chain's
+/// `io.max` rules for device `(dev_major, dev_minor)`. Returns true if within
+/// configured bandwidth/IOPS limits, or false (recording a throttle event) if
+/// any ancestor rule is exceeded.
+bool LinuxCgroupEvaluateIoThrottle(u32 cgroup_id, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes_in_window,
+                                   u64 iops_in_window);
+
+// ===========================================================================
+// Wave 24 Depth: Bounded Zero-Copy Pipe `splice` / `tee` / `vmsplice` Policy
+// ===========================================================================
+
+inline constexpr u64 kLinuxSpliceFlagMove = 0x01ULL;
+inline constexpr u64 kLinuxSpliceFlagNonblock = 0x02ULL;
+inline constexpr u64 kLinuxSpliceFlagMore = 0x04ULL;
+inline constexpr u64 kLinuxSpliceFlagGift = 0x08ULL;
+inline constexpr u64 kLinuxSpliceValidFlagsMask = 0x0FULL;
+inline constexpr u64 kLinuxSpliceMaxTransferBytes = 64ULL * 1024ULL;
+inline constexpr u32 kLinuxFdStatePipeRead = 3u;
+inline constexpr u32 kLinuxFdStatePipeWrite = 4u;
+inline constexpr u32 kLinuxFdStatusNonblock = 0x800u;
+
+enum class LinuxSpliceOp : u8
+{
+    Splice = 0,
+    Tee = 1,
+    VmspliceToPipe = 2,
+    VmspliceFromPipe = 3,
+};
+
+struct LinuxSpliceValidationInput
+{
+    LinuxSpliceOp op;
+    u32 in_state;
+    u32 out_state;
+    u32 src_pipe_idx;
+    u32 dst_pipe_idx;
+    u64 user_off_in;
+    u64 user_off_out;
+    u64 len;
+    u64 flags;
+    u32 in_status_flags;
+    u32 out_status_flags;
+    bool src_read_ready;
+    bool dst_write_ready;
+};
+
+struct LinuxSplicePlan
+{
+    i64 error_code; // 0 = proceed; negative Linux errno otherwise
+    u64 bounded_len;
+    bool nonblocking;
+    bool zero_length_noop;
+};
+
+/// Pure, freestanding validator for Linux `splice(2)`, `tee(2)`, and
+/// `vmsplice(2)` bounded ring transfers. Enforces valid `SPLICE_F_*` flags,
+/// pipe-offset `-ESPIPE` rejection, self-pipe `-EINVAL` rejection, non-blocking
+/// `-EAGAIN` checks (`SPLICE_F_NONBLOCK` or `O_NONBLOCK`), and per-call
+/// transfer length capping (`kLinuxSpliceMaxTransferBytes`).
+constexpr LinuxSplicePlan LinuxValidateSpliceTransfer(const LinuxSpliceValidationInput& in)
+{
+    constexpr i64 kErrBadf = -9;
+    constexpr i64 kErrAgain = -11;
+    constexpr i64 kErrInval = -22;
+    constexpr i64 kErrSpipe = -29;
+
+    LinuxSplicePlan plan{};
+    if ((in.flags & ~kLinuxSpliceValidFlagsMask) != 0ULL)
+    {
+        plan.error_code = kErrInval;
+        return plan;
+    }
+
+    const bool nonblock = ((in.flags & kLinuxSpliceFlagNonblock) != 0ULL) ||
+                          ((in.in_status_flags & kLinuxFdStatusNonblock) != 0u) ||
+                          ((in.out_status_flags & kLinuxFdStatusNonblock) != 0u);
+    plan.nonblocking = nonblock;
+
+    switch (in.op)
+    {
+    case LinuxSpliceOp::Splice:
+        if ((in.in_state == kLinuxFdStatePipeRead || in.in_state == kLinuxFdStatePipeWrite) && in.user_off_in != 0ULL)
+        {
+            plan.error_code = kErrSpipe;
+            return plan;
+        }
+        if ((in.out_state == kLinuxFdStatePipeRead || in.out_state == kLinuxFdStatePipeWrite) &&
+            in.user_off_out != 0ULL)
+        {
+            plan.error_code = kErrSpipe;
+            return plan;
+        }
+        if (in.in_state != kLinuxFdStatePipeRead || in.out_state != kLinuxFdStatePipeWrite)
+        {
+            plan.error_code = kErrInval;
+            return plan;
+        }
+        if (in.src_pipe_idx == in.dst_pipe_idx)
+        {
+            plan.error_code = kErrInval;
+            return plan;
+        }
+        if (in.len == 0ULL)
+        {
+            plan.zero_length_noop = true;
+            return plan;
+        }
+        if (nonblock && (!in.src_read_ready || !in.dst_write_ready))
+        {
+            plan.error_code = kErrAgain;
+            return plan;
+        }
+        plan.bounded_len = (in.len > kLinuxSpliceMaxTransferBytes) ? kLinuxSpliceMaxTransferBytes : in.len;
+        return plan;
+
+    case LinuxSpliceOp::Tee:
+        if (in.in_state != kLinuxFdStatePipeRead || in.out_state != kLinuxFdStatePipeWrite)
+        {
+            plan.error_code = kErrInval;
+            return plan;
+        }
+        if (in.src_pipe_idx == in.dst_pipe_idx)
+        {
+            plan.error_code = kErrInval;
+            return plan;
+        }
+        if (in.len == 0ULL)
+        {
+            plan.zero_length_noop = true;
+            return plan;
+        }
+        if (nonblock && (!in.src_read_ready || !in.dst_write_ready))
+        {
+            plan.error_code = kErrAgain;
+            return plan;
+        }
+        plan.bounded_len = (in.len > kLinuxSpliceMaxTransferBytes) ? kLinuxSpliceMaxTransferBytes : in.len;
+        return plan;
+
+    case LinuxSpliceOp::VmspliceToPipe:
+        if (in.out_state != kLinuxFdStatePipeWrite)
+        {
+            plan.error_code = kErrBadf;
+            return plan;
+        }
+        if (in.len == 0ULL)
+        {
+            plan.zero_length_noop = true;
+            return plan;
+        }
+        if (nonblock && !in.dst_write_ready)
+        {
+            plan.error_code = kErrAgain;
+            return plan;
+        }
+        plan.bounded_len = (in.len > kLinuxSpliceMaxTransferBytes) ? kLinuxSpliceMaxTransferBytes : in.len;
+        return plan;
+
+    case LinuxSpliceOp::VmspliceFromPipe:
+        if (in.in_state != kLinuxFdStatePipeRead)
+        {
+            plan.error_code = kErrBadf;
+            return plan;
+        }
+        if (in.len == 0ULL)
+        {
+            plan.zero_length_noop = true;
+            return plan;
+        }
+        if (nonblock && !in.src_read_ready)
+        {
+            plan.error_code = kErrAgain;
+            return plan;
+        }
+        plan.bounded_len = (in.len > kLinuxSpliceMaxTransferBytes) ? kLinuxSpliceMaxTransferBytes : in.len;
+        return plan;
+    }
+
+    plan.error_code = kErrInval;
+    return plan;
+}
+
 } // namespace duetos::subsystems::linux

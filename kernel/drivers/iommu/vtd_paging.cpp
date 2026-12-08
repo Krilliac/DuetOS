@@ -659,7 +659,10 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
                                                 dev_unity[i].phys_end, dev_unity[i].read, dev_unity[i].write,
                                                 /*allow_1g=*/true, /*allow_2m=*/true);
         if (!map_r.has_value())
+        {
+            VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
             return ::duetos::core::Err{map_r.error()};
+        }
     }
 
     // Ensure Root[bus] points to a dedicated per-bus context table (clone shared CTEs on first split).
@@ -670,7 +673,10 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
     {
         const u64 new_ctx_phys = ops.alloc_frame(ops.ctx);
         if (new_ctx_phys == 0ULL)
+        {
+            VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
             return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        }
 
         const auto* shared_ctx = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.context_table_phys));
         auto* new_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, new_ctx_phys));
@@ -769,6 +775,138 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         domain.mapped_page_count -= unmapped;
     else
         domain.mapped_page_count = 0u;
+    return {};
+}
+
+void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 agaw_levels)
+{
+    if (!PhysOpsValid(ops) || ops.free_frame == nullptr || slpt_root_phys == 0ULL)
+        return;
+    if (agaw_levels != 3u && agaw_levels != 4u)
+        return;
+
+    auto free_pdpt = [&](u64 pdpt_phys)
+    {
+        const auto* pdpt = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
+        for (u32 i = 0u; i < kTableEntries; ++i)
+        {
+            const u64 pdpte = pdpt[i];
+            if ((pdpte & (kPteRead | kPteWrite)) == 0ULL || (pdpte & kPtePageSize) != 0ULL)
+                continue;
+            const u64 pd_phys = pdpte & kPhysAddrMask;
+            if (pd_phys == 0ULL)
+                continue;
+
+            const auto* pd = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, pd_phys));
+            for (u32 j = 0u; j < kTableEntries; ++j)
+            {
+                const u64 pde = pd[j];
+                if ((pde & (kPteRead | kPteWrite)) == 0ULL || (pde & kPtePageSize) != 0ULL)
+                    continue;
+                const u64 pt_phys = pde & kPhysAddrMask;
+                if (pt_phys != 0ULL)
+                    ops.free_frame(ops.ctx, pt_phys);
+            }
+            ops.free_frame(ops.ctx, pd_phys);
+        }
+        ops.free_frame(ops.ctx, pdpt_phys);
+    };
+
+    if (agaw_levels == 4u)
+    {
+        const auto* pml4 = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, slpt_root_phys));
+        for (u32 i = 0u; i < kTableEntries; ++i)
+        {
+            const u64 pml4e = pml4[i];
+            if ((pml4e & (kPteRead | kPteWrite)) == 0ULL)
+                continue;
+            const u64 pdpt_phys = pml4e & kPhysAddrMask;
+            if (pdpt_phys != 0ULL)
+                free_pdpt(pdpt_phys);
+        }
+        ops.free_frame(ops.ctx, slpt_root_phys);
+    }
+    else
+    {
+        free_pdpt(slpt_root_phys);
+    }
+}
+
+::duetos::core::Result<void> VtdDestroyDeviceDomainWithOps(const PageTableMemOps& ops, VtdPagingState& state,
+                                                           VtdDeviceDomain* domains, u32 max_domains, u16 domain_id,
+                                                           IommuDetachMode detach_mode, u64* detached_root_out,
+                                                           u32* detached_agaw_out)
+{
+    if (detached_root_out != nullptr)
+        *detached_root_out = 0ULL;
+    if (detached_agaw_out != nullptr)
+        *detached_agaw_out = 0u;
+    if (!PhysOpsValid(ops) || state.root_table_phys == 0ULL || domains == nullptr || max_domains == 0u ||
+        domain_id < kFirstIsolatedDomainId)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    VtdDeviceDomain* target = nullptr;
+    for (u32 i = 0u; i < max_domains; ++i)
+    {
+        if (domains[i].active && domains[i].domain_id == domain_id)
+        {
+            target = &domains[i];
+            break;
+        }
+    }
+    if (target == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    const u8 bus = static_cast<u8>((target->bdf >> 8u) & 0xFFu);
+    const u8 dev = static_cast<u8>((target->bdf >> 3u) & 0x1Fu);
+    const u8 func = static_cast<u8>(target->bdf & 0x7u);
+    const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
+
+    const auto* root = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
+    const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
+    const u64 bus_ctx_phys = rte_lo & kPhysAddrMask;
+    if ((rte_lo & kRteLowPresent) == 0ULL || bus_ctx_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    auto* bus_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, bus_ctx_phys));
+    if (detach_mode == IommuDetachMode::FailClosed)
+    {
+        bus_ctx[ctx_idx * 2u + 0u] = 0ULL;
+        bus_ctx[ctx_idx * 2u + 1u] = 0ULL;
+    }
+    else
+    {
+        if (state.context_table_phys != 0ULL)
+        {
+            const auto* shared_ctx =
+                static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.context_table_phys));
+            bus_ctx[ctx_idx * 2u + 0u] = shared_ctx[ctx_idx * 2u + 0u];
+            bus_ctx[ctx_idx * 2u + 1u] = shared_ctx[ctx_idx * 2u + 1u];
+        }
+        else
+        {
+            const u64 cte_tt = state.passthrough_hw ? kCteLowTtPassThrough : kCteLowTtUntranslatedSlpt;
+            const u64 cte_slpt = state.passthrough_hw ? 0ULL : (state.default_slpt_root & kPhysAddrMask);
+            bus_ctx[ctx_idx * 2u + 0u] = kCteLowPresent | cte_tt | cte_slpt;
+            bus_ctx[ctx_idx * 2u + 1u] =
+                AgawCteField(state.agaw_levels) | (static_cast<u64>(kDefaultSharedDomainId) << kCteHighDomainShift);
+        }
+    }
+
+    const u64 old_root = target->slpt_root_phys;
+    const u32 old_agaw = target->agaw_levels;
+    *target = VtdDeviceDomain{};
+
+    if (detached_root_out != nullptr)
+        *detached_root_out = old_root;
+    if (detached_agaw_out != nullptr)
+        *detached_agaw_out = old_agaw;
+
+    if (ops.free_frame != nullptr && old_root != 0ULL)
+        VtdFreeSlptTreeWithOps(ops, old_root, old_agaw);
+
     return {};
 }
 
@@ -997,6 +1135,141 @@ const VtdDeviceDomain* VtdLookupDeviceDomain(u8 bus, u8 dev, u8 func)
     (void)func;
 #endif
     return nullptr;
+}
+
+const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (domain_id < kFirstIsolatedDomainId)
+        return nullptr;
+    sync::SpinLockGuard guard(g_vtd_paging_lock);
+    for (u32 i = 0u; i < kMaxIsolatedDomains; ++i)
+    {
+        if (g_domains[i].active && g_domains[i].domain_id == domain_id)
+            return &g_domains[i];
+    }
+#else
+    (void)domain_id;
+#endif
+    return nullptr;
+}
+
+::duetos::core::Result<void> VtdMapDeviceDomainPages(u16 domain_id, u64 iova, u64 phys, u32 page_count, bool read,
+                                                     bool write)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (domain_id < kFirstIsolatedDomainId)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 needed = ComputeMapFramesNeeded(iova, page_count, g_state.agaw_levels);
+    PreallocFramePool pool{};
+    if (needed > 0u && !pool.Reserve(needed))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+    bool attempted = false;
+    ::duetos::core::Result<void> map_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    {
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        VtdDeviceDomain* target = nullptr;
+        for (u32 i = 0u; i < kMaxIsolatedDomains; ++i)
+        {
+            if (g_domains[i].active && g_domains[i].domain_id == domain_id)
+            {
+                target = &g_domains[i];
+                break;
+            }
+        }
+        if (target != nullptr)
+        {
+            attempted = true;
+            map_r = VtdMapDevicePagesWithOps(pool.Ops(), *target, iova, phys, page_count, read, write);
+        }
+    }
+
+    pool.ReleaseUnused();
+    if (attempted)
+        VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
+    return map_r;
+#else
+    (void)domain_id;
+    (void)iova;
+    (void)phys;
+    (void)page_count;
+    (void)read;
+    (void)write;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+::duetos::core::Result<void> VtdUnmapDeviceDomainPages(u16 domain_id, u64 iova, u32 page_count)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (domain_id < kFirstIsolatedDomainId)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    ::duetos::core::Result<void> unmap_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    {
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        VtdDeviceDomain* target = nullptr;
+        for (u32 i = 0u; i < kMaxIsolatedDomains; ++i)
+        {
+            if (g_domains[i].active && g_domains[i].domain_id == domain_id)
+            {
+                target = &g_domains[i];
+                break;
+            }
+        }
+        if (target != nullptr)
+        {
+            unmap_r = VtdUnmapDevicePagesWithOps(KernelPhysOnlyOps(), *target, iova, page_count);
+        }
+    }
+
+    if (!unmap_r.has_value())
+        return unmap_r;
+    VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
+    return {};
+#else
+    (void)domain_id;
+    (void)iova;
+    (void)page_count;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+::duetos::core::Result<void> VtdDestroyDeviceDomain(u16 domain_id, IommuDetachMode detach_mode)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (domain_id < kFirstIsolatedDomainId)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u64 detached_root = 0ULL;
+    u32 detached_agaw = 0u;
+    ::duetos::core::Result<void> destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    {
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        destroy_r = VtdDestroyDeviceDomainWithOps(KernelPhysOnlyOps(), g_state, g_domains, kMaxIsolatedDomains,
+                                                  domain_id, detach_mode, &detached_root, &detached_agaw);
+    }
+    if (!destroy_r.has_value())
+        return destroy_r;
+
+    // Flush hardware context cache + IOTLB BEFORE freeing detached page-table frames.
+    VtdFlushAllIommusDomain(domain_id, /*inv_context=*/true);
+    if (detached_root != 0ULL)
+        VtdFreeSlptTreeWithOps(KernelMemOps(), detached_root, detached_agaw);
+    return {};
+#else
+    (void)domain_id;
+    (void)detach_mode;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
 }
 
 void VtdPagingSelfTest()

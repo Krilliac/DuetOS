@@ -33,12 +33,16 @@
  * Build: tools/build/build-stub-dll.sh (base 0x10130000).
  */
 
-#if defined(__clang__)
+#if defined(__clang__) && !defined(DUETOS_D3D11_HOST_SHIM)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 #endif
 
 #include "../dx_shared.h"
 
+#ifdef DUETOS_D3D11_HOST_SHIM
+#define D11_NOINLINE
+#define D11_COLD
+#else
 #define D11_NOINLINE __attribute__((noinline))
 #define D11_COLD __attribute__((noinline, minsize))
 
@@ -72,9 +76,59 @@ static D11_COLD DX_NO_BUILTIN int d11_guid_eq(const DxGuid* a, const DxGuid* b)
 #define dx_memzero d11_memzero
 #define dx_memcpy d11_memcpy
 #define dx_guid_eq d11_guid_eq
+#endif
 
 #include "../dx_raster.h"
+#ifndef DUETOS_D3D11_HOST_SHIM
 #include "../dx_vk.h"
+#else
+typedef struct DxVkVertexV0
+{
+    short x_px;
+    short y_px;
+    DWORD argb;
+} DxVkVertexV0;
+#define DX_VK_VB_BYTES (64u * 1024u)
+typedef struct DxVkBackend
+{
+    BYTE* pixels;
+    BYTE* vb_map;
+    UINT vb_cursor;
+    UINT width, height;
+    int active;
+    int cb_open;
+} DxVkBackend;
+static inline void dx_vk_backend_destroy(DxVkBackend* be)
+{
+    if (be)
+        dx_memzero(be, sizeof(*be));
+}
+static inline int dx_vk_backend_create(DxVkBackend* be, UINT w, UINT h)
+{
+    (void)be;
+    (void)w;
+    (void)h;
+    return 0;
+}
+static inline int dx_vk_record_clear(DxVkBackend* be, DWORD argb)
+{
+    (void)be;
+    (void)argb;
+    return 0;
+}
+static inline int dx_vk_record_draw(DxVkBackend* be, UINT first_offset, UINT vertex_count)
+{
+    (void)be;
+    (void)first_offset;
+    (void)vertex_count;
+    return 0;
+}
+static inline int dx_vk_flush(DxVkBackend* be)
+{
+    (void)be;
+    return 0;
+}
+#endif
 
 /* ---------------------------------------------------------------- *
  * D3D11→Vulkan back end (v0)                                       *
@@ -196,6 +250,8 @@ static const DxGuid kIID_ID3D11RenderTargetView = {
     0xdfdba067, 0x0b8d, 0x4865, {0x87, 0x5b, 0xd7, 0xb4, 0x51, 0x6c, 0xc1, 0x64}};
 static const DxGuid kIID_ID3D11ShaderResourceView = {
     0xb0e06fe0, 0x8192, 0x4e1a, {0xb1, 0xca, 0x36, 0xd7, 0x41, 0x47, 0x10, 0xb2}};
+static const DxGuid kIID_ID3D11DepthStencilView = {
+    0x9fdac92a, 0x1876, 0x48c3, {0xaf, 0xad, 0x25, 0xb9, 0x4f, 0x84, 0xa9, 0xb6}};
 static const DxGuid kIID_IDXGISwapChain = {
     0x310d36a0, 0xd2e7, 0x4c0a, {0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a}};
 static const DxGuid kIID_IDXGISwapChain1 = {
@@ -222,6 +278,7 @@ static const DxGuid kIID_IDXGIFactory4 = {0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0
 typedef struct ID3D11Texture2DImpl ID3D11Texture2DImpl;
 typedef struct ID3D11RTVImpl ID3D11RTVImpl;
 typedef struct ID3D11SRVImpl ID3D11SRVImpl;
+typedef struct ID3D11DSVImpl ID3D11DSVImpl;
 typedef struct ID3D11DeviceImpl ID3D11DeviceImpl;
 typedef struct ID3D11ContextImpl ID3D11ContextImpl;
 typedef struct D3D11SwapChainImpl D3D11SwapChainImpl;
@@ -229,6 +286,7 @@ typedef struct D3D11SwapChainImpl D3D11SwapChainImpl;
 typedef struct ID3D11Texture2DVtbl ID3D11Texture2DVtbl;
 typedef struct ID3D11RTVVtbl ID3D11RTVVtbl;
 typedef struct ID3D11SRVVtbl ID3D11SRVVtbl;
+typedef struct ID3D11DSVVtbl ID3D11DSVVtbl;
 typedef struct ID3D11DeviceVtbl ID3D11DeviceVtbl;
 typedef struct ID3D11ContextVtbl ID3D11ContextVtbl;
 typedef struct D3D11SwapChainVtbl D3D11SwapChainVtbl;
@@ -423,9 +481,9 @@ static D11_COLD void rtv_GetDesc(ID3D11RTVImpl* self, void* desc)
 {
     if (!desc)
         return;
-    /* D3D11_RENDER_TARGET_VIEW_DESC = 24 bytes; first 8 bytes are
+    /* D3D11_RENDER_TARGET_VIEW_DESC = 20 bytes; first 8 bytes are
      * Format + ViewDimension. */
-    dx_memzero(desc, 24);
+    dx_memzero(desc, 20);
     *(UINT*)((BYTE*)desc + 0) = self->tex ? self->tex->format : 87;
     *(UINT*)((BYTE*)desc + 4) = 4; /* D3D11_RTV_DIMENSION_TEXTURE2D */
 }
@@ -537,6 +595,100 @@ static ID3D11SRVImpl* srv_alloc(ID3D11Texture2DImpl* tex)
     if (tex)
         tx_AddRef(tex);
     return s;
+}
+
+/* ---------------------------------------------------------------- *
+ * ID3D11DepthStencilView                                           *
+ * Wraps an ID3D11Texture2DImpl whose DxBackBuffer::depth holds     *
+ * the per-pixel 32-bit float Z-buffer.                             *
+ * ---------------------------------------------------------------- */
+
+struct ID3D11DSVImpl
+{
+    const ID3D11DSVVtbl* lpVtbl;
+    ULONG refcount;
+    ID3D11Texture2DImpl* tex;
+};
+
+struct ID3D11DSVVtbl
+{
+    HRESULT (*QueryInterface)(ID3D11DSVImpl*, REFIID, void**);
+    ULONG (*AddRef)(ID3D11DSVImpl*);
+    ULONG (*Release)(ID3D11DSVImpl*);
+    void* GetDevice;
+    void* GetPrivateData;
+    void* SetPrivateData;
+    void* SetPrivateDataInterface;
+    void (*GetResource)(ID3D11DSVImpl*, void** out);
+    void (*GetDesc)(ID3D11DSVImpl*, void* desc);
+};
+
+static HRESULT dsv_QueryInterface(ID3D11DSVImpl* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D11View) ||
+        dx_guid_eq(riid, &kIID_ID3D11DepthStencilView))
+    {
+        self->refcount++;
+        *out = self;
+        return DX_S_OK;
+    }
+    *out = NULL;
+    return DX_E_NOINTERFACE;
+}
+static ULONG dsv_AddRef(ID3D11DSVImpl* self)
+{
+    return ++self->refcount;
+}
+static ULONG dsv_Release(ID3D11DSVImpl* self)
+{
+    if (--self->refcount == 0)
+    {
+        if (self->tex)
+            tx_Release(self->tex);
+        dx_heap_free(self);
+        return 0;
+    }
+    return self->refcount;
+}
+static void dsv_GetResource(ID3D11DSVImpl* self, void** out)
+{
+    if (!out)
+        return;
+    if (self->tex)
+        tx_AddRef(self->tex);
+    *out = self->tex;
+}
+static D11_COLD void dsv_GetDesc(ID3D11DSVImpl* self, void* desc)
+{
+    if (!desc)
+        return;
+    dx_memzero(desc, 24);
+    *(UINT*)((BYTE*)desc + 0) = self->tex ? self->tex->format : 45u;
+    *(UINT*)((BYTE*)desc + 4) = 3u; /* D3D11_DSV_DIMENSION_TEXTURE2D */
+}
+
+static const ID3D11DSVVtbl g_dsv_vtbl = {
+    dsv_QueryInterface, dsv_AddRef, dsv_Release, DX_HSTUB, DX_HSTUB, DX_HSTUB, DX_HSTUB, dsv_GetResource, dsv_GetDesc,
+};
+
+static D11_COLD ID3D11DSVImpl* dsv_alloc(ID3D11Texture2DImpl* tex)
+{
+    ID3D11DSVImpl* d = (ID3D11DSVImpl*)dx_heap_alloc(sizeof(*d));
+    if (!d)
+        return NULL;
+    dx_memzero(d, sizeof(*d));
+    d->lpVtbl = &g_dsv_vtbl;
+    d->refcount = 1;
+    d->tex = tex;
+    if (tex)
+    {
+        tx_AddRef(tex);
+        if (tex->bb)
+            (void)d3d11_bb_ensure_depth(tex->bb);
+    }
+    return d;
 }
 
 /* ---------------------------------------------------------------- *
@@ -928,6 +1080,8 @@ static ID3D11BufferImpl* buf_alloc(UINT bytes, UINT bind_flags, UINT cpu_access,
     b->cpu_access = cpu_access;
     if (initial)
         dx_memcpy(b->storage, initial, bytes);
+    else
+        dx_memzero(b->storage, bytes);
     return b;
 }
 
@@ -1066,20 +1220,27 @@ static D11_COLD ID3D11InputLayoutImpl* il_alloc_from_desc(const void* descs, UIN
             {
                 il->position_offset = offset;
                 il->position_slot = input_slot;
-                il->position_comps = (format == 16u /* DXGI_FORMAT_R32G32_FLOAT */) ? 2u : 3u;
+                if (format == 16u) /* DXGI_FORMAT_R32G32_FLOAT */
+                    il->position_comps = 2u;
+                else if (format == 2u) /* DXGI_FORMAT_R32G32B32A32_FLOAT */
+                    il->position_comps = 4u;
+                else
+                    il->position_comps = 3u;
             }
             else if (il_name_eq(name, "COLOR") || il_name_eq(name, "COLOUR"))
             {
                 il->color_offset = offset;
                 il->color_slot = input_slot;
-                /* DXGI_FORMAT: 2 = R32G32B32A32_FLOAT, 28 = R8G8B8A8_UNORM,
-                 * 87 = B8G8R8A8_UNORM. */
-                if (format == 2)
-                    il->color_kind = 0;
-                else if (format == 87)
-                    il->color_kind = 1;
+                /* DXGI_FORMAT: 2 = R32G32B32A32_FLOAT, 6 = R32G32B32_FLOAT,
+                 * 28 = R8G8B8A8_UNORM, 87 = B8G8R8A8_UNORM. */
+                if (format == 2u)
+                    il->color_kind = 0u;
+                else if (format == 87u)
+                    il->color_kind = 1u;
+                else if (format == 6u)
+                    il->color_kind = 3u;
                 else
-                    il->color_kind = 2;
+                    il->color_kind = 2u;
             }
             else if (il_name_eq(name, "NORMAL"))
             {
@@ -1211,7 +1372,7 @@ static D11_COLD ID3D11ShaderImpl* shader_alloc(UINT kind, const void* code, SIZE
  * can RSSetState(rs); rs->Release() without crashing.              *
  * ---------------------------------------------------------------- */
 
-#define D11_STATE_VTBL_SLOTS 7
+#define D11_STATE_VTBL_SLOTS 8
 
 static const DxGuid kIID_ID3D11RasterizerState = {
     0x9bb4ab81, 0xab1a, 0x4d8f, {0xb5, 0x06, 0xfc, 0x04, 0x20, 0x0b, 0x6e, 0xe7}};
@@ -1234,10 +1395,13 @@ typedef struct ID3D11StateImpl
     UINT src_blend_alpha;
     UINT dst_blend_alpha;
     UINT blend_op_alpha;
+    BYTE rt_write_mask;
     BOOL depth_enable;
     BOOL depth_write;
     UINT depth_func;
     UINT cull_mode; /* 0 = none, 1 = back, 2 = front */
+    BOOL front_ccw;
+    BOOL scissor_enable;
     UINT samp_filter;
     UINT samp_addr_u;
     UINT samp_addr_v;
@@ -1274,6 +1438,55 @@ static D11_COLD ULONG state_Release(ID3D11StateImpl* self)
     }
     return self->refcount;
 }
+static D11_COLD void state_GetDesc(ID3D11StateImpl* self, void* desc)
+{
+    if (!self || !desc)
+        return;
+    BYTE* d = (BYTE*)desc;
+    if (self->kind == 1u)
+    {
+        /* D3D11_BLEND_DESC: 8 + 8 * 32 = 264 bytes. */
+        dx_memzero(d, 264);
+        *(BOOL*)(d + 8) = self->blend_enable;
+        *(UINT*)(d + 12) = self->src_blend;
+        *(UINT*)(d + 16) = self->dst_blend;
+        *(UINT*)(d + 20) = self->blend_op;
+        *(UINT*)(d + 24) = self->src_blend_alpha;
+        *(UINT*)(d + 28) = self->dst_blend_alpha;
+        *(UINT*)(d + 32) = self->blend_op_alpha;
+        d[36] = self->rt_write_mask;
+    }
+    else if (self->kind == 2u)
+    {
+        /* D3D11_DEPTH_STENCIL_DESC: 52 bytes. */
+        dx_memzero(d, 52);
+        *(BOOL*)(d + 0) = self->depth_enable;
+        *(UINT*)(d + 4) = self->depth_write ? 1u : 0u;
+        *(UINT*)(d + 8) = self->depth_func;
+    }
+    else if (self->kind == 0u)
+    {
+        /* D3D11_RASTERIZER_DESC: 40 bytes. */
+        dx_memzero(d, 40);
+        *(UINT*)(d + 0) = 3u; /* D3D11_FILL_SOLID */
+        UINT eff = self->cull_mode;
+        if (self->front_ccw && eff != 0u)
+            eff = (eff == 1u) ? 2u : 1u;
+        UINT cm = (eff == 1u) ? 3u : ((eff == 2u) ? 2u : 1u);
+        *(UINT*)(d + 4) = cm;
+        *(BOOL*)(d + 8) = self->front_ccw;
+        *(BOOL*)(d + 28) = self->scissor_enable;
+    }
+    else if (self->kind == 3u)
+    {
+        /* D3D11_SAMPLER_DESC: 52 bytes. */
+        dx_memzero(d, 52);
+        *(UINT*)(d + 0) = (self->samp_filter == DXBC_FILTER_BILINEAR) ? 0x15u : 0x00u;
+        *(UINT*)(d + 4) = self->samp_addr_u;
+        *(UINT*)(d + 8) = self->samp_addr_v;
+        *(UINT*)(d + 12) = self->samp_addr_u;
+    }
+}
 static D11_COLD void state_init_vtbl_once(void)
 {
     static int g_inited = 0;
@@ -1285,6 +1498,7 @@ static D11_COLD void state_init_vtbl_once(void)
     g_state_vtbl[0] = (void*)state_QueryInterface;
     g_state_vtbl[1] = (void*)state_AddRef;
     g_state_vtbl[2] = (void*)state_Release;
+    g_state_vtbl[7] = (void*)state_GetDesc;
 }
 
 static D11_COLD ID3D11StateImpl* state_alloc(UINT kind)
@@ -1304,6 +1518,7 @@ static D11_COLD ID3D11StateImpl* state_alloc(UINT kind)
     s->src_blend_alpha = DXR_BLEND_ONE;
     s->dst_blend_alpha = DXR_BLEND_INV_SRC_ALPHA;
     s->blend_op_alpha = DXR_BLEND_OP_ADD;
+    s->rt_write_mask = 0x0Fu;
     s->depth_enable = 1;
     s->depth_write = 1;
     s->depth_func = DXR_CMP_LESS;
@@ -1328,6 +1543,7 @@ struct ID3D11ContextImpl
     void* const* lpVtbl;
     ULONG refcount;
     ID3D11RTVImpl* current_rtv;
+    ID3D11DSVImpl* current_dsv;
 
     /* Pipeline state — set by IASet* / VSSetShader / RSSetViewports
      * and consumed by Draw / DrawIndexed. */
@@ -1342,15 +1558,19 @@ struct ID3D11ContextImpl
     UINT current_ib_format; /* DXGI_FORMAT_R16_UINT = 57, R32_UINT = 42 */
     UINT current_topology;  /* D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4, STRIP = 5 */
 
-    /* Viewport from RSSetViewports. */
+    /* Viewport from RSSetViewports and scissor rect from RSSetScissorRects. */
     int viewport_x, viewport_y, viewport_w, viewport_h;
+    LONG scissor_rect[4];
+    UINT scissor_count;
 
     /* Shader constant buffers (D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT = 14)
-     * + byte offsets from VSSetConstantBuffers1 / PSSetConstantBuffers1. */
+     * + byte offsets & vec4 limits from VSSetConstantBuffers1 / PSSetConstantBuffers1. */
     ID3D11BufferImpl* vs_cb[14];
     UINT vs_cb_offset[14];
+    UINT vs_cb_count[14];
     ID3D11BufferImpl* ps_cb[14];
     UINT ps_cb_offset[14];
+    UINT ps_cb_count[14];
 
     /* Pixel-shader SRVs (t0..t15) from PSSetShaderResources & samplers (s0..s15). */
     ID3D11SRVImpl* ps_srv[16];
@@ -1367,6 +1587,8 @@ struct ID3D11ContextImpl
 
     BOOL has_drawn_since_clear;
 };
+
+static D11_COLD void ctx_ClearState(ID3D11ContextImpl* self);
 
 static HRESULT ctx_QueryInterface(ID3D11ContextImpl* self, REFIID riid, void** out)
 {
@@ -1392,14 +1614,7 @@ static ULONG ctx_Release(ID3D11ContextImpl* self)
         return 0;
     if (--self->refcount == 0)
     {
-        if (self->current_rtv)
-            rtv_Release(self->current_rtv);
-        if (self->current_bs)
-            state_Release(self->current_bs);
-        if (self->current_dss)
-            state_Release(self->current_dss);
-        if (self->current_rs)
-            state_Release(self->current_rs);
+        ctx_ClearState(self);
         dx_heap_free(self);
         return 0;
     }
@@ -1413,7 +1628,7 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
     if (!rtv || !rtv->tex || !rtv->tex->bb || !color)
         return;
     DxBackBuffer* bb = rtv->tex->bb;
-    if (self && self->has_drawn_since_clear && bb->depth)
+    if (self && !self->current_dsv && self->has_drawn_since_clear && bb->depth)
         d3d11_bb_clear_depth(bb, 1.0f);
     if (self)
         self->has_drawn_since_clear = 0;
@@ -1458,78 +1673,82 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
 static D11_COLD void ctx_ClearDepthStencilView(ID3D11ContextImpl* self, void* dsv, UINT flags, float depth_val,
                                                BYTE stencil)
 {
-    (void)dsv;
     (void)stencil;
     if (!self)
         return;
-    if ((flags & 1u) && self->current_rtv && self->current_rtv->tex && self->current_rtv->tex->bb)
-        d3d11_bb_clear_depth(self->current_rtv->tex->bb, depth_val);
+    if ((flags & 1u) != 0u)
+    {
+        if (depth_val != depth_val)
+            depth_val = 1.0f;
+        else if (depth_val < 0.0f)
+            depth_val = 0.0f;
+        else if (depth_val > 1.0f)
+            depth_val = 1.0f;
+        int cleared_dsv = 0;
+        if (dsv)
+        {
+            ID3D11DSVImpl* dv = (ID3D11DSVImpl*)dsv;
+            if (dv->lpVtbl == &g_dsv_vtbl && dv->tex && dv->tex->bb)
+            {
+                d3d11_bb_clear_depth(dv->tex->bb, depth_val);
+                cleared_dsv = 1;
+            }
+        }
+        if (!cleared_dsv && self->current_rtv && self->current_rtv->tex && self->current_rtv->tex->bb)
+            d3d11_bb_clear_depth(self->current_rtv->tex->bb, depth_val);
+    }
     self->has_drawn_since_clear = 0;
+}
+
+static D11_COLD void ctx_set_cb_slot(ID3D11BufferImpl** slot_arr, UINT* off_arr, UINT* cnt_arr, UINT start_slot, UINT n,
+                                     ID3D11BufferImpl* const* buffers, const UINT* first_const, const UINT* num_const)
+{
+    if (n == 0)
+        return;
+    for (UINT i = 0; i < n; ++i)
+    {
+        UINT s = start_slot + i;
+        if (s >= 14)
+            break;
+        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
+        ID3D11BufferImpl* valid = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
+        if (valid)
+            buf_AddRef(valid);
+        if (slot_arr[s])
+            buf_Release(slot_arr[s]);
+        slot_arr[s] = valid;
+        off_arr[s] = first_const ? (first_const[i] * 16u) : 0u;
+        cnt_arr[s] = num_const ? num_const[i] : 0u;
+    }
 }
 
 /* VSSetConstantBuffers / PSSetConstantBuffers — slots 7 / 16 (plus *1 slots 119 / 123). */
 static void ctx_VSSetConstantBuffers(ID3D11ContextImpl* self, UINT start_slot, UINT n, ID3D11BufferImpl* const* buffers)
 {
-    if (!self || n == 0)
-        return;
-    for (UINT i = 0; i < n; ++i)
-    {
-        UINT s = start_slot + i;
-        if (s >= 14)
-            break;
-        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
-        self->vs_cb[s] = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
-        self->vs_cb_offset[s] = 0;
-    }
+    if (self)
+        ctx_set_cb_slot(self->vs_cb, self->vs_cb_offset, self->vs_cb_count, start_slot, n, buffers, NULL, NULL);
 }
 
 static void ctx_VSSetConstantBuffers1(ID3D11ContextImpl* self, UINT start_slot, UINT n,
                                       ID3D11BufferImpl* const* buffers, const UINT* first_const, const UINT* num_const)
 {
-    (void)num_const;
-    if (!self || n == 0)
-        return;
-    for (UINT i = 0; i < n; ++i)
-    {
-        UINT s = start_slot + i;
-        if (s >= 14)
-            break;
-        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
-        self->vs_cb[s] = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
-        self->vs_cb_offset[s] = first_const ? (first_const[i] * 16u) : 0u;
-    }
+    if (self)
+        ctx_set_cb_slot(self->vs_cb, self->vs_cb_offset, self->vs_cb_count, start_slot, n, buffers, first_const,
+                        num_const);
 }
 
 static void ctx_PSSetConstantBuffers(ID3D11ContextImpl* self, UINT start_slot, UINT n, ID3D11BufferImpl* const* buffers)
 {
-    if (!self || n == 0)
-        return;
-    for (UINT i = 0; i < n; ++i)
-    {
-        UINT s = start_slot + i;
-        if (s >= 14)
-            break;
-        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
-        self->ps_cb[s] = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
-        self->ps_cb_offset[s] = 0;
-    }
+    if (self)
+        ctx_set_cb_slot(self->ps_cb, self->ps_cb_offset, self->ps_cb_count, start_slot, n, buffers, NULL, NULL);
 }
 
 static void ctx_PSSetConstantBuffers1(ID3D11ContextImpl* self, UINT start_slot, UINT n,
                                       ID3D11BufferImpl* const* buffers, const UINT* first_const, const UINT* num_const)
 {
-    (void)num_const;
-    if (!self || n == 0)
-        return;
-    for (UINT i = 0; i < n; ++i)
-    {
-        UINT s = start_slot + i;
-        if (s >= 14)
-            break;
-        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
-        self->ps_cb[s] = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
-        self->ps_cb_offset[s] = first_const ? (first_const[i] * 16u) : 0u;
-    }
+    if (self)
+        ctx_set_cb_slot(self->ps_cb, self->ps_cb_offset, self->ps_cb_count, start_slot, n, buffers, first_const,
+                        num_const);
 }
 
 /* PSSetShaderResources(startSlot, numViews, ppSRVs) — slot 8. */
@@ -1544,7 +1763,12 @@ static D11_COLD void ctx_PSSetShaderResources(ID3D11ContextImpl* self, UINT star
         if (s >= 16)
             break;
         ID3D11SRVImpl* v = srvs ? srvs[i] : NULL;
-        self->ps_srv[s] = (v && v->lpVtbl == &g_srv_vtbl) ? v : NULL;
+        ID3D11SRVImpl* valid = (v && v->lpVtbl == &g_srv_vtbl) ? v : NULL;
+        if (valid)
+            srv_AddRef(valid);
+        if (self->ps_srv[s])
+            srv_Release(self->ps_srv[s]);
+        self->ps_srv[s] = valid;
     }
 }
 
@@ -1559,7 +1783,12 @@ static D11_COLD void ctx_PSSetSamplers(ID3D11ContextImpl* self, UINT start_slot,
         if (s >= 16)
             break;
         ID3D11StateImpl* st = samps ? samps[i] : NULL;
-        self->ps_samplers[s] = (st && st->lpVtbl == g_state_vtbl && st->kind == 3u) ? st : NULL;
+        ID3D11StateImpl* valid = (st && st->lpVtbl == g_state_vtbl && st->kind == 3u) ? st : NULL;
+        if (valid)
+            state_AddRef(valid);
+        if (self->ps_samplers[s])
+            state_Release(self->ps_samplers[s]);
+        self->ps_samplers[s] = valid;
     }
 }
 
@@ -1696,7 +1925,11 @@ static D11_COLD void ctx_OMGetRenderTargets(ID3D11ContextImpl* self, UINT n, ID3
         }
     }
     if (out_dsv)
-        *out_dsv = NULL;
+    {
+        *out_dsv = (self && self->current_dsv) ? (void*)self->current_dsv : NULL;
+        if (self && self->current_dsv)
+            dsv_AddRef(self->current_dsv);
+    }
 }
 
 /* RSGetViewports / RSGetScissorRects — slots 95 / 96. */
@@ -1721,12 +1954,38 @@ static D11_COLD void ctx_RSGetViewports(ID3D11ContextImpl* self, UINT* num_vp, v
     *num_vp = 1;
 }
 
+static D11_COLD void ctx_RSSetScissorRects(ID3D11ContextImpl* self, UINT num_rects, const void* rects)
+{
+    if (!self)
+        return;
+    if (num_rects == 0 || !rects)
+    {
+        self->scissor_count = 0;
+        return;
+    }
+    dx_memcpy(self->scissor_rect, rects, sizeof(self->scissor_rect));
+    self->scissor_count = 1;
+}
+
 static D11_COLD void ctx_RSGetScissorRects(ID3D11ContextImpl* self, UINT* num_rects, void* out_rects)
 {
-    (void)self;
-    (void)out_rects;
-    if (num_rects)
+    if (!num_rects)
+        return;
+    UINT cnt = self ? self->scissor_count : 0u;
+    if (!out_rects)
+    {
+        *num_rects = cnt;
+        return;
+    }
+    if (*num_rects > 0 && cnt > 0 && self)
+    {
+        dx_memcpy(out_rects, self->scissor_rect, sizeof(self->scissor_rect));
+        *num_rects = 1;
+    }
+    else
+    {
         *num_rects = 0;
+    }
 }
 
 /* Shader/IA/Resource Get* state backup methods used by ImGui_ImplDX11_RenderDrawData
@@ -1873,17 +2132,27 @@ static D11_COLD void ctx_IAGetPrimitiveTopology(ID3D11ContextImpl* self, UINT* o
 /* OMSetRenderTargets(numRTVs, ppRTV, pDSV) — slot 33. */
 static void ctx_OMSetRenderTargets(ID3D11ContextImpl* self, UINT n, ID3D11RTVImpl* const* rtvs, void* dsv)
 {
-    (void)dsv;
+    if (!self)
+        return;
+    ID3D11RTVImpl* new_rtv = (n > 0 && rtvs && rtvs[0] && rtvs[0]->lpVtbl == &g_rtv_vtbl) ? rtvs[0] : NULL;
+    if (new_rtv)
+        rtv_AddRef(new_rtv);
     if (self->current_rtv)
-    {
         rtv_Release(self->current_rtv);
-        self->current_rtv = NULL;
-    }
-    if (n > 0 && rtvs && rtvs[0])
+    self->current_rtv = new_rtv;
+
+    ID3D11DSVImpl* new_dsv = NULL;
+    if (dsv)
     {
-        self->current_rtv = rtvs[0];
-        rtv_AddRef(rtvs[0]);
+        ID3D11DSVImpl* cand = (ID3D11DSVImpl*)dsv;
+        if (cand->lpVtbl == &g_dsv_vtbl)
+            new_dsv = cand;
     }
+    if (new_dsv)
+        dsv_AddRef(new_dsv);
+    if (self->current_dsv)
+        dsv_Release(self->current_dsv);
+    self->current_dsv = new_dsv;
 }
 
 /* RSSetViewports(num, viewports) — slot 44. D3D11_VIEWPORT layout
@@ -1905,7 +2174,12 @@ static void ctx_IASetInputLayout(ID3D11ContextImpl* self, ID3D11InputLayoutImpl*
 {
     if (!self)
         return;
-    self->current_il = (il && il->lpVtbl == g_il_vtbl) ? il : NULL;
+    ID3D11InputLayoutImpl* valid = (il && il->lpVtbl == g_il_vtbl) ? il : NULL;
+    if (valid)
+        il_AddRef(valid);
+    if (self->current_il)
+        il_Release(self->current_il);
+    self->current_il = valid;
 }
 
 /* IASetVertexBuffers(startSlot, numBuffers, ppVB, pStrides, pOffsets) — slot 18.
@@ -1916,15 +2190,20 @@ static void ctx_IASetInputLayout(ID3D11ContextImpl* self, ID3D11InputLayoutImpl*
 static void ctx_IASetVertexBuffers(ID3D11ContextImpl* self, UINT start_slot, UINT n, ID3D11BufferImpl* const* buffers,
                                    const UINT* strides, const UINT* offsets)
 {
-    if (!self || n == 0 || !buffers)
+    if (!self || n == 0)
         return;
     for (UINT i = 0; i < n; ++i)
     {
         UINT s = start_slot + i;
         if (s >= 32)
             break;
-        ID3D11BufferImpl* b = buffers[i];
-        self->current_vb[s] = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
+        ID3D11BufferImpl* b = buffers ? buffers[i] : NULL;
+        ID3D11BufferImpl* valid = (b && b->lpVtbl == g_buf_vtbl) ? b : NULL;
+        if (valid)
+            buf_AddRef(valid);
+        if (self->current_vb[s])
+            buf_Release(self->current_vb[s]);
+        self->current_vb[s] = valid;
         self->current_vb_stride[s] = strides ? strides[i] : 0;
         self->current_vb_offset[s] = offsets ? offsets[i] : 0;
     }
@@ -1935,7 +2214,12 @@ static void ctx_IASetIndexBuffer(ID3D11ContextImpl* self, ID3D11BufferImpl* buff
 {
     if (!self)
         return;
-    self->current_ib = (buffer && buffer->lpVtbl == g_buf_vtbl) ? buffer : NULL;
+    ID3D11BufferImpl* valid = (buffer && buffer->lpVtbl == g_buf_vtbl) ? buffer : NULL;
+    if (valid)
+        buf_AddRef(valid);
+    if (self->current_ib)
+        buf_Release(self->current_ib);
+    self->current_ib = valid;
     self->current_ib_format = format;
     self->current_ib_offset = offset;
 }
@@ -1955,7 +2239,12 @@ static void ctx_VSSetShader(ID3D11ContextImpl* self, ID3D11ShaderImpl* shader, v
     (void)n;
     if (!self)
         return;
-    self->current_vs = (shader && shader->lpVtbl == g_vs_vtbl) ? shader : NULL;
+    ID3D11ShaderImpl* valid = (shader && shader->lpVtbl == g_vs_vtbl) ? shader : NULL;
+    if (valid)
+        shader_AddRef(valid);
+    if (self->current_vs)
+        shader_Release(self->current_vs);
+    self->current_vs = valid;
 }
 static void ctx_PSSetShader(ID3D11ContextImpl* self, ID3D11ShaderImpl* shader, void* class_instances, UINT n)
 {
@@ -1963,7 +2252,12 @@ static void ctx_PSSetShader(ID3D11ContextImpl* self, ID3D11ShaderImpl* shader, v
     (void)n;
     if (!self)
         return;
-    self->current_ps = (shader && shader->lpVtbl == g_ps_vtbl) ? shader : NULL;
+    ID3D11ShaderImpl* valid = (shader && shader->lpVtbl == g_ps_vtbl) ? shader : NULL;
+    if (valid)
+        shader_AddRef(valid);
+    if (self->current_ps)
+        shader_Release(self->current_ps);
+    self->current_ps = valid;
 }
 
 static float d11_fabs(float x)
@@ -2359,6 +2653,12 @@ static D11_COLD int d11_read_vb_color(ID3D11ContextImpl* self, UINT idx, float o
         dx_memcpy(out_rgba, vb->storage + off, 16u);
         return 1;
     }
+    if (il->color_kind == 3u && off + 12u <= vb->bytes)
+    {
+        dx_memcpy(out_rgba, vb->storage + off, 12u);
+        out_rgba[3] = 1.0f;
+        return 1;
+    }
     if (off + 4u <= vb->bytes)
     {
         DWORD c = 0u;
@@ -2522,17 +2822,44 @@ static D11_COLD int ctx_read_vertex_3d(ID3D11ContextImpl* self, UINT idx, const 
     return 1;
 }
 
+/* Build a stack DxBackBuffer pairing current_rtv's color pixels with
+ * current_dsv's depth buffer (if bound with matching pixel count), or
+ * falling back to current_rtv's internal depth buffer when no DSV is bound. */
+static D11_COLD int ctx_bind_draw_bb(ID3D11ContextImpl* self, DxBackBuffer* out_bb, BOOL depth_enable)
+{
+    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+        return 0;
+    DxBackBuffer* bb = self->current_rtv->tex->bb;
+    *out_bb = *bb;
+    if (depth_enable)
+    {
+        DxBackBuffer* dsv_bb = (self->current_dsv && self->current_dsv->tex) ? self->current_dsv->tex->bb : NULL;
+        if (dsv_bb && dsv_bb->width == bb->width && dsv_bb->height == bb->height)
+        {
+            if (d3d11_bb_ensure_depth(dsv_bb))
+            {
+                out_bb->depth = dsv_bb->depth;
+                out_bb->depth_count = dsv_bb->depth_count;
+            }
+        }
+        else if (d3d11_bb_ensure_depth(bb))
+        {
+            out_bb->depth = bb->depth;
+            out_bb->depth_count = bb->depth_count;
+        }
+    }
+    return 1;
+}
+
 static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DState* st, UINT i0, UINT i1, UINT i2)
 {
-    if (!self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+    DxBackBuffer draw_bb;
+    if (!ctx_bind_draw_bb(self, &draw_bb, st->depth_enable))
         return;
     D11ClipVert a, b, c;
     if (!ctx_read_vertex_3d(self, i0, st, &a) || !ctx_read_vertex_3d(self, i1, st, &b) ||
         !ctx_read_vertex_3d(self, i2, st, &c))
         return;
-    DxBackBuffer* bb = self->current_rtv->tex->bb;
-    if (st->depth_enable)
-        d3d11_bb_ensure_depth(bb);
 
     DxrPipelineState pipe;
     dx_memzero(&pipe, sizeof(pipe));
@@ -2544,6 +2871,7 @@ static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DSta
     pipe.depth.write_enable = st->depth_write;
     pipe.depth.func = self->current_dss ? self->current_dss->depth_func : DXR_CMP_LESS_EQUAL;
     pipe.blend.enable = st->blend_enable;
+    pipe.cull_mode = self->current_rs ? (int)self->current_rs->cull_mode : 0;
     if (self->current_bs)
     {
         pipe.blend.src_blend = self->current_bs->src_blend;
@@ -2560,9 +2888,10 @@ static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DSta
         pipe.ps_tex[0].height = st->tex->bb->height;
         pipe.ps_tex[0].pitch_bytes = st->tex->bb->pitch_bytes;
         pipe.ps_tex[0].format = st->tex->format;
-        pipe.ps_samp[0].filter = DXBC_FILTER_NEAREST;
-        pipe.ps_samp[0].addr_u = DXBC_ADDR_WRAP;
-        pipe.ps_samp[0].addr_v = DXBC_ADDR_WRAP;
+        ID3D11StateImpl* sp0 = self->ps_samplers[0];
+        pipe.ps_samp[0].filter = sp0 ? sp0->samp_filter : DXBC_FILTER_NEAREST;
+        pipe.ps_samp[0].addr_u = sp0 ? sp0->samp_addr_u : DXBC_ADDR_WRAP;
+        pipe.ps_samp[0].addr_v = sp0 ? sp0->samp_addr_v : DXBC_ADDR_WRAP;
     }
 
     DxrShaderVert va, vb, vc;
@@ -2605,7 +2934,7 @@ static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DSta
     vc.attr[1].c[1] = c.v;
     vc.attr_count = 2u;
 
-    dxr_raster_shader_tri(bb, &pipe, &va, &vb, &vc);
+    dxr_raster_shader_tri(&draw_bb, &pipe, &va, &vb, &vc);
 }
 
 /* Pull (x, y) screen-space + colour from a 2D pass-through vertex (no VS cbuffer). */
@@ -2716,10 +3045,11 @@ static int d3d11_vk_batch_begin(ID3D11ContextImpl* self, UINT vertex_records, ID
         return 0;
     if (!self || !self->current_rtv || !self->current_rtv->tex || self->current_rtv->tex->bb != g_d3d11_vk_bb)
         return 0;
-    /* 3D draws with VS transform constant buffers need Z-buffered software
-     * rasterization; flush any prior Vulkan clear into bb->pixels first so
-     * the 3D scene composites cleanly over the cleared background. */
-    if (vs_cb)
+    /* 3D draws with VS transform constant buffers or OM/texture pipeline state
+     * need the programmable/Z-buffered software rasterizer; flush any prior
+     * Vulkan clear into bb->pixels first so draws composite cleanly. */
+    if (vs_cb || self->current_dsv || (self->current_dss && self->current_dss->depth_enable) ||
+        (self->current_bs && self->current_bs->blend_enable) || self->ps_srv[0])
     {
         d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
         return 0;
@@ -2801,21 +3131,22 @@ static D11_COLD void d3d11_vk_batch_commit(void)
     }
 }
 
+static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const DxrPipelineState* pipe,
+                                       DxrShaderVert* out);
+static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe, const DxBackBuffer* bb);
+
 /* Rasterize a single 2D pass-through triangle (no VS constant buffer). */
 static D11_COLD void ctx_emit_tri_2d(ID3D11ContextImpl* self, UINT i0, UINT i1, UINT i2)
 {
-    int x0, y0, x1, y1, x2, y2;
-    DWORD c0, c1, c2;
-    if (!ctx_read_vertex_2d(self, i0, &x0, &y0, &c0))
-        return;
-    if (!ctx_read_vertex_2d(self, i1, &x1, &y1, &c1))
-        return;
-    if (!ctx_read_vertex_2d(self, i2, &x2, &y2, &c2))
-        return;
-    if (!self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
         return;
     if (g_d3d11_vk_batch_on)
     {
+        int x0, y0, x1, y1, x2, y2;
+        DWORD c0, c1, c2;
+        if (!ctx_read_vertex_2d(self, i0, &x0, &y0, &c0) || !ctx_read_vertex_2d(self, i1, &x1, &y1, &c1) ||
+            !ctx_read_vertex_2d(self, i2, &x2, &y2, &c2))
+            return;
         /* Vulkan path: append the projected, colour-decoded
          * vertices for the kernel rasterizer. dx_raster.h must NOT
          * paint on this path. */
@@ -2824,40 +3155,58 @@ static D11_COLD void ctx_emit_tri_2d(ID3D11ContextImpl* self, UINT i0, UINT i1, 
         d3d11_vk_batch_vertex(x2, y2, c2);
         return;
     }
+    if (self->current_dsv || self->current_dss || (self->current_bs && self->current_bs->blend_enable) ||
+        self->ps_srv[0] || self->current_rs)
+    {
+        DxBackBuffer* bb = self->current_rtv->tex->bb;
+        DxrPipelineState pipe;
+        dx_memzero(&pipe, sizeof(pipe));
+        ctx_fill_common_pipe(self, &pipe, bb);
+        DxBackBuffer draw_bb;
+        if (!ctx_bind_draw_bb(self, &draw_bb, pipe.depth.enable))
+            return;
+        DxrShaderVert v0, v1, v2;
+        if (!ctx_read_vm_vertex(self, i0, &pipe, &v0) || !ctx_read_vm_vertex(self, i1, &pipe, &v1) ||
+            !ctx_read_vm_vertex(self, i2, &pipe, &v2))
+            return;
+        dxr_raster_shader_tri(&draw_bb, &pipe, &v0, &v1, &v2);
+        return;
+    }
+    int x0, y0, x1, y1, x2, y2;
+    DWORD c0, c1, c2;
+    if (!ctx_read_vertex_2d(self, i0, &x0, &y0, &c0))
+        return;
+    if (!ctx_read_vertex_2d(self, i1, &x1, &y1, &c1))
+        return;
+    if (!ctx_read_vertex_2d(self, i2, &x2, &y2, &c2))
+        return;
     DxBackBuffer* bb = self->current_rtv->tex->bb;
     dxr_shade_tri(bb, x0, y0, x1, y1, x2, y2, c0, c1, c2);
 }
 
-/* Prepare programmable shader pipeline state (VS/PS DXBC VM + Z-buffer +
- * SRV/Sampler + BlendState) when valid SM4/SM5 bytecode is bound. */
-static D11_COLD int ctx_prepare_vm_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe)
+static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe, const DxBackBuffer* bb)
 {
-    dx_memzero(pipe, sizeof(*pipe));
-    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
-        return 0;
-    DxBackBuffer* bb = self->current_rtv->tex->bb;
-    pipe->vs =
-        (self->current_vs && self->current_vs->prog && self->current_vs->prog->valid) ? self->current_vs->prog : NULL;
-    pipe->ps =
-        (self->current_ps && self->current_ps->prog && self->current_ps->prog->valid) ? self->current_ps->prog : NULL;
-    if (!pipe->vs && !pipe->ps)
-        return 0;
-
     for (UINT i = 0u; i < DXBC_MAX_CB_SLOTS; ++i)
     {
         ID3D11BufferImpl* vcb = self->vs_cb[i];
         UINT voff = self->vs_cb_offset[i];
         if (vcb && voff < vcb->bytes)
         {
+            UINT avail = (vcb->bytes - voff) / 16u;
+            if (self->vs_cb_count[i] > 0u && self->vs_cb_count[i] < avail)
+                avail = self->vs_cb_count[i];
             pipe->vs_cb[i].data = (const float*)(vcb->storage + voff);
-            pipe->vs_cb[i].vec4_count = (vcb->bytes - voff) / 16u;
+            pipe->vs_cb[i].vec4_count = avail;
         }
         ID3D11BufferImpl* pcb = self->ps_cb[i];
         UINT poff = self->ps_cb_offset[i];
         if (pcb && poff < pcb->bytes)
         {
+            UINT avail = (pcb->bytes - poff) / 16u;
+            if (self->ps_cb_count[i] > 0u && self->ps_cb_count[i] < avail)
+                avail = self->ps_cb_count[i];
             pipe->ps_cb[i].data = (const float*)(pcb->storage + poff);
-            pipe->ps_cb[i].vec4_count = (pcb->bytes - poff) / 16u;
+            pipe->ps_cb[i].vec4_count = avail;
         }
     }
     for (UINT i = 0u; i < DXBC_MAX_TEXTURES; ++i)
@@ -2926,8 +3275,32 @@ static D11_COLD int ctx_prepare_vm_pipe(ID3D11ContextImpl* self, DxrPipelineStat
         pipe->vp_w = (int)bb->width;
         pipe->vp_h = (int)bb->height;
     }
+}
+
+/* Prepare programmable shader pipeline state (VS/PS DXBC VM + Z-buffer +
+ * SRV/Sampler + BlendState) when valid SM4/SM5 bytecode is bound. */
+static D11_COLD int ctx_prepare_vm_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe)
+{
+    dx_memzero(pipe, sizeof(*pipe));
+    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+        return 0;
+    DxBackBuffer* bb = self->current_rtv->tex->bb;
+    pipe->vs =
+        (self->current_vs && self->current_vs->prog && self->current_vs->prog->valid) ? self->current_vs->prog : NULL;
+    pipe->ps =
+        (self->current_ps && self->current_ps->prog && self->current_ps->prog->valid) ? self->current_ps->prog : NULL;
+    if (!pipe->vs && !pipe->ps)
+        return 0;
+
+    ctx_fill_common_pipe(self, pipe, bb);
     if (pipe->depth.enable)
-        d3d11_bb_ensure_depth(bb);
+    {
+        DxBackBuffer* dsv_bb = (self->current_dsv && self->current_dsv->tex) ? self->current_dsv->tex->bb : NULL;
+        if (dsv_bb && dsv_bb->width == bb->width && dsv_bb->height == bb->height)
+            (void)d3d11_bb_ensure_depth(dsv_bb);
+        else
+            (void)d3d11_bb_ensure_depth(bb);
+    }
     return 1;
 }
 
@@ -2946,23 +3319,12 @@ static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const 
     if (!pos_vb || pos_stride == 0)
         return 0;
     SIZE_T pos_off = (SIZE_T)pos_base + (SIZE_T)idx * pos_stride + il->position_offset;
-    UINT pos_bytes = (il->position_comps == 2u) ? 8u : 12u;
+    UINT pos_bytes = (il->position_comps == 2u) ? 8u : ((il->position_comps == 4u) ? 16u : 12u);
     if (pos_off + pos_bytes > pos_vb->bytes)
         return 0;
 
     DxbcVec4 pos_v = {{0.0f, 0.0f, 0.0f, 1.0f}};
     dx_memcpy(pos_v.c, pos_vb->storage + pos_off, pos_bytes);
-    if (il->position_comps >= 3u && pos_off + 16u <= pos_vb->bytes &&
-        (il->color_offset == 0xFFFFu || il->color_offset >= il->position_offset + 16u) &&
-        (il->uv_offset == 0xFFFFu || il->uv_offset >= il->position_offset + 16u) &&
-        (il->normal_offset == 0xFFFFu || il->normal_offset >= il->position_offset + 16u))
-    {
-        /* Keep w=1.0f for standard float3 positions; float4 layouts overwrite w if non-zero. */
-        float w_probe = 0.0f;
-        dx_memcpy(&w_probe, pos_vb->storage + pos_off + 12u, 4u);
-        if (w_probe != 0.0f && d11_is_finite(w_probe))
-            pos_v.c[3] = w_probe;
-    }
 
     DxbcVec4 col_v = {{1.0f, 1.0f, 1.0f, 1.0f}};
     (void)d11_read_vb_color(self, idx, col_v.c);
@@ -2992,12 +3354,14 @@ static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const 
     UINT in_count = 3u;
     if (pipe->vs && pipe->vs->input_count > 0u)
     {
-        in_count = pipe->vs->input_count;
+        in_count = 0u;
         for (UINT k = 0u; k < pipe->vs->input_count; ++k)
         {
             UINT r = pipe->vs->inputs[k].reg_index;
             if (r >= DXBC_MAX_INPUTS)
                 continue;
+            if (r + 1u > in_count)
+                in_count = r + 1u;
             UINT sem = pipe->vs->inputs[k].semantic_kind;
             if (sem == DXBC_SEM_POSITION || sem == DXBC_SEM_SV_POSITION)
                 inputs[r] = pos_v;
@@ -3022,13 +3386,14 @@ static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const 
 
 static D11_COLD void ctx_emit_tri_vm(ID3D11ContextImpl* self, const DxrPipelineState* pipe, UINT i0, UINT i1, UINT i2)
 {
-    if (!self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+    DxBackBuffer draw_bb;
+    if (!ctx_bind_draw_bb(self, &draw_bb, pipe->depth.enable))
         return;
     DxrShaderVert v0, v1, v2;
     if (!ctx_read_vm_vertex(self, i0, pipe, &v0) || !ctx_read_vm_vertex(self, i1, pipe, &v1) ||
         !ctx_read_vm_vertex(self, i2, pipe, &v2))
         return;
-    dxr_raster_shader_tri(self->current_rtv->tex->bb, pipe, &v0, &v1, &v2);
+    dxr_raster_shader_tri(&draw_bb, pipe, &v0, &v1, &v2);
 }
 
 /* Draw(VertexCount, StartVertexLocation) — slot 13. v0 supports
@@ -3287,7 +3652,7 @@ static D11_COLD HRESULT ctx_Map(ID3D11ContextImpl* self, void* resource, UINT su
     if (!mapped)
         return DX_E_POINTER;
     BYTE* m = (BYTE*)mapped;
-    dx_memzero(m, 24);
+    dx_memzero(m, 16);
     if (!resource)
         return DX_E_INVALIDARG;
     if (map_type < D3D11_MAP_READ || map_type > D3D11_MAP_WRITE_NO_OVERWRITE)
@@ -3529,6 +3894,11 @@ static D11_COLD void ctx_ClearState(ID3D11ContextImpl* self)
         rtv_Release(self->current_rtv);
         self->current_rtv = NULL;
     }
+    if (self->current_dsv)
+    {
+        dsv_Release(self->current_dsv);
+        self->current_dsv = NULL;
+    }
     if (self->current_bs)
     {
         state_Release(self->current_bs);
@@ -3544,28 +3914,57 @@ static D11_COLD void ctx_ClearState(ID3D11ContextImpl* self)
         state_Release(self->current_rs);
         self->current_rs = NULL;
     }
-    self->current_il = NULL;
-    self->current_vs = NULL;
-    self->current_ps = NULL;
-    self->current_ib = NULL;
+    if (self->current_il)
+    {
+        il_Release(self->current_il);
+        self->current_il = NULL;
+    }
+    if (self->current_vs)
+    {
+        shader_Release(self->current_vs);
+        self->current_vs = NULL;
+    }
+    if (self->current_ps)
+    {
+        shader_Release(self->current_ps);
+        self->current_ps = NULL;
+    }
+    if (self->current_ib)
+    {
+        buf_Release(self->current_ib);
+        self->current_ib = NULL;
+    }
     for (int i = 0; i < 32; ++i)
     {
+        if (self->current_vb[i])
+            buf_Release(self->current_vb[i]);
         self->current_vb[i] = NULL;
         self->current_vb_stride[i] = 0;
         self->current_vb_offset[i] = 0;
     }
     for (int i = 0; i < 14; ++i)
     {
+        if (self->vs_cb[i])
+            buf_Release(self->vs_cb[i]);
         self->vs_cb[i] = NULL;
         self->vs_cb_offset[i] = 0;
+        self->vs_cb_count[i] = 0;
+        if (self->ps_cb[i])
+            buf_Release(self->ps_cb[i]);
         self->ps_cb[i] = NULL;
         self->ps_cb_offset[i] = 0;
+        self->ps_cb_count[i] = 0;
     }
     for (int i = 0; i < 16; ++i)
     {
+        if (self->ps_srv[i])
+            srv_Release(self->ps_srv[i]);
         self->ps_srv[i] = NULL;
+        if (self->ps_samplers[i])
+            state_Release(self->ps_samplers[i]);
         self->ps_samplers[i] = NULL;
     }
+    self->scissor_count = 0;
 }
 
 /* Flush — slot 111. Software path: nothing to flush. */
@@ -3629,7 +4028,7 @@ static D11_COLD void ctx_init_vtbl_once(void)
     g_ctx_vtbl[36] = (void*)ctx_OMSetDepthStencilState;
     g_ctx_vtbl[43] = (void*)ctx_RSSetState;
     g_ctx_vtbl[44] = (void*)ctx_RSSetViewports;
-    g_ctx_vtbl[45] = (void*)DX_VSTUB; /* RSSetScissorRects */
+    g_ctx_vtbl[45] = (void*)ctx_RSSetScissorRects;
     g_ctx_vtbl[46] = (void*)ctx_CopySubresourceRegion;
     g_ctx_vtbl[47] = (void*)ctx_CopyResource;
     g_ctx_vtbl[48] = (void*)ctx_UpdateSubresource;
@@ -4180,6 +4579,7 @@ static D11_COLD HRESULT dev_CreateBlendState(ID3D11DeviceImpl* self, const void*
             s->dst_blend_alpha = dba;
         if (bopa)
             s->blend_op_alpha = bopa;
+        s->rt_write_mask = d[36] ? d[36] : 0x0Fu;
     }
     *out = s;
     return DX_S_OK;
@@ -4220,11 +4620,15 @@ static D11_COLD HRESULT dev_CreateRasterizerState(ID3D11DeviceImpl* self, const 
     }
     if (desc)
     {
-        UINT cm = *(const UINT*)((const BYTE*)desc + 4); /* D3D11_CULL_MODE: 1=NONE, 2=FRONT, 3=BACK */
+        const BYTE* d = (const BYTE*)desc;
+        UINT cm = *(const UINT*)(d + 4); /* D3D11_CULL_MODE: 1=NONE, 2=FRONT, 3=BACK */
+        BOOL front_ccw = (*(const BOOL*)(d + 8)) ? 1 : 0;
+        s->front_ccw = front_ccw;
+        s->scissor_enable = (*(const BOOL*)(d + 28)) ? 1 : 0;
         if (cm == 3u)
-            s->cull_mode = 1u;
+            s->cull_mode = front_ccw ? 2u : 1u;
         else if (cm == 2u)
-            s->cull_mode = 2u;
+            s->cull_mode = front_ccw ? 1u : 2u;
         else
             s->cull_mode = 0u;
     }
@@ -4248,7 +4652,7 @@ static D11_COLD HRESULT dev_CreateSamplerState(ID3D11DeviceImpl* self, const voi
         UINT filt = *(const UINT*)(d + 0);
         UINT au = *(const UINT*)(d + 4);
         UINT av = *(const UINT*)(d + 8);
-        s->samp_filter = (filt & 0x15u) ? DXBC_FILTER_BILINEAR : DXBC_FILTER_NEAREST;
+        s->samp_filter = (filt & 0x14u) ? DXBC_FILTER_BILINEAR : DXBC_FILTER_NEAREST;
         if (au >= DXBC_ADDR_WRAP && au <= DXBC_ADDR_CLAMP)
             s->samp_addr_u = au;
         if (av >= DXBC_ADDR_WRAP && av <= DXBC_ADDR_CLAMP)
@@ -4558,7 +4962,23 @@ static D11_COLD HRESULT dev_CreateUnorderedAccessView(ID3D11DeviceImpl* self, vo
 
 static D11_COLD HRESULT dev_CreateDepthStencilView(ID3D11DeviceImpl* self, void* resource, const void* desc, void** out)
 {
-    return dev_CreateUnorderedAccessView(self, resource, desc, out);
+    (void)self;
+    (void)desc;
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (!resource)
+        return DX_E_INVALIDARG;
+    ID3D11Texture2DImpl* t = (ID3D11Texture2DImpl*)resource;
+    if (t->lpVtbl == &g_tx_vtbl)
+    {
+        ID3D11DSVImpl* dv = dsv_alloc(t);
+        if (!dv)
+            return DX_E_OUTOFMEMORY;
+        *out = dv;
+        return DX_S_OK;
+    }
+    return dev_alloc_iunk_out(out);
 }
 
 static D11_COLD HRESULT dev_CreateGenericShader(ID3D11DeviceImpl* self, const void* bytecode, UINT len, void* linkage,
@@ -4925,6 +5345,6 @@ __declspec(dllexport) HRESULT D3D11On12CreateDevice(void* pDevice, UINT Flags, c
     return DX_E_NOTIMPL;
 }
 
-#if defined(__clang__)
+#if defined(__clang__) && !defined(DUETOS_D3D11_HOST_SHIM)
 #pragma clang attribute pop
 #endif

@@ -5343,12 +5343,20 @@ void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
             proc->tls_cb_count = 0;
             for (u32 i = 0; i < Process::kTlsMaxCallbacks; ++i)
                 proc->tls_callbacks[i] = 0;
+#if defined(_MSC_VER)
+            std::atomic_ref<bool>(proc->tls_present).store(false, std::memory_order_release);
+#else
             __atomic_store_n(&proc->tls_present, false, __ATOMIC_RELEASE);
+#endif
         }
         u32 trimmed = existing;
         while (trimmed > 0 && proc->tls_modules[trimmed - 1].active == 0)
             --trimmed;
+#if defined(_MSC_VER)
+        std::atomic_ref<u32>(proc->tls_module_count).store(trimmed, std::memory_order_release);
+#else
         __atomic_store_n(&proc->tls_module_count, trimmed, __ATOMIC_RELEASE);
+#endif
     }
 
     if (proc->as != nullptr)

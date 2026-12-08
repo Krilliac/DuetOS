@@ -54,6 +54,88 @@ inline constexpr u64 kUnityPageBytes = 4096ULL;
 inline constexpr u64 kIdentityWindow512GiB = 512ULL << 30;
 inline constexpr u64 kIommuMaxPhys52 = 1ULL << 52;
 
+// Unified per-device DMA isolation domain constants and permission flags.
+inline constexpr u16 kIommuPassthroughDomainId = 1u;
+inline constexpr u32 kIommuMaxDeviceDomains = 64u;
+inline constexpr u32 kIommuPermRead = 1u << 0;
+inline constexpr u32 kIommuPermWrite = 1u << 1;
+inline constexpr u32 kIommuPermReadWrite = kIommuPermRead | kIommuPermWrite;
+
+/// Teardown policy when an isolated per-device DMA domain is destroyed.
+enum class IommuDetachMode : u8
+{
+    FailClosed = 0,     // Mark device CTE/DTE not-present so stray DMA faults immediately
+    RestoreDefault = 1, // Re-attach device CTE/DTE to the boot default domain
+};
+
+/// Read-only snapshot of an active unified per-device DMA domain.
+struct IommuDomainInfo
+{
+    bool active = false;
+    bool passthrough = false;
+    IommuVendor vendor = IommuVendor::None;
+    u16 domain_id = 0;
+    u16 backend_domain_id = 0;
+    u16 pci_segment = 0;
+    u16 bdf = 0;
+    u32 unity_region_count = 0;
+    u32 mapped_page_count = 0;
+};
+
+/// Vendor-neutral interrupt delivery mode for Interrupt Remapping entries.
+enum class IommuIntrDeliveryMode : u8
+{
+    Fixed = 0u,
+    LowestPriority = 1u,
+    Smi = 2u,
+    Nmi = 4u,
+    Init = 5u,
+    ExtInt = 7u,
+};
+
+/// Request parameters for allocating a vendor-neutral Interrupt Remapping entry.
+struct IommuIntrRemapRequest
+{
+    u16 pci_segment = 0;
+    u16 source_id = 0;    // PCI BDF or IOAPIC/HPET Source ID
+    u8 vector = 0;        // Target CPU IDT vector
+    u32 dest_apic_id = 0; // Target xAPIC (8-bit) or x2APIC (32-bit) destination ID
+    IommuIntrDeliveryMode delivery_mode = IommuIntrDeliveryMode::Fixed;
+    bool level_trigger = false;
+    bool logical_dest = false;
+    bool redir_hint = false;
+    bool is_ioapic = false;
+    bool active_low = false; // IOAPIC pin polarity when is_ioapic == true
+    bool masked = false;     // IOAPIC mask bit when is_ioapic == true
+    u8 source_qualifier = 0; // VT-d SQ (0 = verify all 16 bits of SID)
+};
+
+/// Allocated Interrupt Remapping entry handle plus encoded MSI / IOAPIC payloads.
+struct IommuIntrRemapHandle
+{
+    IommuVendor vendor = IommuVendor::None;
+    u16 handle = 0;      // VT-d IRTE index or AMD-Vi per-device IRT index
+    u16 source_id = 0;   // Bound PCI/IOAPIC source ID
+    u32 msi_addr_lo = 0; // Encoded MSI address low 32 bits
+    u32 msi_addr_hi = 0; // Encoded MSI address high 32 bits (0 for remappable/LAPIC)
+    u32 msi_data = 0;    // Encoded MSI data payload
+    u64 ioapic_rte = 0;  // Encoded 64-bit IOAPIC RTE when is_ioapic == true
+    bool x2apic = false;
+};
+
+/// Read-only boot-time Interrupt Remapping capability probe summary.
+struct IommuIntrRemapProbeSummary
+{
+    IommuVendor vendor = IommuVendor::None;
+    bool probed = false;
+    bool supported = false;
+    bool x2apic_supported = false;
+    bool ga_16b_supported = false;
+    u32 unit_count = 0;
+    u32 ir_ready_units = 0;
+    u32 special_device_count = 0;
+};
+
 /// Registered critical firmware/hardware unity region (e.g., UEFI GOP linear
 /// framebuffer, xHCI BIOS handoff buffers) that MUST remain identity-mapped
 /// across both default and per-device isolated DMA domains.
@@ -292,6 +374,21 @@ bool IommuRequireEffective();
 ///   - None: no-op (returns Ok)
 ::duetos::core::Result<void> IommuEnableAtBoot();
 
+class VtdIntrRemapTable;
+class AmdViIntrRemapTable;
+struct AmdViIommuInfo;
+struct AmdViPagingState;
+
+namespace vtd_paging
+{
+struct VtdPagingState;
+} // namespace vtd_paging
+
+namespace amdvi
+{
+struct AmdViDte;
+} // namespace amdvi
+
 /// Vendor-neutral isolated device page mapping/unmapping helpers for drivers
 /// that have assigned a device into an isolated DMA domain. Preserves any
 /// matching RMRR/IVMD/critical unity pages (fail-closed on overlap).
@@ -299,8 +396,68 @@ bool IommuRequireEffective();
                                             bool write = true);
 ::duetos::core::Result<void> UnmapDevicePages(u16 bdf, u64 iova, u32 page_count);
 
+/// Create (or return existing) per-device DMA isolation domain for
+/// `(pci_segment, bus:dev.func)`, routing cleanly to VT-d or AMD-Vi:
+///   - `Off`         : fails closed with `Unsupported` (`*out_domain_id = 0`).
+///   - `Passthrough` : preserves passthrough policy and returns
+///                     `*out_domain_id = kIommuPassthroughDomainId` without
+///                     switching the device CTE/DTE to an isolated SLPT.
+///   - `Strict`      : pins all matching critical unity / RMRR / IVMD regions
+///                     into a dedicated isolated domain BEFORE switching the
+///                     device CTE/DTE, flushes context/DTE + IOTLB, and
+///                     outputs the domain handle.
+::duetos::core::Result<void> IommuCreateDeviceDomain(u16 pci_segment, u8 bus, u8 dev, u8 func, u16* out_domain_id);
+
+/// Map a 4 KiB-aligned byte range `[iova, iova + size) -> [phys, phys + size)`
+/// inside `domain_id` with `perm_flags` (`kIommuPermRead`, `kIommuPermWrite`).
+/// Validates alignment, 64-bit overflow, and refuses overwriting pinned unity
+/// / RMRR / IVMD ranges (`PermissionDenied`), then issues domain-scoped IOTLB
+/// invalidation.
+::duetos::core::Result<void> IommuMapDeviceRange(u16 domain_id, u64 iova, u64 phys, u64 size, u32 perm_flags);
+
+/// Unmap a 4 KiB-aligned byte range `[iova, iova + size)` from `domain_id`.
+/// Validates alignment and overflow, refuses unmapping pinned unity / RMRR /
+/// IVMD ranges (`PermissionDenied`) before mutating any PTE, and issues
+/// domain-scoped IOTLB invalidation.
+::duetos::core::Result<void> IommuUnmapDeviceRange(u16 domain_id, u64 iova, u64 size);
+
+/// Destroy an isolated per-device DMA domain: detaches the device CTE/DTE to
+/// `detach_mode` (`FailClosed` or `RestoreDefault`), flushes context/DTE +
+/// domain IOTLB, reclaims isolated page-table frames, and frees the slot.
+::duetos::core::Result<void> IommuDestroyDeviceDomain(u16 domain_id,
+                                                      IommuDetachMode detach_mode = IommuDetachMode::FailClosed);
+
+/// Inspect metadata for an active unified device domain handle.
+bool IommuGetDeviceDomainInfo(u16 domain_id, IommuDomainInfo* out_info);
+
+/// Read-only Interrupt Remapping capability probe across discovered VT-d /
+/// AMD-Vi units. Never writes hardware registers or fails boot when IR is
+/// unsupported by virtual or physical chipsets.
+[[nodiscard]] IommuIntrRemapProbeSummary IommuProbeIntrRemap();
+
+/// Register active VT-d / AMD-Vi Interrupt Remapping table managers with the
+/// unified facade so `IommuAllocIntrRemapEntry` / `IommuFreeIntrRemapEntry`
+/// route to them cleanly.
+void IommuAttachVtdIntrRemapTable(VtdIntrRemapTable* table);
+bool IommuAttachAmdViIntrRemapTable(AmdViIntrRemapTable* table);
+bool IommuDetachAmdViIntrRemapTable(u16 device_id);
+
+/// Allocate and program an Interrupt Remapping entry through the active VT-d
+/// or AMD-Vi table manager, returning encoded MSI / IOAPIC payloads.
+::duetos::core::Result<IommuIntrRemapHandle> IommuAllocIntrRemapEntry(const IommuIntrRemapRequest& req);
+
+/// Free a previously allocated Interrupt Remapping entry and issue any
+/// attached hardware invalidation.
+::duetos::core::Result<void> IommuFreeIntrRemapEntry(const IommuIntrRemapHandle& entry);
+
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest();
+void IommuSetDetectedVendorForHostTest(IommuVendor vendor);
+void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
+                               const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
+void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,
+                                 const AmdViPagingState* state, const UnityRange* extra_unity = nullptr,
+                                 u32 extra_unity_count = 0u, AmdViIommuInfo* flush_iommu = nullptr);
 #endif
 
 } // namespace duetos::drivers::iommu

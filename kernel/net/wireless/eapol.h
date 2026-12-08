@@ -4,7 +4,9 @@
 #include "util/types.h"
 
 /*
- * DuetOS — IEEE 802.1X / 802.11i EAPOL key-frame parser + builder.
+ * DuetOS — IEEE 802.1X / 802.11i / 802.11-2020 EAPOL key-frame parser,
+ * builder, MIC engine (HMAC-SHA1 + RFC 4493 AES-128-CMAC), and AKM PMK
+ * handoff (WPA2-PSK 00-0F-AC:2, PSK-SHA256 00-0F-AC:6, WPA3-SAE 00-0F-AC:8).
  *
  * EAPOL ("Extensible Authentication Protocol over LAN") is the
  * transport for the 4-way handshake's four key-descriptor frames.
@@ -25,14 +27,12 @@
  *     u8  eapol_key_iv[16]
  *     u8  key_rsc[8]
  *     u8  reserved[8]
- *     u8  key_mic[16]       (HMAC-SHA1 truncated, or HMAC-SHA256
- *                            for SHA-256 AKMs, or AES-CMAC for
- *                            FT/SAE)
+ *     u8  key_mic[16]       (HMAC-SHA1 truncated to 16 B for KDV=2,
+ *                            or AES-128-CMAC for KDV=3 / SAE KDV=0)
  *     u16 key_data_len      (big-endian)
- *     u8  key_data[key_data_len]   (RSN IE / KDE / encrypted GTK)
+ *     u8  key_data[key_data_len]   (RSN IE / PMKID KDE / encrypted GTK)
  *
- * Reference: IEEE 802.11-2020 §12.7.2. The Linux mac80211
- * implementation lives in `net/mac80211/wpa.c`.
+ * Reference: IEEE 802.11-2020 §12.7.2 & RFC 4493.
  */
 
 namespace duetos::net::wireless
@@ -50,9 +50,12 @@ inline constexpr u32 kEapolNonceBytes = 32;
 inline constexpr u32 kEapolReplayBytes = 8;
 inline constexpr u32 kEapolRscBytes = 8;
 inline constexpr u32 kEapolIvBytes = 16;
+inline constexpr u32 kEapolPmkBytes = 32;
+inline constexpr u32 kEapolPmkidBytes = 16;
+inline constexpr u32 kEapolPmkidKdeBytes = 22; // 0xDD, 0x14, 00-0F-AC, 0x04, PMKID[16]
 inline constexpr u32 kEapolKeyDataMaxBytes = 1024;
 
-// Key Information bit positions (big-endian dword in the wire
+// Key Information bit positions (big-endian word in the wire
 // frame; we expose host order after parse).
 inline constexpr u16 kKiKeyDescriptorVersionMask = 0x0007;
 inline constexpr u16 kKiKeyType = 1u << 3; // 1 = pairwise
@@ -68,11 +71,36 @@ inline constexpr u16 kKiEncrypted = 1u << 12;
 inline constexpr u16 kKiSmkMessage = 1u << 13;
 
 // Key Descriptor Version values (KI bits 0..2):
-//   1 = HMAC-MD5 + RC4 (legacy WPA-1; rejected by v0)
-//   2 = HMAC-SHA1 + AES key wrap (CCMP-PSK)
-//   3 = AES-128-CMAC + AES key wrap (FT/SAE)
+//   0 = AKM-defined (WPA3-SAE 00-0F-AC:8 -> AES-128-CMAC per 802.11-2020 §12.7.2)
+//   1 = HMAC-MD5 + RC4 (legacy WPA-1; rejected)
+//   2 = HMAC-SHA1 + AES key wrap (WPA2-PSK 00-0F-AC:2)
+//   3 = AES-128-CMAC + AES key wrap (PSK-SHA256 / FT / SAE)
+inline constexpr u16 kKdvAkmDefined = 0;
 inline constexpr u16 kKdvHmacSha1 = 2;
 inline constexpr u16 kKdvAesCmac = 3;
+
+/// Supported RSN AKM suites (IEEE 802.11-2020 Table 9-151, OUI 00-0F-AC).
+enum class EapolAkmSuite : u8
+{
+    None = 0,
+    Psk = 2,       // 00-0F-AC:2 (WPA2-Personal)
+    PskSha256 = 6, // 00-0F-AC:6 (WPA2-PSK-SHA256)
+    Sae = 8,       // 00-0F-AC:8 (WPA3-Personal SAE)
+};
+
+/// Pairwise Master Key handoff descriptor bridging WPA2-PSK or WPA3-SAE into
+/// the 4-way handshake (`FourWayInit`) and EAPOL-Key MIC path.
+struct EapolPmkHandoff
+{
+    EapolAkmSuite akm;
+    u8 pmk[kEapolPmkBytes];
+    u8 pmkid[kEapolPmkidBytes];
+    bool pmkid_valid;
+    u16 key_descriptor_version; // kKdvHmacSha1 (2) or kKdvAesCmac (3)
+    bool use_kdf_sha256;        // false for PSK (PRF-SHA1), true for PSK-SHA256 / SAE
+    bool use_aes_cmac_mic;      // false for PSK (HMAC-SHA1), true for PSK-SHA256 / SAE
+    bool valid;
+};
 
 struct EapolKeyFrame
 {
@@ -95,33 +123,56 @@ struct EapolKeyFrame
     // alive for the lifetime of this struct.
     const u8* key_data;
 
-    // Pointer to the BEGINNING of the EAPOL body (where the MIC
-    // computation starts). Required by `EapolMicCompute`.
+    // Pointer to the BEGINNING of the EAPOL body.
     const u8* eapol_body;
     u32 eapol_body_len;
 
-    // Offset of the MIC field WITHIN `eapol_body` — the field
-    // is zeroed before HMAC computation, then re-filled.
+    // Offset of the MIC field WITHIN `eapol_body`.
     u32 mic_offset_in_body;
 };
+
+/// Parse a 4-byte RSN AKM Suite selector (`00-0F-AC:<suite>`).
+EapolAkmSuite EapolParseAkmSuiteSelector(const u8 selector[4]);
+
+/// Encode a 4-byte RSN AKM Suite selector (`00-0F-AC:<suite>`).
+void EapolEncodeAkmSuiteSelector(EapolAkmSuite akm, u8 out_selector[4]);
+
+/// Prepare a validated PMK handoff record for WPA2-PSK (`00-0F-AC:2`),
+/// PSK-SHA256 (`00-0F-AC:6`), or WPA3-SAE (`00-0F-AC:8`).
+/// Rejects unsupported AKMs, null/all-zero PMKs, or malformed PMKID lengths.
+::duetos::core::Result<void> EapolPreparePmkHandoff(EapolAkmSuite akm, const u8 pmk[kEapolPmkBytes], const u8* pmkid,
+                                                    u32 pmkid_len, EapolPmkHandoff* out);
+
+/// Compute RFC 4493 AES-128-CMAC over `data[0..data_len)` with a 16-byte key.
+::duetos::core::Result<void> EapolAes128Cmac(const u8 key[16], const u8* data, u32 data_len, u8 out[16]);
+
+/// Encode an IEEE 802.11 PMKID KDE (22 bytes: `0xDD, 0x14, 00-0F-AC, 0x04, PMKID[16]`).
+::duetos::core::Result<void> EapolBuildPmkidKde(const u8 pmkid[kEapolPmkidBytes], u8* out_buf, u32 cap, u32* out_len);
+
+/// Extract an IEEE 802.11 PMKID KDE from an EAPOL-Key KeyData buffer.
+::duetos::core::Result<void> EapolExtractPmkidKde(const u8* key_data, u32 key_data_len, u8 out_pmkid[kEapolPmkidBytes]);
 
 ::duetos::core::Result<void> EapolKeyParse(const u8* eapol_frame, u32 eapol_frame_len, EapolKeyFrame* out);
 
 /// Build an EAPOL-Key frame in `out_buf` from `frame`. Returns the
 /// number of bytes written via `out_len`. The MIC field is left
-/// zero — the caller computes HMAC-SHA1(KCK, eapol_body) and
-/// patches it back in via `EapolMicPatch`.
+/// zero — the caller patches it via `EapolMicPatch` or `EapolMicPatchForAkm`.
 ::duetos::core::Result<void> EapolKeyBuild(const EapolKeyFrame& f, u8* out_buf, u32 cap, u32* out_len);
 
 /// Compute and patch the MIC into a pre-built EAPOL-Key frame.
-/// `kdv` selects the algorithm: kKdvHmacSha1 (HMAC-SHA1, truncated
-/// to 16 bytes) or kKdvAesCmac (AES-CMAC over the body).
+/// `kdv` selects the algorithm: `kKdvHmacSha1` (HMAC-SHA1-128),
+/// `kKdvAesCmac` (RFC 4493 AES-128-CMAC), or `kKdvAkmDefined` (SAE AES-128-CMAC).
 ::duetos::core::Result<void> EapolMicPatch(u8* eapol_frame, u32 eapol_frame_len, const u8* kck, u32 kck_len, u16 kdv);
 
-/// Verify the MIC on a received EAPOL-Key frame. Returns Ok if the
-/// MIC matches, Corrupt if it doesn't.
+/// Verify the MIC on a received EAPOL-Key frame in constant time.
 ::duetos::core::Result<void> EapolMicVerify(const u8* eapol_frame, u32 eapol_frame_len, const u8* kck, u32 kck_len,
                                             u16 kdv);
+
+/// AKM-aware wrappers selecting the exact MIC algorithm for WPA2-PSK vs WPA3-SAE.
+::duetos::core::Result<void> EapolMicPatchForAkm(u8* eapol_frame, u32 eapol_frame_len, const u8* kck, u32 kck_len,
+                                                 EapolAkmSuite akm);
+::duetos::core::Result<void> EapolMicVerifyForAkm(const u8* eapol_frame, u32 eapol_frame_len, const u8* kck,
+                                                  u32 kck_len, EapolAkmSuite akm);
 
 void EapolSelfTest();
 

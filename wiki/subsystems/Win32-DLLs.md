@@ -230,7 +230,7 @@ named export is real. Page-level limits:
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
 | `msvcp140` | 159 | `userland/libs/msvcp140/` |
-| `msvcrt_32` | 150 | `userland/libs/msvcrt_32/` |
+| `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 210 | `userland/libs/msvcrt/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |

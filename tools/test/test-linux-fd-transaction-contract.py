@@ -281,13 +281,40 @@ class LinuxFdTransactionContractTests(unittest.TestCase):
             self,
             body,
             "KObjectRefcount(replacement)",
+            "KObjectAcquireHandle(replacement)",
             "slot.state = HandleSlotState::Closing",
+            "KObjectReleaseHandle(replacement)",
             "slot.acquisition_pins == 0",
             "++slot.generation",
             "slot.obj = replacement",
+            "KObjectReleaseHandle(displaced)",
         )
-        self.assertNotIn("KObjectAcquire", body)
-        self.assertNotIn("KObjectRelease", body)
+        self.assertNotRegex(body, r"\bKObjectAcquire\s*\(")
+        self.assertNotRegex(body, r"\bKObjectRelease\s*\(")
+        lock_token = "SpinLockGuard guard(table.lock)"
+        cursor = 0
+        lock_blocks = 0
+        while True:
+            pos = body.find(lock_token, cursor)
+            if pos < 0:
+                break
+            stack: list[int] = []
+            candidates: list[tuple[int, int]] = []
+            for idx, ch in enumerate(body):
+                if ch == "{":
+                    stack.append(idx)
+                elif ch == "}":
+                    opening = stack.pop()
+                    if opening < pos < idx:
+                        candidates.append((opening, idx))
+            self.assertTrue(candidates, "table.lock guard must sit inside a lexical block")
+            opening, closing = max(candidates, key=lambda pair: pair[0])
+            locked = body[opening + 1 : closing]
+            self.assertNotIn("KObjectAcquire", locked)
+            self.assertNotIn("KObjectRelease", locked)
+            lock_blocks += 1
+            cursor = pos + len(lock_token)
+        self.assertGreaterEqual(lock_blocks, 2)
 
 
 if __name__ == "__main__":

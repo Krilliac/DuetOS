@@ -191,6 +191,13 @@ void StrCopy(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
+u32 BoundedStrLenU32(const char* s)
+{
+    const usize len = StrLen(s);
+    constexpr usize kMaxU32 = static_cast<usize>(~u32{0});
+    return len > kMaxU32 ? ~u32{0} : static_cast<u32>(len);
+}
+
 // Validate a username / password: printable ASCII, no spaces,
 // length within cap. Returns false on any violation.
 bool IsValidAuthString(const char* s, u32 cap, bool allow_empty)
@@ -199,15 +206,16 @@ bool IsValidAuthString(const char* s, u32 cap, bool allow_empty)
     {
         return false;
     }
-    const u32 n = StrLen(s);
-    if (n == 0)
+    const usize raw_len = StrLen(s);
+    if (raw_len == 0)
     {
         return allow_empty;
     }
-    if (n + 1 > cap)
+    if (raw_len >= static_cast<usize>(cap))
     {
         return false;
     }
+    const u32 n = static_cast<u32>(raw_len);
     for (u32 i = 0; i < n; ++i)
     {
         const char c = s[i];
@@ -236,7 +244,7 @@ u64 NowNs()
 // Argon2id scratch via KMalloc).
 void SetAccountPassword(Account* a, const char* password)
 {
-    const u32 pw_len = StrLen(password);
+    const u32 pw_len = BoundedStrLenU32(password);
     if (pw_len == 0)
     {
         a->has_password = false;
@@ -258,7 +266,7 @@ bool VerifyPasswordOnAccount(const Account* a, const char* password,
                              const duetos::security::PasswordHashRecordV2& decoy)
 {
     const char* pw = password != nullptr ? password : "";
-    const u32 pw_len = StrLen(pw);
+    const u32 pw_len = BoundedStrLenU32(pw);
     const bool kdf_match = duetos::security::PasswordHashVerifyV2(pw, pw_len, a->has_password ? a->record : decoy);
     if (a->has_password)
     {
@@ -433,12 +441,13 @@ bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
     {
         return false;
     }
-    const u32 path_len = StrLen(path);
+    const usize raw_path_len = StrLen(path);
     char tmp_path[128] = {};
-    if (path_len == 0u || path_len + 5u > static_cast<u32>(sizeof(tmp_path)))
+    if (raw_path_len == 0u || raw_path_len + 5u > sizeof(tmp_path))
     {
         return false;
     }
+    const u32 path_len = static_cast<u32>(raw_path_len);
     for (u32 i = 0u; i < path_len; ++i)
     {
         tmp_path[i] = path[i];
@@ -591,7 +600,7 @@ bool AuthVerify(const char* username, const char* password)
     namespace sec = duetos::security;
     const u64 now_ns = NowNs();
     const char* pw = password != nullptr ? password : "";
-    const u32 pw_len = StrLen(pw);
+    const u32 pw_len = BoundedStrLenU32(pw);
 
     Account snap{};
     bool found = false;
@@ -1460,11 +1469,12 @@ bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, 
     {
         return false;
     }
-    const u32 pw_len = StrLen(password);
-    if (pw_len == 0)
+    const usize raw_pw_len = StrLen(password);
+    if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
     {
         return false;
     }
+    const u32 pw_len = static_cast<u32>(raw_pw_len);
 
     // Heap-allocate plaintext staging buffer outside g_auth_lock so stack
     // frames stay well below 2 KiB and Argon2id scratch never crowds the stack.
@@ -1537,11 +1547,12 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     {
         return false;
     }
-    const u32 pw_len = StrLen(password);
-    if (pw_len == 0)
+    const usize raw_pw_len = StrLen(password);
+    if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
     {
         return false;
     }
+    const u32 pw_len = static_cast<u32>(raw_pw_len);
 
     // Heap-allocate both plaintext payload and scratch account table outside
     // g_auth_lock, with automatic SecureZero + KFree on every exit path.
@@ -1975,7 +1986,7 @@ void AuthLazyMigrationSelfTest()
     // password. This simulates a record imported from a legacy
     // V1 / V2-PBKDF2 snapshot.
     const char* pw = "lazy-up-pw";
-    const u32 pw_len = StrLen(pw);
+    const u32 pw_len = BoundedStrLenU32(pw);
     KASSERT(AuthAddUser("lazyprobe", pw, AuthRole::User), "auth/lazy-migrate", "self-test: failed to add lazyprobe");
 
     // Construct a PBKDF2 V2 record outside g_auth_lock.

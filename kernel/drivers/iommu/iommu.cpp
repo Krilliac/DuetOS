@@ -1,13 +1,13 @@
 #include "drivers/iommu/iommu.h"
 
-#if !defined(DUETOS_HOST_TEST)
-#include "arch/x86_64/serial.h"
-#include "core/panic.h"
 #include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/ivrs.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/serial.h"
+#include "core/panic.h"
 #include "sync/spinlock.h"
 #else
 #include <mutex>
@@ -19,14 +19,159 @@ namespace duetos::drivers::iommu
 namespace
 {
 
+constexpr u16 kFirstUnifiedDomainId = 2u;
+constexpr u32 kMaxAttachedAmdIrTables = 32u;
+
+struct UnifiedDomainSlot
+{
+    bool active = false;
+    IommuVendor vendor = IommuVendor::None;
+    u16 domain_id = 0u;
+    u16 backend_domain_id = 0u;
+    u16 pci_segment = 0u;
+    u16 bdf = 0u;
+};
+
 constinit IommuPolicyMode g_policy_mode = IommuPolicyMode::Strict;
 constinit IommuUnityRegion g_critical_unity[kMaxCriticalUnityRegions]{};
 constinit u32 g_critical_unity_count = 0u;
 
+constinit UnifiedDomainSlot g_unified_domains[kIommuMaxDeviceDomains]{};
+constinit VtdIntrRemapTable* g_vtd_ir_table = nullptr;
+constinit AmdViIntrRemapTable* g_amd_ir_tables[kMaxAttachedAmdIrTables]{};
+
 #if defined(DUETOS_HOST_TEST)
 std::mutex g_unity_lock;
+std::mutex g_domain_registry_lock;
+std::mutex g_ir_lock;
+
+struct HostVtdBackend
+{
+    bool attached = false;
+    PageTableMemOps ops{};
+    vtd_paging::VtdPagingState* state = nullptr;
+    vtd_paging::VtdDeviceDomain domains[vtd_paging::kMaxIsolatedDomains]{};
+    UnityRange extra_unity[kMaxMergeUnityInputs]{};
+    u32 extra_unity_count = 0u;
+};
+
+struct HostAmdBackend
+{
+    bool attached = false;
+    PageTableMemOps ops{};
+    amdvi::AmdViDte* dte_table = nullptr;
+    u32 dte_entries = 0u;
+    const AmdViPagingState* state = nullptr;
+    AmdViDeviceDomain domains[kAmdViMaxIsolatedDomains]{};
+    UnityRange extra_unity[kMaxMergeUnityInputs]{};
+    u32 extra_unity_count = 0u;
+    AmdViIommuInfo* flush_iommu = nullptr;
+};
+
+IommuVendor g_host_vendor_override = IommuVendor::None;
+HostVtdBackend g_host_vtd{};
+HostAmdBackend g_host_amd{};
 #else
 constinit sync::SpinLock g_unity_lock{};
+constinit sync::SpinLock g_domain_registry_lock{};
+constinit sync::SpinLock g_ir_lock{};
+#endif
+
+inline u16 EncodeBdf(u8 bus, u8 dev, u8 func)
+{
+    return static_cast<u16>((static_cast<u16>(bus) << 8u) | (static_cast<u16>(dev & 0x1Fu) << 3u) |
+                            static_cast<u16>(func & 0x7u));
+}
+
+inline VtdIrteDeliveryMode ToVtdDeliveryMode(IommuIntrDeliveryMode mode)
+{
+    switch (mode)
+    {
+    case IommuIntrDeliveryMode::Fixed:
+        return VtdIrteDeliveryMode::Fixed;
+    case IommuIntrDeliveryMode::LowestPriority:
+        return VtdIrteDeliveryMode::LowestPriority;
+    case IommuIntrDeliveryMode::Smi:
+        return VtdIrteDeliveryMode::Smi;
+    case IommuIntrDeliveryMode::Nmi:
+        return VtdIrteDeliveryMode::Nmi;
+    case IommuIntrDeliveryMode::Init:
+        return VtdIrteDeliveryMode::Init;
+    case IommuIntrDeliveryMode::ExtInt:
+        return VtdIrteDeliveryMode::ExtInt;
+    }
+    return VtdIrteDeliveryMode::Fixed;
+}
+
+inline AmdViIntType ToAmdIntType(IommuIntrDeliveryMode mode)
+{
+    switch (mode)
+    {
+    case IommuIntrDeliveryMode::Fixed:
+        return AmdViIntType::Fixed;
+    case IommuIntrDeliveryMode::LowestPriority:
+        return AmdViIntType::Arbitrated;
+    case IommuIntrDeliveryMode::Smi:
+        return AmdViIntType::Smi;
+    case IommuIntrDeliveryMode::Nmi:
+        return AmdViIntType::Nmi;
+    case IommuIntrDeliveryMode::Init:
+        return AmdViIntType::Init;
+    case IommuIntrDeliveryMode::ExtInt:
+        return AmdViIntType::ExtInt;
+    }
+    return AmdViIntType::Fixed;
+}
+
+bool CriticalUnityOverlaps(u64 start, u64 end)
+{
+    UnityRange crit[kMaxCriticalUnityRegions]{};
+    const u32 count = IommuCopyCriticalUnityRanges(crit, kMaxCriticalUnityRegions);
+    return UnityRegionsOverlapSpan(crit, count, start, end);
+}
+
+#if defined(DUETOS_HOST_TEST)
+u32 CollectHostVtdUnity(UnityRange* out, u32 cap)
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < g_host_vtd.extra_unity_count && count < cap; ++i)
+        out[count++] = g_host_vtd.extra_unity[i];
+    if (count < cap)
+        count += DmarCollectUnityRegions(out + count, cap - count);
+    if (count < cap)
+        count += IommuCopyCriticalUnityRanges(out + count, cap - count);
+    return count;
+}
+
+u32 CollectHostAmdUnity(UnityRange* out, u32 cap)
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < g_host_amd.extra_unity_count && count < cap; ++i)
+        out[count++] = g_host_amd.extra_unity[i];
+    if (count < cap)
+        count += IommuCopyCriticalUnityRanges(out + count, cap - count);
+    return count;
+}
+
+vtd_paging::VtdDeviceDomain* FindHostVtdDomainById(u16 backend_domain_id)
+{
+    for (u32 i = 0u; i < vtd_paging::kMaxIsolatedDomains; ++i)
+    {
+        if (g_host_vtd.domains[i].active && g_host_vtd.domains[i].domain_id == backend_domain_id)
+            return &g_host_vtd.domains[i];
+    }
+    return nullptr;
+}
+
+AmdViDeviceDomain* FindHostAmdDomainById(u16 backend_domain_id)
+{
+    for (u32 i = 0u; i < kAmdViMaxIsolatedDomains; ++i)
+    {
+        if (g_host_amd.domains[i].active && g_host_amd.domains[i].domain_id == backend_domain_id)
+            return &g_host_amd.domains[i];
+    }
+    return nullptr;
+}
 #endif
 
 bool StrEq(const char* a, const char* b)
@@ -292,6 +437,29 @@ void IommuInit()
             arch::SerialWrite("[iommu] AmdViPagingInit failed — AMD-Vi enable path will be unavailable\n");
         }
     }
+
+    // Read-only Interrupt Remapping capability summary (never writes IRTA/GCMD.IRE
+    // or fails boot when virtual chipsets do not advertise IR).
+    const IommuIntrRemapProbeSummary ir_probe = IommuProbeIntrRemap();
+    if (ir_probe.vendor != IommuVendor::None)
+    {
+        arch::SerialWrite("[iommu] intremap probe: supported=");
+        arch::SerialWrite(ir_probe.supported ? "yes" : "no");
+        arch::SerialWrite(" x2apic=");
+        arch::SerialWrite(ir_probe.x2apic_supported ? "yes" : "no");
+        arch::SerialWrite(" ga16b=");
+        arch::SerialWrite(ir_probe.ga_16b_supported ? "yes" : "no");
+        arch::SerialWrite(" ready=");
+        SerialWriteDec(ir_probe.ir_ready_units);
+        arch::SerialWrite("/");
+        SerialWriteDec(ir_probe.unit_count);
+        if (ir_probe.special_device_count > 0u)
+        {
+            arch::SerialWrite(" special_devs=");
+            SerialWriteDec(ir_probe.special_device_count);
+        }
+        arch::SerialWrite("\n");
+    }
 #endif
 }
 
@@ -306,8 +474,20 @@ IommuVendor IommuDetectedVendor()
         return IommuVendor::Intel;
     if (amd)
         return IommuVendor::Amd;
-#endif
     return IommuVendor::None;
+#else
+    if (g_host_vendor_override != IommuVendor::None)
+        return g_host_vendor_override;
+    const bool intel = g_host_vtd.attached || VtdAvailable();
+    const bool amd = g_host_amd.attached || AmdViAvailable();
+    if (intel && amd)
+        return IommuVendor::Both;
+    if (intel)
+        return IommuVendor::Intel;
+    if (amd)
+        return IommuVendor::Amd;
+    return IommuVendor::None;
+#endif
 }
 
 bool IommuEnableEffective()
@@ -435,12 +615,865 @@ bool IommuRequireEffective()
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest()
 {
-    std::lock_guard<std::mutex> guard(g_unity_lock);
-    g_policy_mode = IommuPolicyMode::Strict;
-    for (u32 i = 0u; i < kMaxCriticalUnityRegions; ++i)
-        g_critical_unity[i] = IommuUnityRegion{};
-    g_critical_unity_count = 0u;
+    {
+        std::lock_guard<std::mutex> guard(g_unity_lock);
+        g_policy_mode = IommuPolicyMode::Strict;
+        for (u32 i = 0u; i < kMaxCriticalUnityRegions; ++i)
+            g_critical_unity[i] = IommuUnityRegion{};
+        g_critical_unity_count = 0u;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+            g_unified_domains[i] = UnifiedDomainSlot{};
+        g_host_vendor_override = IommuVendor::None;
+        g_host_vtd = HostVtdBackend{};
+        g_host_amd = HostAmdBackend{};
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_ir_lock);
+        g_vtd_ir_table = nullptr;
+        for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+            g_amd_ir_tables[i] = nullptr;
+    }
+}
+
+void IommuSetDetectedVendorForHostTest(IommuVendor vendor)
+{
+    std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+    g_host_vendor_override = vendor;
+}
+
+void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
+                               const UnityRange* extra_unity, u32 extra_unity_count)
+{
+    std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+    g_host_vtd = HostVtdBackend{};
+    if (state == nullptr || ops.alloc_frame == nullptr || ops.phys_to_virt == nullptr)
+        return;
+    g_host_vtd.attached = true;
+    g_host_vtd.ops = ops;
+    g_host_vtd.state = state;
+    const u32 n = (extra_unity != nullptr && extra_unity_count > 0u)
+                      ? ((extra_unity_count < kMaxMergeUnityInputs) ? extra_unity_count : kMaxMergeUnityInputs)
+                      : 0u;
+    for (u32 i = 0u; i < n; ++i)
+        g_host_vtd.extra_unity[i] = extra_unity[i];
+    g_host_vtd.extra_unity_count = n;
+}
+
+void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,
+                                 const AmdViPagingState* state, const UnityRange* extra_unity, u32 extra_unity_count,
+                                 AmdViIommuInfo* flush_iommu)
+{
+    std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+    g_host_amd = HostAmdBackend{};
+    if (dte_table == nullptr || dte_entries == 0u || state == nullptr || ops.alloc_frame == nullptr ||
+        ops.phys_to_virt == nullptr)
+    {
+        return;
+    }
+    g_host_amd.attached = true;
+    g_host_amd.ops = ops;
+    g_host_amd.dte_table = dte_table;
+    g_host_amd.dte_entries = dte_entries;
+    g_host_amd.state = state;
+    g_host_amd.flush_iommu = flush_iommu;
+    const u32 n = (extra_unity != nullptr && extra_unity_count > 0u)
+                      ? ((extra_unity_count < kMaxMergeUnityInputs) ? extra_unity_count : kMaxMergeUnityInputs)
+                      : 0u;
+    for (u32 i = 0u; i < n; ++i)
+        g_host_amd.extra_unity[i] = extra_unity[i];
+    g_host_amd.extra_unity_count = n;
 }
 #endif
+
+::duetos::core::Result<void> IommuCreateDeviceDomain(u16 pci_segment, u8 bus, u8 dev, u8 func, u16* out_domain_id)
+{
+    if (out_domain_id == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *out_domain_id = 0u;
+    if (dev >= 32u || func >= 8u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const IommuPolicyMode policy = IommuGetPolicyMode();
+    if (policy == IommuPolicyMode::Off)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    const IommuVendor detected = IommuDetectedVendor();
+    if (detected == IommuVendor::None)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+
+    if (policy == IommuPolicyMode::Passthrough)
+    {
+        *out_domain_id = kIommuPassthroughDomainId;
+        return {};
+    }
+
+    const u16 bdf = EncodeBdf(bus, dev, func);
+
+    // Idempotent if this device already owns a unified isolated domain.
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].pci_segment == pci_segment &&
+                g_unified_domains[i].bdf == bdf)
+            {
+                *out_domain_id = g_unified_domains[i].domain_id;
+                return {};
+            }
+        }
+    }
+
+    IommuVendor chosen = detected;
+    if (chosen == IommuVendor::Both)
+    {
+#if defined(DUETOS_HOST_TEST)
+        chosen = g_host_vtd.attached ? IommuVendor::Intel : IommuVendor::Amd;
+#else
+        chosen = VtdAvailable() ? IommuVendor::Intel : IommuVendor::Amd;
+#endif
+    }
+
+    ::duetos::core::Result<u16> backend_r = ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+    if (chosen == IommuVendor::Intel)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        backend_r = vtd_paging::VtdAssignDeviceDomain(bus, dev, func, pci_segment);
+#else
+        if (!g_host_vtd.attached || g_host_vtd.state == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        UnityRange all_unity[kMaxMergeUnityInputs]{};
+        const u32 all_unity_count = CollectHostVtdUnity(all_unity, kMaxMergeUnityInputs);
+        backend_r = vtd_paging::VtdAssignDeviceDomainWithOps(g_host_vtd.ops, *g_host_vtd.state, g_host_vtd.domains,
+                                                             vtd_paging::kMaxIsolatedDomains, pci_segment, bus, dev,
+                                                             func, all_unity, all_unity_count);
+        if (backend_r.has_value())
+            VtdFlushAllIommusDomain(backend_r.value(), /*inv_context=*/true, /*wait_hw_ready=*/false);
+#endif
+    }
+    else if (chosen == IommuVendor::Amd)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        backend_r = AmdViAssignDeviceDomain(bdf, pci_segment);
+#else
+        if (!g_host_amd.attached || g_host_amd.dte_table == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        UnityRange all_unity[kMaxMergeUnityInputs]{};
+        const u32 all_unity_count = CollectHostAmdUnity(all_unity, kMaxMergeUnityInputs);
+        backend_r = AmdViAssignDeviceDomainWithOps(g_host_amd.ops, g_host_amd.dte_table, g_host_amd.dte_entries,
+                                                   g_host_amd.domains, kAmdViMaxIsolatedDomains, pci_segment, bdf,
+                                                   all_unity, all_unity_count);
+        if (backend_r.has_value() && g_host_amd.flush_iommu != nullptr)
+        {
+            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, bdf, backend_r.value(), 0ULL, /*invalidate_devtab=*/true,
+                                      /*all_pages=*/true, /*wait_hw_ready=*/false);
+        }
+#endif
+    }
+
+    if (!backend_r.has_value())
+        return ::duetos::core::Err{backend_r.error()};
+
+    const u16 backend_dom_id = backend_r.value();
+    u16 assigned_id = 0u;
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        u32 free_slot = kIommuMaxDeviceDomains;
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active)
+            {
+                if (g_unified_domains[i].vendor == chosen && g_unified_domains[i].backend_domain_id == backend_dom_id)
+                {
+                    *out_domain_id = g_unified_domains[i].domain_id;
+                    return {};
+                }
+            }
+            else if (free_slot == kIommuMaxDeviceDomains)
+            {
+                free_slot = i;
+            }
+        }
+        if (free_slot < kIommuMaxDeviceDomains)
+        {
+            UnifiedDomainSlot& slot = g_unified_domains[free_slot];
+            slot = UnifiedDomainSlot{};
+            slot.active = true;
+            slot.vendor = chosen;
+            slot.domain_id = static_cast<u16>(kFirstUnifiedDomainId + free_slot);
+            slot.backend_domain_id = backend_dom_id;
+            slot.pci_segment = pci_segment;
+            slot.bdf = bdf;
+            assigned_id = slot.domain_id;
+        }
+    }
+
+    if (assigned_id == 0u)
+    {
+        // Roll back backend allocation if unified table is exhausted.
+        if (chosen == IommuVendor::Intel)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            (void)vtd_paging::VtdDestroyDeviceDomain(backend_dom_id, IommuDetachMode::RestoreDefault);
+#else
+            (void)vtd_paging::VtdDestroyDeviceDomainWithOps(g_host_vtd.ops, *g_host_vtd.state, g_host_vtd.domains,
+                                                            vtd_paging::kMaxIsolatedDomains, backend_dom_id,
+                                                            IommuDetachMode::RestoreDefault);
+#endif
+        }
+        else if (chosen == IommuVendor::Amd)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            (void)AmdViDestroyDeviceDomain(backend_dom_id, IommuDetachMode::RestoreDefault);
+#else
+            (void)AmdViDestroyDeviceDomainWithOps(g_host_amd.ops, g_host_amd.dte_table, g_host_amd.dte_entries,
+                                                  *g_host_amd.state, g_host_amd.domains, kAmdViMaxIsolatedDomains,
+                                                  backend_dom_id, IommuDetachMode::RestoreDefault);
+#endif
+        }
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    }
+
+    *out_domain_id = assigned_id;
+    return {};
+}
+
+::duetos::core::Result<void> IommuMapDeviceRange(u16 domain_id, u64 iova, u64 phys, u64 size, u32 perm_flags)
+{
+    if (domain_id == 0u || size == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if ((iova & (kUnityPageBytes - 1ULL)) != 0ULL || (phys & (kUnityPageBytes - 1ULL)) != 0ULL ||
+        (size & (kUnityPageBytes - 1ULL)) != 0ULL)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+    if ((perm_flags & ~kIommuPermReadWrite) != 0u || (perm_flags & kIommuPermReadWrite) == 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (iova > (~0ULL - size) || phys > (~0ULL - size))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+
+    const u64 pages64 = size / kUnityPageBytes;
+    if (pages64 == 0ULL || pages64 > 0xFFFFFFFFULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+    const u32 page_count = static_cast<u32>(pages64);
+    const bool read = (perm_flags & kIommuPermRead) != 0u;
+    const bool write = (perm_flags & kIommuPermWrite) != 0u;
+
+    const IommuPolicyMode policy = IommuGetPolicyMode();
+    if (policy == IommuPolicyMode::Off)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (domain_id == kIommuPassthroughDomainId)
+    {
+        if (policy != IommuPolicyMode::Passthrough)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (iova + size > kIommuMaxPhys52 || phys + size > kIommuMaxPhys52)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (iova != phys && CriticalUnityOverlaps(iova, iova + size))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        return {};
+    }
+
+    UnifiedDomainSlot slot{};
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].domain_id == domain_id)
+            {
+                slot = g_unified_domains[i];
+                break;
+            }
+        }
+    }
+    if (!slot.active)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    if (slot.vendor == IommuVendor::Intel)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return vtd_paging::VtdMapDeviceDomainPages(slot.backend_domain_id, iova, phys, page_count, read, write);
+#else
+        vtd_paging::VtdDeviceDomain* dom = FindHostVtdDomainById(slot.backend_domain_id);
+        if (dom == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        auto r = vtd_paging::VtdMapDevicePagesWithOps(g_host_vtd.ops, *dom, iova, phys, page_count, read, write);
+        if (r.has_value() || r.error() == ::duetos::core::ErrorCode::OutOfMemory)
+            VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+        return r;
+#endif
+    }
+    if (slot.vendor == IommuVendor::Amd)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return AmdViMapDeviceDomainPages(slot.backend_domain_id, iova, phys, page_count, read, write);
+#else
+        AmdViDeviceDomain* dom = FindHostAmdDomainById(slot.backend_domain_id);
+        if (dom == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        auto r = AmdViMapDevicePagesWithOps(g_host_amd.ops, *dom, iova, phys, page_count, read, write);
+        if ((r.has_value() || r.error() == ::duetos::core::ErrorCode::OutOfMemory) && g_host_amd.flush_iommu != nullptr)
+        {
+            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
+                                      /*invalidate_devtab=*/false, /*all_pages=*/(!r.has_value() || page_count > 1u),
+                                      /*wait_hw_ready=*/false);
+        }
+        return r;
+#endif
+    }
+
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+}
+
+::duetos::core::Result<void> IommuUnmapDeviceRange(u16 domain_id, u64 iova, u64 size)
+{
+    if (domain_id == 0u || size == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if ((iova & (kUnityPageBytes - 1ULL)) != 0ULL || (size & (kUnityPageBytes - 1ULL)) != 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (iova > (~0ULL - size))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+
+    const u64 pages64 = size / kUnityPageBytes;
+    if (pages64 == 0ULL || pages64 > 0xFFFFFFFFULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+    const u32 page_count = static_cast<u32>(pages64);
+
+    const IommuPolicyMode policy = IommuGetPolicyMode();
+    if (policy == IommuPolicyMode::Off)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (domain_id == kIommuPassthroughDomainId)
+    {
+        if (policy != IommuPolicyMode::Passthrough)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (CriticalUnityOverlaps(iova, iova + size))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        return {};
+    }
+
+    UnifiedDomainSlot slot{};
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].domain_id == domain_id)
+            {
+                slot = g_unified_domains[i];
+                break;
+            }
+        }
+    }
+    if (!slot.active)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    if (slot.vendor == IommuVendor::Intel)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return vtd_paging::VtdUnmapDeviceDomainPages(slot.backend_domain_id, iova, page_count);
+#else
+        vtd_paging::VtdDeviceDomain* dom = FindHostVtdDomainById(slot.backend_domain_id);
+        if (dom == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        auto r = vtd_paging::VtdUnmapDevicePagesWithOps(g_host_vtd.ops, *dom, iova, page_count);
+        if (r.has_value())
+            VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+        return r;
+#endif
+    }
+    if (slot.vendor == IommuVendor::Amd)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return AmdViUnmapDeviceDomainPages(slot.backend_domain_id, iova, page_count);
+#else
+        AmdViDeviceDomain* dom = FindHostAmdDomainById(slot.backend_domain_id);
+        if (dom == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        auto r = AmdViUnmapDevicePagesWithOps(g_host_amd.ops, *dom, iova, page_count);
+        if (r.has_value() && g_host_amd.flush_iommu != nullptr)
+        {
+            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, slot.bdf, slot.backend_domain_id, iova,
+                                      /*invalidate_devtab=*/false, /*all_pages=*/(page_count > 1u),
+                                      /*wait_hw_ready=*/false);
+        }
+        return r;
+#endif
+    }
+
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+}
+
+::duetos::core::Result<void> IommuDestroyDeviceDomain(u16 domain_id, IommuDetachMode detach_mode)
+{
+    if (domain_id == 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    if (domain_id == kIommuPassthroughDomainId)
+    {
+        if (IommuGetPolicyMode() == IommuPolicyMode::Passthrough)
+            return {};
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    UnifiedDomainSlot slot{};
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].domain_id == domain_id)
+            {
+                slot = g_unified_domains[i];
+                break;
+            }
+        }
+    }
+    if (!slot.active)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    ::duetos::core::Result<void> destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+    if (slot.vendor == IommuVendor::Intel)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        destroy_r = vtd_paging::VtdDestroyDeviceDomain(slot.backend_domain_id, detach_mode);
+#else
+        PageTableMemOps phys_only = g_host_vtd.ops;
+        phys_only.free_frame = nullptr;
+        u64 detached_root = 0ULL;
+        u32 detached_agaw = 0u;
+        destroy_r = vtd_paging::VtdDestroyDeviceDomainWithOps(phys_only, *g_host_vtd.state, g_host_vtd.domains,
+                                                              vtd_paging::kMaxIsolatedDomains, slot.backend_domain_id,
+                                                              detach_mode, &detached_root, &detached_agaw);
+        if (destroy_r.has_value())
+        {
+            VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/true, /*wait_hw_ready=*/false);
+            if (detached_root != 0ULL)
+                vtd_paging::VtdFreeSlptTreeWithOps(g_host_vtd.ops, detached_root, detached_agaw);
+        }
+#endif
+    }
+    else if (slot.vendor == IommuVendor::Amd)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        destroy_r = AmdViDestroyDeviceDomain(slot.backend_domain_id, detach_mode);
+#else
+        PageTableMemOps phys_only = g_host_amd.ops;
+        phys_only.free_frame = nullptr;
+        u16 detached_devid = 0u;
+        u64 detached_pml4 = 0ULL;
+        destroy_r = AmdViDestroyDeviceDomainWithOps(
+            phys_only, g_host_amd.dte_table, g_host_amd.dte_entries, *g_host_amd.state, g_host_amd.domains,
+            kAmdViMaxIsolatedDomains, slot.backend_domain_id, detach_mode, &detached_devid, &detached_pml4);
+        if (destroy_r.has_value())
+        {
+            if (g_host_amd.flush_iommu != nullptr)
+            {
+                (void)AmdViCompletePaging(*g_host_amd.flush_iommu, detached_devid, slot.backend_domain_id, 0ULL,
+                                          /*invalidate_devtab=*/true, /*all_pages=*/true, /*wait_hw_ready=*/false);
+            }
+            if (detached_pml4 != 0ULL)
+                AmdViFreeIoPtTreeWithOps(g_host_amd.ops, detached_pml4);
+        }
+#endif
+    }
+
+    if (!destroy_r.has_value())
+        return destroy_r;
+
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].domain_id == domain_id)
+            {
+                g_unified_domains[i] = UnifiedDomainSlot{};
+                break;
+            }
+        }
+    }
+    return {};
+}
+
+bool IommuGetDeviceDomainInfo(u16 domain_id, IommuDomainInfo* out_info)
+{
+    if (out_info == nullptr || domain_id == 0u)
+        return false;
+    *out_info = IommuDomainInfo{};
+
+    if (domain_id == kIommuPassthroughDomainId)
+    {
+        if (IommuGetPolicyMode() != IommuPolicyMode::Passthrough)
+            return false;
+        out_info->active = true;
+        out_info->passthrough = true;
+        out_info->vendor = IommuDetectedVendor();
+        out_info->domain_id = kIommuPassthroughDomainId;
+        out_info->backend_domain_id = kIommuPassthroughDomainId;
+        out_info->unity_region_count = IommuCriticalUnityRegionCount();
+        return true;
+    }
+
+    UnifiedDomainSlot slot{};
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        {
+            if (g_unified_domains[i].active && g_unified_domains[i].domain_id == domain_id)
+            {
+                slot = g_unified_domains[i];
+                break;
+            }
+        }
+    }
+    if (!slot.active)
+        return false;
+
+    out_info->active = true;
+    out_info->passthrough = false;
+    out_info->vendor = slot.vendor;
+    out_info->domain_id = slot.domain_id;
+    out_info->backend_domain_id = slot.backend_domain_id;
+    out_info->pci_segment = slot.pci_segment;
+    out_info->bdf = slot.bdf;
+
+    if (slot.vendor == IommuVendor::Intel)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        const auto* d = vtd_paging::VtdLookupDeviceDomainById(slot.backend_domain_id);
+#else
+        const auto* d = FindHostVtdDomainById(slot.backend_domain_id);
+#endif
+        if (d != nullptr)
+        {
+            out_info->unity_region_count = d->unity_count;
+            out_info->mapped_page_count = d->mapped_page_count;
+        }
+    }
+    else if (slot.vendor == IommuVendor::Amd)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        const auto* d = AmdViLookupDeviceDomainById(slot.backend_domain_id);
+#else
+        const auto* d = FindHostAmdDomainById(slot.backend_domain_id);
+#endif
+        if (d != nullptr)
+        {
+            out_info->unity_region_count = d->unity_count;
+            out_info->mapped_page_count = d->mapped_page_count;
+        }
+    }
+    return true;
+}
+
+IommuIntrRemapProbeSummary IommuProbeIntrRemap()
+{
+    IommuIntrRemapProbeSummary s{};
+    s.vendor = IommuDetectedVendor();
+    s.probed = true;
+
+    if (s.vendor == IommuVendor::Intel || s.vendor == IommuVendor::Both)
+    {
+        const u32 n = VtdIommuCount();
+        const u8 dmar_flags = DmarPresent() ? DmarHeaderFlags() : kVtdDmarFlagIntrRemap;
+        bool all_x2apic = (n > 0u);
+        for (u32 i = 0u; i < n; ++i)
+        {
+            const VtdIommuInfo* info = VtdGetIommu(i);
+            if (info == nullptr)
+                continue;
+            ++s.unit_count;
+            if (VtdInterruptRemapReady(*info, dmar_flags, /*require_x2apic=*/false))
+                ++s.ir_ready_units;
+            if (!VtdInterruptRemapReady(*info, dmar_flags, /*require_x2apic=*/true))
+                all_x2apic = false;
+        }
+        if (n > 0u && s.ir_ready_units > 0u)
+        {
+            s.supported = true;
+            s.x2apic_supported = all_x2apic;
+        }
+    }
+
+    if (s.vendor == IommuVendor::Amd || s.vendor == IommuVendor::Both)
+    {
+        const u32 n = AmdViIommuCount();
+        u32 amd_ready = 0u;
+        bool all_ga = (n > 0u);
+        bool all_x2apic = (n > 0u);
+        for (u32 i = 0u; i < n; ++i)
+        {
+            const AmdViIommuInfo* info = AmdViGetIommu(i);
+            if (info == nullptr)
+                continue;
+            ++s.unit_count;
+            if (AmdViInterruptRemapReady(*info, /*require_x2apic=*/false, /*require_16b_ga=*/false))
+                ++amd_ready;
+            if (!AmdViInterruptRemapReady(*info, /*require_x2apic=*/false, /*require_16b_ga=*/true))
+                all_ga = false;
+            if (!AmdViInterruptRemapReady(*info, /*require_x2apic=*/true, /*require_16b_ga=*/true))
+                all_x2apic = false;
+        }
+        s.ir_ready_units += amd_ready;
+        s.special_device_count = IvrsSpecialDeviceCount();
+        if (amd_ready > 0u)
+        {
+            s.supported = true;
+            s.ga_16b_supported = all_ga;
+            s.x2apic_supported = s.x2apic_supported || all_x2apic;
+        }
+    }
+
+    return s;
+}
+
+void IommuAttachVtdIntrRemapTable(VtdIntrRemapTable* table)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    g_vtd_ir_table = table;
+}
+
+bool IommuAttachAmdViIntrRemapTable(AmdViIntrRemapTable* table)
+{
+    if (table == nullptr || !table->Initialized())
+        return false;
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    u32 free_slot = kMaxAttachedAmdIrTables;
+    for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+    {
+        if (g_amd_ir_tables[i] != nullptr)
+        {
+            if (g_amd_ir_tables[i]->DeviceId() == table->DeviceId())
+            {
+                g_amd_ir_tables[i] = table;
+                return true;
+            }
+        }
+        else if (free_slot == kMaxAttachedAmdIrTables)
+        {
+            free_slot = i;
+        }
+    }
+    if (free_slot >= kMaxAttachedAmdIrTables)
+        return false;
+    g_amd_ir_tables[free_slot] = table;
+    return true;
+}
+
+bool IommuDetachAmdViIntrRemapTable(u16 device_id)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+    {
+        if (g_amd_ir_tables[i] != nullptr && g_amd_ir_tables[i]->DeviceId() == device_id)
+        {
+            g_amd_ir_tables[i] = nullptr;
+            return true;
+        }
+    }
+    return false;
+}
+
+::duetos::core::Result<IommuIntrRemapHandle> IommuAllocIntrRemapEntry(const IommuIntrRemapRequest& req)
+{
+    if (IommuGetPolicyMode() == IommuPolicyMode::Off)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if ((req.delivery_mode == IommuIntrDeliveryMode::Fixed ||
+         req.delivery_mode == IommuIntrDeliveryMode::LowestPriority) &&
+        req.vector < 0x10u)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    const IommuVendor detected = IommuDetectedVendor();
+
+    IommuIntrRemapHandle out{};
+    bool allocated_amd = false;
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+        sync::SpinLockGuard guard(g_ir_lock);
+#endif
+
+        AmdViIntrRemapTable* amd_tbl = nullptr;
+        for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+        {
+            if (g_amd_ir_tables[i] != nullptr && g_amd_ir_tables[i]->Initialized() &&
+                g_amd_ir_tables[i]->DeviceId() == req.source_id)
+            {
+                amd_tbl = g_amd_ir_tables[i];
+                break;
+            }
+        }
+
+        const bool use_vtd = (g_vtd_ir_table != nullptr && g_vtd_ir_table->Initialized()) &&
+                             (detected == IommuVendor::Intel || (detected == IommuVendor::Both && amd_tbl == nullptr) ||
+                              (detected == IommuVendor::None && amd_tbl == nullptr));
+        if (use_vtd)
+        {
+            VtdIrteConfig cfg{};
+            cfg.present = true;
+            cfg.fpd = false;
+            cfg.logical_dest = req.logical_dest;
+            cfg.redir_hint = req.redir_hint;
+            cfg.level_trigger = req.level_trigger;
+            cfg.delivery_mode = ToVtdDeliveryMode(req.delivery_mode);
+            cfg.vector = req.vector;
+            cfg.dest_apic_id = req.dest_apic_id;
+            cfg.x2apic = g_vtd_ir_table->IsX2Apic();
+            cfg.source_id = req.source_id;
+            cfg.sq = req.source_qualifier;
+            cfg.svt = VtdIrteSvt::ExactSid;
+
+            auto slot_r = g_vtd_ir_table->AllocAndProgram(cfg);
+            if (!slot_r.has_value())
+                return ::duetos::core::Err{slot_r.error()};
+
+            const u16 handle = slot_r.value();
+            out.vendor = IommuVendor::Intel;
+            out.handle = handle;
+            out.source_id = req.source_id;
+            out.msi_addr_lo = VtdEncodeRemappableMsiAddress(handle, /*shv=*/false);
+            out.msi_addr_hi = 0u;
+            out.msi_data = VtdEncodeRemappableMsiData(0u);
+            if (req.is_ioapic)
+            {
+                out.ioapic_rte =
+                    VtdEncodeRemappableIoapicRte(handle, req.vector, req.level_trigger, req.active_low, req.masked);
+            }
+            out.x2apic = g_vtd_ir_table->IsX2Apic();
+            return out;
+        }
+
+        if (amd_tbl != nullptr)
+        {
+            AmdViIrteConfig cfg{};
+            cfg.remap_en = true;
+            cfg.sup_iopf = false;
+            cfg.int_type = ToAmdIntType(req.delivery_mode);
+            cfg.rq_eoi = req.level_trigger;
+            cfg.logical_dest = req.logical_dest;
+            cfg.guest_mode = false;
+            cfg.dest_apic_id = req.dest_apic_id;
+            cfg.vector = req.vector;
+
+            auto slot_r = amd_tbl->AllocAndProgram(cfg);
+            if (!slot_r.has_value())
+                return ::duetos::core::Err{slot_r.error()};
+
+            const u16 handle = slot_r.value();
+            out.vendor = IommuVendor::Amd;
+            out.handle = handle;
+            out.source_id = req.source_id;
+            out.msi_addr_lo = AmdViEncodeMsiAddress();
+            out.msi_addr_hi = 0u;
+            out.msi_data = AmdViEncodeMsiDataForIrte(handle);
+            if (req.is_ioapic)
+                out.ioapic_rte = AmdViEncodeIoapicRteForIrte(handle, req.level_trigger, req.active_low, req.masked);
+            out.x2apic = (amd_tbl->Mode() == AmdViIrteMode::Ga16B);
+            allocated_amd = true;
+        }
+    }
+
+    if (allocated_amd)
+    {
+#if defined(DUETOS_HOST_TEST)
+        if (g_host_amd.flush_iommu != nullptr)
+            (void)AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, req.source_id, /*wait_hw_ready=*/false);
+#else
+        AmdViFlushAllInterruptTables(req.source_id, /*wait_hw_ready=*/true);
+#endif
+        return out;
+    }
+
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+
+::duetos::core::Result<void> IommuFreeIntrRemapEntry(const IommuIntrRemapHandle& entry)
+{
+    if (entry.vendor == IommuVendor::Intel)
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+        sync::SpinLockGuard guard(g_ir_lock);
+#endif
+        if (g_vtd_ir_table == nullptr || !g_vtd_ir_table->Initialized())
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        return g_vtd_ir_table->FreeSlot(entry.handle);
+    }
+
+    if (entry.vendor == IommuVendor::Amd)
+    {
+        ::duetos::core::Result<void> free_r = ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        {
+#if defined(DUETOS_HOST_TEST)
+            std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+            sync::SpinLockGuard guard(g_ir_lock);
+#endif
+            for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+            {
+                if (g_amd_ir_tables[i] != nullptr && g_amd_ir_tables[i]->Initialized() &&
+                    g_amd_ir_tables[i]->DeviceId() == entry.source_id)
+                {
+                    free_r = g_amd_ir_tables[i]->FreeSlot(entry.handle);
+                    break;
+                }
+            }
+        }
+#if defined(DUETOS_HOST_TEST)
+        if (free_r.has_value() && g_host_amd.flush_iommu != nullptr)
+            (void)AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, entry.source_id, /*wait_hw_ready=*/false);
+#else
+        if (free_r.has_value())
+            AmdViFlushAllInterruptTables(entry.source_id, /*wait_hw_ready=*/true);
+#endif
+        return free_r;
+    }
+
+    return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+}
 
 } // namespace duetos::drivers::iommu

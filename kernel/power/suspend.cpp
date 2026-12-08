@@ -81,6 +81,30 @@ constinit Participant g_participants[kMaxParticipants]{};
 constinit u32 g_participant_count = 0;
 constinit Veto g_vetoes[kMaxVetoes]{};
 constinit u32 g_veto_count = 0;
+constinit S0ixStateMachine g_s0ix_machine{};
+
+#if defined(DUETOS_HOST_TEST)
+bool HostDefaultS0ixDsm(const Lps0DsmCall& call, void*)
+{
+    return call.valid;
+}
+
+S0ixIdleWakeResult HostDefaultS0ixIdle(const MwaitPlan& plan, u32 armed_wake_mask, u32 /*retry_idx*/, void*)
+{
+    S0ixIdleWakeResult res{};
+    res.elapsed_ns = 1000000ULL;
+    res.pc10_delta_ns = plan.pc10_capable ? 900000ULL : 0ULL;
+    res.wake_sources = S0ixSanitizeWakeMask(armed_wake_mask);
+    res.hardware_error = false;
+    return res;
+}
+
+const S0ixPlatformHooks g_host_default_s0ix_hooks{
+    &HostDefaultS0ixDsm,
+    &HostDefaultS0ixIdle,
+    nullptr,
+};
+#endif
 
 // The S3 SLP_TYP values, resolved once per attempt. Never cached
 // across attempts as a "0 means absent" pair — absence is carried by
@@ -515,6 +539,55 @@ SuspendOutcome PowerSuspendToRam()
     return SuspendOutcome::Cycled;
 }
 
+S0ixState PowerS0ixState()
+{
+    return g_s0ix_machine.State();
+}
+
+S0ixResidencyStats PowerS0ixStats()
+{
+    return g_s0ix_machine.Stats();
+}
+
+void PowerS0ixConfigure(const S0ixConfig& cfg)
+{
+    g_s0ix_machine.Configure(cfg);
+}
+
+bool PowerS0ixSetWakeMask(u32 wake_mask)
+{
+    return g_s0ix_machine.SetWakeMask(wake_mask);
+}
+
+bool PowerS0ixRegisterDevice(const char* name, S0ixDeviceVerdict (*quiesce)(void* ctx), void (*resume)(void* ctx),
+                             void* ctx)
+{
+    return g_s0ix_machine.RegisterDevice(name, quiesce, resume, ctx);
+}
+
+bool PowerS0ixVeto(const char* name, const char* reason)
+{
+    return g_s0ix_machine.RegisterVeto(name, reason);
+}
+
+S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks)
+{
+    const FadtS0ixCapabilities caps = PowerProbeFadtS0ix();
+    const u32 effective_mask = (wake_mask == kS0ixUseConfiguredWakeMask) ? g_s0ix_machine.WakeMask() : wake_mask;
+#if !defined(DUETOS_HOST_TEST)
+    const S0ixPlatformHooks& active_hooks = (hooks != nullptr) ? *hooks : S0ixDefaultKernelHooks();
+#else
+    const S0ixPlatformHooks& active_hooks = (hooks != nullptr) ? *hooks : g_host_default_s0ix_hooks;
+#endif
+    const S0ixOutcome out =
+        g_s0ix_machine.RunCycle(caps.valid && caps.low_power_s0_idle_capable, effective_mask, active_hooks);
+    if (out != S0ixOutcome::Resumed)
+    {
+        KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome", S0ixOutcomeName(out));
+    }
+    return out;
+}
+
 void PowerSuspendReport()
 {
     KLOG_INFO_V("power/suspend", "S3 participants", g_participant_count);
@@ -627,6 +700,7 @@ void PowerSuspendResetForHostTest()
     g_host_smp_parked_count = nullptr;
     g_host_fadt_present = false;
     g_host_fadt_flags = 0u;
+    g_s0ix_machine.Reset();
 }
 
 void PowerSuspendSetFadtFlagsForHostTest(u32 flags, bool present)

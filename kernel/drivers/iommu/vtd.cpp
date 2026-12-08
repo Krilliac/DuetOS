@@ -552,7 +552,7 @@ bool VtdEnableRequested()
     return {};
 }
 
-void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context)
+void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready)
 {
     if (!VtdAvailable())
         return;
@@ -567,10 +567,10 @@ void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context)
         if (inv_context)
         {
             (void)VtdInvalidateContextCacheOnMmio(g_iommus[i], domain_id, /*global=*/g_iommus[i].caching_mode,
-                                                  /*wait_hw_ready=*/true);
+                                                  wait_hw_ready);
         }
         (void)VtdInvalidateIotlbOnMmio(g_iommus[i], domain_id, 0ULL, kVtdIotlbDomainOnlyOrder,
-                                       /*global=*/g_iommus[i].caching_mode, /*wait_hw_ready=*/true);
+                                       /*global=*/g_iommus[i].caching_mode, wait_hw_ready);
     }
 }
 
@@ -730,6 +730,336 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
             return false;
     }
     return true;
+}
+
+::duetos::core::Result<void> VtdProgramIrtaOnMmio(const VtdIommuInfo& info, u64 table_phys, u32 num_entries,
+                                                  bool enable_x2apic_eime, bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    auto irta_r = VtdComputeIrtaReg(table_phys, num_entries, enable_x2apic_eime);
+    if (!irta_r.has_value())
+        return ::duetos::core::Err{irta_r.error()};
+
+    WriteReg64(mmio, kVtdRegIrta, irta_r.value());
+    const u32 sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
+    WriteReg32(mmio, kRegGcmd, sticky | kGcmdSirtp);
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsIrtps, kGstsIrtps))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    return {};
+}
+
+u32 VtdEncodeRemappableMsiAddress(u16 handle, bool shv)
+{
+    const u32 lo15 = static_cast<u32>(handle) & kVtdMsiRemapHandleLoMask;
+    const u32 hi1 = (static_cast<u32>(handle) >> 15u) & 1u;
+    u32 addr = kVtdMsiRemapBase | (lo15 << kVtdMsiRemapHandleLoShift) | kVtdMsiRemapFormatBit;
+    if (shv)
+        addr |= kVtdMsiRemapShvBit;
+    if (hi1 != 0u)
+        addr |= kVtdMsiRemapHandleHiBit;
+    return addr;
+}
+
+u32 VtdEncodeRemappableMsiData(u16 subhandle)
+{
+    return static_cast<u32>(subhandle);
+}
+
+bool VtdDecodeRemappableMsiAddress(u32 addr_lo, u16* out_handle, bool* out_shv)
+{
+    if ((addr_lo & kVtdMsiRemapBaseMask) != kVtdMsiRemapBase)
+        return false;
+    if ((addr_lo & kVtdMsiRemapFormatBit) == 0u)
+        return false;
+    if ((addr_lo & 0x3u) != 0u)
+        return false;
+
+    const u32 lo15 = (addr_lo >> kVtdMsiRemapHandleLoShift) & kVtdMsiRemapHandleLoMask;
+    const u32 hi1 = ((addr_lo & kVtdMsiRemapHandleHiBit) != 0u) ? 1u : 0u;
+    if (out_handle != nullptr)
+        *out_handle = static_cast<u16>(lo15 | (hi1 << 15u));
+    if (out_shv != nullptr)
+        *out_shv = (addr_lo & kVtdMsiRemapShvBit) != 0u;
+    return true;
+}
+
+u64 VtdEncodeRemappableIoapicRte(u16 handle, u8 vector, bool level_trigger, bool active_low, bool masked)
+{
+    const u64 lo15 = static_cast<u64>(handle) & kVtdIoapicRteHandleLoMask;
+    const u64 hi1 = (static_cast<u64>(handle) >> 15u) & 1ULL;
+    u64 rte = static_cast<u64>(vector);
+    if (hi1 != 0ULL)
+        rte |= kVtdIoapicRteHandleHiBit;
+    if (active_low)
+        rte |= kVtdIoapicRtePolarityLow;
+    if (level_trigger)
+        rte |= kVtdIoapicRteTriggerLevel;
+    if (masked)
+        rte |= kVtdIoapicRteMasked;
+    rte |= kVtdIoapicRteRemapFormat;
+    rte |= (lo15 << kVtdIoapicRteHandleLoShift);
+    return rte;
+}
+
+bool VtdDecodeRemappableIoapicRte(u64 rte, u16* out_handle, u8* out_vector, bool* out_level_trigger,
+                                  bool* out_active_low, bool* out_masked)
+{
+    if ((rte & kVtdIoapicRteRemapFormat) == 0ULL)
+        return false;
+
+    const u64 lo15 = (rte >> kVtdIoapicRteHandleLoShift) & kVtdIoapicRteHandleLoMask;
+    const u64 hi1 = ((rte & kVtdIoapicRteHandleHiBit) != 0ULL) ? 1ULL : 0ULL;
+    if (out_handle != nullptr)
+        *out_handle = static_cast<u16>(lo15 | (hi1 << 15u));
+    if (out_vector != nullptr)
+        *out_vector = static_cast<u8>(rte & 0xFFULL);
+    if (out_level_trigger != nullptr)
+        *out_level_trigger = (rte & kVtdIoapicRteTriggerLevel) != 0ULL;
+    if (out_active_low != nullptr)
+        *out_active_low = (rte & kVtdIoapicRtePolarityLow) != 0ULL;
+    if (out_masked != nullptr)
+        *out_masked = (rte & kVtdIoapicRteMasked) != 0ULL;
+    return true;
+}
+
+bool VtdValidateIrteSourceId(const VtdIrteConfig& cfg, u16 requester_sid)
+{
+    switch (cfg.svt)
+    {
+    case VtdIrteSvt::None:
+        return true;
+    case VtdIrteSvt::ExactSid:
+    {
+        u16 mask = 0xFFFFu;
+        switch (cfg.sq & 0x3u)
+        {
+        case kVtdSqVerifyAll16:
+            mask = 0xFFFFu;
+            break;
+        case kVtdSqIgnoreBit2:
+            mask = 0xFFFBu;
+            break;
+        case kVtdSqIgnoreBits2To1:
+            mask = 0xFFF9u;
+            break;
+        case kVtdSqIgnoreBits2To0:
+            mask = 0xFFF8u;
+            break;
+        default:
+            return false;
+        }
+        return (requester_sid & mask) == (cfg.source_id & mask);
+    }
+    case VtdIrteSvt::BusRange:
+    {
+        const u8 start_bus = static_cast<u8>((cfg.source_id >> 8u) & 0xFFu);
+        const u8 end_bus = static_cast<u8>(cfg.source_id & 0xFFu);
+        const u8 req_bus = static_cast<u8>((requester_sid >> 8u) & 0xFFu);
+        return start_bus <= end_bus && req_bus >= start_bus && req_bus <= end_bus;
+    }
+    }
+    return false;
+}
+
+VtdQiDescriptor VtdMakeIecInvalidateDesc(bool global, u16 index, u8 index_mask)
+{
+    VtdQiDescriptor d{};
+    if (global)
+    {
+        d.lo = kVtdQiTypeIecInvalidate;
+    }
+    else
+    {
+        d.lo = kVtdQiTypeIecInvalidate | kVtdQiIecGranIndex |
+               ((static_cast<u64>(index_mask) & kVtdQiIecImMask) << kVtdQiIecImShift) |
+               (static_cast<u64>(index) << kVtdQiIecIidxShift);
+    }
+    d.hi = 0ULL;
+    return d;
+}
+
+VtdQiDescriptor VtdMakeQiWaitDesc(u64 status_addr_phys, u32 status_data, bool status_write, bool interrupt_flag,
+                                  bool fence)
+{
+    VtdQiDescriptor d{};
+    u64 lo = kVtdQiTypeWait;
+    if (interrupt_flag)
+        lo |= kVtdQiWaitIf;
+    if (status_write)
+        lo |= kVtdQiWaitSw;
+    if (fence)
+        lo |= kVtdQiWaitFn;
+    lo |= (static_cast<u64>(status_data) << 32u);
+    d.lo = lo;
+    d.hi = status_write ? (status_addr_phys & ~0x3ULL) : 0ULL;
+    return d;
+}
+
+::duetos::core::Result<void> VtdIntrRemapTable::Init(VtdIrte* entries_virt, u64 table_phys, u32 num_entries,
+                                                     bool x2apic_eime)
+{
+    if (entries_virt == nullptr || num_entries == 0u || num_entries > kVtdMaxManagedIrteEntries)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    auto irta_r = VtdComputeIrtaReg(table_phys, num_entries, x2apic_eime);
+    if (!irta_r.has_value())
+        return ::duetos::core::Err{irta_r.error()};
+
+    for (u32 i = 0u; i < num_entries; ++i)
+        entries_virt[i] = VtdIrte{};
+    for (u32 w = 0u; w < kBitmapWords; ++w)
+        alloc_bitmap_[w] = 0ULL;
+
+    entries_ = entries_virt;
+    table_phys_ = table_phys;
+    irta_reg_ = irta_r.value();
+    capacity_ = num_entries;
+    allocated_count_ = 0u;
+    x2apic_eime_ = x2apic_eime;
+    initialized_ = true;
+    return {};
+}
+
+void VtdIntrRemapTable::Reset()
+{
+    if (entries_ != nullptr)
+    {
+        for (u32 i = 0u; i < capacity_; ++i)
+            entries_[i] = VtdIrte{};
+    }
+    for (u32 w = 0u; w < kBitmapWords; ++w)
+        alloc_bitmap_[w] = 0ULL;
+    entries_ = nullptr;
+    table_phys_ = 0ULL;
+    irta_reg_ = 0ULL;
+    capacity_ = 0u;
+    allocated_count_ = 0u;
+    x2apic_eime_ = false;
+    initialized_ = false;
+}
+
+bool VtdIntrRemapTable::IsAllocated(u16 handle) const
+{
+    if (!initialized_ || static_cast<u32>(handle) >= capacity_)
+        return false;
+    const u32 word = static_cast<u32>(handle) / 64u;
+    const u32 bit = static_cast<u32>(handle) % 64u;
+    return (alloc_bitmap_[word] & (1ULL << bit)) != 0ULL;
+}
+
+::duetos::core::Result<u16> VtdIntrRemapTable::AllocSlot()
+{
+    return AllocContiguous(1u);
+}
+
+::duetos::core::Result<u16> VtdIntrRemapTable::AllocContiguous(u32 count)
+{
+    if (!initialized_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (count == 0u || (count & (count - 1u)) != 0u || count > capacity_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    for (u32 base = 0u; base + count <= capacity_; base += count)
+    {
+        bool all_free = true;
+        for (u32 off = 0u; off < count; ++off)
+        {
+            const u32 idx = base + off;
+            if ((alloc_bitmap_[idx / 64u] & (1ULL << (idx % 64u))) != 0ULL)
+            {
+                all_free = false;
+                break;
+            }
+        }
+        if (all_free)
+        {
+            for (u32 off = 0u; off < count; ++off)
+            {
+                const u32 idx = base + off;
+                alloc_bitmap_[idx / 64u] |= (1ULL << (idx % 64u));
+                entries_[idx] = VtdIrte{};
+            }
+            allocated_count_ += count;
+            return static_cast<u16>(base);
+        }
+    }
+    return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+}
+
+::duetos::core::Result<void> VtdIntrRemapTable::ProgramSlot(u16 handle, const VtdIrteConfig& cfg)
+{
+    if (!initialized_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (static_cast<u32>(handle) >= capacity_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!IsAllocated(handle))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    if (!x2apic_eime_ && cfg.dest_apic_id > 0xFFu)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    VtdIrteConfig effective = cfg;
+    effective.x2apic = x2apic_eime_;
+    entries_[handle] = EncodeVtdIrte(effective);
+    return {};
+}
+
+::duetos::core::Result<u16> VtdIntrRemapTable::AllocAndProgram(const VtdIrteConfig& cfg)
+{
+    auto slot_r = AllocSlot();
+    if (!slot_r.has_value())
+        return slot_r;
+    const u16 handle = slot_r.value();
+    auto prog_r = ProgramSlot(handle, cfg);
+    if (!prog_r.has_value())
+    {
+        (void)FreeSlot(handle);
+        return ::duetos::core::Err{prog_r.error()};
+    }
+    return handle;
+}
+
+::duetos::core::Result<void> VtdIntrRemapTable::FreeSlot(u16 handle)
+{
+    if (!initialized_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (static_cast<u32>(handle) >= capacity_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!IsAllocated(handle))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    entries_[handle] = VtdIrte{};
+    const u32 word = static_cast<u32>(handle) / 64u;
+    const u32 bit = static_cast<u32>(handle) % 64u;
+    alloc_bitmap_[word] &= ~(1ULL << bit);
+    if (allocated_count_ > 0u)
+        --allocated_count_;
+    return {};
+}
+
+::duetos::core::Result<VtdIrteConfig> VtdIntrRemapTable::ReadSlot(u16 handle) const
+{
+    if (!initialized_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (static_cast<u32>(handle) >= capacity_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!IsAllocated(handle))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    return DecodeVtdIrte(entries_[handle], x2apic_eime_);
+}
+
+VtdQiDescriptor VtdIntrRemapTable::MakeSlotInvalidateDesc(u16 handle, u8 index_mask) const
+{
+    return VtdMakeIecInvalidateDesc(/*global=*/false, handle, index_mask);
+}
+
+VtdQiDescriptor VtdIntrRemapTable::MakeGlobalInvalidateDesc() const
+{
+    return VtdMakeIecInvalidateDesc(/*global=*/true, 0u, 0u);
 }
 
 void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)

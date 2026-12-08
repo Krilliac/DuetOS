@@ -32,6 +32,11 @@
 #include "sched/sched.h"
 #include "drivers/usb/xhci_internal.h"
 
+#if defined(_MSC_VER)
+#include <atomic>
+#include <intrin.h>
+#endif
+
 namespace duetos::drivers::usb::xhci
 {
 
@@ -40,19 +45,84 @@ using namespace internal;
 namespace
 {
 
+u32 AtomicLoadAcquireU32(const volatile u32* ptr)
+{
+#if defined(_MSC_VER)
+    const u32 value = static_cast<u32>(__iso_volatile_load32(reinterpret_cast<const volatile int*>(ptr)));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return value;
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void AtomicStoreReleaseU32(volatile u32* ptr, u32 value)
+{
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+    __iso_volatile_store32(reinterpret_cast<volatile int*>(ptr), static_cast<int>(value));
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
+}
+
+u32 AtomicExchangeAcquireU32(volatile u32* ptr, u32 value)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    return static_cast<u32>(_InterlockedExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(value)));
+#else
+    return __atomic_exchange_n(ptr, value, __ATOMIC_ACQUIRE);
+#endif
+}
+
+bool AtomicExchangeAcqRelBool(bool* ptr, bool value)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<bool>(*ptr).exchange(value, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(ptr, value, __ATOMIC_ACQ_REL);
+#endif
+}
+
+void AtomicStoreReleaseBool(bool* ptr, bool value)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<bool>(*ptr).store(value, std::memory_order_release);
+#else
+    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
+}
+
+void CpuPause()
+{
+#if defined(_MSC_VER)
+    _mm_pause();
+#elif !defined(DUETOS_HOST_TEST)
+    asm volatile("pause" : : : "memory");
+#endif
+}
+
+void StoreFence()
+{
+#if defined(_MSC_VER)
+    _mm_sfence();
+#elif !defined(DUETOS_HOST_TEST)
+    asm volatile("sfence" ::: "memory");
+#endif
+}
+
 class Ep0Scope
 {
   public:
     explicit Ep0Scope(DeviceState& dev) : m_dev(dev)
     {
-        while (__atomic_exchange_n(&m_dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
+        while (AtomicExchangeAcquireU32(&m_dev.ep0_in_use, 1u) != 0u)
         {
-#if !defined(DUETOS_HOST_TEST)
-            asm volatile("pause" : : : "memory");
-#endif
+            CpuPause();
         }
     }
-    ~Ep0Scope() { __atomic_store_n(&m_dev.ep0_in_use, 0u, __ATOMIC_RELEASE); }
+    ~Ep0Scope() { AtomicStoreReleaseU32(&m_dev.ep0_in_use, 0u); }
 
     Ep0Scope(const Ep0Scope&) = delete;
     Ep0Scope& operator=(const Ep0Scope&) = delete;
@@ -88,10 +158,10 @@ DeviceState* DeviceForSlot(u8 slot_id)
 
 void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
 {
-    if (__atomic_exchange_n(&dev.gone, true, __ATOMIC_ACQ_REL))
+    if (AtomicExchangeAcqRelBool(&dev.gone, true))
         return;
     for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
-        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+        AtomicStoreReleaseBool(&dev.hid_eps[e].rumble.valid, false);
     for (u32 e = 0; e < dev.hid_ep_count; ++e)
     {
         if (dev.hid_eps[e].is_gamepad)
@@ -108,7 +178,7 @@ void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
 
 void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where)
 {
-    if (__atomic_exchange_n(&rt.gone, true, __ATOMIC_ACQ_REL))
+    if (AtomicExchangeAcqRelBool(&rt.gone, true))
         return;
     u64 ctrlr_idx = 0;
     if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
@@ -152,7 +222,7 @@ bool XhciCheckControllerGone(Runtime& rt, const char* where)
 // with EP0 occupying DCI 1 regardless of direction.
 u8 EndpointDci(u8 ep_addr)
 {
-    const u8 ep_num = ep_addr & 0x0F;
+    const u8 ep_num = static_cast<u8>(ep_addr & 0x0Fu);
     const bool is_in = (ep_addr & 0x80) != 0;
     return u8((ep_num * 2) + (is_in ? 1 : 0));
 }
@@ -285,7 +355,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     }
 
     auto* ring = static_cast<Trb*>(ring_virt);
-    const u32 slots = mm::kPageSize / sizeof(Trb);
+    const u32 slots = static_cast<u32>(mm::kPageSize / sizeof(Trb));
     Trb& link = ring[slots - 1];
     link.param_lo = u32(ring_phys);
     link.param_hi = u32(ring_phys >> 32);
@@ -401,9 +471,7 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                   u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
         if (trb_phys != 0)
         {
-#if !defined(DUETOS_HOST_TEST)
-            asm volatile("sfence" ::: "memory");
-#endif
+            StoreFence();
             RingDoorbell(rt, slot_id, dev->bulk_in_dci);
         }
     }
@@ -417,9 +485,7 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                   u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
         if (trb_phys != 0)
         {
-#if !defined(DUETOS_HOST_TEST)
-            asm volatile("sfence" ::: "memory");
-#endif
+            StoreFence();
             RingDoorbell(rt, slot_id, dev->bulk_out_dci);
         }
     }
@@ -511,7 +577,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     }
 
     auto* ring = static_cast<Trb*>(ring_virt);
-    const u32 slots = mm::kPageSize / sizeof(Trb);
+    const u32 slots = static_cast<u32>(mm::kPageSize / sizeof(Trb));
     Trb& link = ring[slots - 1];
     link.param_lo = u32(ring_phys);
     link.param_hi = u32(ring_phys >> 32);
@@ -598,9 +664,7 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                         u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
     if (trb_phys != 0)
     {
-#if !defined(DUETOS_HOST_TEST)
-        asm volatile("sfence" ::: "memory");
-#endif
+        StoreFence();
         RingDoorbell(rt, slot_id, dev->evt_in_dci);
     }
     return trb_phys;
@@ -708,7 +772,7 @@ bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u
     }
 
     auto* ring = static_cast<Trb*>(ring_virt);
-    const u32 slots = mm::kPageSize / sizeof(Trb);
+    const u32 slots = static_cast<u32>(mm::kPageSize / sizeof(Trb));
     Trb& link = ring[slots - 1];
     link.param_lo = u32(ring_phys);
     link.param_hi = u32(ring_phys >> 32);
@@ -800,9 +864,7 @@ u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                                         u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
     if (trb_phys != 0)
     {
-#if !defined(DUETOS_HOST_TEST)
-        asm volatile("sfence" ::: "memory");
-#endif
+        StoreFence();
         RingDoorbell(rt, slot_id, dev->int_out_dci);
     }
     return trb_phys;
@@ -878,7 +940,7 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
     DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
-    if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+    if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
         return false;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "hid-output"))
@@ -896,23 +958,23 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
             // Claim the single DMA staging page; ResetDeviceState drains
             // int_out_busy before ZeroBytes so buf_virt cannot vanish while held.
             u32 waited = 0;
-            while (__atomic_exchange_n(&dev->int_out_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+            while (AtomicExchangeAcquireU32(&dev->int_out_busy, 1u) != 0u)
             {
                 if (++waited > kHidOutputBusyTicks || XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt))
                     return false;
-                if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+                if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
                     return false;
                 duetos::sched::SchedSleepTicks(1);
             }
             struct IntOutBusyGuard
             {
                 volatile u32* flag;
-                ~IntOutBusyGuard() { __atomic_store_n(flag, 0u, __ATOMIC_RELEASE); }
+                ~IntOutBusyGuard() { AtomicStoreReleaseU32(flag, 0u); }
             } busy_guard{&dev->int_out_busy};
 
             if (XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt))
                 return false;
-            if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+            if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
                 return false;
 
             u8* buf_virt = nullptr;
@@ -953,7 +1015,7 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
 
     if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "hid-output-ep0"))
         return false;
-    if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+    if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
         return false;
 
     // No interrupt-OUT endpoint (or latched off): HID class SET_REPORT(Output)

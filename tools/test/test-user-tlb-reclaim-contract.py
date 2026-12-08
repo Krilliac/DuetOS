@@ -73,16 +73,34 @@ class UserTlbReclaimContractTest(unittest.TestCase):
         self.assertLess(reload_cr3, retire_old)
 
     def test_owned_frames_are_freed_only_after_confirmed_shootdown(self) -> None:
-        unmap = source_between(
+        unmap_public = source_between(
             self.source,
             "bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)",
+            "bool AddressSpaceUnmapUserPageIfFrame",
+        )
+        self.assertIn("UnmapOwnedUserPageInternal(", unmap_public)
+
+        unmap_if_frame = source_between(
+            self.source,
+            "bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expected_frame)",
             "bool AddressSpaceReleaseUserReservation",
         )
+        self.assertIn("UnmapOwnedUserPageInternal(", unmap_if_frame)
+
+        unmap = source_between(
+            self.source,
+            "bool UnmapOwnedUserPageInternal(AddressSpace* as, u64 virt, PhysAddr expected_frame, bool check_expected)",
+            "bool AddressSpaceUnmapUserPage(",
+        )
+        detach = unmap.index("DetachUserPageByIndexLocked(as, found)")
         shootdown = unmap.index("TlbShootdownAddr(as, retired.virt)")
         free_leaf = unmap.index("FreeFrame(retired.frame)")
         free_tables = unmap.index("ReleaseRetiredPageTables(retired.page_tables)")
+        self.assertLess(detach, shootdown)
         self.assertLess(shootdown, free_leaf)
         self.assertLess(shootdown, free_tables)
+        self.assertNotIn("FreeFrame(", unmap[:shootdown])
+        self.assertNotIn("ReleaseRetiredPageTables(", unmap[:shootdown])
 
         helper = source_between(
             self.source,

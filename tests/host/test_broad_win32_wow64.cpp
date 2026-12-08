@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "../../userland/libc/include/duet/syscall_numbers_generated.h"
 #include "../../userland/libs/common/duet_math_ieee754.h"

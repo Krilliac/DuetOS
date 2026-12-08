@@ -103,8 +103,8 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 <!-- AUTO:driver_list -->
 | Class | Source files | Path |
 |-------|--------------|------|
-| `audio` | 5 | `kernel/drivers/audio/` |
-| `gpu` | 27 | `kernel/drivers/gpu/` |
+| `audio` | 6 | `kernel/drivers/audio/` |
+| `gpu` | 30 | `kernel/drivers/gpu/` |
 | `input` | 8 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |

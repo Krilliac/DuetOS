@@ -37,6 +37,43 @@ inline constexpr u64 kVtdIotlbDr = 1ULL << 49; // Drain Reads
 inline constexpr u8 kVtdDmarFlagIntrRemap = 1u << 0;
 inline constexpr u8 kVtdDmarFlagX2ApicOptOut = 1u << 1;
 
+// Intel VT-d §5.1.2.2 Remappable MSI/MSI-X Address format bitfields.
+inline constexpr u32 kVtdMsiRemapBase = 0xFEE00000U;
+inline constexpr u32 kVtdMsiRemapBaseMask = 0xFFF00000U;
+inline constexpr u32 kVtdMsiRemapFormatBit = 1U << 4;   // Interrupt Format = 1 (Remappable)
+inline constexpr u32 kVtdMsiRemapShvBit = 1U << 3;      // Subhandle Valid (SHV)
+inline constexpr u32 kVtdMsiRemapHandleHiBit = 1U << 2; // Handle[15]
+inline constexpr u32 kVtdMsiRemapHandleLoShift = 5u;    // Handle[14:0] in bits 19:5
+inline constexpr u32 kVtdMsiRemapHandleLoMask = 0x7FFFU;
+
+// Intel VT-d §5.1.5.1 Remappable I/O APIC RTE bitfields.
+inline constexpr u64 kVtdIoapicRteHandleHiBit = 1ULL << 11; // Handle[15]
+inline constexpr u64 kVtdIoapicRtePolarityLow = 1ULL << 13;
+inline constexpr u64 kVtdIoapicRteTriggerLevel = 1ULL << 15;
+inline constexpr u64 kVtdIoapicRteMasked = 1ULL << 16;
+inline constexpr u64 kVtdIoapicRteRemapFormat = 1ULL << 48; // Format = 1 (Remappable)
+inline constexpr u32 kVtdIoapicRteHandleLoShift = 49u;      // Handle[14:0] in bits 63:49
+inline constexpr u64 kVtdIoapicRteHandleLoMask = 0x7FFFULL;
+
+// Intel VT-d §9.10.1 Source-ID Qualifier (SQ) constants.
+inline constexpr u8 kVtdSqVerifyAll16 = 0u;    // Verify all 16 bits of SID
+inline constexpr u8 kVtdSqIgnoreBit2 = 1u;     // Ignore bit 2 (mask 0xFFFB)
+inline constexpr u8 kVtdSqIgnoreBits2To1 = 2u; // Ignore bits 2:1 (mask 0xFFF9)
+inline constexpr u8 kVtdSqIgnoreBits2To0 = 3u; // Ignore bits 2:0 (mask 0xFFF8)
+
+// Intel VT-d §6.5.2.5 / §6.5.2.6 Queued Invalidation descriptor constants.
+inline constexpr u64 kVtdQiTypeIecInvalidate = 0x4ULL;
+inline constexpr u64 kVtdQiTypeWait = 0x5ULL;
+inline constexpr u64 kVtdQiIecGranIndex = 1ULL << 4; // G=1 index-selective, G=0 global
+inline constexpr u32 kVtdQiIecImShift = 27u;         // bits 31:27: 5-bit Index Mask (IM)
+inline constexpr u64 kVtdQiIecImMask = 0x1FULL;
+inline constexpr u32 kVtdQiIecIidxShift = 32u; // bits 47:32: 16-bit Interrupt Index (IIDX)
+inline constexpr u64 kVtdQiWaitIf = 1ULL << 4;
+inline constexpr u64 kVtdQiWaitSw = 1ULL << 5;
+inline constexpr u64 kVtdQiWaitFn = 1ULL << 6;
+
+inline constexpr u32 kVtdMaxManagedIrteEntries = 512u;
+
 struct VtdIommuInfo
 {
     u64 register_base_phys; // From DRHD; the physical MMIO base.
@@ -174,12 +211,20 @@ bool VtdEnableRequested();
 
 /// Flush IOTLB (and optionally context cache) for `domain_id` across every
 /// discovered VT-d IOMMU whose translation is currently active.
-void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context);
+void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready = true);
 
 /// Program every discovered IOMMU with the page tables built by VtdPagingInit,
 /// safely disabling any BIOS-pre-enabled translation first, invalidate context
 /// cache + IOTLB, then flip GCMD.TE to turn translation on.
 ::duetos::core::Result<void> VtdProgramAndEnable();
+
+/// Intel VT-d 128-bit Queued Invalidation (QI) descriptor (§6.5.2).
+struct alignas(16) VtdQiDescriptor
+{
+    u64 lo = 0;
+    u64 hi = 0;
+};
+static_assert(sizeof(VtdQiDescriptor) == 16, "VT-d QI descriptor must be exactly 128 bits (16 bytes)");
 
 /// Pure VT-d Interrupt Remapping Table Entry (IRTE) encoder & decoder (§9.10.1).
 [[nodiscard]] VtdIrte EncodeVtdIrte(const VtdIrteConfig& cfg);
@@ -190,11 +235,83 @@ void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context);
 /// `num_entries` in `[2, 65536]`.
 [[nodiscard]] ::duetos::core::Result<u64> VtdComputeIrtaReg(u64 table_phys, u32 num_entries, bool enable_x2apic_eime);
 
+/// Program `IRTA_REG` and pulse `GCMD.SIRTP` on one VT-d MMIO window (does not
+/// flip `GCMD.IRE` so callers can invalidate IEC before enabling remapping).
+::duetos::core::Result<void> VtdProgramIrtaOnMmio(const VtdIommuInfo& info, u64 table_phys, u32 num_entries,
+                                                  bool enable_x2apic_eime, bool wait_hw_ready = true);
+
 /// Validate whether a VT-d unit + DMAR header flags satisfy Interrupt Remapping
 /// requirements (`ECAP.IR`, `ECAP.QI`, DMAR `INTR_REMAP`, and optionally `ECAP.EIM`
 /// + no `X2APIC_OPT_OUT` for x2APIC mode).
 [[nodiscard]] bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags = kVtdDmarFlagIntrRemap,
                                           bool require_x2apic = false);
+
+/// Encode/decode VT-d Remappable Format MSI/MSI-X Address & Data (§5.1.2.2):
+///   Addr = 0xFEE00000 | (handle[14:0] << 5) | (1 << 4) | (shv << 3) | (handle[15] << 2)
+///   Data = subhandle[15:0] (0 when SHV=0).
+[[nodiscard]] u32 VtdEncodeRemappableMsiAddress(u16 handle, bool shv = false);
+[[nodiscard]] u32 VtdEncodeRemappableMsiData(u16 subhandle = 0u);
+[[nodiscard]] bool VtdDecodeRemappableMsiAddress(u32 addr_lo, u16* out_handle, bool* out_shv = nullptr);
+
+/// Encode/decode VT-d Remappable Format 64-bit I/O APIC RTE (§5.1.5.1):
+///   bits 63:49 = handle[14:0], bit 48 = 1 (remappable), bit 11 = handle[15],
+///   bits 7:0 = vector, bit 13 = active_low, bit 15 = level_trigger, bit 16 = masked.
+[[nodiscard]] u64 VtdEncodeRemappableIoapicRte(u16 handle, u8 vector, bool level_trigger = false,
+                                               bool active_low = false, bool masked = false);
+[[nodiscard]] bool VtdDecodeRemappableIoapicRte(u64 rte, u16* out_handle, u8* out_vector = nullptr,
+                                                bool* out_level_trigger = nullptr, bool* out_active_low = nullptr,
+                                                bool* out_masked = nullptr);
+
+/// Verify a requester Source-ID against an IRTE's `SVT`, `SID`, and `SQ` fields
+/// per Intel VT-d Spec §5.1.4.
+[[nodiscard]] bool VtdValidateIrteSourceId(const VtdIrteConfig& cfg, u16 requester_sid);
+
+/// Build a 128-bit VT-d Interrupt Entry Cache (IEC) Invalidation Descriptor (§6.5.2.5).
+[[nodiscard]] VtdQiDescriptor VtdMakeIecInvalidateDesc(bool global, u16 index = 0u, u8 index_mask = 0u);
+
+/// Build a 128-bit VT-d Invalidation Wait Descriptor (§6.5.2.6).
+[[nodiscard]] VtdQiDescriptor VtdMakeQiWaitDesc(u64 status_addr_phys, u32 status_data, bool status_write = true,
+                                                bool interrupt_flag = false, bool fence = true);
+
+/// Fixed-capacity freestanding manager for a VT-d Interrupt Remapping Table
+/// (`entries[0..capacity)`), tracking IRTE slot allocation, programming,
+/// teardown, IRTA_REG encoding, and IEC invalidation descriptors.
+class VtdIntrRemapTable
+{
+  public:
+    static constexpr u32 kBitmapWords = kVtdMaxManagedIrteEntries / 64u;
+
+    ::duetos::core::Result<void> Init(VtdIrte* entries_virt, u64 table_phys, u32 num_entries, bool x2apic_eime);
+    void Reset();
+
+    [[nodiscard]] ::duetos::core::Result<u16> AllocSlot();
+    [[nodiscard]] ::duetos::core::Result<u16> AllocContiguous(u32 count);
+    ::duetos::core::Result<void> ProgramSlot(u16 handle, const VtdIrteConfig& cfg);
+    [[nodiscard]] ::duetos::core::Result<u16> AllocAndProgram(const VtdIrteConfig& cfg);
+    ::duetos::core::Result<void> FreeSlot(u16 handle);
+    [[nodiscard]] ::duetos::core::Result<VtdIrteConfig> ReadSlot(u16 handle) const;
+
+    [[nodiscard]] VtdQiDescriptor MakeSlotInvalidateDesc(u16 handle, u8 index_mask = 0u) const;
+    [[nodiscard]] VtdQiDescriptor MakeGlobalInvalidateDesc() const;
+
+    [[nodiscard]] bool Initialized() const { return initialized_; }
+    [[nodiscard]] u32 Capacity() const { return capacity_; }
+    [[nodiscard]] u32 AllocatedCount() const { return allocated_count_; }
+    [[nodiscard]] bool IsAllocated(u16 handle) const;
+    [[nodiscard]] u64 IrtaReg() const { return irta_reg_; }
+    [[nodiscard]] u64 TablePhys() const { return table_phys_; }
+    [[nodiscard]] bool IsX2Apic() const { return x2apic_eime_; }
+
+  private:
+    VtdIrte* entries_ = nullptr;
+    u64 table_phys_ = 0ULL;
+    u64 irta_reg_ = 0ULL;
+    u32 capacity_ = 0u;
+    u32 allocated_count_ = 0u;
+    bool x2apic_eime_ = false;
+    bool initialized_ = false;
+    u64 alloc_bitmap_[kBitmapWords]{};
+};
 
 /// Default IDT vector for VT-d primary DMA fault interrupts.
 /// Resides in the dispatched MSI-X band [48, 239] (see `traps.cpp`), clear of

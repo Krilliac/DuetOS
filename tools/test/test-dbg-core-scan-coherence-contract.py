@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DBG_CORE = ROOT / "kernel" / "apps" / "dbg_core.cpp"
+ADDRESS_SPACE = ROOT / "kernel" / "mm" / "address_space.cpp"
 
 
 def code_only(source: str) -> str:
@@ -85,6 +86,16 @@ def function_body(source: str, name: str) -> str:
     raise AssertionError(f"definition not found: {name}")
 
 
+def class_body(source: str, name: str) -> str:
+    clean = code_only(source)
+    match = re.search(rf"\bclass\s+{re.escape(name)}\b", clean)
+    if match is None:
+        raise AssertionError(f"class definition not found: {name}")
+    opening_brace = clean.find("{", match.end())
+    closing_brace = matching_delimiter(clean, opening_brace, "{", "}")
+    return clean[opening_brace + 1 : closing_brace]
+
+
 def ordered(test: unittest.TestCase, source: str, *tokens: str) -> None:
     cursor = -1
     for token in tokens:
@@ -111,8 +122,11 @@ class DbgCoreScanCoherenceContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.source = DBG_CORE.read_text(encoding="utf-8")
+        cls.as_source = ADDRESS_SPACE.read_text(encoding="utf-8")
         cls.scan_span = function_body(cls.source, "ScanSpan")
         cls.scan_bytes = function_body(cls.source, "ScanBytes")
+        cls.copy_region_page = function_body(cls.as_source, "AddressSpaceCopyUserRegionPageByIndex")
+        cls.mutation_guard = class_body(cls.as_source, "AddressSpaceMutationGuard")
 
     def test_span_counts_every_match_after_storage_fills(self) -> None:
         ordered(
@@ -131,42 +145,84 @@ class DbgCoreScanCoherenceContractTests(unittest.TestCase):
         self.assertNotIn("stored_count", loop_header.group(2))
 
     def test_user_scan_holds_mutation_lock_across_stable_index_walk(self) -> None:
+        # ScanBytes delegates per-page snapshot copies to the transactional
+        # indexed helper so no raw PhysAddr, PhysToVirt, or region pointer
+        # escapes into dbg_core.cpp.
         ordered(
             self,
             self.scan_bytes,
             "ScopedProcessRuntimeAccess runtime_access(p)",
-            "sched::MutexLock(&as->mutation_lock)",
-            "SpinLockGuard region_guard(as->regions_lock)",
-            "region_count = as->region_count",
-            "ledger_valid && r < region_count",
-            "base = as->regions[r].vaddr",
-            "AddressSpaceLookupUserFrame(as, base)",
-            "PhysToVirt(frame)",
-            "page[offset] = source[offset]",
+            "AddressSpaceCopyUserRegionPageByIndex(as, r, &base, page)",
+            "AddressSpaceRegionCopyStatus::EndOfTable",
+            "AddressSpaceRegionCopyStatus::Ok",
+            "ledger_valid = false",
             "ScanSpan(page",
-            "sched::MutexUnlock(&as->mutation_lock)",
         )
         self.assertNotIn("AddressSpaceReadUserMemory", self.scan_bytes)
+        self.assertNotIn("AddressSpaceLookupUserFrame", self.scan_bytes)
+        self.assertNotIn("PhysToVirt", self.scan_bytes)
+        self.assertNotIn("as->regions", self.scan_bytes)
         self.assertNotRegex(self.scan_bytes, r"AddressSpaceUserRegion\s*\*")
         self.assertNotRegex(self.scan_bytes, r"(?:auto|AddressSpaceUserRegion)\s*\*[^;=]*=\s*&?\s*as->regions")
+
+        # AddressSpaceMutationGuard must RAII-lock and unlock as.mutation_lock.
+        ordered(
+            self,
+            self.mutation_guard,
+            "m_lock(as.mutation_lock)",
+            "sched::MutexLock(&m_lock)",
+            "~AddressSpaceMutationGuard()",
+            "sched::MutexUnlock(&m_lock)",
+        )
+
+        # AddressSpaceCopyUserRegionPageByIndex must hold AddressSpaceMutationGuard
+        # across ledger+PTE validation (under regions_lock) AND the direct-map copy
+        # (after releasing regions_lock).
+        ordered(
+            self,
+            self.copy_region_page,
+            "AddressSpaceMutationGuard mutation(*as)",
+            "sync::SpinLockGuard guard(as->regions_lock)",
+            "as->region_count > as->region_capacity",
+            "AddressSpaceRegionCopyStatus::CorruptLedger",
+            "index >= as->region_count",
+            "AddressSpaceRegionCopyStatus::EndOfTable",
+            "as->regions[index]",
+            "WalkToPteIn(as->pml4_virt, region.vaddr",
+            "kPagePresent | kPageUser",
+            "(*pte & kAddrMask) != region.frame",
+            "AddressSpaceRegionCopyStatus::CorruptLedger",
+            "memcpy(kernel_dst, PhysToVirt(frame), kPageSize)",
+            "AddressSpaceRegionCopyStatus::Ok",
+        )
+        lock_pos = self.copy_region_page.index("sync::SpinLockGuard guard(as->regions_lock)")
+        lock_block_open = self.copy_region_page.rindex("{", 0, lock_pos)
+        lock_block_close = matching_delimiter(self.copy_region_page, lock_block_open, "{", "}")
+        copy_pos = self.copy_region_page.index("memcpy(kernel_dst, PhysToVirt(frame), kPageSize)")
+        self.assertLess(lock_block_close, copy_pos, "regions_lock must be released before direct-map memcpy")
 
     def test_region_coverage_does_not_stop_at_result_cap(self) -> None:
         region_loop = re.search(r"for\s*\(\s*u16\s+r\s*=\s*0\s*;([^;]*);", self.scan_bytes)
         self.assertIsNotNone(region_loop)
         condition = region_loop.group(1)
-        self.assertIn("r < region_count", condition)
+        self.assertIn("kMaxUserVmRegionsPerAs", condition)
         self.assertNotIn("hit_count", condition)
         self.assertNotIn("cap", condition)
+        self.assertIn("index >= as->region_count", self.copy_region_page)
 
     def test_logging_and_truncation_reporting_happen_after_vm_unlock(self) -> None:
-        locked_begin = self.scan_bytes.index("sched::MutexLock(&as->mutation_lock)")
-        locked_end = self.scan_bytes.index("sched::MutexUnlock(&as->mutation_lock)", locked_begin)
-        locked_region = self.scan_bytes[locked_begin:locked_end]
-        self.assertNotIn("KLOG_", locked_region)
+        # Neither the transactional helper (while holding mutation_lock/regions_lock)
+        # nor the region-walk loop in ScanBytes may emit KLOG_ calls.
+        self.assertNotIn("KLOG_", self.copy_region_page)
+        region_loop = re.search(r"for\s*\(\s*u16\s+r\s*=\s*0\s*;[^)]*\)", self.scan_bytes)
+        self.assertIsNotNone(region_loop)
+        loop_open = self.scan_bytes.index("{", region_loop.end())
+        loop_close = matching_delimiter(self.scan_bytes, loop_open, "{", "}")
+        loop_body = self.scan_bytes[loop_open : loop_close + 1]
+        self.assertNotIn("KLOG_", loop_body)
         ordered(
             self,
-            self.scan_bytes[locked_end:],
-            "sched::MutexUnlock(&as->mutation_lock)",
+            self.scan_bytes[loop_close + 1 :],
             "if (!ledger_valid)",
             "KLOG_WARN_V",
             "if (match_count > hit_count)",
@@ -188,6 +244,7 @@ class DbgCoreScanCoherenceContractTests(unittest.TestCase):
     def test_scan_path_stays_allocation_free(self) -> None:
         for forbidden in ("KMalloc", "KFree", "new ", "AddressSpaceUserRegion["):
             self.assertNotIn(forbidden, self.scan_bytes)
+            self.assertNotIn(forbidden, self.copy_region_page)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,10 @@
 #include "mm/page.h"
 #include "drivers/usb/xhci_internal.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace duetos::drivers::usb::xhci::internal
 {
 
@@ -60,7 +64,9 @@ bool PollUntil(volatile u8* base, u64 reg_off, u32 mask, u32 match, u64 iters)
             return true;
             // tight-spin: a `pause` reduces power + signals the CPU
             // we're in a wait loop.
-#if !defined(DUETOS_HOST_TEST)
+#if defined(_MSC_VER)
+        _mm_pause();
+#elif !defined(DUETOS_HOST_TEST)
         asm volatile("pause" : : : "memory");
 #endif
     }
@@ -127,7 +133,9 @@ u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32
         // store fence the doorbell can land before the entire TRB body
         // reaches DRAM — real Intel/AMD xHCI controllers will then read
         // a half-written TRB and hang the slot endpoint.
-#if !defined(DUETOS_HOST_TEST)
+#if defined(_MSC_VER)
+    _mm_sfence();
+#elif !defined(DUETOS_HOST_TEST)
     asm volatile("sfence" ::: "memory");
 #endif
     RingDoorbell(rt, 0, 0);

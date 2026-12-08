@@ -184,15 +184,16 @@ template <typename T, typename E = ErrorCode> class [[nodiscard]] Result
 
   public:
     // Success path.
-    Result(T v) : has_value_(true) { storage_.value = v; }
+    Result(T v) : has_value_(true), storage_{.value = v} {}
 
     // Error path — implicit conversion from Err<E>.
-    Result(Err<E> e) : has_value_(false)
-    {
-        storage_.error = e.value;
+    Result(Err<E> e)
+        : has_value_(false), storage_{.error = e.value}
 #if DUETOS_RESULT_LOC
-        loc_ = e.loc;
+          ,
+          loc_(e.loc)
 #endif
+    {
     }
 
     Result() = delete;

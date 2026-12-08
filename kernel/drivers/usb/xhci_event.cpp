@@ -14,6 +14,10 @@
 
 #include "drivers/usb/xhci_internal.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace duetos::drivers::usb::xhci::internal
 {
 
@@ -124,7 +128,9 @@ bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iter
         {
             if (XhciCheckControllerGone(rt, "wait-event"))
                 return false;
-#if !defined(DUETOS_HOST_TEST)
+#if defined(_MSC_VER)
+            _mm_pause();
+#elif !defined(DUETOS_HOST_TEST)
             asm volatile("pause" : : : "memory");
 #endif
             continue;

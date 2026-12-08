@@ -278,17 +278,17 @@ struct Program
     StorageHeap push_constant;
     StorageHeap private_storage;
 
-    // Descriptor bindings. Keyed by (set, binding); v0 supports
-    // a single descriptor set with up to 8 bindings. Slot value
-    // 0 means "no binding"; non-zero values are resource handles
-    // the executor's OpImageSample path dereferences.
+    // Descriptor bindings. Keyed by (set, binding); supports up to
+    // kMaxDescriptorSets sets with up to kMaxBindingsPerSet bindings.
+    // Slot value 0 means "no binding"; non-zero values are resource
+    // handles the executor's OpImageSample path dereferences.
     //
     // `sampler_bindings` carries the matching VkSampler handle
     // for CombinedImageSampler bindings — the executor reads its
     // addressing mode out of the sampler record so a caller's
     // VkCreateSampler choice (REPEAT / CLAMP / MIRROR / BORDER)
     // actually reaches the texel-fetch path.
-    static constexpr u32 kMaxDescriptorSets = 2;
+    static constexpr u32 kMaxDescriptorSets = 4;
     static constexpr u32 kMaxBindingsPerSet = 8;
     static constexpr u32 kMaxInputLocations = 16;
     u64 descriptor_bindings[kMaxDescriptorSets][kMaxBindingsPerSet];

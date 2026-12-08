@@ -318,7 +318,7 @@ bool FirstPassScan(Program* p)
         const u32 w0 = p->words[i];
         const u32 wc = w0 >> 16;
         const u16 op = static_cast<u16>(w0 & 0xFFFFu);
-        if (wc == 0 || i + wc > p->word_count)
+        if (wc == 0 || wc > p->word_count - i)
             return false;
         switch (op)
         {
@@ -336,7 +336,7 @@ bool FirstPassScan(Program* p)
         case kOpTypeImage:
         case kOpTypeSampler:
         case kOpTypeSampledImage:
-            if (next_type_idx >= kMaxTypes)
+            if (wc < 2 || next_type_idx >= kMaxTypes || p->words[i + 1] == 0 || p->words[i + 1] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 1], IdKind::Type, next_type_idx++);
             break;
@@ -345,27 +345,33 @@ bool FirstPassScan(Program* p)
         case kOpConstant:
         case kOpConstantComposite:
         case kOpConstantNull:
-            if (next_const_idx >= kMaxConstants)
+            if (wc < 3 || next_const_idx >= kMaxConstants || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Constant, next_const_idx++);
             break;
         case kOpVariable:
-            if (next_var_idx >= kMaxVariables)
+            if (wc < 4 || next_var_idx >= kMaxVariables || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Variable, next_var_idx++);
             break;
         case kOpFunction:
-            if (next_func_idx >= kMaxFunctions)
+            if (wc < 3 || next_func_idx >= kMaxFunctions || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Function, next_func_idx++);
             break;
         case kOpFunctionParameter:
+            if (wc < 3)
+                return false;
             RegisterId(p, p->words[i + 2], IdKind::Param, 0);
             break;
         case kOpLabel:
+            if (wc < 2)
+                return false;
             RegisterId(p, p->words[i + 1], IdKind::Label, 0);
             break;
         case kOpExtInstImport:
+            if (wc < 3)
+                return false;
             RegisterId(p, p->words[i + 1], IdKind::ExtInst, 0);
             if (StringEqualsC(&p->words[i + 2], wc - 2, "GLSL.std.450"))
                 p->ext_inst_glsl_id = p->words[i + 1];
@@ -407,6 +413,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeInt:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Int;
             t.width = p->words[i + 2];
@@ -415,6 +423,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeFloat:
         {
+            if (wc < 3)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Float;
             t.width = p->words[i + 2];
@@ -422,6 +432,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeVector:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Vector;
             t.component_id = p->words[i + 2];
@@ -430,6 +442,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeMatrix:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Matrix;
             t.component_id = p->words[i + 2];
@@ -438,6 +452,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeArray:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Array;
             t.component_id = p->words[i + 2];
@@ -451,6 +467,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeRuntimeArray:
         {
+            if (wc < 3)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Array;
             t.component_id = p->words[i + 2];
@@ -472,6 +490,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypePointer:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Pointer;
             t.ptr_class = static_cast<StorageClass>(p->words[i + 2]);
@@ -480,6 +500,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeFunction:
         {
+            if (wc < 3)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Function;
             t.return_id = p->words[i + 2];
@@ -526,6 +548,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpConstant:
         {
+            if (wc < 4)
+                return false;
             ConstantRecord& c = p->constants[p->id_to_index[p->words[i + 2]]];
             c.type_id = p->words[i + 1];
             c.component_count = 1;
@@ -590,7 +614,7 @@ bool BuildVariablesAndEntries(Program* p)
             v.descriptor_set = 0xFFFFFFFFu;
             v.descriptor_binding = 0xFFFFFFFFu;
             // Pointee type -> byte size.
-            if (p->id_kinds[v.type_id] == IdKind::Type)
+            if (v.type_id < kMaxIds && p->id_kinds[v.type_id] == IdKind::Type)
             {
                 const TypeRecord& tr = p->types[p->id_to_index[v.type_id]];
                 if (tr.kind == TypeKind::Pointer)
@@ -606,7 +630,7 @@ bool BuildVariablesAndEntries(Program* p)
         }
         case kOpEntryPoint:
         {
-            if (ep_idx >= kMaxEntryPoints)
+            if (wc < 4 || ep_idx >= kMaxEntryPoints)
                 return false;
             EntryPointRecord& ep = p->entry_points[ep_idx++];
             ep.execution_model = p->words[i + 1];
@@ -705,7 +729,7 @@ void ApplyDecorations(Program* p)
         const u32 w0 = p->words[i];
         const u32 wc = w0 >> 16;
         const u16 op = static_cast<u16>(w0 & 0xFFFFu);
-        if (op == kOpDecorate)
+        if (op == kOpDecorate && wc >= 3)
         {
             const u32 target = p->words[i + 1];
             const u32 decoration = p->words[i + 2];
@@ -728,7 +752,7 @@ void ApplyDecorations(Program* p)
                 t.array_stride = p->words[i + 3];
             }
         }
-        else if (op == kOpMemberDecorate)
+        else if (op == kOpMemberDecorate && wc >= 4)
         {
             const u32 target = p->words[i + 1];
             const u32 member = p->words[i + 2];

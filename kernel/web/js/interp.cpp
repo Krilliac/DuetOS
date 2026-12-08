@@ -5,6 +5,7 @@
 #include "util/string.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
+#include "web/stack_guard.h"
 
 /*
  * DuetOS — kernel/web/js: iterative arena-backed JS interpreter VM.
@@ -96,9 +97,15 @@ struct EvalFrame
 namespace
 {
 
+u32 StrLenU32(const char* s)
+{
+    const duetos::usize len = duetos::core::StrLen(s);
+    return len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<u32>(len);
+}
+
 bool IsNameEq(const char* a, u32 an, const char* lit)
 {
-    const u32 ln = static_cast<u32>(duetos::core::StrLen(lit));
+    const u32 ln = StrLenU32(lit);
     if (an != ln)
         return false;
     for (u32 i = 0; i < an; ++i)
@@ -340,7 +347,7 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
             JS_TRY_ASSIGN(JsValue pb, ToPrimitive(I, b, PrimHint::Number));
             b = pb;
         }
-        int cmp;
+        int cmp = 0;
         if (a.type == JsType::String && b.type == JsType::String)
         {
             const JsString* x = a.as.str;
@@ -1401,7 +1408,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 case Op::Typeof:
                 {
                     const char* ts = TypeofString(result);
-                    JsString* s = MakeString(I.arena, ts, static_cast<u32>(duetos::core::StrLen(ts)));
+                    JsString* s = MakeString(I.arena, ts, StrLenU32(ts));
                     if (!s)
                         failWith(ErrorCode::OutOfMemory);
                     else
@@ -2304,17 +2311,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
 
 bool NativeStackLow()
 {
-#if defined(__clang__) || defined(__GNUC__)
-    const u64 fr = reinterpret_cast<u64>(__builtin_frame_address(0));
-    if (fr >= mm::kKernelStackArenaBase && fr < mm::kKernelStackArenaBase + mm::kKernelStackArenaBytes)
-    {
-        const u64 offInSlot = (fr - mm::kKernelStackArenaBase) % mm::kKernelStackSlotBytes;
-        const u64 floor = mm::kKernelStackGuardPages * mm::kPageSize + kJsStackGuardMargin;
-        if (offInSlot <= floor)
-            return true;
-    }
-#endif
-    return false;
+    return duetos::web::WebStackExhausted(kJsStackGuardMargin);
 }
 
 // ----------------------- member access -----------------------

@@ -24,6 +24,10 @@
 #include "security/ir_runbook.h"
 #include "util/random.h"
 
+#if defined(_MSC_VER)
+#include <atomic>
+#endif
+
 namespace duetos::security
 {
 
@@ -91,6 +95,15 @@ constexpr const char* kCanarySuspiciousExtensions[] = {
 constexpr u32 kCanaryExtCount = sizeof(kCanarySuspiciousExtensions) / sizeof(kCanarySuspiciousExtensions[0]);
 
 constinit CanaryStats g_stats = {};
+
+void AtomicIncRelaxed(u64* counter)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<u64>(*counter).fetch_add(1ULL, std::memory_order_relaxed);
+#else
+    __atomic_fetch_add(counter, 1ULL, __ATOMIC_RELAXED);
+#endif
+}
 
 // ---- ASCII helpers (kernel TU; <cctype> is user-land). ----
 constexpr char AsciiToLower(char c)
@@ -392,7 +405,7 @@ bool CanaryMatchesSuspiciousExtension(const char* path)
 
 void CanaryTrip(const char* path, const char* op)
 {
-    __atomic_fetch_add(&g_stats.trips_total, 1ULL, __ATOMIC_RELAXED);
+    AtomicIncRelaxed(&g_stats.trips_total);
     arch::SerialWrite("[canary] TRIP op=");
     arch::SerialWrite(op != nullptr ? op : "?");
     arch::SerialWrite(" path=\"");
@@ -415,13 +428,13 @@ bool CanaryCheck(const char* path, const char* op)
 {
     if (CanaryMatchesPath(path))
     {
-        __atomic_fetch_add(&g_stats.trips_path, 1ULL, __ATOMIC_RELAXED);
+        AtomicIncRelaxed(&g_stats.trips_path);
         CanaryTrip(path, op);
         return true;
     }
     if (CanaryMatchesSuspiciousExtension(path))
     {
-        __atomic_fetch_add(&g_stats.trips_suspicious, 1ULL, __ATOMIC_RELAXED);
+        AtomicIncRelaxed(&g_stats.trips_suspicious);
         CanaryTrip(path, op);
         return true;
     }
@@ -491,7 +504,7 @@ bool PersistenceMatchesPath(const char* path)
 
 bool PersistenceNote(const char* path, const char* op)
 {
-    __atomic_fetch_add(&g_persistence_stats.notes_total, 1ULL, __ATOMIC_RELAXED);
+    AtomicIncRelaxed(&g_persistence_stats.notes_total);
     arch::SerialWrite("[persistence] ");
     arch::SerialWrite(g_persistence_mode == PersistenceMode::Deny ? "DENY" : "ADVISORY");
     arch::SerialWrite(" op=");
@@ -508,11 +521,11 @@ bool PersistenceNote(const char* path, const char* op)
     IrRunbookEmit(EventKind::PersistenceDrop, pid);
     if (g_persistence_mode == PersistenceMode::Deny)
     {
-        __atomic_fetch_add(&g_persistence_stats.notes_denied, 1ULL, __ATOMIC_RELAXED);
+        AtomicIncRelaxed(&g_persistence_stats.notes_denied);
         sched::FlagCurrentForKill(sched::KillReason::PersistenceDrop);
         return true;
     }
-    __atomic_fetch_add(&g_persistence_stats.notes_advisory, 1ULL, __ATOMIC_RELAXED);
+    AtomicIncRelaxed(&g_persistence_stats.notes_advisory);
     return false;
 }
 
