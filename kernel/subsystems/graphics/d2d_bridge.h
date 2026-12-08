@@ -73,7 +73,10 @@ struct D2dCommand
     u16 pool_length = 0u;
     D2dFillRule fill_rule = D2dFillRule::NonZero;
     DWriteTextAlignment text_align = DWriteTextAlignment::Leading;
+    DWriteTrimmingGranularity trimming = DWriteTrimmingGranularity::None;
+    Fx16_16 tab_stop_width = kFxZero;
     bool monospace = true;
+    bool disable_word_wrap = false;
 };
 
 struct D2dCommandList
@@ -98,6 +101,7 @@ struct D2dCommandList
     bool PushClip(D2dRect rect) noexcept;
     bool PopClip() noexcept;
     bool FillRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, const D2dBrush& brush) noexcept;
+    bool FillRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, const D2dRadialGradientBrush& radial_brush) noexcept;
     bool FillRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
                          const D2dBrush& brush) noexcept;
     bool DrawLine(Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_16 y1, const D2dBrush& brush,
@@ -106,9 +110,15 @@ struct D2dCommandList
                   Fx16_16 flatness_tol = (kFxOne / 4)) noexcept;
     bool DrawText(const char* utf8_text, u32 text_len, Fx16_16 x, Fx16_16 y, Fx16_16 max_width, Fx16_16 max_height,
                   const D2dBrush& brush, Fx16_16 em_size = FxFromInt(12), bool use_monospace = true,
-                  DWriteTextAlignment align = DWriteTextAlignment::Leading) noexcept;
+                  DWriteTextAlignment align = DWriteTextAlignment::Leading,
+                  DWriteTrimmingGranularity trimming = DWriteTrimmingGranularity::None,
+                  Fx16_16 tab_stop_width = kFxZero, bool enable_word_wrap = true) noexcept;
     bool EndDraw() noexcept;
 };
+
+/// Bounded clip-rect push/pop helpers for `D2dCommandList`.
+bool D2dPushClipRect(D2dCommandList& list, D2dRect rect) noexcept;
+bool D2dPopClipRect(D2dCommandList& list) noexcept;
 
 struct D2dBridgeScratch
 {

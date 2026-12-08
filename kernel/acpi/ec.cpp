@@ -578,6 +578,21 @@ EcQueryRouterStats AcpiEcEventStats()
     return g_ec_event_router.Stats();
 }
 
+bool AcpiEcConsumePendingWakeEvent(EcQueryEvent* out)
+{
+    return g_ec_event_router.ConsumePendingWakeEvent(out);
+}
+
+bool AcpiEcPeekLastWakeEvent(EcQueryEvent* out)
+{
+    return g_ec_event_router.PeekLastWakeEvent(out);
+}
+
+void AcpiEcClearPendingWakeEvent()
+{
+    g_ec_event_router.ClearPendingWakeEvent();
+}
+
 #if defined(DUETOS_HOST_TEST)
 void AcpiEcResetForHostTest()
 {

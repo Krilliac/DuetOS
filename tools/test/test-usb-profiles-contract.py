@@ -129,15 +129,36 @@ class StaticSafetyAndFormatContractTests(unittest.TestCase):
                 self.assertIn("set -euo pipefail", text)
 
     def test_scripts_enforce_device_path_guards(self) -> None:
+        bodies: dict[str, str] = {}
+        func_re = re.compile(r"(check_ancestors_not_device\(\)\n\{.*?\n\})", re.DOTALL)
         for script in ALL_SCRIPTS:
             with self.subTest(script=script.name):
                 text = script.read_text(encoding="utf-8")
                 self.assertIn("is_device_like_path()", text)
+                self.assertIn("check_ancestors_not_device()", text)
                 self.assertIn("/dev/*", text)
                 self.assertIn("physicaldrive", text.lower())
                 self.assertIn(r"\\\\.\\*", text)
                 self.assertIn("-b ", text)
                 self.assertIn("-L ", text)
+                m = func_re.search(text)
+                self.assertIsNotNone(m, f"{script.name} missing check_ancestors_not_device() body")
+                body = m.group(1)  # type: ignore[union-attr]
+                self.assertIn("cd -- ", body)
+                self.assertIn("pwd -P", body)
+                self.assertIn("dirname -- ", body)
+                self.assertIn("basename -- ", body)
+                self.assertIn("readlink -- ", body)
+                bodies[script.name] = body
+
+        reference = bodies[MAKE_PROFILES.name]
+        for name, body in bodies.items():
+            with self.subTest(parity_with=name):
+                self.assertEqual(
+                    body,
+                    reference,
+                    f"{name} check_ancestors_not_device() diverged from {MAKE_PROFILES.name}",
+                )
 
     def test_scripts_never_invoke_forbidden_block_or_privilege_commands(self) -> None:
         for script in ALL_SCRIPTS:
@@ -509,6 +530,258 @@ class BaremetalReconClassificationTests(unittest.TestCase):
                 self.assertIn("FATAL / PANIC (2):", out)
                 self.assertIn("ERRORS [E] (1):", out)
                 self.assertIn("VERDICT: BLOCKED", out)
+
+
+class ParentCanonicalizationHardeningTests(unittest.TestCase):
+    """Wave 25 MINOR #3: verify parent-dir canonicalization & symlink hardening."""
+
+    _HELPER_RE = re.compile(
+        r"(is_device_like_path\(\)\n\{.*?\n\}\n\nstrip_trailing_slashes\(\)\n\{.*?\n\}\n\ncheck_ancestors_not_device\(\)\n\{.*?\n\})",
+        re.DOTALL,
+    )
+
+    def setUp(self) -> None:
+        self.bash = _find_bash()
+        if self.bash is None:
+            self.skipTest("bash not available on host")
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.tmp = Path(self.tempdir.name)
+        self.kernel = self.tmp / "dummy-kernel.elf"
+        self.kernel.write_bytes(b"\x7fELF" + b"\x00" * 60)
+
+    def _make_symlink(self, target: Path | str, link: Path, *, is_dir: bool = False) -> bool:
+        try:
+            os.symlink(target, link, target_is_directory=is_dir)
+            return True
+        except OSError:
+            return False
+
+    def _extract_helpers(self, script: Path) -> str:
+        text = script.read_text(encoding="utf-8")
+        m = self._HELPER_RE.search(text)
+        self.assertIsNotNone(m, f"failed to extract guard helpers from {script.name}")
+        return m.group(1)  # type: ignore[union-attr]
+
+    def test_all_three_scripts_reject_existing_file_under_symlinked_device_parent(self) -> None:
+        # Create a real target directory whose canonical path matches is_device_like_path
+        # (*physicaldrive*), place existing regular files inside it, and reach them through
+        # an innocent-looking symlinked parent directory name.
+        dev_like_dir = self.tmp / "sim_physicaldrive0_root"
+        dev_like_dir.mkdir()
+        existing_file = dev_like_dir / "existing.img"
+        existing_file.write_bytes(b"\x7fELF" + b"\x00" * 60)
+        existing_log = dev_like_dir / "existing.log"
+        existing_log.write_text("boot : metrics bringup-complete\n", encoding="utf-8", newline="\n")
+
+        innocent_link = self.tmp / "innocent_parent"
+        if not self._make_symlink(dev_like_dir, innocent_link, is_dir=True):
+            self.skipTest("host environment cannot create directory symlinks")
+
+        via_link_file = _to_bash_path(innocent_link / "existing.img")
+        via_link_log = _to_bash_path(innocent_link / "existing.log")
+        via_link_child_dir = _to_bash_path(innocent_link / "new-out-dir")
+        ok_log = self.tmp / "clean.log"
+        ok_log.write_text("boot : metrics bringup-complete\n", encoding="utf-8", newline="\n")
+
+        # 1. make-usb-profiles.sh: existing regular --kernel, --uefi-direct, and nested --out-dir
+        res_mk_kern = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(MAKE_PROFILES),
+                "--kernel",
+                via_link_file,
+                "--out-dir",
+                _to_bash_path(self.tmp / "ok-out"),
+            ],
+        )
+        self.assertEqual(res_mk_kern.returncode, 2, res_mk_kern.stdout + res_mk_kern.stderr)
+        self.assertIn("refusing device-like kernel path", res_mk_kern.stderr)
+
+        res_mk_uefi = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(MAKE_PROFILES),
+                "--kernel",
+                _to_bash_path(self.kernel),
+                "--uefi-direct",
+                via_link_file,
+                "--out-dir",
+                _to_bash_path(self.tmp / "ok-out2"),
+            ],
+        )
+        self.assertEqual(res_mk_uefi.returncode, 2, res_mk_uefi.stdout + res_mk_uefi.stderr)
+        self.assertIn("refusing device-like UEFI direct loader path", res_mk_uefi.stderr)
+
+        res_mk_out = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(MAKE_PROFILES),
+                "--kernel",
+                _to_bash_path(self.kernel),
+                "--out-dir",
+                via_link_child_dir,
+            ],
+        )
+        self.assertEqual(res_mk_out.returncode, 2, res_mk_out.stdout + res_mk_out.stderr)
+        self.assertIn("refusing device-like --out-dir ancestor", res_mk_out.stderr)
+
+        # 2. duetos-baremetal-recon.sh: existing regular --output, --log, and --log-image
+        res_rec_out = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(RECON),
+                "--log",
+                _to_bash_path(ok_log),
+                "--output",
+                via_link_file,
+            ],
+        )
+        self.assertEqual(res_rec_out.returncode, 2, res_rec_out.stdout + res_rec_out.stderr)
+        self.assertIn("refusing device-like --output ancestor", res_rec_out.stderr)
+
+        res_rec_log = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [_to_bash_path(RECON), "--log", via_link_log],
+        )
+        self.assertEqual(res_rec_log.returncode, 2, res_rec_log.stdout + res_rec_log.stderr)
+        self.assertIn("log file not found or not a regular file", res_rec_log.stderr)
+
+        res_rec_img = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [_to_bash_path(RECON), "--log-image", via_link_file],
+        )
+        self.assertEqual(res_rec_img.returncode, 2, res_rec_img.stdout + res_rec_img.stderr)
+        self.assertIn("refusing non-regular or missing --log-image", res_rec_img.stderr)
+
+        # 3. usb-profiles-smoke.sh: existing regular --kernel and nested --out-dir
+        res_smk_kern = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(SMOKE),
+                "--kernel",
+                via_link_file,
+                "--out-dir",
+                _to_bash_path(self.tmp / "ok-smoke"),
+                "--no-qemu",
+            ],
+        )
+        self.assertEqual(res_smk_kern.returncode, 2, res_smk_kern.stdout + res_smk_kern.stderr)
+        self.assertIn("refusing device-like kernel path", res_smk_kern.stderr)
+
+        res_smk_out = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            [
+                _to_bash_path(SMOKE),
+                "--kernel",
+                _to_bash_path(self.kernel),
+                "--out-dir",
+                via_link_child_dir,
+                "--no-qemu",
+            ],
+        )
+        self.assertEqual(res_smk_out.returncode, 2, res_smk_out.stdout + res_smk_out.stderr)
+        self.assertIn("refusing device-like --out-dir ancestor", res_smk_out.stderr)
+
+    def test_check_ancestors_parent_canonicalization_and_symlink_edge_cases(self) -> None:
+        # Build benign + simulated-/dev + broken + loop fixtures.
+        benign_real = self.tmp / "benign_real"
+        benign_real.mkdir()
+        benign_file = benign_real / "image.img"
+        benign_file.write_bytes(b"ok")
+        benign_link = self.tmp / "benign_link"
+
+        sim_dev_root = self.tmp / "sim_dev_shm"
+        sim_dev_root.mkdir()
+        sim_dev_file = sim_dev_root / "image.img"
+        sim_dev_file.write_bytes(b"dev-backed")
+        link_to_sim_dev = self.tmp / "symlink_to_dev_shm"
+
+        if not self._make_symlink(benign_real, benign_link, is_dir=True):
+            self.skipTest("host environment cannot create symlinks")
+        self.assertTrue(self._make_symlink(sim_dev_root, link_to_sim_dev, is_dir=True))
+
+        # Symlink pointing to a file inside the symlinked simulated-/dev directory.
+        file_symlink_into_dev = self.tmp / "file_link_into_dev.img"
+        self.assertTrue(self._make_symlink(link_to_sim_dev / "image.img", file_symlink_into_dev))
+
+        # Broken symlink pointing at a non-existent device path.
+        broken_dev_link = self.tmp / "broken_dev_link"
+        self.assertTrue(self._make_symlink("/dev/nonexistent_duetos_disk", broken_dev_link))
+
+        # Symlink loop (a -> b -> a).
+        loop_a = self.tmp / "loop_a"
+        loop_b = self.tmp / "loop_b"
+        self.assertTrue(self._make_symlink(loop_b, loop_a))
+        self.assertTrue(self._make_symlink(loop_a, loop_b))
+
+        sim_dev_canon = _run_bash(
+            self.bash,  # type: ignore[arg-type]
+            ["-c", f'cd -- "{_to_bash_path(link_to_sim_dev)}" && pwd -P'],
+        )
+        self.assertEqual(sim_dev_canon.returncode, 0, sim_dev_canon.stderr)
+        sim_dev_prefix = sim_dev_canon.stdout.strip()
+        self.assertTrue(sim_dev_prefix.endswith("/sim_dev_shm"), sim_dev_prefix)
+
+        for script in ALL_SCRIPTS:
+            helpers = self._extract_helpers(script)
+            # Wrap is_device_like_path only to additionally treat sim_dev_prefix as /dev
+            # so simulated /dev/shm parent canonicalization runs on Windows & Linux alike.
+            harness = (
+                "set -euo pipefail\n"
+                + helpers
+                + "\n"
+                + f'SIM_DEV_PREFIX="{sim_dev_prefix}"\n'
+                + 'eval "$(declare -f is_device_like_path | sed \'1s/is_device_like_path/orig_is_device_like_path/\')"\n'
+                + "is_device_like_path() {\n"
+                + '    if orig_is_device_like_path "$1"; then return 0; fi\n'
+                + '    case "$1" in "${SIM_DEV_PREFIX}"|"${SIM_DEV_PREFIX}"/*) return 0 ;; esac\n'
+                + "    return 1\n"
+                + "}\n"
+                + 'check_ancestors_not_device "$1"\n'
+            )
+
+            cases = (
+                ("benign_regular_under_symlink_parent", _to_bash_path(benign_link / "image.img"), 0),
+                ("existing_regular_under_symlink_to_dev_shm", _to_bash_path(link_to_sim_dev / "image.img"), 1),
+                ("file_symlink_targeting_dev_shm_file", _to_bash_path(file_symlink_into_dev), 1),
+                ("broken_symlink_to_dev", _to_bash_path(broken_dev_link), 1),
+                ("child_under_broken_symlink_to_dev", _to_bash_path(broken_dev_link / "child.img"), 1),
+                ("symlink_loop", _to_bash_path(loop_a), 1),
+            )
+            for label, target_path, want_rc in cases:
+                with self.subTest(script=script.name, case=label):
+                    res = _run_bash(self.bash, ["-c", harness, "_", target_path])  # type: ignore[arg-type]
+                    self.assertEqual(
+                        res.returncode,
+                        want_rc,
+                        f"{script.name} {label} rc={res.returncode} want={want_rc} stderr={res.stderr}",
+                    )
+
+    def test_posix_real_dev_shm_symlink_parent_rejected(self) -> None:
+        if os.name == "nt":
+            return
+        dev_shm = Path("/dev/shm")
+        if not dev_shm.is_dir() or not os.access(dev_shm, os.W_OK):
+            self.skipTest("/dev/shm not writable on this POSIX host")
+
+        fd, shm_file_str = tempfile.mkstemp(prefix="duetos-usb-guard-", suffix=".img", dir="/dev/shm")
+        os.close(fd)
+        shm_file = Path(shm_file_str)
+        self.addCleanup(lambda: shm_file.unlink(missing_ok=True))
+
+        link_to_shm = self.tmp / "symlink_to_dev_shm"
+        os.symlink(dev_shm, link_to_shm, target_is_directory=True)
+        via_link = str(link_to_shm / shm_file.name)
+
+        for script in ALL_SCRIPTS:
+            helpers = self._extract_helpers(script)
+            with self.subTest(script=script.name):
+                res = _run_bash(
+                    self.bash,  # type: ignore[arg-type]
+                    ["-c", f'set -euo pipefail\n{helpers}\ncheck_ancestors_not_device "$1"\n', "_", via_link],
+                )
+                self.assertNotEqual(res.returncode, 0, f"{script.name} allowed real /dev/shm file via symlink parent")
 
 
 if __name__ == "__main__":

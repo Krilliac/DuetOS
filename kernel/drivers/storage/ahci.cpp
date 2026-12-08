@@ -18,6 +18,7 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
+#include "core/boot_safety_policy.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/fma/ereport.h"
@@ -65,7 +66,9 @@ constexpr u64 kPortRegCmd = 0x18;
 constexpr u64 kPortRegTfd = 0x20;
 constexpr u64 kPortRegSig = 0x24;
 constexpr u64 kPortRegSsts = 0x28;
+constexpr u64 kPortRegSctl = 0x2C;
 constexpr u64 kPortRegSerr = 0x30;
+constexpr u64 kPortRegSact = 0x34;
 constexpr u64 kPortRegCi = 0x38;
 
 constexpr u32 kCmdSt = 1u << 0;         // Start
@@ -397,6 +400,39 @@ void PortStop(volatile u8* port)
     (void)AhciPollMmio(port, kPortRegCmd, kCmdCr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
     Reg(port, kPortRegCmd) &= ~kCmdFre;
     (void)AhciPollMmio(port, kPortRegCmd, kCmdFr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
+}
+
+// AHCI 1.3.1 §10.4.2: Port COMRESET (PxSCTL.DET=1 for >=1 ms, then DET=0,
+// wait for PxSSTS.DET==3, and RW1C-clear PxSERR).
+bool PortComreset(volatile u8* port)
+{
+    if (port == nullptr || Reg(port, kPortRegSsts) == kMmioGone)
+    {
+        return false;
+    }
+    PortStop(port);
+    const u32 sctl = Reg(port, kPortRegSctl);
+    Reg(port, kPortRegSctl) = (sctl & ~0x0Fu) | 0x01u;
+    if (AhciHpetOnline())
+    {
+        const u64 deadline = AhciHpetDeadlineMs(2);
+        while (!AhciHpetDeadlinePassed(deadline))
+        {
+            CpuPause();
+        }
+    }
+    else
+    {
+        for (u64 i = 0; i < 20000ULL; ++i)
+        {
+            CpuPause();
+        }
+    }
+    Reg(port, kPortRegSctl) = (sctl & ~0x0Fu);
+    const bool link_ok =
+        AhciPollMmio(port, kPortRegSsts, 0xFu, kSstsDetReady, /*budget_ms=*/500, /*max_pause_iters=*/100000);
+    ClearPortSerrRw1c(port);
+    return link_ok;
 }
 
 // AHCI 1.3.1 §10.1.1: handle Staggered Spin-Up (CAP.SSS) + cold power-on.
@@ -958,7 +994,7 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockWrite", "lba", lba, "count", count);
-    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         return -1;
     }
@@ -1020,7 +1056,7 @@ void BuildNonDataCmd(Port& p, u8 ata_cmd)
 i32 AhciBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
-    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         return 0;
     }
@@ -1044,7 +1080,7 @@ i32 AhciBlockFlush(void* cookie)
 i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockDiscard", "lba", lba, "count", count);
-    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         return -1;
     }
@@ -1447,7 +1483,7 @@ void AhciSetNoDiskWrite(bool enable)
 
 bool AhciNoDiskWriteEnabled()
 {
-    return __atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE) || ::duetos::core::BootNoDiskWrite();
 }
 
 void AhciInit()
@@ -1941,6 +1977,18 @@ void AhciHotplugPoll()
             continue;
         const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
         const u32 ssts = Reg(p.regs, kPortRegSsts);
+        const u32 serr = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSerr);
+        const u32 in_flight = (ssts == kMmioGone) ? 0u : (Reg(p.regs, kPortRegCi) | Reg(p.regs, kPortRegSact));
+        const AhciPortLinkEvent link_ev = AhciEvaluatePortLinkEvent(was_online, ssts, serr, in_flight);
+        if (link_ev.action == AhciPortRecoveryAction::AbortAndComreset)
+        {
+            (void)DetachPortSlot(i, "phy-comreset");
+            if (PortComreset(p.regs))
+            {
+                (void)ReattachPortSlot(i);
+            }
+            continue;
+        }
         const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);
         const AhciHotplugAction action = AhciEvaluateHotplugTransition(was_online, ssts, sig);
         if (action == AhciHotplugAction::Detach)
@@ -2012,7 +2060,7 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     AhciPanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
-    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         return 0;
     }
@@ -2104,7 +2152,7 @@ u64 AhciDumpReservedLba()
 
 bool AhciPanicWriteDump(const u8* bytes, u64 len)
 {
-    if (!AhciWriteMutationAllowed(__atomic_load_n(&g_ahci_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!AhciWriteMutationAllowed(AhciNoDiskWriteEnabled()))
     {
         g_panic_last_ok = false;
         g_panic_last_bytes = 0;

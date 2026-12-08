@@ -229,6 +229,37 @@ u32 GuardMitigationRuleCount();
 /// occurs, appends `kFindingMitigationViolation` to `*report_out`.
 MitigationEvalResult GuardCheckImageMitigations(const ImageDescriptor& desc, Report* report_out = nullptr);
 
+// -------------------------------------------------------------
+// Wave 25: Deep Per-Image Exploit Guard Policy Engine (keyed by
+// SHA-256 / normalized basename) with CFG bitmap, stack-pivot,
+// unsigned-DLL block, ROP/shadow-stack hook & live audit counters.
+// -------------------------------------------------------------
+
+bool GuardSetExploitPolicy(const char* image_name, const u8* image_sha256, const ExploitGuardPolicy& policy);
+bool GuardRemoveExploitPolicyBySha256(const u8 image_sha256[kExploitGuardSha256Bytes]);
+bool GuardRemoveExploitPolicyByBasename(const char* image_name);
+void GuardSetDefaultExploitPolicy(const ExploitGuardPolicy& policy);
+ExploitGuardPolicy GuardGetDefaultExploitPolicy();
+ExploitGuardPolicy GuardGetExploitPolicy(const char* image_name, const u8* image_sha256 = nullptr);
+u32 GuardExploitPolicyCount();
+void GuardRegisterRopShadowStackHook(RopShadowStackHook hook, void* ctx = nullptr);
+ExploitGuardAuditCounters GuardExploitAuditCounters();
+void GuardResetExploitAuditCounters();
+
+/// Fail-closed per-image Exploit Guard query (strict W^X / dynamic-code forbid,
+/// unsigned-DLL block, and static mitigation compliance).
+ExploitGuardQueryResult GuardCheckImagePolicy(const ExploitGuardImageQuery& query);
+
+/// Fail-closed CFG indirect-call target validation against an image's target bitmap.
+ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
+                                                        const CfgTargetBitmap* bitmap, u64 target_va);
+
+/// Fail-closed stack-pivot check against thread stack bounds plus optional
+/// ROP / CET shadow-stack verification hook.
+ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
+                                             const ThreadStackBounds& bounds,
+                                             const ShadowStackCheckState* shadow_state = nullptr);
+
 /// Boot-time self-test: synthesise a few fake images (clean ELF,
 /// packed-PE-mimic, suspect-name) and verify the Inspect verdicts.
 /// Prints PASS/FAIL to COM1.

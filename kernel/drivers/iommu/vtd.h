@@ -19,7 +19,18 @@ namespace duetos::drivers::iommu
 {
 
 // Additional VT-d register offsets & invalidation bitfields (Intel VT-d §10.4).
+inline constexpr u32 kVtdRegIqh = 0x080u;  // 64-bit Invalidation Queue Head
+inline constexpr u32 kVtdRegIqt = 0x088u;  // 64-bit Invalidation Queue Tail
+inline constexpr u32 kVtdRegIqa = 0x090u;  // 64-bit Invalidation Queue Address
 inline constexpr u32 kVtdRegIrta = 0x0B8u; // 64-bit Interrupt Remapping Table Address
+inline constexpr u64 kVtdIqaPhysMask = 0x000FFFFFFFFFF000ULL;
+inline constexpr u64 kVtdIqaDw256 = 1ULL << 11;
+inline constexpr u64 kVtdIqaQs4K = 0ULL; // QS=0 => 2^(0+8) = 256 128-bit descriptors (4 KiB)
+inline constexpr u64 kVtdIqPtrMask = 0x000000000007FFF0ULL;
+inline constexpr u32 kVtdQiRingEntries = 256u;
+inline constexpr u32 kVtdQiRingBytes = 4096u;
+inline constexpr u32 kVtdDefaultIrteEntries = 256u; // 256 * 16B = 4 KiB
+inline constexpr u32 kVtdQiWaitMagic = 0x56544451u; // "VTDQ"
 inline constexpr u64 kVtdIrtaEime = 1ULL << 11;
 inline constexpr u64 kVtdIrtaSizeMask = 0xFULL;
 inline constexpr u64 kVtdIrtaPhysMask = 0x000FFFFFFFFFF000ULL;
@@ -239,6 +250,49 @@ static_assert(sizeof(VtdQiDescriptor) == 16, "VT-d QI descriptor must be exactly
 /// flip `GCMD.IRE` so callers can invalidate IEC before enabling remapping).
 ::duetos::core::Result<void> VtdProgramIrtaOnMmio(const VtdIommuInfo& info, u64 table_phys, u32 num_entries,
                                                   bool enable_x2apic_eime, bool wait_hw_ready = true);
+
+/// Hardware programming parameters for live VT-d Interrupt Remapping activation
+/// (`VtdProgramIntrRemapOnMmio`).
+struct VtdIntrRemapHwConfig
+{
+    u64 irt_phys = 0;                         // 4 KiB-aligned physical address of IRT
+    u32 irt_entries = kVtdDefaultIrteEntries; // Power-of-two entries (256 = 4 KiB)
+    bool enable_x2apic_eime = false;          // IRTA.EIME (requires ECAP.EIM=1; blocks CFI)
+    bool allow_compat_format = true;          // Assert GCMD.CFI when !enable_x2apic_eime
+    u64 iq_phys = 0;                          // 4 KiB-aligned physical address of 256-entry QI ring
+    VtdQiDescriptor* iq_virt = nullptr;       // Virtual pointer to 256-entry QI ring
+    u64 qi_status_phys = 0;                   // Optional 4-byte-aligned phys addr for QI Wait SW
+    volatile u32* qi_status_virt = nullptr;   // Optional virtual pointer for QI Wait SW
+};
+
+/// Program and activate live VT-d Interrupt Remapping on one MMIO window:
+///   1. Validates `ECAP.IR` + `ECAP.QI` (and `ECAP.EIM` if EIME requested);
+///      fails closed with `ErrorCode::Unsupported` and ZERO IRTA/GCMD writes
+///      when unsupported.
+///   2. Programs `IRTA_REG`, asserts `GCMD.SIRTP`, polls `GSTS.IRTPS`.
+///   3. Enables Queued Invalidation (reprogramming `IQA_REG` if not yet on our
+///      ring), enqueues a global IEC invalidation (+ Wait descriptor when
+///      `qi_status_virt` is supplied), and rings `IQT_REG`.
+///   4. Asserts `GCMD.IRE`, polls `GSTS.IRES` (and `GCMD.CFI` / `GSTS.CFIS`
+///      when `allow_compat_format && !enable_x2apic_eime`).
+::duetos::core::Result<void> VtdProgramIntrRemapOnMmio(const VtdIommuInfo& info, const VtdIntrRemapHwConfig& cfg,
+                                                       bool wait_hw_ready = true);
+
+/// Allocate/initialize the live 4 KiB 256-entry VT-d Interrupt Remapping Table
+/// and per-IOMMU QI rings, activate IR on every discovered VT-d unit via
+/// `VtdProgramIntrRemapOnMmio`, and attach the table to the unified facade.
+/// Fails closed with `ErrorCode::Unsupported` and ZERO IRTA/GCMD.IRE writes if
+/// any unit lacks `ECAP.IR` or `ECAP.QI`.
+::duetos::core::Result<void> VtdEnableIntrRemapAll(bool wait_hw_ready = true);
+
+/// True iff `VtdEnableIntrRemapAll` succeeded and live VT-d IR is active.
+bool VtdIntrRemapActive();
+
+class VtdIntrRemapTable;
+
+/// Return the live `VtdIntrRemapTable` initialized by `VtdEnableIntrRemapAll`,
+/// or nullptr if VT-d IR is not active.
+VtdIntrRemapTable* VtdLiveIntrRemapTable();
 
 /// Validate whether a VT-d unit + DMAR header flags satisfy Interrupt Remapping
 /// requirements (`ECAP.IR`, `ECAP.QI`, DMAR `INTR_REMAP`, and optionally `ECAP.EIM`

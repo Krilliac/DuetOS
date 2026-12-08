@@ -2,6 +2,7 @@
 
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
+#include "subsystems/graphics/vk_depth_rt.h"
 
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -159,7 +160,8 @@ struct ImageRecord
     //   2 = R8_UNORM,                 3 = R8G8_UNORM,
     //   4 = R16_UNORM,                5 = R32G32B32A32_SFLOAT,
     //   6 = R8G8B8_UNORM,             7 = B8G8R8_UNORM,
-    //   8 = R8G8B8A8_SRGB,            9 = R5G6B5_UNORM_PACK16.
+    //   8 = R8G8B8A8_SRGB,            9 = R5G6B5_UNORM_PACK16,
+    //  10 = R16G16B16A16_SFLOAT.
     // Drives texel-byte-stride + per-channel unpack/pack at sample
     // and storage-image read/write time. Defaults to 0 for any
     // legacy caller that goes through `VkCreateImage` without a
@@ -188,7 +190,8 @@ inline constexpr u32 kVkFormatR8G8B8Unorm = 6u;
 inline constexpr u32 kVkFormatB8G8R8Unorm = 7u;
 inline constexpr u32 kVkFormatR8G8B8A8Srgb = 8u;
 inline constexpr u32 kVkFormatR5G6B5UnormPack16 = 9u;
-inline constexpr u32 kVkFormatMaxRecognised = 9u;
+inline constexpr u32 kVkFormatR16G16B16A16Sfloat = 10u;
+inline constexpr u32 kVkFormatMaxRecognised = 10u;
 
 inline bool IsRecognisedImageFormat(u32 format)
 {
@@ -716,6 +719,14 @@ struct RasterState
     static constexpr u32 kMaxVbBindings = 4;
     VkBuffer vb_per_binding[kMaxVbBindings];
     u64 vb_offset_per_binding[kMaxVbBindings];
+    // Per-draw stencil test state (front & back faces) and configurable
+    // color-blend pipeline state. Default-initialized disabled so existing
+    // `RasterState st{};` callers preserve legacy behaviour identically.
+    bool stencil_test = false;
+    vk_depth::StencilOpState stencil_front{};
+    vk_depth::StencilOpState stencil_back{};
+    bool blend_enable = false;
+    vk_depth::ColorBlendState color_blend{};
 };
 
 /// Look up the cached SPIR-V Program of a shader handle (returns
@@ -908,30 +919,62 @@ struct DepthSurface
 
 /// Compare `src` against `dst` using a Vulkan `VkCompareOp` value
 /// (0=Never, 1=Less, 2=Equal, 3=LessOrEqual, 4=Greater, 5=NotEqual,
-/// 6=GreaterOrEqual, 7=Always).
+/// 6=GreaterOrEqual, 7=Always). Invalid ops (> 7) fail closed (`false`).
 inline bool DepthCompareOp(u32 src, u32 dst, u32 op)
 {
-    switch (op)
-    {
-    case 0u: // Never
-        return false;
-    case 1u: // Less
-        return src < dst;
-    case 2u: // Equal
-        return src == dst;
-    case 3u: // LessOrEqual
-        return src <= dst;
-    case 4u: // Greater
-        return src > dst;
-    case 5u: // NotEqual
-        return src != dst;
-    case 6u: // GreaterOrEqual
-        return src >= dst;
-    case 7u: // Always
-    default:
-        return true;
-    }
+    return vk_depth::EvaluateDepthCompare(src, dst, op);
 }
+
+/// Configurable SoftFloat RGBA color blend (Add, Subtract, ReverseSubtract,
+/// Min, Max with Vulkan blend factors and color_write_mask). Implemented in
+/// `graphics_vk_shaderraster.cpp`.
+void BlendSf32Color(const u32 src_bits[4], const u32 dst_bits[4], const vk_depth::ColorBlendState& blend,
+                    u32 out_bits[4]);
+
+/// Lazy-allocated per-render-target 8-bit software stencil buffer.
+/// Keyed by render-target identity (`kScanoutDepthKey` == 0 for scanout, or
+/// off-screen `VkImage` handle). Cleared to 0 on alloc.
+struct StencilSurface
+{
+    u8* data;
+    u32 w;
+    u32 h;
+};
+
+void StencilSurfaceReleaseSlot(u32 slot);
+
+struct StencilSurfaceLease
+{
+    StencilSurface* surface = nullptr;
+    u32 slot = kMaxDepthSurfaces;
+
+    StencilSurfaceLease() = default;
+    StencilSurfaceLease(StencilSurface* s, u32 sl) : surface(s), slot(sl) {}
+    StencilSurfaceLease(const StencilSurfaceLease&) = delete;
+    StencilSurfaceLease& operator=(const StencilSurfaceLease&) = delete;
+    StencilSurfaceLease(StencilSurfaceLease&& other) noexcept : surface(other.surface), slot(other.slot)
+    {
+        other.surface = nullptr;
+        other.slot = kMaxDepthSurfaces;
+    }
+    ~StencilSurfaceLease()
+    {
+        if (slot < kMaxDepthSurfaces)
+            StencilSurfaceReleaseSlot(slot);
+    }
+
+    StencilSurface* Get() const { return surface; }
+    explicit operator bool() const { return surface != nullptr && surface->data != nullptr; }
+};
+
+/// Acquire (or lazy-allocate) a pinned 8-bit stencil surface for
+/// `(key, owner_pid, w, h)` under `g_vk_lock` (KMalloc/KFree outside lock).
+StencilSurfaceLease StencilSurfaceAcquireForTarget(VkImage key, u64 owner_pid, u32 w, u32 h);
+void StencilSurfaceClearForTarget(VkImage key, u64 owner_pid, u8 value);
+u8* StencilSurfaceDetachLocked(VkImage key);
+void StencilSurfaceFreeForTarget(VkImage key);
+void StencilSurfaceFreeAll();
+u32 StencilSurfaceLiveCount();
 
 /// Release a pinned depth-surface slot acquired via
 /// `DepthSurfaceAcquireForTarget`. If the entry was detached while
@@ -1000,11 +1043,18 @@ void DepthSurfaceFreeAll();
 /// entries still held by active leases, for leak checks).
 u32 DepthSurfaceLiveCount();
 
-/// Legacy scanout-target depth surface wrappers (implemented in
+/// Legacy scanout-target depth & stencil surface wrappers (implemented in
 /// `graphics_vk_depth.cpp`, delegating to `kScanoutDepthKey`).
 DepthSurface* DepthSurfaceGetOrAlloc();
 void DepthSurfaceClear(u16 value);
 void DepthSurfaceFree();
+StencilSurface* StencilSurfaceGetOrAlloc();
+void StencilSurfaceClear(u8 value);
+void StencilSurfaceFree();
+void DepthStencilClearForTarget(VkImage key, u64 owner_pid, u16 depth_value, u8 stencil_value);
+bool DepthStencilTestAndWriteForTarget(VkImage key, u64 owner_pid, u32 w, u32 h, u32 x, u32 y, u16 incoming_z,
+                                       bool depth_test, u32 depth_compare_op, bool depth_write, bool stencil_test,
+                                       const vk_depth::StencilOpState& stencil_state);
 
 /// Non-indexed draw: walk the vertex buffer in topology order.
 void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count);

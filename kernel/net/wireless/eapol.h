@@ -143,6 +143,13 @@ void EapolEncodeAkmSuiteSelector(EapolAkmSuite akm, u8 out_selector[4]);
 ::duetos::core::Result<void> EapolPreparePmkHandoff(EapolAkmSuite akm, const u8 pmk[kEapolPmkBytes], const u8* pmkid,
                                                     u32 pmkid_len, EapolPmkHandoff* out);
 
+/// Compute the RFC 4493 AES-128-CMAC 16-byte block count for a message of
+/// `data_len` bytes without u32 addition wrap-around for `data_len >= 0xFFFFFFF1u`.
+inline constexpr u32 EapolCmacBlockCount(u32 data_len)
+{
+    return (data_len == 0u) ? 1u : (((data_len - 1u) / 16u) + 1u);
+}
+
 /// Compute RFC 4493 AES-128-CMAC over `data[0..data_len)` with a 16-byte key.
 ::duetos::core::Result<void> EapolAes128Cmac(const u8 key[16], const u8* data, u32 data_len, u8 out[16]);
 

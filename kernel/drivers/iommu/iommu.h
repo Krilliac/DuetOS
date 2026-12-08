@@ -372,7 +372,26 @@ bool IommuRequireEffective();
 ///   - AMD: AmdViProgramAndEnable
 ///   - Both: enables both
 ///   - None: no-op (returns Ok)
+/// When `IommuIntrRemapRequested()` is true AND translation activation
+/// succeeded, also invokes `IommuEnableIntrRemapAtBoot()`. Default boots
+/// without `iommu=intremap` perform zero IRTA / GCMD.IRE writes.
 ::duetos::core::Result<void> IommuEnableAtBoot();
+
+/// Configure whether live Interrupt Remapping (`iommu=intremap`) was
+/// explicitly opted-in on the boot command line. Default is false.
+void IommuSetIntrRemapRequested(bool requested);
+
+/// True iff `iommu=intremap` opt-in was requested.
+bool IommuIntrRemapRequested();
+
+/// True iff live hardware Interrupt Remapping is active on at least one IOMMU.
+bool IommuIntrRemapActive();
+
+/// Activate live hardware Interrupt Remapping on the detected IOMMU vendor(s).
+/// Requires `IommuIntrRemapRequested() == true` and policy != `Off`; fails
+/// closed with `ErrorCode::Unsupported` and zero IRTA/GCMD.IRE writes when
+/// hardware does not advertise IR support.
+::duetos::core::Result<void> IommuEnableIntrRemapAtBoot();
 
 class VtdIntrRemapTable;
 class AmdViIntrRemapTable;
@@ -453,6 +472,8 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id);
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest();
 void IommuSetDetectedVendorForHostTest(IommuVendor vendor);
+void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
+u64 IommuHostBackendDestroyCountForTest();
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
 void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,

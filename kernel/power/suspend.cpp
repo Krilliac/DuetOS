@@ -103,6 +103,7 @@ const S0ixPlatformHooks g_host_default_s0ix_hooks{
     &HostDefaultS0ixDsm,
     &HostDefaultS0ixIdle,
     nullptr,
+    nullptr,
 };
 #endif
 
@@ -570,22 +571,162 @@ bool PowerS0ixVeto(const char* name, const char* reason)
     return g_s0ix_machine.RegisterVeto(name, reason);
 }
 
-S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks)
+S0ixOutcome PowerEnterS0ix(u32 wake_mask, const S0ixPlatformHooks* hooks, u32 idle_budget_ms)
 {
+    if (g_s0ix_machine.State() != S0ixState::Active)
+    {
+        KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome",
+                    S0ixOutcomeName(S0ixOutcome::InvalidState));
+        return S0ixOutcome::InvalidState;
+    }
+
+    const SuspendMode mode = PowerSuspendModeProbe();
     const FadtS0ixCapabilities caps = PowerProbeFadtS0ix();
+    const bool s0ix_capable = (mode != SuspendMode::Unsupported) && caps.valid && caps.low_power_s0_idle_capable;
+    if (!s0ix_capable)
+    {
+        KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome",
+                    S0ixOutcomeName(S0ixOutcome::Unsupported));
+        return S0ixOutcome::Unsupported;
+    }
+
     const u32 effective_mask = (wake_mask == kS0ixUseConfiguredWakeMask) ? g_s0ix_machine.WakeMask() : wake_mask;
+    if (S0ixSanitizeWakeMask(effective_mask) == kS0ixWakeNone)
+    {
+        KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome",
+                    S0ixOutcomeName(S0ixOutcome::NoWakeSources));
+        return S0ixOutcome::NoWakeSources;
+    }
+
 #if !defined(DUETOS_HOST_TEST)
     const S0ixPlatformHooks& active_hooks = (hooks != nullptr) ? *hooks : S0ixDefaultKernelHooks();
 #else
     const S0ixPlatformHooks& active_hooks = (hooks != nullptr) ? *hooks : g_host_default_s0ix_hooks;
 #endif
-    const S0ixOutcome out =
-        g_s0ix_machine.RunCycle(caps.valid && caps.low_power_s0_idle_capable, effective_mask, active_hooks);
+
+    // Honor permanent PowerSuspendVeto entries before preparing any driver.
+    if (g_veto_count != 0u)
+    {
+        g_s0ix_machine.RecordExternalVeto(g_vetoes[0].name, 0u);
+        KLOG_WARN_S("power/s0ix", "S0ix refused by suspend veto", "name", g_vetoes[0].name);
+        return S0ixOutcome::DeviceVetoed;
+    }
+
+    // Honor S0ix-specific permanent vetoes before running driver prepare callbacks.
+    if (g_s0ix_machine.VetoCount() != 0u)
+    {
+        const S0ixOutcome vetoed = g_s0ix_machine.RunCycle(true, effective_mask, active_hooks, idle_budget_ms);
+        KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome", S0ixOutcomeName(vetoed));
+        return vetoed;
+    }
+
+    // Run registered PowerSuspendRegister prepare callbacks in registration order.
+    // On any Refuse verdict, roll back already-prepared participants in strict
+    // reverse order and abort cleanly before touching LPS0 firmware hooks.
+    u32 prepared_count = 0u;
+    for (u32 i = 0u; i < g_participant_count; ++i)
+    {
+        if (g_participants[i].prepare != nullptr)
+        {
+            if (g_participants[i].prepare() != SuspendVerdict::Ready)
+            {
+                for (u32 k = prepared_count; k > 0u; --k)
+                {
+                    g_participants[k - 1u].resume();
+                }
+                g_s0ix_machine.RecordExternalVeto(g_participants[i].name, prepared_count);
+                KLOG_WARN_S("power/s0ix", "S0ix refused by driver prepare", "name", g_participants[i].name);
+                return S0ixOutcome::DeviceVetoed;
+            }
+        }
+        ++prepared_count;
+    }
+
+    const S0ixOutcome out = g_s0ix_machine.RunCycle(true, effective_mask, active_hooks, idle_budget_ms);
+
+    // Resume all prepared PowerSuspendRegister participants in strict reverse order
+    // on every exit path (normal wake, spurious exhaustion, S0ix device veto, or DSM error).
+    for (u32 k = prepared_count; k > 0u; --k)
+    {
+        g_participants[k - 1u].resume();
+    }
+
     if (out != S0ixOutcome::Resumed)
     {
         KLOG_WARN_S("power/s0ix", "S0ix transition did not complete", "outcome", S0ixOutcomeName(out));
     }
     return out;
+}
+
+S0ixOutcome PowerEnterS0ixBudgeted(u32 idle_budget_ms, u32 wake_mask, const S0ixPlatformHooks* hooks)
+{
+    return PowerEnterS0ix(wake_mask, hooks, idle_budget_ms);
+}
+
+S0ixOutcome PowerEnterS0ix(const S0ixEnterRequest& req)
+{
+    return PowerEnterS0ix(req.wake_mask, req.hooks, req.idle_budget_ms);
+}
+
+PowerSuspendDispatchResult PowerSuspendSystem(u32 s0ix_idle_budget_ms, u32 s0ix_wake_mask,
+                                              const S0ixPlatformHooks* s0ix_hooks)
+{
+    PowerSuspendDispatchResult res{};
+    res.mode = PowerSuspendModeProbe();
+    if (res.mode == SuspendMode::S3)
+    {
+        res.used_s0ix = false;
+        res.s3_outcome = PowerSuspendToRam();
+        res.succeeded = (res.s3_outcome == SuspendOutcome::Cycled);
+        return res;
+    }
+    if (res.mode == SuspendMode::S0ixReady)
+    {
+        res.used_s0ix = true;
+        res.s0ix_outcome = PowerEnterS0ixBudgeted(s0ix_idle_budget_ms, s0ix_wake_mask, s0ix_hooks);
+        res.succeeded = (res.s0ix_outcome == S0ixOutcome::Resumed);
+        return res;
+    }
+    res.used_s0ix = false;
+    res.s3_outcome = SuspendOutcome::NoAcpiSleepState;
+    res.s0ix_outcome = S0ixOutcome::Unsupported;
+    res.succeeded = false;
+    return res;
+}
+
+u32 PowerSuspendParticipantCount()
+{
+    return g_participant_count;
+}
+
+u32 PowerSuspendVetoCount()
+{
+    return g_veto_count;
+}
+
+const char* PowerSuspendVetoNameAt(u32 idx)
+{
+    return (idx < g_veto_count) ? g_vetoes[idx].name : nullptr;
+}
+
+const char* PowerSuspendVetoReasonAt(u32 idx)
+{
+    return (idx < g_veto_count) ? g_vetoes[idx].reason : nullptr;
+}
+
+u32 PowerS0ixWakeMask()
+{
+    return g_s0ix_machine.WakeMask();
+}
+
+u32 PowerS0ixDeviceCount()
+{
+    return g_s0ix_machine.DeviceCount();
+}
+
+u32 PowerS0ixVetoCount()
+{
+    return g_s0ix_machine.VetoCount();
 }
 
 void PowerSuspendReport()

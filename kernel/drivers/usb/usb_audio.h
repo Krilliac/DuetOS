@@ -85,9 +85,12 @@ inline constexpr u8 kUac2FuMuteControl = 0x01u;          // FU_MUTE_CONTROL
 inline constexpr u8 kUac2FuVolumeControl = 0x02u;        // FU_VOLUME_CONTROL
 
 // UAC 2.0 Feature Unit Volume Q8.8 fixed-point bounds (1/256 dB per LSB).
-inline constexpr i16 kUac2VolSilenceQ8_8 = static_cast<i16>(-32768); // 0x8000 = -inf dB
-inline constexpr i16 kUac2VolMinDbQ8_8 = static_cast<i16>(-32767);   // 0x8001 = -127.9961 dB
-inline constexpr i16 kUac2VolMaxDbQ8_8 = static_cast<i16>(32767);    // 0x7FFF = +127.9961 dB
+inline constexpr i16 kUac2VolSilenceQ8_8 = static_cast<i16>(-32768);    // 0x8000 = -inf dB
+inline constexpr i16 kUac2VolMinDbQ8_8 = static_cast<i16>(-32767);      // 0x8001 = -127.9961 dB
+inline constexpr i16 kUac2VolMaxDbQ8_8 = static_cast<i16>(32767);       // 0x7FFF = +127.9961 dB
+inline constexpr i16 kUac2DefaultVolMinQ8_8 = static_cast<i16>(-16384); // -64.0 dB default floor
+inline constexpr i16 kUac2DefaultVolMaxQ8_8 = static_cast<i16>(0);      //   0.0 dB default ceiling
+inline constexpr u16 kUac2DefaultVolResQ8_8 = 128u;                     //   0.5 dB default step
 
 /// Standard 8-byte USB Control Transfer SETUP packet (USB 2.0 §9.3).
 struct UsbAudioSetupPacket
@@ -97,6 +100,16 @@ struct UsbAudioSetupPacket
     u16 w_value;
     u16 w_index;
     u16 w_length;
+};
+
+/// Staged UAC 2.0 Class-Specific Control Transfer request (SETUP packet +
+/// up to 4-byte LE data payload) ready for xHCI EP0 dispatch and diagnostics.
+struct UsbAudioControlRequest
+{
+    bool valid;
+    UsbAudioSetupPacket setup;
+    u8 payload_len;
+    u8 payload[4];
 };
 
 /// Single UAC 2.0 Layout-3 sample-frequency sub-range (`dMIN`, `dMAX`, `dRES`).
@@ -279,6 +292,20 @@ struct UsbAudioDevice
     u32 overrun_count;
     u32 underrun_count;
     i16 pcm_ring[kUsbAudioRingFrames * 2u];
+
+    // UAC 2.0 live control state: parsed clock ranges, Feature Unit Q8.8
+    // volume range, staged EP0 control transfer requests, and live
+    // isochronous packet pacer synchronized with `sample_rate_hz`.
+    UsbAudioClockRangeList clock_ranges;
+    i16 volume_min_q8_8;
+    i16 volume_max_q8_8;
+    u16 volume_res_q8_8;
+    i16 volume_q8_8;
+    UsbAudioControlRequest last_volume_req;
+    UsbAudioControlRequest last_mute_req;
+    UsbAudioControlRequest last_rate_req;
+    u32 control_requests_staged;
+    UsbAudioIsochPacer isoch_pacer;
 };
 
 /// Parse a USB Configuration descriptor tree for UAC 1.0 / UAC 2.0 Audio
@@ -380,6 +407,42 @@ u32 UsbAudioPrimaryPushPcmS16StereoScaled(const i16* samples, u32 frame_count, u
 void UsbAudioPrimarySetVolume(u8 volume_pct);
 void UsbAudioPrimarySetMute(bool muted);
 void UsbAudioPrimaryClearRing();
+
+/// Live UAC 2.0 control request builders operating on a `UsbAudioDevice`.
+/// Maps percentage `[0..100]` to Q8.8 dB clamped to the device's volume range
+/// and builds `FU_VOLUME_CONTROL` / `FU_MUTE_CONTROL` / `CS_SAM_FREQ_CONTROL`
+/// `SET CUR` control-transfer requests.
+bool UsbAudioBuildSetVolumeRequest(const UsbAudioDevice* dev, u8 volume_pct, UsbAudioControlRequest* out_req,
+                                   u8 channel = 0u, i16* out_vol_q8_8 = nullptr);
+bool UsbAudioBuildSetMuteRequest(const UsbAudioDevice* dev, bool muted, UsbAudioControlRequest* out_req,
+                                 u8 channel = 0u);
+bool UsbAudioBuildSetSampleRateRequest(const UsbAudioDevice* dev, u32 sample_rate_hz, UsbAudioControlRequest* out_req);
+
+/// Parse and cache a UAC 2.0 `CS_SAM_FREQ_CONTROL` `RANGE` or
+/// `FU_VOLUME_CONTROL` `RANGE` response block on `dev`.
+bool UsbAudioApplyClockFreqRange(UsbAudioDevice* dev, const u8* range_buf, u32 len);
+bool UsbAudioApplyVolumeRange(UsbAudioDevice* dev, const u8* range_buf, u32 len);
+
+/// Request a sample rate on `dev`, clamping/selecting the closest supported
+/// rate from `dev->clock_ranges` (or format descriptor), staging a UAC 2.0
+/// `CS_SAM_FREQ_CONTROL` `SET CUR` request, and re-synchronizing
+/// `dev->isoch_pacer`. Writes the actually applied rate to `*out_applied_rate_hz`.
+bool UsbAudioSetSampleRate(UsbAudioDevice* dev, u32 requested_rate_hz, u32* out_applied_rate_hz = nullptr);
+
+/// Plan the next isochronous packet for `dev` against its live ring watermark
+/// and apply asynchronous feedback samples to `dev->isoch_pacer`.
+bool UsbAudioPlanIsochPacket(UsbAudioDevice* dev, UsbAudioIsochPacketPlan* out_plan);
+bool UsbAudioApplyIsochFeedback(UsbAudioDevice* dev, const u8* fb_bytes, u32 fb_len);
+
+/// Lock-protected primary-device UAC 2.0 control & isoch-pacer helpers.
+bool UsbAudioPrimarySetSampleRate(u32 requested_rate_hz, u32* out_applied_rate_hz = nullptr);
+bool UsbAudioPrimaryApplyClockFreqRange(const u8* range_buf, u32 len);
+bool UsbAudioPrimaryApplyVolumeRange(const u8* range_buf, u32 len);
+bool UsbAudioPrimaryPlanIsochPacket(UsbAudioIsochPacketPlan* out_plan);
+bool UsbAudioPrimaryApplyIsochFeedback(const u8* fb_bytes, u32 fb_len);
+bool UsbAudioPrimaryGetLastControlRequests(UsbAudioControlRequest* out_vol, UsbAudioControlRequest* out_mute,
+                                           UsbAudioControlRequest* out_rate);
+void UsbAudioResetAll();
 
 /// Boot-time and hosted self-test exercising UAC1 + UAC2 descriptor parsing,
 /// Feature Unit mute/volume discovery, sample-rate selection, bounded ring

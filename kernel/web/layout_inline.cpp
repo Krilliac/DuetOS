@@ -9,8 +9,10 @@
  * seam is layout_internal.h.
  *
  * Monospace only: each glyph advances TextMetrics::glyphW (scaled by
- * font-size). GAP: proportional/measured fonts, bidi/RTL, vertical-
- * align, inline-block sizing nuances, inline images.
+ * font-size). Inline replaced elements (`<img>`) flow inline with text,
+ * sized by CSS or HTML `width`/`height` attributes + aspect-ratio fallback
+ * and placed on the line baseline. GAP: proportional/measured fonts,
+ * bidi/RTL, non-baseline vertical-align, non-replaced inline-block sizing.
  */
 
 #include "web/layout_internal.h"
@@ -55,6 +57,67 @@ void EmitTextRun(LayoutCtx& ctx, const InlineRun& run, u32 start, u32 len, i32 x
 namespace
 {
 
+// Parse a non-negative integer pixel dimension from an HTML `<img>` attribute
+// (`width="64"` or `width="64px"`). Rejects percentages, negatives, and junk.
+bool ParseHtmlImgAttrPx(const Node* node, const char* attrName, i32& outPx)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    const char* raw = node->GetAttr(attrName);
+    if (raw == nullptr)
+    {
+        return false;
+    }
+    while (*raw != '\0' && IsWhitespaceByte(*raw))
+    {
+        ++raw;
+    }
+    if (*raw < '0' || *raw > '9')
+    {
+        return false;
+    }
+    i64 val = 0;
+    while (*raw >= '0' && *raw <= '9')
+    {
+        val = val * 10 + static_cast<i64>(*raw - '0');
+        if (val > kMaxLayoutPx)
+        {
+            val = kMaxLayoutPx;
+        }
+        ++raw;
+    }
+    while (*raw != '\0' && IsWhitespaceByte(*raw))
+    {
+        ++raw;
+    }
+    if ((raw[0] == 'p' || raw[0] == 'P') && (raw[1] == 'x' || raw[1] == 'X'))
+    {
+        raw += 2;
+        while (*raw != '\0' && IsWhitespaceByte(*raw))
+        {
+            ++raw;
+        }
+    }
+    if (*raw != '\0')
+    {
+        return false; // e.g. "%" or invalid suffix
+    }
+    outPx = ClampNonNegPx(val);
+    return true;
+}
+
+bool IsInlineImgElement(const Node* n)
+{
+    return n != nullptr && n->kind == NodeKind::Element && n->tag != nullptr && duetos::core::StrEqual(n->tag, "img");
+}
+
+bool IsInlineImgRun(const InlineRun& run)
+{
+    return run.text == nullptr && IsInlineImgElement(run.node);
+}
+
 // The nearest ELEMENT ancestor of `n` (walking up parent links), or
 // nullptr if none exists. A text node's owning element for hit-testing is
 // its nearest element ancestor; the immediate parent is normally that
@@ -82,8 +145,8 @@ struct InlineWalkFrame
 // (bounded by `cap`); returns the count produced. Uses an iterative
 // arena-backed workstack (O(1) native C++ stack space) so deep inline chains
 // (e.g. >512 nested <span>s created via JS appendChild) collect all text runs
-// cleanly without approaching the kstack guard page. display:none subtrees are
-// skipped. (GAP: inline images.)
+// and inline replaced `<img>` elements cleanly without approaching the kstack
+// guard page. display:none subtrees are skipped.
 u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedStyle* inheritedStyle,
                       const char* inheritedHref, InlineRun* runs, u32 cap, u32 count)
 {
@@ -159,6 +222,16 @@ u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedSt
             {
                 childHref = f.href;
             }
+            if (IsInlineImgElement(c))
+            {
+                runs[count].text = nullptr;
+                runs[count].len = 0;
+                runs[count].style = childStyle;
+                runs[count].href = childHref;
+                runs[count].node = c;
+                ++count;
+                continue;
+            }
             if (c->firstChild != nullptr && top < stackCap)
             {
                 stack[top++] = InlineWalkFrame{c->firstChild, childStyle, childHref};
@@ -170,25 +243,167 @@ u32 CollectInlineRuns(const LayoutCtx& ctx, const Node* parent, const ComputedSt
     return count;
 }
 
-// One pending fragment on the current line: a (run, start, len) slice
-// plus its measured pixel width and x within the line content.
+// One pending fragment on the current line: either a text `(run, start, len)`
+// slice or an inline replaced `<img>` box, plus its measured extents and
+// baseline ascent (`ascent` = distance from fragment top to baseline).
 struct LineFrag
 {
     const InlineRun* run = nullptr;
     u32 start = 0;
     u32 len = 0;
-    i32 x = 0; // x offset within the content box (pre-align)
-    i32 w = 0;
+    i32 x = 0;      // x offset within the content box (pre-align)
+    i32 w = 0;      // horizontal advance (outer margin box width for inline <img>)
+    i32 imgW = 0;   // content width for inline <img>
+    i32 imgH = 0;   // content height for inline <img>
+    i32 boxH = 0;   // outer margin-box height for inline <img>
+    i32 ascent = 0; // baseline distance from top of fragment
+    bool isImg = false;
 };
+
+void EmitInlineImgFrag(LayoutCtx& ctx, const LineFrag& f, i32 marginX, i32 marginY, i32 cbWidth)
+{
+    const InlineRun& run = *f.run;
+    const ComputedStyle& s = *run.style;
+    const Node* node = run.node;
+
+    const i32 mTop = EdgePx(s.margin.top, cbWidth);
+    const i32 mLeft = EdgePx(s.margin.left, cbWidth);
+    const i32 pTop = PaddingPx(s.padding.top, cbWidth);
+    const i32 pRight = PaddingPx(s.padding.right, cbWidth);
+    const i32 pBot = PaddingPx(s.padding.bottom, cbWidth);
+    const i32 pLeft = PaddingPx(s.padding.left, cbWidth);
+    const ResolvedBorders rb = ResolveBorders(s);
+
+    const i32 borderX = SatAdd(marginX, mLeft);
+    const i32 borderY = SatAdd(marginY, mTop);
+    const i32 padX = SatAdd(borderX, rb.leftW);
+    const i32 padY = SatAdd(borderY, rb.topW);
+    const i32 padW = SatAdd(f.imgW, SatAdd(pLeft, pRight));
+    const i32 padH = SatAdd(f.imgH, SatAdd(pTop, pBot));
+    const i32 bordW = SatAdd(padW, rb.Horizontal());
+    const i32 bordH = SatAdd(padH, rb.Vertical());
+    const i32 imgX = SatAdd(padX, pLeft);
+    const i32 imgY = SatAdd(padY, pTop);
+
+    const u32 hrefLen = (run.href != nullptr) ? static_cast<u32>(duetos::core::StrLen(run.href)) : 0u;
+    const bool imgPositioned = (s.position == Position::Relative || s.position == Position::Sticky);
+    const u32 startIdx = ctx.out->count;
+    const i32 savedZ = ctx.currentElemZ;
+    if (imgPositioned && s.hasZIndex)
+    {
+        ctx.currentElemZ = s.zIndex;
+    }
+
+    if (s.backgroundColor.a != 0)
+    {
+        DisplayItem bg;
+        bg.cmd = DisplayCmd::FillRect;
+        bg.rect = Rect{padX, padY, padW, padH};
+        bg.color = s.backgroundColor;
+        bg.href = run.href;
+        bg.hrefLen = hrefLen;
+        bg.node = node;
+        PushItem(ctx, bg);
+    }
+    if (rb.HasAny())
+    {
+        DisplayItem bd;
+        PopulateBorderItem(bd, rb);
+        bd.rect = Rect{borderX, borderY, bordW, bordH};
+        bd.href = run.href;
+        bd.hrefLen = hrefLen;
+        bd.node = node;
+        PushItem(ctx, bd);
+    }
+
+    DisplayItem it;
+    it.cmd = DisplayCmd::ImageBox;
+    it.rect = Rect{imgX, imgY, f.imgW, f.imgH};
+    const char* src = (node != nullptr) ? node->GetAttr("src") : nullptr;
+    if (src != nullptr)
+    {
+        it.src = src;
+        it.srcLen = static_cast<u32>(duetos::core::StrLen(src));
+    }
+    if (run.href != nullptr)
+    {
+        it.href = run.href;
+        it.hrefLen = hrefLen;
+    }
+    it.node = node;
+    PushItem(ctx, it);
+
+    if (imgPositioned)
+    {
+        i32 dx = 0;
+        i32 dy = 0;
+        if (s.position == Position::Relative)
+        {
+            if (!s.left.IsAuto())
+            {
+                dx = ResolveLength(s.left, cbWidth, 0);
+            }
+            else if (!s.right.IsAuto())
+            {
+                dx = ClampLayoutPx(-static_cast<i64>(ResolveLength(s.right, cbWidth, 0)));
+            }
+            if (!s.top.IsAuto())
+            {
+                dy = ResolveLength(s.top, 0, 0);
+            }
+            else if (!s.bottom.IsAuto())
+            {
+                dy = ClampLayoutPx(-static_cast<i64>(ResolveLength(s.bottom, 0, 0)));
+            }
+        }
+        ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+        if (s.hasZIndex)
+        {
+            FinalizeStackingContext(ctx, startIdx, startIdx, ctx.out->count, s.zIndex);
+        }
+    }
+    ctx.currentElemZ = savedZ;
+}
 
 // Flush the accumulated line fragments at vertical `y`, applying `align`
 // across [contentX, contentX+contentW). `lineW` is the used width.
+// When the line contains any inline replaced `<img>`, every fragment's
+// baseline (bottom margin edge for `<img>`, cell bottom for `TextRun`) aligns
+// to `y + lineBaseline`. Pure-text lines keep `y` directly for exact
+// compatibility with existing monospace line placement.
 // Per CSS Text §7.1, `text-align: justify` distributes leftover width across
 // inter-fragment gaps on wrapped (non-last) lines with >= 2 fragments while
 // leaving the final/forced-break line left-aligned.
 void FlushLine(LayoutCtx& ctx, LineFrag* frags, u32 nFrags, i32 contentX, i32 contentW, i32 lineW, i32 y,
                TextAlign align, bool isLastLine)
 {
+    bool hasImg = false;
+    i32 lineBaseline = 0;
+    for (u32 i = 0; i < nFrags; ++i)
+    {
+        if (frags[i].isImg)
+        {
+            hasImg = true;
+        }
+        if (frags[i].ascent > lineBaseline)
+        {
+            lineBaseline = frags[i].ascent;
+        }
+    }
+
+    auto emitFrag = [&](const LineFrag& f, i32 fx)
+    {
+        const i32 fy = hasImg ? SatAdd(y, SatSub(lineBaseline, f.ascent)) : y;
+        if (f.isImg)
+        {
+            EmitInlineImgFrag(ctx, f, fx, fy, contentW);
+        }
+        else
+        {
+            EmitTextRun(ctx, *f.run, f.start, f.len, fx, fy);
+        }
+    };
+
     if (align == TextAlign::Justify && !isLastLine && nFrags >= 2u)
     {
         const LineFrag& lastF = frags[nFrags - 1u];
@@ -201,7 +416,7 @@ void FlushLine(LayoutCtx& ctx, LineFrag* frags, u32 nFrags, i32 contentX, i32 co
             {
                 const LineFrag& f = frags[i];
                 const i32 fragShift = ClampLayoutPx((static_cast<i64>(extra) * static_cast<i64>(i)) / gaps);
-                EmitTextRun(ctx, *f.run, f.start, f.len, SatAdd(contentX, SatAdd(f.x, fragShift)), y);
+                emitFrag(f, SatAdd(contentX, SatAdd(f.x, fragShift)));
             }
             return;
         }
@@ -226,7 +441,7 @@ void FlushLine(LayoutCtx& ctx, LineFrag* frags, u32 nFrags, i32 contentX, i32 co
     for (u32 i = 0; i < nFrags; ++i)
     {
         const LineFrag& f = frags[i];
-        EmitTextRun(ctx, *f.run, f.start, f.len, SatAdd(contentX, SatAdd(f.x, shift)), y);
+        emitFrag(f, SatAdd(contentX, SatAdd(f.x, shift)));
     }
 }
 
@@ -273,6 +488,16 @@ u32 CollectInlineSiblings(const LayoutCtx& ctx, const ComputedStyle* inheritedSt
             if (childHref == nullptr)
             {
                 childHref = inheritedHref;
+            }
+            if (IsInlineImgElement(c))
+            {
+                runs[count].text = nullptr;
+                runs[count].len = 0;
+                runs[count].style = childStyle;
+                runs[count].href = childHref;
+                runs[count].node = c;
+                ++count;
+                continue;
             }
             // Sibling slice: collect each inline element's subtree iteratively.
             count = CollectInlineRuns(ctx, c, childStyle, childHref, runs, cap, count);
@@ -335,7 +560,70 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
         const ComputedStyle& rs = *run.style;
         const bool pre = (rs.whiteSpace == WhiteSpace::Pre);
         const bool nowrap = (rs.whiteSpace == WhiteSpace::Nowrap);
+
+        if (IsInlineImgRun(run))
+        {
+            i32 imgW = 0;
+            i32 imgH = 0;
+            ResolveImageDimensions(run.node, rs, contentW, -1, imgW, imgH);
+            const i32 mTop = EdgePx(rs.margin.top, contentW);
+            const i32 mRight = EdgePx(rs.margin.right, contentW);
+            const i32 mBot = EdgePx(rs.margin.bottom, contentW);
+            const i32 mLeft = EdgePx(rs.margin.left, contentW);
+            const i32 pTop = PaddingPx(rs.padding.top, contentW);
+            const i32 pRight = PaddingPx(rs.padding.right, contentW);
+            const i32 pBot = PaddingPx(rs.padding.bottom, contentW);
+            const i32 pLeft = PaddingPx(rs.padding.left, contentW);
+            const ResolvedBorders rb = ResolveBorders(rs);
+            const i32 outerW = ClampNonNegPx(
+                SatAdd(imgW, SatAdd(SatAdd(mLeft, mRight), SatAdd(SatAdd(pLeft, pRight), rb.Horizontal()))));
+            const i32 outerH =
+                ClampNonNegPx(SatAdd(imgH, SatAdd(SatAdd(mTop, mBot), SatAdd(SatAdd(pTop, pBot), rb.Vertical()))));
+
+            const i32 lineAvailW = ClampNonNegPx(SatSub(lineRight, lineLeft));
+            if (!nowrap && SatAdd(penX, outerW) > lineAvailW && penX > 0)
+            {
+                finishLine(false);
+            }
+            if (outerH > lineHeight)
+            {
+                lineHeight = outerH;
+                if (nFrags == 0)
+                {
+                    refreshBand(lineHeight);
+                }
+            }
+            if (!nowrap && penX == 0)
+            {
+                for (u32 dropGuard = 0; dropGuard <= ctx.floatCount; ++dropGuard)
+                {
+                    const i32 curAvail = ClampNonNegPx(SatSub(lineRight, lineLeft));
+                    const bool narrowed = (lineLeft > contentX || lineRight < fullRight);
+                    if (!narrowed || outerW <= curAvail)
+                    {
+                        break;
+                    }
+                    const i32 dropBandH = (lineHeight > 0) ? lineHeight : outerH;
+                    const i32 nextY = NextFloatBottom(ctx, y, dropBandH);
+                    if (nextY <= y)
+                    {
+                        break;
+                    }
+                    y = nextY;
+                    refreshBand(dropBandH);
+                }
+            }
+            if (nFrags < kMaxFragsPerLine)
+            {
+                frags[nFrags] = LineFrag{&run, 0, 0, penX, outerW, imgW, imgH, outerH, outerH, true};
+                ++nFrags;
+                penX = SatAdd(penX, outerW);
+            }
+            continue;
+        }
+
         const i32 rlh = LineHeightPx(rs);
+        const i32 textAscent = ctx.metrics.CellHeight(rs.fontSize);
         if (rlh > lineHeight)
         {
             lineHeight = rlh;
@@ -362,7 +650,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 if (segLen > 0 && nFrags < kMaxFragsPerLine)
                 {
                     const i32 w = ctx.metrics.AdvanceFor(segLen, rs.fontSize);
-                    frags[nFrags] = LineFrag{&run, segStart, segLen, penX, w};
+                    frags[nFrags] = LineFrag{&run, segStart, segLen, penX, w, 0, 0, 0, textAscent, false};
                     ++nFrags;
                     penX = SatAdd(penX, w);
                 }
@@ -384,10 +672,11 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 {
                     ++i;
                 }
-                if (nFrags > 0 && (i < run.len || (nowrap && ri + 1u < nRuns)))
+                const bool nextIsImg = (ri + 1u < nRuns) && IsInlineImgRun(runs[ri + 1u]);
+                if (nFrags > 0 && (i < run.len || ((nowrap || nextIsImg) && ri + 1u < nRuns)))
                 {
                     // A single inter-word space: always advance under `nowrap`,
-                    // else advance only if it fits so the next word wraps cleanly.
+                    // else advance only if it fits so the next word/image wraps cleanly.
                     const i32 spaceW = ctx.metrics.AdvanceFor(1, rs.fontSize);
                     if (nowrap || SatAdd(penX, spaceW) <= lineAvailW)
                     {
@@ -443,7 +732,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 // Whole word fits on a (possibly fresh) line (or nowrap forbids breaking).
                 if (nFrags < kMaxFragsPerLine)
                 {
-                    frags[nFrags] = LineFrag{&run, i, wordLen, penX, wordW};
+                    frags[nFrags] = LineFrag{&run, i, wordLen, penX, wordW, 0, 0, 0, textAscent, false};
                     ++nFrags;
                     penX = SatAdd(penX, wordW);
                 }
@@ -477,7 +766,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     if (nFrags < kMaxFragsPerLine)
                     {
                         const i32 w = ctx.metrics.AdvanceFor(take, rs.fontSize);
-                        frags[nFrags] = LineFrag{&run, chunkStart, take, penX, w};
+                        frags[nFrags] = LineFrag{&run, chunkStart, take, penX, w, 0, 0, 0, textAscent, false};
                         ++nFrags;
                         penX = SatAdd(penX, w);
                     }
@@ -503,6 +792,107 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
 }
 
 } // namespace
+
+void ResolveImageDimensions(const Node* node, const ComputedStyle& s, i32 cbWidth, i32 cbHeight, i32& outW, i32& outH)
+{
+    i32 attrW = 0;
+    i32 attrH = 0;
+    const bool hasAttrW = ParseHtmlImgAttrPx(node, "width", attrW);
+    const bool hasAttrH = ParseHtmlImgAttrPx(node, "height", attrH);
+
+    const bool hasCssW = !s.width.IsAuto();
+    const bool hasCssH = (s.height.kind == LengthKind::Px) || (s.height.kind == LengthKind::Percent && cbHeight >= 0);
+
+    i32 w = kDefaultImgW;
+    i32 h = kDefaultImgH;
+
+    if (hasCssW && hasCssH)
+    {
+        w = ClampNonNegPx(ResolveLength(s.width, cbWidth, kDefaultImgW));
+        h = ClampNonNegPx(ResolveLength(s.height, cbHeight, kDefaultImgH));
+    }
+    else if (hasCssW)
+    {
+        w = ClampNonNegPx(ResolveLength(s.width, cbWidth, kDefaultImgW));
+        if (hasAttrW && hasAttrH && attrW > 0)
+        {
+            h = ClampNonNegPx((static_cast<i64>(w) * static_cast<i64>(attrH) + static_cast<i64>(attrW) / 2) /
+                              static_cast<i64>(attrW));
+        }
+        else if (!hasAttrW && hasAttrH)
+        {
+            h = attrH;
+        }
+        else
+        {
+            h = ClampNonNegPx(
+                (static_cast<i64>(w) * static_cast<i64>(kDefaultImgH) + static_cast<i64>(kDefaultImgW) / 2) /
+                static_cast<i64>(kDefaultImgW));
+        }
+    }
+    else if (hasCssH)
+    {
+        h = ClampNonNegPx(ResolveLength(s.height, cbHeight, kDefaultImgH));
+        if (hasAttrW && hasAttrH && attrH > 0)
+        {
+            w = ClampNonNegPx((static_cast<i64>(h) * static_cast<i64>(attrW) + static_cast<i64>(attrH) / 2) /
+                              static_cast<i64>(attrH));
+        }
+        else if (hasAttrW && !hasAttrH)
+        {
+            w = attrW;
+        }
+        else
+        {
+            w = ClampNonNegPx(
+                (static_cast<i64>(h) * static_cast<i64>(kDefaultImgW) + static_cast<i64>(kDefaultImgH) / 2) /
+                static_cast<i64>(kDefaultImgH));
+        }
+    }
+    else
+    {
+        if (hasAttrW && hasAttrH)
+        {
+            w = attrW;
+            h = attrH;
+        }
+        else if (hasAttrW)
+        {
+            w = attrW;
+            h = ClampNonNegPx(
+                (static_cast<i64>(attrW) * static_cast<i64>(kDefaultImgH) + static_cast<i64>(kDefaultImgW) / 2) /
+                static_cast<i64>(kDefaultImgW));
+        }
+        else if (hasAttrH)
+        {
+            h = attrH;
+            w = ClampNonNegPx(
+                (static_cast<i64>(attrH) * static_cast<i64>(kDefaultImgW) + static_cast<i64>(kDefaultImgH) / 2) /
+                static_cast<i64>(kDefaultImgH));
+        }
+        else
+        {
+            w = kDefaultImgW;
+            h = kDefaultImgH;
+        }
+    }
+
+    const i32 minW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0));
+    const i32 maxW =
+        s.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx));
+    const i32 minH = (s.minHeight.kind == LengthKind::Px)
+                         ? ClampNonNegPx(s.minHeight.value)
+                         : ((s.minHeight.kind == LengthKind::Percent && cbHeight >= 0)
+                                ? ClampNonNegPx(ResolvePercentPx(s.minHeight.value, cbHeight))
+                                : 0);
+    const i32 maxH = (s.maxHeight.kind == LengthKind::Px)
+                         ? ClampNonNegPx(s.maxHeight.value)
+                         : ((s.maxHeight.kind == LengthKind::Percent && cbHeight >= 0)
+                                ? ClampNonNegPx(ResolvePercentPx(s.maxHeight.value, cbHeight))
+                                : kMaxLayoutPx);
+    outW = ClampMinMaxPx(w, minW, maxW);
+    outH = ClampMinMaxPx(h, minH, maxH);
+}
 
 i32 LayoutInline(LayoutCtx& ctx, const Node* parent, const ComputedStyle& parentStyle, i32 contentX, i32 contentW,
                  i32 originY, const char* parentHref)

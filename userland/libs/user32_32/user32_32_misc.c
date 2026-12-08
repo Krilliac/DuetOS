@@ -12,7 +12,451 @@
  * STUB or GAP marker naming what is missing.
  */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #include "user32_32_internal.h"
+#else
+typedef unsigned int DWORD;
+typedef unsigned int UINT;
+typedef int INT;
+typedef int BOOL;
+struct user32_rect
+{
+    INT left;
+    INT top;
+    INT right;
+    INT bottom;
+};
+#endif
+
+/* ------------------------------------------------------------------
+ * Wave 25 pure helpers (shared with host unit tests)
+ * ------------------------------------------------------------------ */
+
+#define USER32_32_DESKTOP_HWND 0x10001u
+#define USER32_32_MAX_DIRTY 32
+
+#define USER32_32_DT_TOP 0x00000000u
+#define USER32_32_DT_LEFT 0x00000000u
+#define USER32_32_DT_CENTER 0x00000001u
+#define USER32_32_DT_RIGHT 0x00000002u
+#define USER32_32_DT_VCENTER 0x00000004u
+#define USER32_32_DT_BOTTOM 0x00000008u
+#define USER32_32_DT_WORDBREAK 0x00000010u
+#define USER32_32_DT_SINGLELINE 0x00000020u
+#define USER32_32_DT_CALCRECT 0x00000400u
+#define USER32_32_DT_MAX_LINES 64
+
+#define USER32_32_IDC_ARROW 32512u
+#define USER32_32_IDC_IBEAM 32513u
+#define USER32_32_IDC_WAIT 32514u
+#define USER32_32_IDC_SIZENWSE 32642u
+#define USER32_32_IDC_SIZENESW 32643u
+#define USER32_32_IDC_SIZEWE 32644u
+#define USER32_32_IDC_SIZENS 32645u
+#define USER32_32_IDC_HAND 32649u
+
+#define SYS_GDI_SET_CURSOR 174
+
+typedef struct
+{
+    unsigned hwnd; /* 0 == free slot */
+    int dirty;
+    int erase;
+    int full_client;
+    struct user32_rect rc;
+} User32DirtySlot;
+
+typedef struct
+{
+    User32DirtySlot slots[USER32_32_MAX_DIRTY];
+} User32DirtyTable;
+
+typedef struct
+{
+    unsigned start;
+    unsigned len;
+    int x;
+    int y;
+    int width;
+} User32DrawTextLine;
+
+typedef struct
+{
+    User32DrawTextLine lines[USER32_32_DT_MAX_LINES];
+    unsigned line_count;
+    int total_width;
+    int total_height;
+} User32DrawTextLayout;
+
+typedef struct
+{
+    unsigned current;
+} User32CursorState;
+
+/* Populate desktop bounds from system screen metrics with safe fallback. */
+static inline int user32_32_desktop_rect(int cx, int cy, struct user32_rect* out)
+{
+    if (!out)
+        return 0;
+    out->left = 0;
+    out->top = 0;
+    out->right = (cx > 0) ? cx : 1024;
+    out->bottom = (cy > 0) ? cy : 768;
+    return 1;
+}
+
+static inline int user32_32_dirty_find(const User32DirtyTable* tbl, unsigned hwnd)
+{
+    if (!tbl || hwnd == 0u)
+        return -1;
+    for (int i = 0; i < USER32_32_MAX_DIRTY; ++i)
+    {
+        if (tbl->slots[i].hwnd == hwnd)
+            return i;
+    }
+    return -1;
+}
+
+static inline int user32_32_dirty_invalidate(User32DirtyTable* tbl, unsigned hwnd, const struct user32_rect* rect,
+                                             int erase)
+{
+    if (!tbl || hwnd == 0u)
+        return 0;
+    if (rect && (rect->right <= rect->left || rect->bottom <= rect->top))
+        return 1;
+    int idx = user32_32_dirty_find(tbl, hwnd);
+    if (idx < 0)
+    {
+        for (int i = 0; i < USER32_32_MAX_DIRTY; ++i)
+        {
+            if (tbl->slots[i].hwnd == 0u)
+            {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0)
+            idx = 0; /* evict oldest slot if saturated */
+        tbl->slots[idx].hwnd = hwnd;
+        tbl->slots[idx].dirty = 0;
+        tbl->slots[idx].erase = 0;
+        tbl->slots[idx].full_client = 0;
+        tbl->slots[idx].rc.left = 0;
+        tbl->slots[idx].rc.top = 0;
+        tbl->slots[idx].rc.right = 0;
+        tbl->slots[idx].rc.bottom = 0;
+    }
+    User32DirtySlot* s = &tbl->slots[idx];
+    if (!rect)
+    {
+        s->dirty = 1;
+        s->full_client = 1;
+    }
+    else if (!s->dirty)
+    {
+        s->dirty = 1;
+        s->full_client = 0;
+        s->rc = *rect;
+    }
+    else if (!s->full_client)
+    {
+        if (rect->left < s->rc.left)
+            s->rc.left = rect->left;
+        if (rect->top < s->rc.top)
+            s->rc.top = rect->top;
+        if (rect->right > s->rc.right)
+            s->rc.right = rect->right;
+        if (rect->bottom > s->rc.bottom)
+            s->rc.bottom = rect->bottom;
+    }
+    if (erase)
+        s->erase = 1;
+    return 1;
+}
+
+static inline int user32_32_dirty_validate(User32DirtyTable* tbl, unsigned hwnd, const struct user32_rect* rect)
+{
+    if (!tbl || hwnd == 0u)
+        return 0;
+    const int idx = user32_32_dirty_find(tbl, hwnd);
+    if (idx < 0)
+        return 1;
+    User32DirtySlot* s = &tbl->slots[idx];
+    if (!rect)
+    {
+        s->hwnd = 0u;
+        s->dirty = 0;
+        s->erase = 0;
+        s->full_client = 0;
+        return 1;
+    }
+    if (!s->dirty || s->full_client)
+        return 1;
+    if (rect->right <= rect->left || rect->bottom <= rect->top)
+        return 1;
+    /* Full coverage clears the dirty rect completely. */
+    if (rect->left <= s->rc.left && rect->top <= s->rc.top && rect->right >= s->rc.right &&
+        rect->bottom >= s->rc.bottom)
+    {
+        s->hwnd = 0u;
+        s->dirty = 0;
+        s->erase = 0;
+        return 1;
+    }
+    /* Strip subtraction when validation covers full width or full height. */
+    if (rect->left <= s->rc.left && rect->right >= s->rc.right)
+    {
+        if (rect->top <= s->rc.top && rect->bottom > s->rc.top && rect->bottom < s->rc.bottom)
+            s->rc.top = rect->bottom;
+        else if (rect->bottom >= s->rc.bottom && rect->top < s->rc.bottom && rect->top > s->rc.top)
+            s->rc.bottom = rect->top;
+    }
+    else if (rect->top <= s->rc.top && rect->bottom >= s->rc.bottom)
+    {
+        if (rect->left <= s->rc.left && rect->right > s->rc.left && rect->right < s->rc.right)
+            s->rc.left = rect->right;
+        else if (rect->right >= s->rc.right && rect->left < s->rc.right && rect->left > s->rc.left)
+            s->rc.right = rect->left;
+    }
+    if (s->rc.right <= s->rc.left || s->rc.bottom <= s->rc.top)
+    {
+        s->hwnd = 0u;
+        s->dirty = 0;
+        s->erase = 0;
+    }
+    return 1;
+}
+
+static inline int user32_32_dirty_get_update_rect(const User32DirtyTable* tbl, unsigned hwnd,
+                                                  const struct user32_rect* client_rc, struct user32_rect* out_rc,
+                                                  int* out_erase)
+{
+    if (out_rc)
+    {
+        out_rc->left = 0;
+        out_rc->top = 0;
+        out_rc->right = 0;
+        out_rc->bottom = 0;
+    }
+    if (out_erase)
+        *out_erase = 0;
+    const int idx = user32_32_dirty_find(tbl, hwnd);
+    if (idx < 0 || !tbl->slots[idx].dirty)
+        return 0;
+    const User32DirtySlot* s = &tbl->slots[idx];
+    struct user32_rect res;
+    if (s->full_client)
+    {
+        if (client_rc)
+            res = *client_rc;
+        else
+            res = s->rc;
+    }
+    else
+    {
+        res = s->rc;
+        if (client_rc)
+        {
+            if (res.left < client_rc->left)
+                res.left = client_rc->left;
+            if (res.top < client_rc->top)
+                res.top = client_rc->top;
+            if (res.right > client_rc->right)
+                res.right = client_rc->right;
+            if (res.bottom > client_rc->bottom)
+                res.bottom = client_rc->bottom;
+            if (res.right <= res.left || res.bottom <= res.top)
+                return 0;
+        }
+    }
+    if (out_rc)
+        *out_rc = res;
+    if (out_erase)
+        *out_erase = s->erase;
+    return 1;
+}
+
+/* Multi-line DrawText layout engine: word wrapping (DT_WORDBREAK),
+ * horizontal alignment (DT_LEFT/DT_CENTER/DT_RIGHT), vertical alignment
+ * (DT_TOP/DT_VCENTER/DT_BOTTOM), DT_SINGLELINE, and DT_CALCRECT. */
+static inline int user32_32_layout_text(const char* text, unsigned len, const struct user32_rect* rc, UINT format,
+                                        int char_w, int line_h, User32DrawTextLayout* out,
+                                        struct user32_rect* out_calc_rc)
+{
+    if (!text || !rc || !out || char_w <= 0 || line_h <= 0)
+        return 0;
+    out->line_count = 0u;
+    out->total_width = 0;
+    out->total_height = 0;
+
+    const int rc_w = rc->right - rc->left;
+    const int rc_h = rc->bottom - rc->top;
+    const int single_line = ((format & USER32_32_DT_SINGLELINE) != 0u) ? 1 : 0;
+    const int word_break = (!single_line && (format & USER32_32_DT_WORDBREAK) != 0u && rc_w > 0) ? 1 : 0;
+    const unsigned max_chars = word_break ? ((rc_w >= char_w) ? (unsigned)(rc_w / char_w) : 1u) : 0xFFFFFFFFu;
+
+    if (len == 0u)
+    {
+        out->lines[0].start = 0u;
+        out->lines[0].len = 0u;
+        out->line_count = 1u;
+    }
+    else if (single_line)
+    {
+        out->lines[0].start = 0u;
+        out->lines[0].len = len;
+        out->line_count = 1u;
+    }
+    else
+    {
+        unsigned pos = 0u;
+        while (pos < len && out->line_count < USER32_32_DT_MAX_LINES)
+        {
+            const unsigned line_start = pos;
+            unsigned hard_end = pos;
+            while (hard_end < len && text[hard_end] != '\n' && text[hard_end] != '\r')
+                ++hard_end;
+            const unsigned seg_len = hard_end - line_start;
+            if (word_break && seg_len > max_chars)
+            {
+                unsigned last_sp = 0u;
+                int found_sp = 0;
+                for (unsigned k = 0u; k <= max_chars && k < seg_len; ++k)
+                {
+                    if (text[line_start + k] == ' ' || text[line_start + k] == '\t')
+                    {
+                        last_sp = k;
+                        found_sp = 1;
+                    }
+                }
+                const unsigned break_at = (found_sp && last_sp > 0u) ? last_sp : max_chars;
+                unsigned emit_len = break_at;
+                while (emit_len > 0u &&
+                       (text[line_start + emit_len - 1u] == ' ' || text[line_start + emit_len - 1u] == '\t'))
+                    --emit_len;
+                out->lines[out->line_count].start = line_start;
+                out->lines[out->line_count].len = emit_len;
+                ++out->line_count;
+
+                pos = line_start + break_at;
+                while (pos < hard_end && (text[pos] == ' ' || text[pos] == '\t'))
+                    ++pos;
+                if (pos == hard_end)
+                {
+                    if (pos < len && text[pos] == '\r')
+                        ++pos;
+                    if (pos < len && text[pos] == '\n')
+                        ++pos;
+                }
+            }
+            else
+            {
+                out->lines[out->line_count].start = line_start;
+                out->lines[out->line_count].len = seg_len;
+                ++out->line_count;
+                pos = hard_end;
+                if (pos < len && text[pos] == '\r')
+                    ++pos;
+                if (pos < len && text[pos] == '\n')
+                    ++pos;
+            }
+        }
+        if (out->line_count == 0u)
+        {
+            out->lines[0].start = 0u;
+            out->lines[0].len = 0u;
+            out->line_count = 1u;
+        }
+    }
+
+    int max_w = 0;
+    for (unsigned i = 0u; i < out->line_count; ++i)
+    {
+        const int lw = (int)out->lines[i].len * char_w;
+        out->lines[i].width = lw;
+        if (lw > max_w)
+            max_w = lw;
+    }
+    const int total_h = (int)out->line_count * line_h;
+    out->total_width = max_w;
+    out->total_height = total_h;
+
+    int base_y = rc->top;
+    if ((format & USER32_32_DT_BOTTOM) != 0u)
+        base_y = rc->bottom - total_h;
+    else if ((format & USER32_32_DT_VCENTER) != 0u)
+        base_y = rc->top + (rc_h - total_h) / 2;
+
+    for (unsigned i = 0u; i < out->line_count; ++i)
+    {
+        const int lw = out->lines[i].width;
+        int x = rc->left;
+        if ((format & USER32_32_DT_RIGHT) != 0u)
+            x = rc->right - lw;
+        else if ((format & USER32_32_DT_CENTER) != 0u)
+            x = rc->left + (rc_w - lw) / 2;
+        out->lines[i].x = x;
+        out->lines[i].y = base_y + (int)i * line_h;
+    }
+
+    if ((format & USER32_32_DT_CALCRECT) != 0u && out_calc_rc)
+    {
+        out_calc_rc->left = rc->left;
+        out_calc_rc->top = rc->top;
+        out_calc_rc->right = rc->left + max_w;
+        out_calc_rc->bottom = rc->top + total_h;
+    }
+    return total_h;
+}
+
+static inline unsigned user32_32_cursor_to_gdi_shape(unsigned cursor_id)
+{
+    switch (cursor_id)
+    {
+    case USER32_32_IDC_IBEAM:
+        return 1u;
+    case USER32_32_IDC_HAND:
+        return 2u;
+    case USER32_32_IDC_WAIT:
+        return 3u;
+    case USER32_32_IDC_SIZENS:
+        return 4u;
+    case USER32_32_IDC_SIZEWE:
+        return 5u;
+    case USER32_32_IDC_SIZENESW:
+        return 6u;
+    case USER32_32_IDC_SIZENWSE:
+        return 7u;
+    case USER32_32_IDC_ARROW:
+    case 0u:
+        return 0u;
+    default:
+        /* Custom RGBA cursor slots from SYS_GDI_CREATE_CURSOR_RGBA live at >= 256
+         * and below Win32 IDC_* ordinals (32512). Forward them directly. */
+        if (cursor_id >= 256u && cursor_id < 32512u)
+            return cursor_id;
+        return 0u;
+    }
+}
+
+static inline unsigned user32_32_cursor_set_state(User32CursorState* st, unsigned next_cursor)
+{
+    if (!st)
+        return 0u;
+    const unsigned prev = st->current;
+    st->current = next_cursor;
+    return prev;
+}
+
+static inline unsigned user32_32_cursor_get_state(const User32CursorState* st)
+{
+    return st ? st->current : 0u;
+}
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
+static User32DirtyTable s_dirty_table;
+static User32CursorState s_cursor_state = {USER32_32_IDC_ARROW};
 
 /* ------------------------------------------------------------------
  * Geometry + metrics
@@ -25,6 +469,12 @@ static BOOL user32_get_rect(HWND h, unsigned selector, void* rect)
 {
     if (!rect)
         return 0;
+    if ((unsigned)(unsigned long)h == USER32_32_DESKTOP_HWND)
+    {
+        const int cx = duet_syscall1(SYS_WIN_GET_METRIC, 0u /* SM_CXSCREEN */);
+        const int cy = duet_syscall1(SYS_WIN_GET_METRIC, 1u /* SM_CYSCREEN */);
+        return user32_32_desktop_rect(cx, cy, (struct user32_rect*)rect) ? 1 : 0;
+    }
     return duet_syscall3(SYS_WIN_GET_RECT, (unsigned)(unsigned long)h, selector, (unsigned)(unsigned long)rect) ? 1 : 0;
 }
 
@@ -137,13 +587,13 @@ __declspec(dllexport) BOOL __stdcall ClientToScreen(HWND h, void* pt)
     return user32_map_point(h, pt, 0);
 }
 
-/* STUB: the compositor has no desktop-window registration, so there
- * is no HWND that names the root surface. Callers get a non-zero
- * sentinel so "did it succeed?" probes pass, but every SYS_WIN_*
- * call against it is rejected as a foreign handle. */
+/* GetDesktopWindow — returns the canonical desktop-window handle;
+ * GetWindowRect / GetClientRect / ScreenToClient / ClientToScreen
+ * recognise it and report the real display bounds (SM_CXSCREEN x
+ * SM_CYSCREEN). */
 __declspec(dllexport) HWND __stdcall GetDesktopWindow(void)
 {
-    return (HWND)0x10001;
+    return (HWND)(unsigned long)USER32_32_DESKTOP_HWND;
 }
 
 /* ------------------------------------------------------------------
@@ -152,17 +602,33 @@ __declspec(dllexport) HWND __stdcall GetDesktopWindow(void)
 
 __declspec(dllexport) BOOL __stdcall InvalidateRect(HWND h, const void* rect, BOOL erase)
 {
-    /* GAP: the kernel invalidates the whole client area; a partial
-     * rect is widened to the full window — revisit when the
-     * compositor grows per-rect damage tracking for PE windows. */
-    (void)rect;
-    return duet_syscall2(SYS_WIN_INVALIDATE, (unsigned)(unsigned long)h, (unsigned)erase) ? 1 : 0;
+    const unsigned raw = (unsigned)(unsigned long)h;
+    (void)user32_32_dirty_invalidate(&s_dirty_table, raw, (const struct user32_rect*)rect, erase ? 1 : 0);
+    return duet_syscall2(SYS_WIN_INVALIDATE, raw, (unsigned)erase) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall ValidateRect(HWND h, const void* rect)
 {
-    (void)rect;
-    return duet_syscall1(SYS_WIN_VALIDATE, (unsigned)(unsigned long)h) ? 1 : 0;
+    const unsigned raw = (unsigned)(unsigned long)h;
+    (void)user32_32_dirty_validate(&s_dirty_table, raw, (const struct user32_rect*)rect);
+    struct user32_rect rem = {0, 0, 0, 0};
+    int rem_erase = 0;
+    if (!user32_32_dirty_get_update_rect(&s_dirty_table, raw, (const struct user32_rect*)0, &rem, &rem_erase))
+        return duet_syscall1(SYS_WIN_VALIDATE, raw) ? 1 : 0;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetUpdateRect(HWND h, void* rect, BOOL erase)
+{
+    (void)erase;
+    const unsigned raw = (unsigned)(unsigned long)h;
+    struct user32_rect client = {0, 0, 0, 0};
+    const int have_client = user32_get_rect(h, 1 /* client */, &client) ? 1 : 0;
+    int dirty_erase = 0;
+    return user32_32_dirty_get_update_rect(&s_dirty_table, raw, have_client ? &client : (const struct user32_rect*)0,
+                                           (struct user32_rect*)rect, &dirty_erase)
+               ? 1
+               : 0;
 }
 
 /* PAINTSTRUCT on i386: { HDC hdc; BOOL fErase; RECT rcPaint;
@@ -207,19 +673,28 @@ __declspec(dllexport) HDC __stdcall BeginPaint(HWND h, void* ps)
     if (ps)
     {
         struct user32_paintstruct32* p = (struct user32_paintstruct32*)ps;
+        struct user32_rect client = {0, 0, 0, 0};
+        const int have_client = user32_get_rect(h, 1 /* client */, &client) ? 1 : 0;
+        struct user32_rect dirty_rc = {0, 0, 0, 0};
+        int dirty_erase = 1;
         p->hdc = hdc;
-        p->fErase = 1;
-        p->rcPaint.left = 0;
-        p->rcPaint.top = 0;
-        p->rcPaint.right = 0;
-        p->rcPaint.bottom = 0;
-        (void)user32_get_rect(h, 1 /* client */, &p->rcPaint);
+        if (user32_32_dirty_get_update_rect(&s_dirty_table, (unsigned)(unsigned long)h,
+                                            have_client ? &client : (const struct user32_rect*)0, &dirty_rc,
+                                            &dirty_erase))
+        {
+            p->fErase = dirty_erase ? 1 : 0;
+            p->rcPaint = dirty_rc;
+        }
+        else
+        {
+            p->fErase = 1;
+            p->rcPaint = client;
+        }
         p->fRestore = 0;
         p->fIncUpdate = 0;
     }
-    /* The caller has promised to paint, so drop the dirty bit now —
-     * otherwise the next pump drain posts a second WM_PAINT and the
-     * app repaints forever. */
+    /* Clear tracked dirty rect and kernel dirty bit now that painting starts. */
+    (void)user32_32_dirty_validate(&s_dirty_table, (unsigned)(unsigned long)h, (const struct user32_rect*)0);
     (void)duet_syscall1(SYS_WIN_VALIDATE, (unsigned)(unsigned long)h);
     return hdc;
 }
@@ -266,27 +741,47 @@ __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* rect, HANDLE b
                                  Duet32GdiObjectColour(brush, DUET32_GDI_BRUSH_TAG));
 }
 
-/* DrawText anchors at the rect's top-left. GAP: no word wrap, no
- * alignment flags, no multi-line layout — mirrors gdi32_32's
- * DrawText and lifts when the display list grows a text layout
- * primitive. */
-static BOOL user32_draw_text(HDC dc, const char* text, unsigned len, const struct user32_rect* rc)
+/* DrawText — multi-line word wrapping (DT_WORDBREAK), horizontal and
+ * vertical alignment (DT_CENTER, DT_RIGHT, DT_VCENTER, DT_BOTTOM),
+ * DT_SINGLELINE, and DT_CALCRECT measurement. */
+static __attribute__((noinline)) BOOL user32_draw_text_line(unsigned hwnd, int x, int y, const char* text, unsigned len)
 {
-    const unsigned hwnd = Duet32HwndFromHdc(dc);
-    if (!hwnd || !text || !rc)
-        return 0;
-    return duet_syscall6(SYS_GDI_TEXT_OUT, hwnd, (unsigned)rc->left, (unsigned)rc->top, (unsigned)(unsigned long)text,
-                         len, 0x00FFFFFFu)
+    return duet_syscall6(SYS_GDI_TEXT_OUT, hwnd, (unsigned)x, (unsigned)y, (unsigned)(unsigned long)text, len,
+                         0x00FFFFFFu)
                ? 1
                : 0;
 }
 
+static INT user32_draw_text_formatted(HDC dc, const char* text, unsigned len, struct user32_rect* rc, UINT format)
+{
+    if (!text || !rc)
+        return 0;
+    const unsigned hwnd = Duet32HwndFromHdc(dc);
+    if (!hwnd && (format & USER32_32_DT_CALCRECT) == 0u)
+        return 0;
+    User32DrawTextLayout layout;
+    struct user32_rect calc = *rc;
+    const int total_h = user32_32_layout_text(text, len, rc, format, 8, 16, &layout, &calc);
+    if ((format & USER32_32_DT_CALCRECT) != 0u)
+    {
+        *rc = calc;
+        return total_h;
+    }
+    for (unsigned i = 0u; i < layout.line_count; ++i)
+    {
+        if (layout.lines[i].len == 0u)
+            continue;
+        (void)user32_draw_text_line(hwnd, layout.lines[i].x, layout.lines[i].y, text + layout.lines[i].start,
+                                    layout.lines[i].len);
+    }
+    return total_h;
+}
+
 __declspec(dllexport) INT __stdcall DrawTextA(HDC dc, const char* text, int len, void* rect, UINT format)
 {
-    (void)format;
-    if (!text)
+    if (!text || !rect)
         return 0;
-    unsigned n = 0;
+    unsigned n = 0u;
     if (len >= 0)
     {
         n = (unsigned)len;
@@ -296,26 +791,24 @@ __declspec(dllexport) INT __stdcall DrawTextA(HDC dc, const char* text, int len,
         while (text[n])
             ++n;
     }
-    return user32_draw_text(dc, text, n, (const struct user32_rect*)rect) ? 1 : 0;
+    return user32_draw_text_formatted(dc, text, n, (struct user32_rect*)rect, format);
 }
 
 __declspec(dllexport) INT __stdcall DrawTextW(HDC dc, const wchar_t16* text, int len, void* rect, UINT format)
 {
-    (void)format;
-    char flat[256];
-    const unsigned cap = sizeof(flat) - 1;
+    if (!text || !rect)
+        return 0;
+    char flat[512];
+    const unsigned cap = (unsigned)sizeof(flat) - 1u;
     const unsigned limit = (len < 0) ? cap : ((unsigned)len < cap ? (unsigned)len : cap);
-    unsigned n = 0;
-    if (text)
+    unsigned n = 0u;
+    for (; n < limit && text[n] != 0; ++n)
     {
-        for (; n < limit && text[n] != 0; ++n)
-        {
-            wchar_t16 c = text[n];
-            flat[n] = (c > 0 && c < 0x7F) ? (char)c : '?';
-        }
+        wchar_t16 c = text[n];
+        flat[n] = (c > 0 && c < 0x7F) ? (char)c : '?';
     }
     flat[n] = '\0';
-    return user32_draw_text(dc, flat, n, (const struct user32_rect*)rect) ? 1 : 0;
+    return user32_draw_text_formatted(dc, flat, n, (struct user32_rect*)rect, format);
 }
 
 /* ------------------------------------------------------------------
@@ -394,13 +887,21 @@ __declspec(dllexport) HWND __stdcall GetCapture(void)
     return (HWND)(unsigned long)(unsigned)duet_syscall0(SYS_WIN_GET_CAPTURE);
 }
 
-/* STUB: cursor shapes are the compositor's, not the app's — there
- * is no per-window cursor selection to set, so the previous cursor
- * reported back is always NULL. */
+/* SetCursor / GetCursor — tracks the active HCURSOR handle and forwards
+ * standard IDC_* / custom cursor shapes to the compositor via
+ * SYS_GDI_SET_CURSOR (174), returning the previous HCURSOR. */
 __declspec(dllexport) HCURSOR __stdcall SetCursor(HCURSOR cursor)
 {
-    (void)cursor;
-    return (HCURSOR)0;
+    const unsigned next_id = (unsigned)(unsigned long)cursor;
+    const unsigned prev_id = user32_32_cursor_set_state(&s_cursor_state, next_id);
+    const unsigned shape = user32_32_cursor_to_gdi_shape(next_id);
+    (void)duet_syscall1(SYS_GDI_SET_CURSOR, shape);
+    return (HCURSOR)(unsigned long)prev_id;
+}
+
+__declspec(dllexport) HCURSOR __stdcall GetCursor(void)
+{
+    return (HCURSOR)(unsigned long)user32_32_cursor_get_state(&s_cursor_state);
 }
 
 /* ------------------------------------------------------------------
@@ -1112,3 +1613,4 @@ __declspec(dllexport) INT __stdcall LoadStringA(HINSTANCE inst, UINT id, char* b
     buf[i] = 0;
     return i;
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

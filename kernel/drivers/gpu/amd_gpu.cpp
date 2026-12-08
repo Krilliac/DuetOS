@@ -41,6 +41,7 @@ void* g_mmio_regs = nullptr;
 u64 g_mmio_phys = 0;
 u64 g_mmio_bytes = 0;
 AmdBar5Owner g_mmio_owner = {};
+AmdBar5Owner g_bringup_owner = {};
 bool g_brought_up = false;
 bool g_cp_microcode_loaded = false;
 bool g_amd_safe_mode = false;
@@ -51,6 +52,9 @@ AmdIpResolvedBases g_ip_resolved = {};
 // success. On failure the buffer is freed before this slot is
 // touched and `.virt == nullptr` remains the live state.
 mm::DmaBuffer g_cp_ring = {};
+Pm4RingBuffer g_pm4_ring = {};
+AmdCommandRingState g_cmd_ring_state = {};
+u32 g_last_fence_wptr = 0u;
 
 constexpr u64 kAmdMaxPhysAddr = 1ULL << 52u;
 
@@ -64,6 +68,78 @@ bool MatchesBar5Owner(const GpuInfo& g)
 {
     return g_mmio_owner.valid && g_mmio_owner.bus == g.bus && g_mmio_owner.device == g.device &&
            g_mmio_owner.function == g.function && g_mmio_owner.device_id == g.device_id;
+}
+
+bool MatchesBringupOwner(const GpuInfo& g)
+{
+    return g_bringup_owner.valid && g_bringup_owner.bus == g.bus && g_bringup_owner.device == g.device &&
+           g_bringup_owner.function == g.function && g_bringup_owner.device_id == g.device_id;
+}
+
+bool IpBasesMatchDevice(const AmdIpResolvedBases& bases, const GpuInfo& g, AmdAsicGen asic)
+{
+    if (!bases.valid)
+        return false;
+    if (bases.chip_id == g.device_id)
+        return true;
+    const AmdIpGfxGen asic_ip_gen = AmdIpGfxGenFromAsicGen(asic);
+    return asic_ip_gen != AmdIpGfxGen::Unknown && bases.gfx_gen == asic_ip_gen;
+}
+
+void SyncRingRptrAndFence(u32 hw_rptr)
+{
+    if (!g_pm4_ring.IsInitialized() || hw_rptr == 0xFFFFFFFFu)
+        return;
+
+    const u32 mask = g_pm4_ring.RingMask();
+    const u32 old_rptr = g_pm4_ring.Rptr();
+    const u32 old_used = g_pm4_ring.UsedDwords();
+    const u32 new_rptr = hw_rptr & mask;
+    const u32 advance = (new_rptr - old_rptr) & mask;
+
+    g_pm4_ring.SetRptr(new_rptr);
+    g_cmd_ring_state.rptr_shadow = new_rptr;
+
+    if (g_cmd_ring_state.submitted_fence_seq > g_cmd_ring_state.completed_fence_seq)
+    {
+        const u32 dist_to_fence = (g_last_fence_wptr - old_rptr) & mask;
+        if ((old_used > 0u && advance <= old_used && advance >= dist_to_fence) || g_pm4_ring.UsedDwords() == 0u)
+        {
+            g_cmd_ring_state.completed_fence_seq = g_cmd_ring_state.submitted_fence_seq;
+        }
+    }
+}
+
+::duetos::core::Result<AmdAsicGen> ValidateLiveCpSubmitGate(const GpuInfo& g, const MmioOps* ops)
+{
+    // P0 CRITICAL SAFETY GATE #1: hardware safe mode (`nomodeset` / `hw-safe=1`).
+    if (IsSafeMode())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    // P0 CRITICAL SAFETY GATE #2: fail-closed vendor & ASIC generation gate.
+    // ONLY verified GFX9 / GFX10 / GFX10.3 parts may ever touch CP_RB0 MMIO.
+    if (g.vendor_id != 0u && g.vendor_id != kVendorAmd)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    const AmdAsicGen asic = AmdClassifyAsic(g.device_id);
+    if (!AmdAsicSupportsLegacyCpRb0(asic))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (!g_brought_up || g_cp_ring.virt == nullptr || !g_pm4_ring.IsInitialized() || !MatchesBringupOwner(g))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    if (ops != nullptr)
+    {
+        if (ops->read32 == nullptr || ops->write32 == nullptr || !g.mmio_live)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    }
+    else
+    {
+        if (g_mmio_regs == nullptr || !g.mmio_live || !MatchesBar5Owner(g))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    }
+
+    return asic;
 }
 
 u32 Mmio32Window(void* base, u64 bytes, u64 offset)
@@ -532,7 +608,43 @@ void Probe(GpuInfo& g)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
+    const auto ring_init = g_pm4_ring.Init(static_cast<u32*>(g_cp_ring.virt), static_cast<u32>(kAmdCpRingDwords));
+    if (!ring_init.has_value())
+    {
+        reg_write(kAmdRegCpRb0Cntl, 0u);
+        mm::FreeDmaCoherent(g_cp_ring);
+        g_cp_ring = {};
+        return ::duetos::core::Err{ring_init.error()};
+    }
+
     g_brought_up = true;
+    g_bringup_owner = AmdBar5Owner{true, g.bus, g.device, g.function, g.device_id};
+    g_last_fence_wptr = 0u;
+    g_cmd_ring_state = {};
+    g_cmd_ring_state.active = true;
+    g_cmd_ring_state.asic_gen = asic;
+    g_cmd_ring_state.device_id = g.device_id;
+    g_cmd_ring_state.cp_ring_phys = g_cp_ring.phys;
+    g_cmd_ring_state.cp_ring_dwords = static_cast<u32>(kAmdCpRingDwords);
+    g_cmd_ring_state.wptr_shadow = 0u;
+    g_cmd_ring_state.rptr_shadow = (rb_rptr != 0xFFFFFFFFu) ? (rb_rptr & g_pm4_ring.RingMask()) : 0u;
+    g_cmd_ring_state.sdma_plan.valid = true;
+    g_cmd_ring_state.sdma_plan.doorbell_live_allowed = true;
+    g_cmd_ring_state.sdma_plan.version = AmdSdmaVersionForAsic(asic);
+    g_cmd_ring_state.sdma_plan.instance_count = 1u;
+    g_cmd_ring_state.sdma_plan.max_copy_bytes = SdmaMaxCopyBytes(g_cmd_ring_state.sdma_plan.version);
+    g_cmd_ring_state.sdma_plan.sdma0_base_dword = 0u;
+    if (IpBasesMatchDevice(g_ip_resolved, g, asic) && g_ip_resolved.sdma_count > 0u && g_ip_resolved.sdma[0].present)
+    {
+        g_cmd_ring_state.sdma_plan.instance_count = g_ip_resolved.sdma_count;
+        g_cmd_ring_state.sdma_plan.sdma0_base_dword = g_ip_resolved.sdma[0].base_addr[0];
+        if (g_ip_resolved.sdma[0].major >= 6u)
+        {
+            g_cmd_ring_state.sdma_plan.version = AmdSdmaVersion::V6;
+            g_cmd_ring_state.sdma_plan.max_copy_bytes = kSdmaV6CopyMaxBytes;
+        }
+    }
+
     arch::SerialWrite("[gpu/amd/cp] registers programmed phys=");
     arch::SerialWriteHex(g_cp_ring.phys);
     arch::SerialWrite(" cntl=");
@@ -550,6 +662,7 @@ void Probe(GpuInfo& g)
         {
             const auto ucode = AmdCpLoadMicrocode(MmioRegs());
             g_cp_microcode_loaded = ucode.has_value();
+            g_cmd_ring_state.microcode_loaded = g_cp_microcode_loaded;
         }
     }
     else
@@ -571,10 +684,281 @@ void* MmioRegs()
     return g_mmio_regs;
 }
 
+AmdCommandRingState GetCommandRingState()
+{
+    return g_cmd_ring_state;
+}
+
+::duetos::core::Result<void> SubmitPm4Fence(const GpuInfo& g, u64 fence_gpu_va, u64 fence_value, u64* out_seq,
+                                            const MmioOps* ops)
+{
+    if (out_seq != nullptr)
+        *out_seq = 0u;
+
+    const auto gate = ValidateLiveCpSubmitGate(g, ops);
+    if (!gate.has_value())
+        return ::duetos::core::Err{gate.error()};
+
+    if (fence_gpu_va == 0u || (fence_gpu_va & 0x7ULL) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const bool use_ops = (ops != nullptr);
+    auto reg_read = [ops, use_ops](u64 offset) -> u32
+    {
+        if (use_ops)
+            return ops->read32(ops->ctx, offset);
+        return Mmio32(offset);
+    };
+    auto reg_write = [ops, use_ops](u64 offset, u32 value)
+    {
+        if (use_ops)
+        {
+            ops->write32(ops->ctx, offset, value);
+            return;
+        }
+        Mmio32Write(offset, value);
+    };
+
+    SyncRingRptrAndFence(reg_read(kAmdRegCpRb0Rptr));
+
+    // Encode 7-dword 64-bit EOP PM4_RELEASE_MEM + 1-dword PM4_NOP alignment pad
+    // atomically into the wrap-safe CP ring buffer.
+    const Pm4ReleaseMemPacket rel = EncodePm4ReleaseMem(AmdIpGfxGenFromAsicGen(gate.value()), fence_gpu_va, fence_value,
+                                                        /*is_64bit=*/true, /*send_eop_irq=*/true);
+    u32 bundle[8] = {};
+    for (u32 i = 0u; i < 7u; ++i)
+        bundle[i] = rel.dw[i];
+    bundle[7] = EncodePm4Nop();
+
+    const auto emit_res = g_pm4_ring.EmitRaw(bundle, 8u);
+    if (!emit_res.has_value())
+        return ::duetos::core::Err{emit_res.error()};
+
+    const u32 new_wptr = g_pm4_ring.Wptr();
+    mm::DmaSyncForDevice(g_cp_ring, 0u, kAmdCpRingBytes);
+    reg_write(kAmdRegCpRb0Wptr, new_wptr);
+
+    ++g_cmd_ring_state.submitted_fence_seq;
+    g_last_fence_wptr = new_wptr;
+    g_cmd_ring_state.wptr_shadow = new_wptr;
+    g_cmd_ring_state.wrap_pad_dwords = g_pm4_ring.WrapPadDwords();
+    if (out_seq != nullptr)
+        *out_seq = g_cmd_ring_state.submitted_fence_seq;
+    return {};
+}
+
+::duetos::core::Result<void> SubmitPm4WriteCookie(const GpuInfo& g, u64 dst_gpu_va, u32 cookie, const MmioOps* ops)
+{
+    const auto gate = ValidateLiveCpSubmitGate(g, ops);
+    if (!gate.has_value())
+        return ::duetos::core::Err{gate.error()};
+
+    if (dst_gpu_va == 0u || (dst_gpu_va & 0x3ULL) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const bool use_ops = (ops != nullptr);
+    auto reg_read = [ops, use_ops](u64 offset) -> u32
+    {
+        if (use_ops)
+            return ops->read32(ops->ctx, offset);
+        return Mmio32(offset);
+    };
+    auto reg_write = [ops, use_ops](u64 offset, u32 value)
+    {
+        if (use_ops)
+        {
+            ops->write32(ops->ctx, offset, value);
+            return;
+        }
+        Mmio32Write(offset, value);
+    };
+
+    SyncRingRptrAndFence(reg_read(kAmdRegCpRb0Rptr));
+
+    const WriteDataPacket pkt = EncodePm4WriteData(dst_gpu_va, cookie);
+    const auto emit_res = g_pm4_ring.EmitRaw(pkt.dw, 5u);
+    if (!emit_res.has_value())
+        return ::duetos::core::Err{emit_res.error()};
+
+    const u32 new_wptr = g_pm4_ring.Wptr();
+    mm::DmaSyncForDevice(g_cp_ring, 0u, kAmdCpRingBytes);
+    reg_write(kAmdRegCpRb0Wptr, new_wptr);
+
+    g_cmd_ring_state.wptr_shadow = new_wptr;
+    g_cmd_ring_state.wrap_pad_dwords = g_pm4_ring.WrapPadDwords();
+    return {};
+}
+
+::duetos::core::Result<void> BuildSdmaLinearCopyPlan(const GpuInfo& g, u64 src_va, u64 dst_va, u32 bytes, u64 fence_va,
+                                                     u64 fence_val, u32* out_dwords, u32 cap, u32* out_count)
+{
+    if (out_count != nullptr)
+        *out_count = 0u;
+    if (out_dwords == nullptr || out_count == nullptr || bytes == 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (fence_va == 0u || (fence_va & 0x3ULL) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const bool fence_64 = (fence_val > 0xFFFFFFFFULL);
+    if (fence_64 && fence_va > (~0ULL - 4ULL))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+
+    const u64 bytes64 = static_cast<u64>(bytes);
+    if (bytes64 > (~0ULL - src_va) || bytes64 > (~0ULL - dst_va))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+
+    if (g.vendor_id != 0u && g.vendor_id != kVendorAmd)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    const AmdAsicGen asic = AmdClassifyAsic(g.device_id);
+    AmdSdmaVersion ver = AmdSdmaVersion::V5;
+    if (IpBasesMatchDevice(g_ip_resolved, g, asic) && g_ip_resolved.sdma_count > 0u && g_ip_resolved.sdma[0].present)
+    {
+        if (g_ip_resolved.sdma[0].major >= 6u)
+            ver = AmdSdmaVersion::V6;
+        else if (g_ip_resolved.sdma[0].major >= 4u)
+            ver = AmdSdmaVersion::V5;
+        else
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+    else if (asic == AmdAsicGen::Gfx11 || asic == AmdAsicGen::Gfx12)
+    {
+        ver = AmdSdmaVersion::V6;
+    }
+    else if (asic == AmdAsicGen::Gfx9 || asic == AmdAsicGen::Gfx10 || asic == AmdAsicGen::Gfx10_3)
+    {
+        ver = AmdSdmaVersion::V5;
+    }
+    else
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+
+    const u32 max_chunk = SdmaMaxCopyBytes(ver);
+    const u32 copy_chunks = ((bytes - 1u) / max_chunk) + 1u;
+    const u32 fence_dwords = fence_64 ? 8u : 4u;
+    const u32 needed_dwords = (copy_chunks * 7u) + fence_dwords;
+    if (needed_dwords > cap)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+
+    u32 pos = 0u;
+    u32 remaining = bytes;
+    u64 cur_src = src_va;
+    u64 cur_dst = dst_va;
+    while (remaining > 0u)
+    {
+        const u32 chunk = (remaining > max_chunk) ? max_chunk : remaining;
+        const auto copy_pkt = EncodeSdmaCopyLinear(ver, cur_src, cur_dst, chunk);
+        if (!copy_pkt.has_value())
+            return ::duetos::core::Err{copy_pkt.error()};
+        for (u32 i = 0u; i < 7u; ++i)
+            out_dwords[pos++] = copy_pkt.value().dw[i];
+        cur_src += static_cast<u64>(chunk);
+        cur_dst += static_cast<u64>(chunk);
+        remaining -= chunk;
+    }
+
+    if (fence_64)
+    {
+        const SdmaFencePacket hi_pkt =
+            EncodeSdmaFence(fence_va + 4ULL, static_cast<u32>((fence_val >> 32u) & 0xFFFFFFFFULL));
+        for (u32 i = 0u; i < 4u; ++i)
+            out_dwords[pos++] = hi_pkt.dw[i];
+    }
+    const SdmaFencePacket lo_pkt = EncodeSdmaFence(fence_va, static_cast<u32>(fence_val & 0xFFFFFFFFULL));
+    for (u32 i = 0u; i < 4u; ++i)
+        out_dwords[pos++] = lo_pkt.dw[i];
+
+    *out_count = pos;
+    return {};
+}
+
+::duetos::core::Result<void> QueryRingPlanFromIpDiscovery(const GpuInfo& g, AmdRingPlanSummary* out)
+{
+    if (out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    *out = {};
+    const bool is_amd = (g.vendor_id == 0u || g.vendor_id == kVendorAmd);
+    const AmdAsicGen asic = is_amd ? AmdClassifyAsic(g.device_id) : AmdAsicGen::Unknown;
+
+    out->asic_gen = asic;
+    out->ip_gfx_gen = AmdIpGfxGenFromAsicGen(asic);
+    out->firmware_path = AmdCpFirmwarePathForAsic(asic);
+    out->sdma_version = AmdSdmaVersionForAsic(asic);
+    out->safe_mode_active = IsSafeMode();
+
+    const bool is_psp_gen = (asic == AmdAsicGen::Gfx11 || asic == AmdAsicGen::Gfx12);
+    if (out->safe_mode_active)
+    {
+        out->bringup_mode = AmdRingBringupMode::SafeModeBlocked;
+        out->legacy_cp_rb0_allowed = false;
+        out->psp_gated_ip_discovery = is_psp_gen;
+    }
+    else if (AmdAsicSupportsLegacyCpRb0(asic))
+    {
+        out->bringup_mode = AmdRingBringupMode::LegacyCpRb0;
+        out->legacy_cp_rb0_allowed = true;
+        out->psp_gated_ip_discovery = false;
+    }
+    else if (is_psp_gen)
+    {
+        out->bringup_mode = AmdRingBringupMode::PspGatedIpDiscovery;
+        out->legacy_cp_rb0_allowed = false;
+        out->psp_gated_ip_discovery = true;
+    }
+    else
+    {
+        out->bringup_mode = AmdRingBringupMode::Unsupported;
+        out->legacy_cp_rb0_allowed = false;
+        out->psp_gated_ip_discovery = false;
+    }
+
+    if (IpBasesMatchDevice(g_ip_resolved, g, asic))
+    {
+        out->ip_discovery_valid = true;
+        if (g_ip_resolved.gfx_gen != AmdIpGfxGen::Unknown)
+            out->ip_gfx_gen = g_ip_resolved.gfx_gen;
+
+        if (g_ip_resolved.gc.present)
+        {
+            out->gc_major = g_ip_resolved.gc.major;
+            out->gc_minor = g_ip_resolved.gc.minor;
+            out->gc_rev = g_ip_resolved.gc.rev;
+            u64 gc_off = 0u;
+            if (ResolveIpRegisterByteOffset(g_ip_resolved.gc, 0u, 0u, g_ip_resolved.mmio_size, &gc_off).has_value())
+            {
+                out->gc_base_valid = true;
+                out->gc_seg0_byte_offset = gc_off;
+            }
+        }
+
+        if (g_ip_resolved.sdma_count > 0u && g_ip_resolved.sdma[0].present)
+        {
+            out->sdma_count = g_ip_resolved.sdma_count;
+            out->sdma_major = g_ip_resolved.sdma[0].major;
+            out->sdma_minor = g_ip_resolved.sdma[0].minor;
+            out->sdma_version = (g_ip_resolved.sdma[0].major >= 6u) ? AmdSdmaVersion::V6 : AmdSdmaVersion::V5;
+            u64 sdma_off = 0u;
+            if (ResolveIpRegisterByteOffset(g_ip_resolved.sdma[0], 0u, 0u, g_ip_resolved.mmio_size, &sdma_off)
+                    .has_value())
+            {
+                out->sdma_base_valid = true;
+                out->sdma0_seg0_byte_offset = sdma_off;
+            }
+        }
+    }
+
+    return {};
+}
+
 u32 AmdCpWriteDataProbe(u32 cookie)
 {
-    if (!g_brought_up || !g_cp_microcode_loaded || g_cp_ring.virt == nullptr || g_mmio_regs == nullptr)
+    if (IsSafeMode() || !g_brought_up || !g_cp_microcode_loaded || g_cp_ring.virt == nullptr ||
+        !g_pm4_ring.IsInitialized() || g_mmio_regs == nullptr || !AmdAsicSupportsLegacyCpRb0(g_cmd_ring_state.asic_gen))
+    {
         return kAmdCpProbeFailure;
+    }
 
     auto scratch_result = mm::AllocDmaCoherent(mm::kPageSize, mm::Zone::Dma32);
     if (!scratch_result.has_value())
@@ -586,9 +970,7 @@ u32 AmdCpWriteDataProbe(u32 cookie)
     auto* scratch_word = static_cast<volatile u32*>(scratch.virt);
     *scratch_word = kAmdCpProbeSentinel;
 
-    u32* ring = static_cast<u32*>(g_cp_ring.virt);
-    const u32 ring_dwords = static_cast<u32>(kAmdCpRingDwords);
-    const u32 ring_mask = ring_dwords - 1u;
+    const u32 ring_mask = g_pm4_ring.RingMask();
     const u32 current_wptr_raw = Mmio32(kAmdRegCpRb0Wptr);
     if (current_wptr_raw == kAmdCpProbeFailure)
     {
@@ -596,24 +978,20 @@ u32 AmdCpWriteDataProbe(u32 cookie)
         mm::FreeDmaCoherent(scratch);
         return kAmdCpProbeFailure;
     }
-    const u32 current_wptr = current_wptr_raw & ring_mask;
-    u32 packet_offset = current_wptr;
-    constexpr u32 kPacketDwords = sizeof(WriteDataPacket) / sizeof(u32);
-    static_assert(kPacketDwords == 5, "WRITE_DATA probe packet size");
+    g_pm4_ring.SetWptr(current_wptr_raw & ring_mask);
+    SyncRingRptrAndFence(Mmio32(kAmdRegCpRb0Rptr));
 
-    if (packet_offset + kPacketDwords > ring_dwords)
+    const WriteDataPacket packet = EncodePm4WriteData(scratch.phys, cookie);
+    const auto emit_res = g_pm4_ring.EmitRaw(packet.dw, 5u);
+    if (!emit_res.has_value())
     {
-        // A type-3 NOP is one dword. Pad to the end so the CP can wrap
-        // without decoding the tail of a split WRITE_DATA packet.
-        while (packet_offset < ring_dwords)
-            ring[packet_offset++] = EncodePacket3(kPacket3Nop, 0);
-        packet_offset = 0;
+        KLOG_WARN("drivers/gpu/amd", "CP PM4 WRITE_DATA ring emit failed");
+        mm::FreeDmaCoherent(scratch);
+        return kAmdCpProbeFailure;
     }
-
-    const WriteDataPacket packet = EncodeWriteData(scratch.phys, cookie);
-    for (u32 i = 0; i < kPacketDwords; ++i)
-        ring[packet_offset + i] = packet.dw[i];
-    const u32 new_wptr = (packet_offset + kPacketDwords) & ring_mask;
+    const u32 new_wptr = g_pm4_ring.Wptr();
+    g_cmd_ring_state.wptr_shadow = new_wptr;
+    g_cmd_ring_state.wrap_pad_dwords = g_pm4_ring.WrapPadDwords();
 
     // Publish the scratch sentinel before the ring packet, then publish
     // the packet before the MMIO doorbell. The ring and scratch are both
@@ -627,11 +1005,16 @@ u32 AmdCpWriteDataProbe(u32 cookie)
     u32 observed_rptr = kAmdCpProbeFailure;
     for (u32 iter = 0; iter < kAmdCpProbeIterationCap; ++iter)
     {
-        observed_rptr = Mmio32(kAmdRegCpRb0Rptr) & ring_mask;
-        if (observed_rptr == new_wptr)
+        const u32 rptr_raw = Mmio32(kAmdRegCpRb0Rptr);
+        if (rptr_raw != kAmdCpProbeFailure)
         {
-            ring_advanced = true;
-            break;
+            observed_rptr = rptr_raw & ring_mask;
+            SyncRingRptrAndFence(observed_rptr);
+            if (observed_rptr == new_wptr)
+            {
+                ring_advanced = true;
+                break;
+            }
         }
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("pause" ::: "memory");
@@ -748,6 +1131,10 @@ void ResetStateForTest()
     g_mmio_phys = 0u;
     g_mmio_bytes = 0u;
     g_mmio_owner = {};
+    g_bringup_owner = {};
+    g_pm4_ring.Reset();
+    g_cmd_ring_state = {};
+    g_last_fence_wptr = 0u;
     g_brought_up = false;
     g_cp_microcode_loaded = false;
     g_amd_safe_mode = false;

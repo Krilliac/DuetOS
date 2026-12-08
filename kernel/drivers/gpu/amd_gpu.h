@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drivers/gpu/amd_cp_ucode.h"
+#include "drivers/gpu/amd_gpu_cmds.h"
 #include "drivers/gpu/amd_ip_discovery.h"
 #include "drivers/gpu/gpu.h"
 #include "util/result.h"
@@ -217,6 +219,110 @@ bool IsBroughtUp();
 /// or nullptr if Probe didn't map it. Used by the CP firmware and
 /// PM4 probe paths without re-running PCI BAR queries.
 void* MmioRegs();
+
+/// Active SDMA staging ring plan derived from ASIC classification and
+/// (when present) IP Discovery. Live SDMA MMIO doorbell kicks stay gated
+/// on brought-up verified GFX9/GFX10/GFX10.3.
+struct AmdSdmaStagingPlan
+{
+    bool valid;
+    bool doorbell_live_allowed; // true ONLY on brought-up verified GFX9/GFX10/GFX10.3
+    AmdSdmaVersion version;     // V5 (GFX9/GFX10/GFX10.3) or V6 (GFX11/GFX12)
+    u8 instance_count;          // SDMA engine count (IP Discovery or 1 default on verified legacy)
+    u32 max_copy_bytes;         // kSdmaV5CopyMaxBytes (4 MiB) or kSdmaV6CopyMaxBytes (1 GiB)
+    u64 sdma0_base_dword;       // IP Discovery SDMA0 segment 0 dword base (0 if unavailable)
+};
+
+/// Live driver-level CP command ring, fence sequence, and SDMA staging state.
+struct AmdCommandRingState
+{
+    bool active;                  // true iff Bringup succeeded and CP ring is live
+    bool microcode_loaded;        // true iff direct PFP/CE/ME ucode upload succeeded
+    AmdAsicGen asic_gen;          // brought-up ASIC generation (Unknown if inactive)
+    u16 device_id;                // brought-up PCI device ID
+    u64 cp_ring_phys;             // DMA physical base of CP_RB0 ring (0 if inactive)
+    u32 cp_ring_dwords;           // ring capacity in dwords (kAmdCpRingDwords when active)
+    u32 wptr_shadow;              // last submitted WPTR (dword index within ring)
+    u32 rptr_shadow;              // last observed RPTR (dword index within ring)
+    u32 wrap_pad_dwords;          // cumulative PM4 NOP dwords inserted on ring wrap
+    u64 submitted_fence_seq;      // monotonic fence sequence last submitted via SubmitPm4Fence
+    u64 completed_fence_seq;      // last observed completed fence sequence
+    AmdSdmaStagingPlan sdma_plan; // active SDMA staging ring plan
+};
+
+/// Bring-up policy classification returned by `QueryRingPlanFromIpDiscovery`.
+enum class AmdRingBringupMode : u8
+{
+    Unsupported = 0,     // PreGfx9 / Unknown / non-AMD
+    SafeModeBlocked,     // SafeMode (`nomodeset`/`hw-safe=1`) active
+    LegacyCpRb0,         // Verified GFX9 / GFX10 / GFX10.3 direct CP_RB0 bring-up
+    PspGatedIpDiscovery, // GFX11 / GFX12: PSP-mediated, fail-closed until [hw-probe] recon
+};
+
+/// Read-only diagnostic summary combining `LastResolvedIpBases()` with ASIC
+/// classification.
+struct AmdRingPlanSummary
+{
+    AmdAsicGen asic_gen;
+    AmdIpGfxGen ip_gfx_gen;
+    AmdRingBringupMode bringup_mode;
+    AmdCpFirmwarePath firmware_path;
+    AmdSdmaVersion sdma_version;
+    bool safe_mode_active;
+    bool legacy_cp_rb0_allowed;
+    bool psp_gated_ip_discovery;
+    bool ip_discovery_valid;
+    bool gc_base_valid;
+    bool sdma_base_valid;
+    u8 gc_major;
+    u8 gc_minor;
+    u8 gc_rev;
+    u8 sdma_major;
+    u8 sdma_minor;
+    u8 sdma_count;
+    u64 gc_seg0_byte_offset;
+    u64 sdma0_seg0_byte_offset;
+};
+
+/// Return a snapshot of the live CP command ring state, WPTR/RPTR shadow,
+/// monotonic fence sequences, and active SDMA staging ring plan.
+AmdCommandRingState GetCommandRingState();
+
+/// Encode a 64-bit EOP `PM4_RELEASE_MEM` + trailing `PM4_NOP` padding into the
+/// brought-up CP ring via `amd_gpu_cmds`, advance `mmCP_RB0_WPTR` through
+/// `ops` (or BAR5), and return the monotonic fence sequence in `*out_seq`.
+///
+/// P0 SAFETY GATE (fail-closed): returns `ErrorCode::Unsupported` with ZERO
+/// DMA allocations and ZERO MMIO reads/writes on GFX11, GFX12 (RX 9060 XT /
+/// RX 9070), PreGfx9, Unknown, and SafeMode.
+::duetos::core::Result<void> SubmitPm4Fence(const GpuInfo& g, u64 fence_gpu_va, u64 fence_value, u64* out_seq,
+                                            const MmioOps* ops = nullptr);
+
+/// Encode a `PM4_WRITE_DATA` packet via `amd_gpu_cmds` and submit it through
+/// the brought-up CP ring, advancing `mmCP_RB0_WPTR` through `ops` (or BAR5).
+///
+/// P0 SAFETY GATE (fail-closed): returns `ErrorCode::Unsupported` with ZERO
+/// DMA allocations and ZERO MMIO reads/writes on GFX11, GFX12 (RX 9060 XT /
+/// RX 9070), PreGfx9, Unknown, and SafeMode.
+::duetos::core::Result<void> SubmitPm4WriteCookie(const GpuInfo& g, u64 dst_gpu_va, u32 cookie,
+                                                  const MmioOps* ops = nullptr);
+
+/// Build a pure, validated SDMA linear-copy + SDMA fence command plan in
+/// `out_dwords[0..cap-1]`, selecting SDMA v5 (22-bit / 4 MiB chunk limit on
+/// GFX9/GFX10/GFX10.3) vs SDMA v6 (30-bit / 1 GiB chunk limit on GFX11/GFX12)
+/// from ASIC classification and (when matching) IP Discovery.
+///
+/// Pure encoding + validation: ZERO MMIO reads/writes and ZERO DMA allocations.
+/// Live SDMA MMIO doorbell kicks stay gated on brought-up verified
+/// GFX9/GFX10/GFX10.3.
+::duetos::core::Result<void> BuildSdmaLinearCopyPlan(const GpuInfo& g, u64 src_va, u64 dst_va, u32 bytes, u64 fence_va,
+                                                     u64 fence_val, u32* out_dwords, u32 cap, u32* out_count);
+
+/// Read-only diagnostic combining `LastResolvedIpBases()` with ASIC
+/// classification to report whether dynamic GC/SDMA bases are valid and
+/// whether legacy CP_RB0 or PSP-gated IP-Discovery bring-up applies.
+/// Pure read-only: ZERO MMIO reads/writes and ZERO DMA allocations.
+::duetos::core::Result<void> QueryRingPlanFromIpDiscovery(const GpuInfo& g, AmdRingPlanSummary* out);
 
 /// Submit one PM4 PACKET3(WRITE_DATA) through CP_RB0 and read the
 /// cookie back from a temporary Zone::Dma32 scratch page. Returns

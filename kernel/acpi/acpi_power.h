@@ -369,6 +369,36 @@ constexpr AcpiPowerActionKind AcpiMapEcEventToPowerAction(EcQueryEventKind kind)
     return AcpiPowerActionKind::None;
 }
 
+// Bit positions intentionally match duetos::power::kS0ixWake* constants so
+// EC `_Qxx` wake causes route directly into S0ix wake-source matching.
+inline constexpr u32 kAcpiPowerWakeNone = 0u;
+inline constexpr u32 kAcpiPowerWakeRtc = 1u << 0;
+inline constexpr u32 kAcpiPowerWakePowerButton = 1u << 1;
+inline constexpr u32 kAcpiPowerWakeLid = 1u << 2;
+inline constexpr u32 kAcpiPowerWakeKeyboardHid = 1u << 3;
+inline constexpr u32 kAcpiPowerWakeNetworkWol = 1u << 4;
+inline constexpr u32 kAcpiPowerWakeEcQuery = 1u << 5;
+
+constexpr u32 AcpiEcEventToWakeSourceMask(EcQueryEventKind kind)
+{
+    switch (kind)
+    {
+    case EcQueryEventKind::LidStateChange:
+        return kAcpiPowerWakeLid | kAcpiPowerWakeEcQuery;
+    case EcQueryEventKind::Hotkey:
+        return kAcpiPowerWakeKeyboardHid | kAcpiPowerWakeEcQuery;
+    case EcQueryEventKind::BatteryThreshold:
+    case EcQueryEventKind::AcAdapterChange:
+    case EcQueryEventKind::ThermalTrip:
+        return kAcpiPowerWakeEcQuery;
+    case EcQueryEventKind::BrightnessUp:
+    case EcQueryEventKind::BrightnessDown:
+    case EcQueryEventKind::Unknown:
+        break;
+    }
+    return kAcpiPowerWakeNone;
+}
+
 struct AcpiPowerEventRoutingStats
 {
     u64 total_routed = 0ULL;
@@ -382,6 +412,9 @@ struct AcpiPowerEventRoutingStats
     u64 unknown_events = 0ULL;
     u8 last_query_code = 0u;
     AcpiPowerActionKind last_action = AcpiPowerActionKind::None;
+    u64 wake_causes_signaled = 0ULL;
+    u32 last_wake_mask = kAcpiPowerWakeNone;
+    u8 last_wake_query_code = 0u;
 };
 
 struct AcpiPowerRouteCallbacks
@@ -393,6 +426,7 @@ struct AcpiPowerRouteCallbacks
     void (*on_brightness)(i32 delta_steps, u8 query_code, void* ctx) = nullptr;
     void (*on_hotkey)(u8 query_code, void* ctx) = nullptr;
     void* ctx = nullptr;
+    void (*on_wake_cause)(u8 query_code, u32 wake_source_mask, void* ctx) = nullptr;
 };
 
 /// Pure freestanding router mapping an EC `_Qxx` event into an ACPI power
@@ -487,6 +521,21 @@ inline AcpiPowerActionKind AcpiPowerRouteEcEvent(const EcQueryEvent& ev, AcpiPow
         }
         break;
     }
+
+    const u32 wake_mask = AcpiEcEventToWakeSourceMask(ev.kind);
+    if (wake_mask != kAcpiPowerWakeNone)
+    {
+        if (stats != nullptr)
+        {
+            ++stats->wake_causes_signaled;
+            stats->last_wake_mask = wake_mask;
+            stats->last_wake_query_code = ev.query_code;
+        }
+        if (callbacks != nullptr && callbacks->on_wake_cause != nullptr)
+        {
+            callbacks->on_wake_cause(ev.query_code, wake_mask, callbacks->ctx);
+        }
+    }
     return action;
 }
 
@@ -496,6 +545,11 @@ inline AcpiPowerActionKind AcpiPowerRouteEcEvent(const EcQueryEvent& ev, AcpiPow
 bool AcpiPowerInstallEcRouting(const AcpiPowerRouteCallbacks* callbacks = nullptr);
 bool AcpiPowerUninstallEcRouting();
 AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats();
+
+/// Drain pending EC `_Qxx` queries (hardware CMD_QUERY when EC is present plus
+/// any queued router events) subject to storm protection and return the
+/// combined S0ix-compatible wake-source bitmask (`kAcpiPowerWake*`).
+u32 AcpiPowerDrainEcWakeSources(u32 max_events = 16u, u8* out_last_query_code = nullptr);
 
 #if defined(DUETOS_HOST_TEST)
 void AcpiPowerResetRoutingForHostTest();

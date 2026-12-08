@@ -131,6 +131,74 @@ const u8* GlyphRowsForByte(u8 ch) noexcept
     return kMissingGlyph5x7;
 }
 
+void RenderGlyph5x7(D2dRenderTarget& rt, const D2dRect& clip, const D2dBrush& brush, u8 ch, Fx16_16 gx0, Fx16_16 adv,
+                    Fx16_16 gy0, Fx16_16 glyph_h, i32 py_begin, i32 py_end, u32& glyphs_rendered) noexcept
+{
+    if (adv <= kFxZero)
+    {
+        return;
+    }
+    const Fx16_16 gx1 = FxAdd(gx0, adv);
+    i32 px_begin = FxFloorToInt(gx0);
+    i32 px_end = FxCeilToInt(gx1);
+    if (px_begin < clip.left)
+    {
+        px_begin = clip.left;
+    }
+    if (px_end > clip.right)
+    {
+        px_end = clip.right;
+    }
+    if (px_begin >= px_end)
+    {
+        return;
+    }
+
+    const u8* rows = GlyphRowsForByte(ch);
+    ++glyphs_rendered;
+
+    for (i32 py_i = py_begin; py_i < py_end; ++py_i)
+    {
+        const Fx16_16 py_center = FxAdd(FxFromInt(py_i), kFxHalf);
+        const i64 dy = static_cast<i64>(py_center) - static_cast<i64>(gy0);
+        if (dy < 0 || dy >= static_cast<i64>(glyph_h))
+        {
+            continue;
+        }
+        u32 row_idx = static_cast<u32>((dy * 7LL) / static_cast<i64>(glyph_h));
+        if (row_idx >= 7u)
+        {
+            row_idx = 6u;
+        }
+        const u32 row_bits = static_cast<u32>(rows[row_idx]);
+        if (row_bits == 0u)
+        {
+            continue;
+        }
+
+        for (i32 px_i = px_begin; px_i < px_end; ++px_i)
+        {
+            const Fx16_16 px_center = FxAdd(FxFromInt(px_i), kFxHalf);
+            const i64 dx = static_cast<i64>(px_center) - static_cast<i64>(gx0);
+            if (dx < 0 || dx >= static_cast<i64>(adv))
+            {
+                continue;
+            }
+            u32 col_idx = static_cast<u32>((dx * 5LL) / static_cast<i64>(adv));
+            if (col_idx >= 5u)
+            {
+                col_idx = 4u;
+            }
+            const u32 mask = 1u << (4u - col_idx);
+            if ((row_bits & mask) != 0u)
+            {
+                const u32 col = D2dSampleBrush(brush, px_center, py_center);
+                rt.BlendPixel(px_i, py_i, col, 255u);
+            }
+        }
+    }
+}
+
 bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRenderTarget& rt,
                        D2dBridgeScratch& scratch) noexcept
 {
@@ -142,6 +210,9 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
     {
         DWriteInitProportionalMetrics(scratch.font_metrics, cmd.p4);
     }
+
+    scratch.text_layout.SetTabStopWidth(cmd.tab_stop_width);
+    scratch.text_layout.SetTrimming(cmd.trimming, !cmd.disable_word_wrap);
 
     const char* text_ptr = list.text_pool + cmd.pool_offset;
     if (!scratch.text_layout.Layout(text_ptr, static_cast<u32>(cmd.pool_length), scratch.font_metrics, cmd.p2, cmd.p3,
@@ -159,6 +230,7 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
     const Fx16_16 origin_x = cmd.p0;
     const Fx16_16 origin_y = cmd.p1;
     const Fx16_16 glyph_h = (scratch.font_metrics.ascent > kFxOne) ? scratch.font_metrics.ascent : kFxOne;
+    const Fx16_16 dot_adv = scratch.font_metrics.GlyphAdvance(static_cast<u8>('.'));
 
     for (u32 li = 0u; li < scratch.text_layout.line_count; ++li)
     {
@@ -190,73 +262,19 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
             {
                 continue;
             }
-
             const Fx16_16 adv = scratch.text_layout.glyph_advance[idx];
-            if (adv <= kFxZero)
-            {
-                continue;
-            }
-
             const Fx16_16 gx0 = FxAdd(origin_x, scratch.text_layout.glyph_x[idx]);
-            const Fx16_16 gx1 = FxAdd(gx0, adv);
+            RenderGlyph5x7(rt, clip, cmd.brush, ch, gx0, adv, gy0, glyph_h, py_begin, py_end, scratch.glyphs_rendered);
+        }
 
-            i32 px_begin = FxFloorToInt(gx0);
-            i32 px_end = FxCeilToInt(gx1);
-            if (px_begin < clip.left)
+        if (lm.has_ellipsis && dot_adv > kFxZero)
+        {
+            Fx16_16 ex = FxAdd(origin_x, lm.ellipsis_x);
+            for (u32 d = 0u; d < 3u; ++d)
             {
-                px_begin = clip.left;
-            }
-            if (px_end > clip.right)
-            {
-                px_end = clip.right;
-            }
-            if (px_begin >= px_end)
-            {
-                continue;
-            }
-
-            const u8* rows = GlyphRowsForByte(ch);
-            ++scratch.glyphs_rendered;
-
-            for (i32 py_i = py_begin; py_i < py_end; ++py_i)
-            {
-                const Fx16_16 py_center = FxAdd(FxFromInt(py_i), kFxHalf);
-                const i64 dy = static_cast<i64>(py_center) - static_cast<i64>(gy0);
-                if (dy < 0 || dy >= static_cast<i64>(glyph_h))
-                {
-                    continue;
-                }
-                u32 row_idx = static_cast<u32>((dy * 7LL) / static_cast<i64>(glyph_h));
-                if (row_idx >= 7u)
-                {
-                    row_idx = 6u;
-                }
-                const u32 row_bits = static_cast<u32>(rows[row_idx]);
-                if (row_bits == 0u)
-                {
-                    continue;
-                }
-
-                for (i32 px_i = px_begin; px_i < px_end; ++px_i)
-                {
-                    const Fx16_16 px_center = FxAdd(FxFromInt(px_i), kFxHalf);
-                    const i64 dx = static_cast<i64>(px_center) - static_cast<i64>(gx0);
-                    if (dx < 0 || dx >= static_cast<i64>(adv))
-                    {
-                        continue;
-                    }
-                    u32 col_idx = static_cast<u32>((dx * 5LL) / static_cast<i64>(adv));
-                    if (col_idx >= 5u)
-                    {
-                        col_idx = 4u;
-                    }
-                    const u32 mask = 1u << (4u - col_idx);
-                    if ((row_bits & mask) != 0u)
-                    {
-                        const u32 col = D2dSampleBrush(cmd.brush, px_center, py_center);
-                        rt.BlendPixel(px_i, py_i, col, 255u);
-                    }
-                }
+                RenderGlyph5x7(rt, clip, cmd.brush, static_cast<u8>('.'), ex, dot_adv, gy0, glyph_h, py_begin, py_end,
+                               scratch.glyphs_rendered);
+                ex = FxAdd(ex, dot_adv);
             }
         }
     }
@@ -742,6 +760,12 @@ bool D2dCommandList::FillRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, const 
     return true;
 }
 
+bool D2dCommandList::FillRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h,
+                              const D2dRadialGradientBrush& radial_brush) noexcept
+{
+    return FillRect(x, y, w, h, radial_brush.ToBrush());
+}
+
 bool D2dCommandList::FillRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
                                      const D2dBrush& brush) noexcept
 {
@@ -844,7 +868,8 @@ bool D2dCommandList::FillPath(const D2dPathBuilder& path, const D2dBrush& brush,
 
 bool D2dCommandList::DrawText(const char* utf8_text, u32 text_len, Fx16_16 x, Fx16_16 y, Fx16_16 max_width,
                               Fx16_16 max_height, const D2dBrush& brush, Fx16_16 em_size, bool use_monospace,
-                              DWriteTextAlignment align) noexcept
+                              DWriteTextAlignment align, DWriteTrimmingGranularity trimming, Fx16_16 tab_stop_width,
+                              bool enable_word_wrap) noexcept
 {
     if (!in_draw)
     {
@@ -880,9 +905,22 @@ bool D2dCommandList::DrawText(const char* utf8_text, u32 text_len, Fx16_16 x, Fx
     c.pool_offset = static_cast<u16>(offset);
     c.pool_length = static_cast<u16>(text_len);
     c.text_align = align;
+    c.trimming = trimming;
+    c.tab_stop_width = tab_stop_width;
     c.monospace = use_monospace;
+    c.disable_word_wrap = !enable_word_wrap;
     last_error = D2dValidationError::Ok;
     return true;
+}
+
+bool D2dPushClipRect(D2dCommandList& list, D2dRect rect) noexcept
+{
+    return list.PushClip(rect);
+}
+
+bool D2dPopClipRect(D2dCommandList& list) noexcept
+{
+    return list.PopClip();
 }
 
 bool D2dCommandList::EndDraw() noexcept

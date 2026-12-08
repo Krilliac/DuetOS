@@ -333,6 +333,7 @@ struct ReThread
     u32 pc;
     u32 sp;
     u32 caps[2 * kReMaxGroups];
+    u32 loopSp[kReMaxLoopSlots];
 };
 
 // An active lookaround assertion frame on the VM's explicit assertion stack.
@@ -344,6 +345,7 @@ struct ReAssertFrame
     bool positive;
     bool prevBackward;
     u32 savedCaps[2 * kReMaxGroups];
+    u32 savedLoopSp[kReMaxLoopSlots];
 };
 
 ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, const char* input, u32 len, u32 startAt,
@@ -439,6 +441,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     {
                         stepBudget = 0;
                         timedOut = true;
+                        result.budgetExhausted = true;
                         return result;
                     }
                     --steps;
@@ -457,6 +460,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
         cur.sp = anchor;
         for (u32 i = 0; i < ncap; ++i)
             cur.caps[i] = kReNoCap;
+        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+            cur.loopSp[i] = kReNoCap;
         cur.caps[0] = anchor; // group-0 start
 
         bool advanceAnchor = false;
@@ -468,6 +473,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 // catastrophic-backtracking safety valve.
                 stepBudget = 0;
                 timedOut = true;
+                result.budgetExhausted = true;
                 return result;
             }
             --steps;
@@ -683,6 +689,7 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 {
                     stepBudget = 0;
                     timedOut = true;
+                    result.budgetExhausted = true;
                     return result;
                 }
                 steps -= cost;
@@ -765,12 +772,14 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
 
             case ReOp::Split:
                 // Follow x; push y to try on backtrack. The pushed thread
-                // copies the current caps so the alternative is isolated.
+                // copies the current caps and loop positions so the alternative
+                // is isolated.
                 if (stackTop >= kReMaxBacktrack)
                 {
                     // Backtrack stack full: bail this anchor safely.
                     fail = true;
                     advanceAnchor = true;
+                    result.budgetExhausted = true;
                     break;
                 }
                 {
@@ -779,6 +788,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     t.sp = cur.sp;
                     for (u32 i = 0; i < ncap; ++i)
                         t.caps[i] = cur.caps[i];
+                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                        t.loopSp[i] = cur.loopSp[i];
                 }
                 cur.pc = in.x;
                 break;
@@ -834,6 +845,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     af.prevBackward = backward;
                     for (u32 i = 0; i < ncap; ++i)
                         af.savedCaps[i] = cur.caps[i];
+                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                        af.savedLoopSp[i] = cur.loopSp[i];
                 }
                 backward = (in.y & kReAssertBackward) != 0;
                 cur.pc++;
@@ -851,6 +864,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                     stackTop = af.savedStackTop;
                     backward = af.prevBackward;
                     cur.sp = af.savedSp;
+                    for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                        cur.loopSp[i] = af.savedLoopSp[i];
                     if (af.positive)
                     {
                         // Positive lookaround succeeded: keep inner captures.
@@ -866,8 +881,55 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                 }
                 break;
 
+            case ReOp::LoopMark:
+                if (in.n < kReMaxLoopSlots)
+                    cur.loopSp[in.n] = cur.sp;
+                for (u32 s = in.x; s < in.y && s < ncap; ++s)
+                    cur.caps[s] = kReNoCap;
+                cur.pc++;
+                break;
+
+            case ReOp::LoopCheck:
+                if (in.n < kReMaxLoopSlots && cur.loopSp[in.n] == cur.sp)
+                    fail = true;
+                else
+                    cur.pc++;
+                break;
+
+            case ReOp::LoopClear:
+                if (in.n < kReMaxLoopSlots)
+                    cur.loopSp[in.n] = kReNoCap;
+                cur.pc++;
+                break;
+
+            case ReOp::LoopStep:
+                if (in.n < kReMaxLoopSlots)
+                {
+                    if (cur.loopSp[in.n] == cur.sp)
+                    {
+                        fail = true;
+                    }
+                    else
+                    {
+                        cur.loopSp[in.n] = cur.sp;
+                        cur.pc++;
+                    }
+                }
+                else
+                {
+                    cur.pc++;
+                }
+                break;
+
+            case ReOp::ClearCaps:
+                for (u32 s = in.x; s < in.y && s < ncap; ++s)
+                    cur.caps[s] = kReNoCap;
+                cur.pc++;
+                break;
+
             case ReOp::Match:
                 result.matched = true;
+                result.budgetExhausted = false;
                 result.start = cur.caps[0];
                 result.end = cur.sp;
                 cur.caps[1] = cur.sp; // group-0 end
@@ -895,6 +957,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                         cur.sp = af.savedSp;
                         for (u32 i = 0; i < ncap; ++i)
                             cur.caps[i] = af.savedCaps[i];
+                        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                            cur.loopSp[i] = af.savedLoopSp[i];
                         if (!af.positive)
                         {
                             // Negative lookaround succeeded!
@@ -910,6 +974,8 @@ ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, 
                         cur.sp = t.sp;
                         for (u32 i = 0; i < ncap; ++i)
                             cur.caps[i] = t.caps[i];
+                        for (u32 i = 0; i < kReMaxLoopSlots; ++i)
+                            cur.loopSp[i] = t.loopSp[i];
                         fail = false;
                     }
                     else

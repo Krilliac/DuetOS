@@ -2,6 +2,7 @@
 
 #include "net/wireless/beacon.h"
 #include "net/wireless/fourway.h"
+#include "net/wireless/wpa3_sae.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -186,17 +187,28 @@ struct WirelessDevice
     u32 supported_akms[kWdevMaxAkmSuites];
     u32 supported_akm_count;
 
-    // Current connection state (only valid in Connected state).
+    // Current connection state (only valid in Connected state, or pending during auth/assoc).
     u8 connected_bssid[6];
     char connected_ssid[kSsidMaxBytes + 1];
     u8 connected_ssid_len;
     WirelessSecurity connected_security;
+    u8 connected_channel;
+    EapolAkmSuite active_akm;
+    u8 active_rsn_ie[64];
+    u32 active_rsn_ie_len;
 
     // Most recent scan results (overwritten on each Scan).
     BeaconParsed scan_results[kWdevMaxScanResults];
     u32 scan_result_count;
     u64 scan_started_tick;
     u64 scan_completed_tick;
+
+    // WPA3-SAE handshake context (valid while sae_active is true; wiped on
+    // disconnect or auth failure via SaeWipe / WirelessWipeSecurityState).
+    SaeContext sae;
+    bool sae_active;
+    u8 sae_pmkid[kSaePmkidBytes];
+    bool sae_pmkid_valid;
 
     // 4-way handshake context (only meaningful during
     // Handshaking / Connected).
@@ -240,6 +252,12 @@ WirelessDevice* WirelessDeviceAt(u32 index);
 /// site. A null arg here would still surface in the boot log as
 /// a `[W] net/wireless/wdev : SetState: null wdev` line.
 void WirelessSetState(WirelessDevice* wdev, WirelessOpState s);
+
+/// Scrub all sensitive WPA3-SAE and 4-way handshake key material on `wdev`
+/// (SAE scalars/KCK/PMK/PMKID, 4-way PMK/PTK/GTK, active AKM/RSN IE).
+/// When `preserve_failure_diag` is true and `wdev->fw.state == FourWayState::Failed`,
+/// retains only the non-secret failure state and `mic_failures` counter.
+void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag = false);
 
 void WdevSelfTest();
 

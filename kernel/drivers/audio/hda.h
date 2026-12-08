@@ -285,6 +285,89 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
 ::duetos::core::Result<void> CodecWriteAudioInfoFrame(const AudioControllerInfo& a, u8 codec, u8 pin_node,
                                                       const u8* frame, u32 len);
 
+/// Optional codec verb transport hook for host testing / software simulation.
+/// Receives the full 32-bit encoded HDA verb (`codec[31:28] | node[27:20] |
+/// verb/payload[19:0]`) and returns the 32-bit codec response (setting
+/// `*out_timed_out = true` on timeout). When non-null, verb dispatch routes
+/// through this hook without touching CORB/RIRB or ICI MMIO registers.
+using HdaVerbTransportFn = u32 (*)(void* ctx, u32 encoded_verb, bool* out_timed_out);
+void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx);
+
+inline constexpr u32 kHdaMaxHdmiPins = 16u;
+
+/// Cached live state and parsed ELD v2 sink capabilities for one HDMI/DP pin.
+struct HdaHdmiEndpointInfo
+{
+    bool live;
+    u8 codec_slot;
+    u8 pin_node;
+    u8 dac_node;
+    u8 unsol_tag;
+    bool presence_detect; // GET_PIN_SENSE bit 31 (PD)
+    bool eld_valid;       // GET_PIN_SENSE bit 30 (ELDV)
+    bool eld_parsed;      // true iff ELD v2 read & validated via HdaParseEld
+    HdaDefaultDevice device;
+    u8 max_lpcm_channels;          // cached HdaEldMaxLpcmChannels(eld)
+    u32 best_lpcm_rate_hz;         // cached HdaEldBestLpcmRate(eld, 48000u)
+    u32 configured_rate_hz;        // last successfully configured LPCM rate
+    u8 configured_channels;        // last successfully configured channel count
+    u8 configured_bits_per_sample; // last successfully configured bit depth
+    u8 configured_stream_tag;      // last successfully bound HDA stream tag
+    HdaEldInfo eld;
+};
+
+/// Number of discovered/registered HDMI/DP pins in the live pin table.
+u32 HdaHdmiPinCount();
+
+/// Copy cached HDMI/DP pin state and ELD capabilities for `hdmi_idx`.
+bool HdaGetHdmiPinInfo(u32 hdmi_idx, HdaHdmiEndpointInfo* out);
+
+/// Index of the best connected HDMI/DP pin with valid PD+ELDV, or -1 if none.
+i32 HdaFindActiveHdmiPinIndex();
+
+/// True iff at least one HDMI/DP pin has valid PD+ELDV.
+bool HdaHasActiveHdmiOutput();
+
+/// Register or update an HDMI/DP pin entry in the live pin table.
+/// Returns its index in `[0, kHdaMaxHdmiPins)`, or -1 on invalid args / full.
+i32 HdaRegisterHdmiPin(u8 codec_slot, u8 pin_node, u8 dac_node,
+                       HdaDefaultDevice device = HdaDefaultDevice::DigitalOtherOut, u8 unsol_tag = 0u);
+
+/// Clear cached HDMI/DP pin table state (idempotent).
+void HdaResetHdmiState();
+
+/// Poll `GET_PIN_SENSE` (`0xF09`) on HDMI/DP pin `hdmi_idx`, decode PD+ELDV,
+/// and when both are asserted read and parse ELD v2 via `CodecReadEld` +
+/// `HdaParseEld`, caching monitor name, max LPCM channels, and best LPCM rate.
+/// Clears cached ELD cleanly when PD or ELDV drops.
+::duetos::core::Result<void> HdaRefreshHdmiPinEld(u32 hdmi_idx);
+
+/// Handle a 64-bit RIRB unsolicited response (`resp`, `resp_ex`). Decodes
+/// PD+ELDV hot-plug events for registered HDMI/DP pins and triggers
+/// `HdaRefreshHdmiPinEld()` to refresh or clear cached ELD v2 capabilities.
+/// Returns true iff the entry matched a registered HDMI/DP pin and refreshed.
+bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex);
+
+/// Validate sink ELD LPCM support via `HdaEldSupportsLpcm` and dispatch
+/// converter format, `SET_CONVERTER_CHAN_COUNT`, `SET_DIGI_CONVERT_1/2/3`,
+/// ASP channel-slot mapping (`SET_HDMI_CHAN_SLOT`), CEA-861 Audio InfoFrame
+/// DIP verbs, pin unmute/`OUT_EN`, stream tag, and unsolicited enable through
+/// the codec verb seam.
+::duetos::core::Result<void> HdaConfigureHdmiOutput(u32 hdmi_idx, u32 sample_rate_hz, u8 channels, u8 bits_per_sample,
+                                                    u8 stream_tag = 1u);
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset host-test HDA state, verb transport, HDMI pin table, and mock jack
+/// inventory cleanly between test cases.
+void HdaHostTestReset();
+
+/// Seed a codec and pin widget into the host-test HDA inventory so
+/// `FindFirstOutputPath()` / `FindFirstHdmiOutputPath()` can be exercised
+/// without real PCI/MMIO hardware.
+void HdaHostTestSeedCodecAndJack(u8 codec_slot, u32 vendor_id, u8 first_dac_node, u8 pin_node, u32 config_default_raw,
+                                 bool presence_known, bool present, u32 pin_caps = 0u);
+#endif
+
 /// Discovered connected HDMI/DisplayPort output path (PD=1, optional ELDV=1).
 struct HdmiOutputPath
 {

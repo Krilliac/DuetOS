@@ -284,12 +284,18 @@ inline constexpr u32 kNvmeQuirkNoSanitize = 1u << 1u;
 inline constexpr u32 kNvmeQuirkCapQueueDepth = 1u << 2u;
 inline constexpr u32 kNvmeQuirkDisableHmb = 1u << 3u;
 inline constexpr u32 kNvmeQuirkForcePmActive = 1u << 4u;
+inline constexpr u32 kNvmeQuirkCapHmb = 1u << 5u;
+inline constexpr u32 kNvmeQuirkApstMaxLatency = 1u << 6u;
+
+inline constexpr u64 kNvmeHmbDefaultBudgetBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB safe default cap
+inline constexpr u64 kNvmeHmbPageBytes = 4096ULL;
 
 inline constexpr u16 kNvmeVidSamsung = 0x144Du;
 inline constexpr u16 kNvmeVidWdSandisk = 0x15B7u;
 inline constexpr u16 kNvmeVidCrucialMicron = 0xC0A9u;
 inline constexpr u16 kNvmeVidSkHynix = 0x1C5Cu;
 inline constexpr u16 kNvmeVidPhison = 0x1987u;
+inline constexpr u16 kNvmeVidKingston = 0x2646u;
 inline constexpr u16 kNvmeVidIntel = 0x8086u;
 inline constexpr u16 kNvmeDidWildcard = 0xFFFFu;
 
@@ -301,6 +307,8 @@ struct NvmeQuirkEntry
     u32 flags;
     u32 max_queue_depth; // 0 = no cap
     const char* name;
+    u32 apst_max_latency_us; // 0 = APST disabled (with DisableApst) or controller default
+    u64 hmb_max_bytes;       // 0 = HMB disabled (with DisableHmb) or no quirk cap
 };
 
 struct NvmeQuirkMatch
@@ -309,61 +317,90 @@ struct NvmeQuirkMatch
     u32 max_queue_depth;
     const char* name;
     bool matched;
+    u32 apst_max_latency_us;
+    u64 hmb_max_bytes;
 };
 
 inline constexpr NvmeQuirkEntry kNvmeQuirkTable[] = {
     // Samsung 970 / 980 / 990 families
-    {kNvmeVidSamsung, 0xA808u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "Samsung 970 EVO/PRO"},
+    {kNvmeVidSamsung, 0xA808u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "Samsung 970 EVO/PRO", 0u,
+     0u},
     {kNvmeVidSamsung, 0xA809u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkDisableHmb | kNvmeQuirkCapQueueDepth, 32u,
-     "Samsung 980"},
-    {kNvmeVidSamsung, 0xA80Au, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u, "Samsung 980 PRO"},
-    {kNvmeVidSamsung, 0xA80Cu, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "Samsung 990 PRO"},
-    {kNvmeVidSamsung, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "Samsung NVMe (generic)"},
+     "Samsung 980", 0u, 0u},
+    {kNvmeVidSamsung, 0xA80Au, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u, "Samsung 980 PRO", 0u, 0u},
+    {kNvmeVidSamsung, 0xA80Cu, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "Samsung 990 PRO", 0u,
+     0u},
+    {kNvmeVidSamsung, 0xA80Du, nullptr,
+     kNvmeQuirkDisableApst | kNvmeQuirkCapHmb | kNvmeQuirkApstMaxLatency | kNvmeQuirkCapQueueDepth, 32u,
+     "Samsung 990 EVO", 25000u, 64ULL * 1024ULL * 1024ULL},
+    {kNvmeVidSamsung, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "Samsung NVMe (generic)", 0u, 0u},
 
     // Western Digital / SanDisk SN770 / SN850 / SN850X
     {kNvmeVidWdSandisk, 0x5017u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkDisableHmb | kNvmeQuirkCapQueueDepth, 32u,
-     "WD Black SN770"},
-    {kNvmeVidWdSandisk, 0x5011u, nullptr, kNvmeQuirkDisableApst, 64u, "WD Black SN850"},
-    {kNvmeVidWdSandisk, 0x5030u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "WD Black SN850X"},
-    {kNvmeVidWdSandisk, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "WD/SanDisk NVMe (generic)"},
+     "WD Black SN770", 0u, 0u},
+    {kNvmeVidWdSandisk, 0x5011u, nullptr, kNvmeQuirkDisableApst, 64u, "WD Black SN850", 0u, 0u},
+    {kNvmeVidWdSandisk, 0x5030u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u, "WD Black SN850X", 0u,
+     0u},
+    {kNvmeVidWdSandisk, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "WD/SanDisk NVMe (generic)", 0u, 0u},
 
-    // Crucial / Micron consumer NVMe
-    {kNvmeVidCrucialMicron, 0x540Au, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapQueueDepth, 32u,
-     "Crucial P3/P3 Plus"},
-    {kNvmeVidCrucialMicron, 0x5407u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u, "Crucial P5 Plus"},
-    {kNvmeVidCrucialMicron, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "Crucial NVMe (generic)"},
+    // Crucial / Micron consumer NVMe (P3 / P3 Plus / P5 / P5 Plus / T500)
+    {kNvmeVidCrucialMicron, 0x540Au, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapHmb | kNvmeQuirkCapQueueDepth, 32u,
+     "Crucial P3/P3 Plus", 0u, 64ULL * 1024ULL * 1024ULL},
+    {kNvmeVidCrucialMicron, 0x5403u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkApstMaxLatency, 64u, "Crucial P5",
+     25000u, 0u},
+    {kNvmeVidCrucialMicron, 0x5407u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u, "Crucial P5 Plus", 0u,
+     0u},
+    {kNvmeVidCrucialMicron, 0x5415u, nullptr,
+     kNvmeQuirkDisableApst | kNvmeQuirkApstMaxLatency | kNvmeQuirkForcePmActive, 64u, "Crucial T500", 25000u, 0u},
+    {kNvmeVidCrucialMicron, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "Crucial NVMe (generic)", 0u, 0u},
 
     // SK hynix Platinum P41 / Gold P31
-    {kNvmeVidSkHynix, 0x1959u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u, "SK hynix Platinum P41"},
-    {kNvmeVidSkHynix, 0x174Au, nullptr, kNvmeQuirkDisableApst, 64u, "SK hynix Gold P31"},
-    {kNvmeVidSkHynix, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "SK hynix NVMe (generic)"},
+    {kNvmeVidSkHynix, 0x1959u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkApstMaxLatency, 64u,
+     "SK hynix Platinum P41", 25000u, 0u},
+    {kNvmeVidSkHynix, 0x174Au, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkApstMaxLatency, 64u, "SK hynix Gold P31",
+     25000u, 0u},
+    {kNvmeVidSkHynix, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst, 0u, "SK hynix NVMe (generic)", 0u, 0u},
 
     // Phison E18 / E26 reference & OEM controllers
     {kNvmeVidPhison, 0x5018u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Phison E18"},
+     "Phison E18", 0u, 0u},
     {kNvmeVidPhison, 0x5026u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Phison E26"},
+     "Phison E26", 0u, 0u},
     {kNvmeVidPhison, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapQueueDepth, 32u,
-     "Phison NVMe (generic)"},
+     "Phison NVMe (generic)", 0u, 0u},
+
+    // Kingston KC3000 (Phison E18-based PCIe 4.0) & generic Kingston NVMe
+    {kNvmeVidKingston, 0x5013u, nullptr,
+     kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth | kNvmeQuirkApstMaxLatency, 32u,
+     "Kingston KC3000", 25000u, 0u},
+    {kNvmeVidKingston, kNvmeDidWildcard, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapHmb | kNvmeQuirkCapQueueDepth,
+     32u, "Kingston NVMe (generic)", 0u, 64ULL * 1024ULL * 1024ULL},
 
     // Intel 670p / 660p QLC NVMe
     {kNvmeVidIntel, 0xF1AAu, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Intel 670p"},
-    {kNvmeVidIntel, 0xF1A8u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapQueueDepth, 32u, "Intel 660p"},
+     "Intel 670p", 0u, 0u},
+    {kNvmeVidIntel, 0xF1A8u, nullptr, kNvmeQuirkDisableApst | kNvmeQuirkCapQueueDepth, 32u, "Intel 660p", 0u, 0u},
 
     // OEM-rebranded model-string fallbacks (when PCI VID/DID is OEM-assigned)
     {0xFFFFu, kNvmeDidWildcard, "SN770", kNvmeQuirkDisableApst | kNvmeQuirkDisableHmb | kNvmeQuirkCapQueueDepth, 32u,
-     "WD Black SN770 (model)"},
+     "WD Black SN770 (model)", 0u, 0u},
     {0xFFFFu, kNvmeDidWildcard, "SN850X", kNvmeQuirkDisableApst | kNvmeQuirkForcePmActive, 64u,
-     "WD Black SN850X (model)"},
-    {0xFFFFu, kNvmeDidWildcard, "SHPP41", kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize, 64u,
-     "SK hynix Platinum P41 (model)"},
+     "WD Black SN850X (model)", 0u, 0u},
+    {0xFFFFu, kNvmeDidWildcard, "T500", kNvmeQuirkDisableApst | kNvmeQuirkApstMaxLatency | kNvmeQuirkForcePmActive, 64u,
+     "Crucial T500 (model)", 25000u, 0u},
+    {0xFFFFu, kNvmeDidWildcard, "SHPP41", kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkApstMaxLatency, 64u,
+     "SK hynix Platinum P41 (model)", 25000u, 0u},
+    {0xFFFFu, kNvmeDidWildcard, "SHGP31", kNvmeQuirkDisableApst | kNvmeQuirkApstMaxLatency, 64u,
+     "SK hynix Gold P31 (model)", 25000u, 0u},
+    {0xFFFFu, kNvmeDidWildcard, "KC3000",
+     kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth | kNvmeQuirkApstMaxLatency, 32u,
+     "Kingston KC3000 (model)", 25000u, 0u},
     {0xFFFFu, kNvmeDidWildcard, "E18", kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Phison E18 (model)"},
+     "Phison E18 (model)", 0u, 0u},
     {0xFFFFu, kNvmeDidWildcard, "E26", kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Phison E26 (model)"},
+     "Phison E26 (model)", 0u, 0u},
     {0xFFFFu, kNvmeDidWildcard, "SSDPEKNU", kNvmeQuirkDisableApst | kNvmeQuirkNoSanitize | kNvmeQuirkCapQueueDepth, 32u,
-     "Intel 670p (model)"},
+     "Intel 670p (model)", 0u, 0u},
 };
 
 /// Look up real-hardware NVMe quirks by PCI `(vendor_id, device_id)` and
@@ -381,7 +418,7 @@ inline NvmeQuirkMatch NvmeLookupQuirks(u16 vendor_id, u16 device_id, const char*
         const NvmeQuirkEntry& e = kNvmeQuirkTable[i];
         if (e.vendor_id == vendor_id && e.device_id != kNvmeDidWildcard && e.device_id == device_id)
         {
-            return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true};
+            return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true, e.apst_max_latency_us, e.hmb_max_bytes};
         }
     }
 
@@ -391,7 +428,7 @@ inline NvmeQuirkMatch NvmeLookupQuirks(u16 vendor_id, u16 device_id, const char*
         const NvmeQuirkEntry& e = kNvmeQuirkTable[i];
         if (e.vendor_id != 0xFFFFu && e.vendor_id == vendor_id && e.device_id == kNvmeDidWildcard)
         {
-            return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true};
+            return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true, e.apst_max_latency_us, e.hmb_max_bytes};
         }
     }
 
@@ -403,12 +440,67 @@ inline NvmeQuirkMatch NvmeLookupQuirks(u16 vendor_id, u16 device_id, const char*
             const NvmeQuirkEntry& e = kNvmeQuirkTable[i];
             if (e.model_match != nullptr && detail::NvmeAsciiContainsIgnoreCase(model, e.model_match))
             {
-                return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true};
+                return NvmeQuirkMatch{e.flags, e.max_queue_depth, e.name, true, e.apst_max_latency_us, e.hmb_max_bytes};
             }
         }
     }
 
-    return NvmeQuirkMatch{kNvmeQuirkNone, 0u, "none", false};
+    return NvmeQuirkMatch{kNvmeQuirkNone, 0u, "none", false, 0u, 0u};
+}
+
+/// Singular alias for `NvmeLookupQuirks`.
+inline NvmeQuirkMatch NvmeLookupQuirk(u16 vendor_id, u16 device_id, const char* model = nullptr)
+{
+    return NvmeLookupQuirks(vendor_id, device_id, model);
+}
+
+/// Compute the recommended Host Memory Buffer (HMB) allocation size in bytes
+/// given Identify Controller capabilities (`HMPRE`/`HMMIN`), the matched drive
+/// quirk profile, and the host's per-controller HMB budget.
+/// Returns 0 (fail-closed, do not enable HMB) when:
+///   - the controller does not advertise HMB (`!hmb_supported` or `HMPRE == 0`),
+///   - the quirk profile forbids HMB (`kNvmeQuirkDisableHmb`, e.g. WD SN770 / Samsung 980),
+///   - `host_budget_bytes == 0`, or
+///   - the clamped 4 KiB-aligned size falls below the controller's required `HMMIN`.
+constexpr u64 NvmeHmbRecommendedBytes(const NvmeControllerCaps& caps, const NvmeQuirkMatch& quirk,
+                                      u64 host_budget_bytes = kNvmeHmbDefaultBudgetBytes)
+{
+    if (!caps.hmb_supported || caps.hmb_preferred_pages == 0u || host_budget_bytes == 0u)
+    {
+        return 0ULL;
+    }
+    if ((quirk.flags & kNvmeQuirkDisableHmb) != 0u)
+    {
+        return 0ULL;
+    }
+
+    const u64 pref_bytes = (caps.hmb_preferred_bytes != 0u)
+                               ? caps.hmb_preferred_bytes
+                               : (static_cast<u64>(caps.hmb_preferred_pages) * kNvmeHmbPageBytes);
+    const u64 min_bytes =
+        (caps.hmb_min_bytes != 0u) ? caps.hmb_min_bytes : (static_cast<u64>(caps.hmb_min_pages) * kNvmeHmbPageBytes);
+
+    u64 desired = pref_bytes;
+    if ((quirk.flags & kNvmeQuirkCapHmb) != 0u && quirk.hmb_max_bytes != 0u && desired > quirk.hmb_max_bytes)
+    {
+        desired = quirk.hmb_max_bytes;
+    }
+    if (desired > host_budget_bytes)
+    {
+        desired = host_budget_bytes;
+    }
+    desired &= ~(kNvmeHmbPageBytes - 1ULL);
+    if (desired == 0ULL || desired < min_bytes)
+    {
+        return 0ULL;
+    }
+    return desired;
+}
+
+/// True when the driver should disable APST (FID 0x0C, APSTE=0) for this drive.
+constexpr bool NvmeApstShouldDisable(const NvmeControllerCaps& caps, const NvmeQuirkMatch& quirk)
+{
+    return caps.apst_supported || ((quirk.flags & kNvmeQuirkDisableApst) != 0u);
 }
 
 /// Apply controller CAP.MQES+1 ceiling and any quirk queue-depth cap safely,

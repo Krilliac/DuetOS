@@ -373,6 +373,7 @@ struct S0ixIdleWakeResult
     u64 elapsed_ns = 0ULL;
     u64 pc10_delta_ns = 0ULL;
     bool hardware_error = false;
+    u8 ec_query_code = 0u;
 };
 
 struct S0ixPlatformHooks
@@ -381,6 +382,7 @@ struct S0ixPlatformHooks
     S0ixIdleWakeResult (*enter_deep_idle)(const MwaitPlan& plan, u32 armed_wake_mask, u32 retry_idx,
                                           void* ctx) = nullptr;
     void* ctx = nullptr;
+    u32 (*poll_wake_cause)(u8* out_ec_query_code, void* ctx) = nullptr;
 };
 
 struct S0ixConfig
@@ -391,6 +393,7 @@ struct S0ixConfig
     u32 max_spurious_wakes = kDefaultS0ixMaxSpuriousWakes;
     MwaitPlan mwait_plan = {true, EncodeMwaitHint(kMwaitCstateC10, 0u), kMwaitEcxBreakOnInterrupt, kMwaitCstateC10, 0u,
                             true};
+    u32 idle_budget_ms = 0u;
 };
 
 struct S0ixResidencyStats
@@ -407,6 +410,10 @@ struct S0ixResidencyStats
     u32 last_wake_sources = kS0ixWakeNone;
     u32 last_spurious_retries = 0u;
     const char* last_veto_name = nullptr;
+    u64 last_idle_budget_ms = 0ULL;
+    u8 last_ec_wake_query = 0u;
+    u64 total_ec_wakes = 0ULL;
+    u64 total_budget_expirations = 0ULL;
 };
 
 class S0ixStateMachine
@@ -490,11 +497,22 @@ class S0ixStateMachine
 
     S0ixState TransitionAt(u32 idx) const { return (idx < m_trace_count) ? m_trace[idx] : S0ixState::Active; }
 
+    /// Record a refusal/rollback produced by an outer suspend participant or
+    /// global `PowerSuspendVeto` before S0ix `RunCycle` enters LPS0.
+    void RecordExternalVeto(const char* name, u32 rolled_back_count = 0u)
+    {
+        ++m_stats.total_vetoes;
+        m_stats.last_veto_name = name;
+        m_stats.total_rollbacks += static_cast<u64>(rolled_back_count);
+    }
+
     /// Execute one complete S0ix Modern Standby transition cycle:
     ///   Active -> ScreenOff -> Lps0Entry -> DeepIdle -> Lps0Exit -> Active
     /// with full device veto/rollback, LPS0 `_DSM` sequencing, MWAIT PC10/C10
-    /// residency accounting, and bounded spurious-wake recovery.
-    S0ixOutcome RunCycle(bool platform_s0ix_capable, u32 wake_mask, const S0ixPlatformHooks& hooks)
+    /// residency accounting, EC `_Qxx` wake-cause polling, optional idle budget
+    /// enforcement (`idle_budget_ms`), and bounded spurious-wake recovery.
+    S0ixOutcome RunCycle(bool platform_s0ix_capable, u32 wake_mask, const S0ixPlatformHooks& hooks,
+                         u32 idle_budget_ms = 0u)
     {
         if (m_state != S0ixState::Active)
         {
@@ -573,6 +591,10 @@ class S0ixStateMachine
         m_stats.last_cycle_pc10_ns = 0ULL;
         m_stats.last_wake_sources = kS0ixWakeNone;
         m_stats.last_spurious_retries = 0u;
+        const u32 effective_budget_ms = (idle_budget_ms != 0u) ? idle_budget_ms : m_cfg.idle_budget_ms;
+        m_stats.last_idle_budget_ms = effective_budget_ms;
+        m_stats.last_ec_wake_query = 0u;
+        const u64 budget_ns = static_cast<u64>(effective_budget_ms) * 1000000ULL;
 
         const u32 max_retries =
             (m_cfg.max_spurious_wakes > kMaxS0ixSpuriousWakesCap) ? kMaxS0ixSpuriousWakesCap : m_cfg.max_spurious_wakes;
@@ -584,6 +606,23 @@ class S0ixStateMachine
             {
                 wake = hooks.enter_deep_idle(m_cfg.mwait_plan, armed, retry, hooks.ctx);
             }
+            if (wake.ec_query_code != 0u)
+            {
+                m_stats.last_ec_wake_query = wake.ec_query_code;
+            }
+            if (hooks.poll_wake_cause != nullptr)
+            {
+                u8 polled_code = 0u;
+                const u32 polled_mask = hooks.poll_wake_cause(&polled_code, hooks.ctx);
+                if (polled_mask != kS0ixWakeNone)
+                {
+                    wake.wake_sources |= polled_mask;
+                    if (polled_code != 0u)
+                    {
+                        m_stats.last_ec_wake_query = polled_code;
+                    }
+                }
+            }
             m_stats.deep_idle_ns += wake.elapsed_ns;
             m_stats.last_cycle_idle_ns += wake.elapsed_ns;
             m_stats.pc10_residency_ns += wake.pc10_delta_ns;
@@ -592,11 +631,20 @@ class S0ixStateMachine
             if (!wake.hardware_error && S0ixWakeEventMatchesMask(armed, wake.wake_sources))
             {
                 m_stats.last_wake_sources = S0ixSanitizeWakeMask(wake.wake_sources) & armed;
+                if ((m_stats.last_wake_sources & kS0ixWakeEcQuery) != 0u || m_stats.last_ec_wake_query != 0u)
+                {
+                    ++m_stats.total_ec_wakes;
+                }
                 woke_cleanly = true;
                 break;
             }
             ++m_stats.total_spurious_wakes;
             ++m_stats.last_spurious_retries;
+            if (budget_ns != 0ULL && m_stats.last_cycle_idle_ns >= budget_ns)
+            {
+                ++m_stats.total_budget_expirations;
+                break;
+            }
         }
 
         // 5. DeepIdle -> Lps0Exit -> Active: LPS0 Exit (fn 6), reverse device resume, ScreenOn (fn 4).

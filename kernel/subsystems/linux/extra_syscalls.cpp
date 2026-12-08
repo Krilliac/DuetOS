@@ -10,13 +10,13 @@
  *   copy_file_range    — kernel-side fd-to-fd file copy
  *   memfd_create       — anonymous memory file (LinuxFd state 14)
  *   close_range        — close a contiguous range of fds
- *   statfs / fstatfs   — filesystem info
+ *   statfs / fstatfs   — filesystem info (with path validation)
  *   io_uring_*         — async I/O ring (LinuxFd state 16, kernel/fs/io_uring)
+ *   mseal              — per-PID bounded VA range sealing with overlap enforcement
  *
  * No-ops returning success (caller's behavior unchanged):
  *   set_mempolicy / get_mempolicy / mbind / migrate_pages /
  *   move_pages       — single-node OS; advice ignored
- *   mseal             — memory sealing accepted (sub-GAP: no enforcement)
  *   process_madvise   — cross-process advice (we ignore advice anyway)
  *   process_mrelease  — refuse cleanly
  *   landlock_*        — sandboxing facade (no engine)
@@ -33,6 +33,7 @@
  *   mount_setattr     — modern mount API; static topology
  */
 
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 
@@ -95,6 +96,10 @@ struct MemfdSharedMap
 Memfd g_memfd_pool[kMemfdPoolCap];
 MemfdSharedMap g_memfd_maps[kMemfdMapCap];
 constinit sync::SpinLock g_memfd_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+
+LinuxMsealTable g_mseal_table{};
+constinit sync::SpinLock g_mseal_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
 void MemfdReapExitedOwners()
@@ -550,6 +555,8 @@ u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
 {
     MemfdReapExitedOwners();
     if (p == nullptr || p->as == nullptr || aligned_len == 0)
+        return 0;
+    if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
         return 0;
     const u64 req_end = addr + aligned_len;
     u64 unmapped_pages = 0;
@@ -1094,20 +1101,18 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 const u64 want = (remaining < kStageCap) ? remaining : kStageCap;
                 const u64 chunk_src = src_base + (remaining - want);
                 const u64 chunk_dst = dst_base + (remaining - want);
-                const u64 read_through = chunk_src + want;
-                if (read_through > kStageCap || chunk_dst > 0xFFFFFFFFull || want > 0xFFFFFFFFull - chunk_dst)
+                if (chunk_dst > 0xFFFFFFFFull || want > 0xFFFFFFFFull - chunk_dst)
                 {
                     transfer_error = kEFBIG;
                     break;
                 }
-                const i64 rd = fs::fat32::Fat32ReadFile(vol, &src_e, stage, read_through);
-                if (rd < 0 || static_cast<u64>(rd) < read_through)
+                const i64 rd = fs::fat32::Fat32ReadAt(vol, &src_e, chunk_src, stage, want);
+                if (rd < 0 || static_cast<u64>(rd) < want)
                 {
                     transfer_error = kEIO;
                     break;
                 }
-                const i64 wr =
-                    fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, chunk_dst, stage + chunk_src, want);
+                const i64 wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, chunk_dst, stage, want);
                 if (wr < 0 || static_cast<u64>(wr) < want)
                 {
                     transfer_error = kEIO;
@@ -1130,26 +1135,17 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 u64 want = to_copy - total;
                 if (want > kStageCap)
                     want = kStageCap;
-                // Fat32ReadFile reads from offset 0; for v0's small files
-                // that's adequate — read the prefix up to (cur_src + want)
-                // and slice. If the file is larger than kStageCap, we'd
-                // need a streamed read; that's a sub-GAP for now.
-                const u64 read_through = cur_src + want;
-                if (read_through > kStageCap)
-                {
-                    transfer_error = kEFBIG;
-                    break;
-                }
-                const i64 rd = fs::fat32::Fat32ReadFile(vol, &src_e, stage, read_through);
+                // Stream directly from cur_src via Fat32ReadAt so copies past
+                // kStageCap work in bounded 4 KiB chunks.
+                const i64 rd = fs::fat32::Fat32ReadAt(vol, &src_e, cur_src, stage, want);
                 if (rd < 0)
                 {
                     transfer_error = kEIO;
                     break;
                 }
-                if (static_cast<u64>(rd) <= cur_src)
+                if (rd == 0)
                     break;
-                const u64 chunk = static_cast<u64>(rd) - cur_src;
-                const u64 to_write = (chunk < want) ? chunk : want;
+                const u64 to_write = (static_cast<u64>(rd) < want) ? static_cast<u64>(rd) : want;
                 if (cur_dst > 0xFFFFFFFFull || to_write > 0xFFFFFFFFull - cur_dst)
                 {
                     transfer_error = kEFBIG;
@@ -1164,7 +1160,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                         transfer_error = kEINVAL;
                         break;
                     }
-                    wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage + cur_src, to_write);
+                    wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage, to_write);
                     if (wr >= 0)
                     {
                         output_flags = static_cast<u8>(output_flags & ~core::Process::kLinuxFdFlagPendingCreate);
@@ -1180,7 +1176,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 }
                 else
                 {
-                    wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, cur_dst, stage + cur_src, to_write);
+                    wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, cur_dst, stage, to_write);
                     if (wr >= 0)
                     {
                         const u32 end = static_cast<u32>(cur_dst + static_cast<u64>(wr));
@@ -1334,9 +1330,46 @@ void FillStatfs(Statfs& s)
 
 i64 DoStatfs(u64 user_path, u64 user_buf)
 {
-    (void)user_path; // path-validation is sub-GAP
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    if (user_path == 0 || user_buf == 0)
+        return kEFAULT;
+
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
+    if (path_rc < 0)
+        return path_rc;
+
+    const bool is_dev = (canon[0] == '/' && canon[1] == 'd' && canon[2] == 'e' && canon[3] == 'v' &&
+                         (canon[4] == '\0' || canon[4] == '/'));
+    const bool is_proc = (canon[0] == '/' && canon[1] == 'p' && canon[2] == 'r' && canon[3] == 'o' && canon[4] == 'c' &&
+                          (canon[5] == '\0' || canon[5] == '/'));
+    const bool is_tmp_or_run = (canon[0] == '/' && canon[1] == 't' && canon[2] == 'm' && canon[3] == 'p' &&
+                                (canon[4] == '\0' || canon[4] == '/')) ||
+                               (canon[0] == '/' && canon[1] == 'r' && canon[2] == 'u' && canon[3] == 'n' &&
+                                (canon[4] == '\0' || canon[4] == '/'));
+
+    if (!is_dev && !is_proc)
+    {
+        if (!core::ProcessHasCap(p, core::kCapFsRead))
+        {
+            core::RecordSandboxDenial(core::kCapFsRead);
+            return kEACCES;
+        }
+    }
+
+    u8 sbuf[144];
+    const i64 stat_rc = LinuxStatCanonicalPath(p, canon, true, sbuf);
+    if (stat_rc < 0)
+        return stat_rc;
+
     Statfs out;
     FillStatfs(out);
+    if (is_proc)
+        out.f_type = 0x9fa0; // PROC_SUPER_MAGIC
+    else if (is_dev || is_tmp_or_run)
+        out.f_type = 0x01021994; // TMPFS_MAGIC
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &out, sizeof(out)))
         return kEFAULT;
     return 0;
@@ -1428,17 +1461,37 @@ i64 DoMovePages(u64 pid, u64 nr_pages, u64 user_pages, u64 user_nodes, u64 user_
 // mseal / process_madvise / process_mrelease
 // =========================================================
 
+bool LinuxIsRangeSealed(u64 pid, u64 addr, u64 len)
+{
+    if (pid == 0 || len == 0)
+        return false;
+    sync::SpinLockGuard guard(g_mseal_lock);
+    return LinuxMsealRangeOverlaps(&g_mseal_table, pid, addr, len);
+}
+
+void LinuxMsealReleaseProcess(u64 pid)
+{
+    if (pid == 0)
+        return;
+    sync::SpinLockGuard guard(g_mseal_lock);
+    LinuxMsealClearProcess(&g_mseal_table, pid);
+}
+
 i64 DoMseal(u64 start, u64 len, u64 flags)
 {
-    (void)start;
-    (void)len;
-    (void)flags;
-    // Accept silently — sealing prevents future mprotect / munmap;
-    // v0 doesn't enforce. Sub-GAP. Honest signal: real Linux 6.10+
-    // enforces; v0 just tells the caller "yes, sealed". Callers that
-    // depended on enforcement to harden their state lose that gain
-    // (the sealing semantic is advisory in v0).
-    return 0;
+    u64 aligned_len = 0;
+    const i64 val_rc = LinuxMsealValidateRange(start, len, flags, &aligned_len);
+    if (val_rc < 0)
+        return val_rc;
+    if (aligned_len == 0)
+        return 0;
+
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+
+    sync::SpinLockGuard guard(g_mseal_lock);
+    return LinuxMsealRecordRange(&g_mseal_table, p->pid, start, aligned_len);
 }
 
 i64 DoProcessMadvise(u64 pidfd, u64 user_iovec, u64 vlen, u64 advice, u64 flags)
@@ -1702,6 +1755,9 @@ i64 DoPkeyFree(u64 pkey)
 i64 DoPkeyMprotect(u64 addr, u64 len, u64 prot, u64 pkey)
 {
     (void)pkey;
+    core::Process* p = core::CurrentProcess();
+    if (p != nullptr && len > 0 && LinuxIsRangeSealed(p->pid, addr, len))
+        return kEPERM;
     // Forward to the regular mprotect path.
     return DoMprotect(addr, len, prot);
 }
@@ -1841,68 +1897,86 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;
-    // Walk the root directory; v0 doesn't support nested-handle
-    // resolution because that would need full-tree-walking.
-    // Sub-GAP: only root-directory entries can be re-opened.
+    // Bounded BFS directory walk (root + nested subdirectories up to 16 dirs,
+    // depth 4) so handles created by name_to_handle_at for both root-level and
+    // nested files resolve with full path reconstruction and canary tagging.
     fs::fat32::DirEntry root;
     if (!fs::fat32::Fat32LookupPath(v, "/", &root))
         return kENOENT;
-    fs::fat32::DirEntry entries[32];
-    const u32 n = fs::fat32::Fat32ListDirByCluster(v, root.first_cluster, entries, 32);
-    for (u32 i = 0; i < n; ++i)
-    {
-        if (entries[i].first_cluster == want_cluster && entries[i].size_bytes == want_size)
-        {
-            // Got it. Build a Linux fd.
-            core::Process::LinuxFd payload{};
-            payload.state = 2;
-            payload.first_cluster = entries[i].first_cluster;
-            payload.size = entries[i].size_bytes;
 
-            // Reconstruct the path and stamp the canary flag.
-            //
-            // The old code left `path` empty with the note that
-            // it "can't be reconstructed without the dir-walk
-            // parent context". That is true in general but NOT
-            // here: this loop walks the VOLUME ROOT, so every
-            // entry it can match is a root-level file and its
-            // name is right there in `entries[i].name`.
-            //
-            // The empty path was not merely a usability gap. The
-            // canary flag is stamped at open time from
-            // CanaryMatchesPath (fs/file_route.cpp:370,444), and
-            // sys_write consults ONLY that cached flag — it does
-            // not re-evaluate the path. So an fd minted here
-            // carried no canary bit, and open_by_handle_at
-            // became a way to overwrite a canary file IN PLACE
-            // without tripping the wall: the handle is just
-            // {first_cluster, size}, both discoverable, and the
-            // detection this subsystem exists to provide was
-            // silently bypassed.
+    struct HandleWalkDir
+    {
+        u32 cluster;
+        u32 depth;
+        char prefix[64];
+    };
+    constexpr u32 kMaxWalkDirs = 16;
+    constexpr u32 kMaxWalkDepth = 4;
+    HandleWalkDir queue[kMaxWalkDirs]{};
+    u32 q_head = 0;
+    u32 q_tail = 0;
+    queue[q_tail].cluster = root.first_cluster;
+    queue[q_tail].depth = 0;
+    queue[q_tail].prefix[0] = '\0';
+    ++q_tail;
+
+    fs::fat32::DirEntry entries[32];
+    while (q_head < q_tail)
+    {
+        const HandleWalkDir cur = queue[q_head++];
+        const u32 n = fs::fat32::Fat32ListDirByCluster(v, cur.cluster, entries, 32);
+        for (u32 i = 0; i < n; ++i)
+        {
             char full[64];
-            full[0] = '/';
-            u32 pi = 1;
-            for (u32 c = 0; entries[i].name[c] != '\0' && pi + 1 < sizeof(full); ++c, ++pi)
-                full[pi] = entries[i].name[c];
+            u32 pi = 0;
+            for (u32 c = 0; cur.prefix[c] != '\0' && pi + 1 < sizeof(full); ++c)
+                full[pi++] = cur.prefix[c];
+            if (pi + 1 < sizeof(full))
+                full[pi++] = '/';
+            for (u32 c = 0; entries[i].name[c] != '\0' && pi + 1 < sizeof(full); ++c)
+                full[pi++] = entries[i].name[c];
             full[pi] = '\0';
 
-            for (u32 c = 0; c < sizeof(payload.path); ++c)
-                payload.path[c] = (c < pi) ? full[c] : '\0';
-
-            if (::duetos::security::CanaryMatchesPath(full))
-                payload.flags |= core::Process::kLinuxFdFlagCanary;
-
-            core::LinuxFdPrepared prepared{};
-            if (!core::LinuxFdPrepare(&prepared, payload, nullptr, static_cast<u32>(flags)))
-                return kENFILE;
-            constexpr u64 kOCloexec = 0x80000;
-            const i32 fd = core::LinuxFdBindLowest(p, 3, &prepared, (flags & kOCloexec) != 0);
-            if (fd < 0)
+            const bool is_dir = (entries[i].attributes & 0x10) != 0;
+            if (is_dir)
             {
-                core::LinuxFdPreparedRelease(&prepared);
-                return kEMFILE;
+                if (cur.depth < kMaxWalkDepth && q_tail < kMaxWalkDirs && entries[i].first_cluster != 0 &&
+                    entries[i].first_cluster != cur.cluster)
+                {
+                    queue[q_tail].cluster = entries[i].first_cluster;
+                    queue[q_tail].depth = cur.depth + 1;
+                    for (u32 c = 0; c <= pi && c < sizeof(queue[q_tail].prefix); ++c)
+                        queue[q_tail].prefix[c] = full[c];
+                    ++q_tail;
+                }
+                continue;
             }
-            return static_cast<i64>(fd);
+
+            if (entries[i].first_cluster == want_cluster && entries[i].size_bytes == want_size)
+            {
+                core::Process::LinuxFd payload{};
+                payload.state = 2;
+                payload.first_cluster = entries[i].first_cluster;
+                payload.size = entries[i].size_bytes;
+
+                for (u32 c = 0; c < sizeof(payload.path); ++c)
+                    payload.path[c] = (c < pi) ? full[c] : '\0';
+
+                if (::duetos::security::CanaryMatchesPath(full))
+                    payload.flags |= core::Process::kLinuxFdFlagCanary;
+
+                core::LinuxFdPrepared prepared{};
+                if (!core::LinuxFdPrepare(&prepared, payload, nullptr, static_cast<u32>(flags)))
+                    return kENFILE;
+                constexpr u64 kOCloexec = 0x80000;
+                const i32 fd = core::LinuxFdBindLowest(p, 3, &prepared, (flags & kOCloexec) != 0);
+                if (fd < 0)
+                {
+                    core::LinuxFdPreparedRelease(&prepared);
+                    return kEMFILE;
+                }
+                return static_cast<i64>(fd);
+            }
         }
     }
     return kESTALE; // -ESTALE: handle decoded but the entry is gone

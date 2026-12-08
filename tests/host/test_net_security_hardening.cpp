@@ -208,6 +208,19 @@ u64 RandomU64()
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return s;
 }
+void RandomFillBytes(void* buf, u64 len)
+{
+    if (buf == nullptr || len == 0u)
+        return;
+    auto* p = static_cast<u8*>(buf);
+    u64 i = 0;
+    while (i < len)
+    {
+        const u64 r = RandomU64();
+        for (u32 b = 0; b < 8u && i < len; ++b, ++i)
+            p[i] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
+    }
+}
 const char* FindBootCmdline(uptr)
 {
     return nullptr;

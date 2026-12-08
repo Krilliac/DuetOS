@@ -602,12 +602,24 @@ static DX_NO_BUILTIN inline DWORD dxr_read_color_rgba_f(const void* buf, UINT st
 #define DXR_BLEND_INV_DEST_ALPHA 8u
 #define DXR_BLEND_DEST_COLOR 9u
 #define DXR_BLEND_INV_DEST_COLOR 10u
+#define DXR_BLEND_SRC_ALPHA_SAT 11u
+#define DXR_BLEND_BLEND_FACTOR 14u
+#define DXR_BLEND_INV_BLEND_FACTOR 15u
 
 #define DXR_BLEND_OP_ADD 1u
 #define DXR_BLEND_OP_SUBTRACT 2u
 #define DXR_BLEND_OP_REV_SUBTRACT 3u
 #define DXR_BLEND_OP_MIN 4u
 #define DXR_BLEND_OP_MAX 5u
+
+#define DXR_STENCIL_OP_KEEP 1u
+#define DXR_STENCIL_OP_ZERO 2u
+#define DXR_STENCIL_OP_REPLACE 3u
+#define DXR_STENCIL_OP_INCR_SAT 4u
+#define DXR_STENCIL_OP_DECR_SAT 5u
+#define DXR_STENCIL_OP_INVERT 6u
+#define DXR_STENCIL_OP_INCR 7u
+#define DXR_STENCIL_OP_DECR 8u
 
 #define DXR_MAX_ATTRS 7u
 
@@ -618,6 +630,24 @@ typedef struct DxrDepthState
     UINT func; /* DXR_CMP_* (1..8; 0 defaults to DXR_CMP_LESS) */
 } DxrDepthState;
 
+typedef struct DxrStencilFaceOp
+{
+    UINT fail_op;       /* DXR_STENCIL_OP_* (0 defaults to KEEP) */
+    UINT depth_fail_op; /* DXR_STENCIL_OP_* (0 defaults to KEEP) */
+    UINT pass_op;       /* DXR_STENCIL_OP_* (0 defaults to KEEP) */
+    UINT func;          /* DXR_CMP_* (0 defaults to ALWAYS) */
+} DxrStencilFaceOp;
+
+typedef struct DxrStencilState
+{
+    BOOL enable;
+    BYTE read_mask;
+    BYTE write_mask;
+    BYTE ref;
+    DxrStencilFaceOp front;
+    DxrStencilFaceOp back;
+} DxrStencilState;
+
 typedef struct DxrBlendState
 {
     BOOL enable;
@@ -627,6 +657,8 @@ typedef struct DxrBlendState
     UINT src_blend_alpha;
     UINT dst_blend_alpha;
     UINT blend_op_alpha;
+    float blend_factor[4];
+    BYTE write_mask; /* 0 defaults to 0x0Fu (RGBA) */
 } DxrBlendState;
 
 typedef struct DxrPipelineState
@@ -644,6 +676,15 @@ typedef struct DxrPipelineState
     int vp_w;
     int vp_h;
     int cull_mode; /* 0 = none, 1 = back, 2 = front */
+    DxrStencilState stencil;
+    BYTE* stencil_buf;
+    UINT stencil_count;
+    BOOL front_ccw;
+    BOOL scissor_enable;
+    int scissor_left;
+    int scissor_top;
+    int scissor_right;
+    int scissor_bottom;
 } DxrPipelineState;
 
 typedef struct DxrShaderVert
@@ -680,7 +721,75 @@ static DXR_MAYBE_UNUSED inline int dxr_depth_compare(float z, float ref, UINT fu
     }
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, float sa, float dc, float da)
+static DXR_MAYBE_UNUSED inline int dxr_stencil_compare(BYTE ref, BYTE buf_val, BYTE read_mask, UINT func)
+{
+    if (func == 0u)
+        func = DXR_CMP_ALWAYS;
+    UINT a = (UINT)(ref & read_mask);
+    UINT b = (UINT)(buf_val & read_mask);
+    switch (func)
+    {
+    case DXR_CMP_NEVER:
+        return 0;
+    case DXR_CMP_LESS:
+        return a < b;
+    case DXR_CMP_EQUAL:
+        return a == b;
+    case DXR_CMP_LESS_EQUAL:
+        return a <= b;
+    case DXR_CMP_GREATER:
+        return a > b;
+    case DXR_CMP_NOT_EQUAL:
+        return a != b;
+    case DXR_CMP_GREATER_EQUAL:
+        return a >= b;
+    case DXR_CMP_ALWAYS:
+    default:
+        return 1;
+    }
+}
+
+static DXR_MAYBE_UNUSED inline BYTE dxr_stencil_apply_op(BYTE cur, BYTE ref, UINT op, BYTE write_mask)
+{
+    BYTE next = cur;
+    switch (op)
+    {
+    case DXR_STENCIL_OP_ZERO:
+        next = 0u;
+        break;
+    case DXR_STENCIL_OP_REPLACE:
+        next = ref;
+        break;
+    case DXR_STENCIL_OP_INCR_SAT:
+        next = (cur < 255u) ? (BYTE)(cur + 1u) : (BYTE)255u;
+        break;
+    case DXR_STENCIL_OP_DECR_SAT:
+        next = (cur > 0u) ? (BYTE)(cur - 1u) : (BYTE)0u;
+        break;
+    case DXR_STENCIL_OP_INVERT:
+        next = (BYTE)(~cur);
+        break;
+    case DXR_STENCIL_OP_INCR:
+        next = (BYTE)((cur + 1u) & 0xFFu);
+        break;
+    case DXR_STENCIL_OP_DECR:
+        next = (BYTE)((cur - 1u) & 0xFFu);
+        break;
+    case DXR_STENCIL_OP_KEEP:
+    default:
+        next = cur;
+        break;
+    }
+    return (BYTE)((cur & (BYTE)(~write_mask)) | (next & write_mask));
+}
+
+static DXR_MAYBE_UNUSED inline DxbcVec4 dxr_sample_2d(const DxbcTexture2D* tex, const DxbcSampler* samp, float u,
+                                                      float v)
+{
+    return dxbc_sample_2d(tex, samp, u, v);
+}
+
+static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, float sa, float dc, float da, float bfc)
 {
     switch (factor)
     {
@@ -704,6 +813,15 @@ static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, f
         return dc;
     case DXR_BLEND_INV_DEST_COLOR:
         return 1.0f - dc;
+    case DXR_BLEND_SRC_ALPHA_SAT:
+    {
+        float inv_da = 1.0f - da;
+        return (sa < inv_da) ? sa : inv_da;
+    }
+    case DXR_BLEND_BLEND_FACTOR:
+        return dxbc_clamp01(bfc);
+    case DXR_BLEND_INV_BLEND_FACTOR:
+        return 1.0f - dxbc_clamp01(bfc);
     default:
         return 1.0f;
     }
@@ -733,31 +851,70 @@ static DXR_COLD DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD
     float sg = dxbc_clamp01(src->c[1]);
     float sb = dxbc_clamp01(src->c[2]);
     float sa = dxbc_clamp01(src->c[3]);
+    BYTE wmask = (bs && bs->write_mask != 0u) ? bs->write_mask : (BYTE)0x0Fu;
+    DWORD out_px;
     if (!bs || !bs->enable)
-        return dxr_pack_rgba(sr, sg, sb, sa);
+    {
+        out_px = dxr_pack_rgba(sr, sg, sb, sa);
+    }
+    else
+    {
+        const float inv255 = 1.0f / 255.0f;
+        float da = (float)((dst_bgra >> 24) & 0xFFu) * inv255;
+        float dr = (float)((dst_bgra >> 16) & 0xFFu) * inv255;
+        float dg = (float)((dst_bgra >> 8) & 0xFFu) * inv255;
+        float db = (float)(dst_bgra & 0xFFu) * inv255;
 
-    const float inv255 = 1.0f / 255.0f;
-    float da = (float)((dst_bgra >> 24) & 0xFFu) * inv255;
-    float dr = (float)((dst_bgra >> 16) & 0xFFu) * inv255;
-    float dg = (float)((dst_bgra >> 8) & 0xFFu) * inv255;
-    float db = (float)(dst_bgra & 0xFFu) * inv255;
+        UINT sbf = bs->src_blend ? bs->src_blend : DXR_BLEND_SRC_ALPHA;
+        UINT dbf = bs->dst_blend ? bs->dst_blend : DXR_BLEND_INV_SRC_ALPHA;
+        UINT bop = bs->blend_op ? bs->blend_op : DXR_BLEND_OP_ADD;
+        UINT sbfa = bs->src_blend_alpha ? bs->src_blend_alpha : DXR_BLEND_ONE;
+        UINT dbfa = bs->dst_blend_alpha ? bs->dst_blend_alpha : DXR_BLEND_INV_SRC_ALPHA;
+        UINT bopa = bs->blend_op_alpha ? bs->blend_op_alpha : DXR_BLEND_OP_ADD;
 
-    UINT sbf = bs->src_blend ? bs->src_blend : DXR_BLEND_SRC_ALPHA;
-    UINT dbf = bs->dst_blend ? bs->dst_blend : DXR_BLEND_INV_SRC_ALPHA;
-    UINT bop = bs->blend_op ? bs->blend_op : DXR_BLEND_OP_ADD;
-    UINT sbfa = bs->src_blend_alpha ? bs->src_blend_alpha : DXR_BLEND_ONE;
-    UINT dbfa = bs->dst_blend_alpha ? bs->dst_blend_alpha : DXR_BLEND_INV_SRC_ALPHA;
-    UINT bopa = bs->blend_op_alpha ? bs->blend_op_alpha : DXR_BLEND_OP_ADD;
+        float rr, rg, rb, ra;
+        if (bop == DXR_BLEND_OP_MIN || bop == DXR_BLEND_OP_MAX)
+        {
+            /* D3D11 spec: MIN / MAX blend ops ignore blend factors. */
+            rr = dxr_blend_combine(bop, sr, dr);
+            rg = dxr_blend_combine(bop, sg, dg);
+            rb = dxr_blend_combine(bop, sb, db);
+        }
+        else
+        {
+            rr = dxr_blend_combine(bop, sr * dxr_blend_factor(sbf, sr, sa, dr, da, bs->blend_factor[0]),
+                                   dr * dxr_blend_factor(dbf, sr, sa, dr, da, bs->blend_factor[0]));
+            rg = dxr_blend_combine(bop, sg * dxr_blend_factor(sbf, sg, sa, dg, da, bs->blend_factor[1]),
+                                   dg * dxr_blend_factor(dbf, sg, sa, dg, da, bs->blend_factor[1]));
+            rb = dxr_blend_combine(bop, sb * dxr_blend_factor(sbf, sb, sa, db, da, bs->blend_factor[2]),
+                                   db * dxr_blend_factor(dbf, sb, sa, db, da, bs->blend_factor[2]));
+        }
+        if (bopa == DXR_BLEND_OP_MIN || bopa == DXR_BLEND_OP_MAX)
+        {
+            ra = dxr_blend_combine(bopa, sa, da);
+        }
+        else
+        {
+            ra = dxr_blend_combine(bopa, sa * dxr_blend_factor(sbfa, sa, sa, da, da, bs->blend_factor[3]),
+                                   da * dxr_blend_factor(dbfa, sa, sa, da, da, bs->blend_factor[3]));
+        }
+        out_px = dxr_pack_rgba(rr, rg, rb, ra);
+    }
 
-    float rr =
-        dxr_blend_combine(bop, sr * dxr_blend_factor(sbf, sr, sa, dr, da), dr * dxr_blend_factor(dbf, sr, sa, dr, da));
-    float rg =
-        dxr_blend_combine(bop, sg * dxr_blend_factor(sbf, sg, sa, dg, da), dg * dxr_blend_factor(dbf, sg, sa, dg, da));
-    float rb =
-        dxr_blend_combine(bop, sb * dxr_blend_factor(sbf, sb, sa, db, da), db * dxr_blend_factor(dbf, sb, sa, db, da));
-    float ra = dxr_blend_combine(bopa, sa * dxr_blend_factor(sbfa, sa, sa, da, da),
-                                 da * dxr_blend_factor(dbfa, sa, sa, da, da));
-    return dxr_pack_rgba(rr, rg, rb, ra);
+    if ((wmask & 0x0Fu) != 0x0Fu)
+    {
+        DWORD keep = 0u;
+        if ((wmask & 0x01u) == 0u)
+            keep |= 0x00FF0000u; /* R */
+        if ((wmask & 0x02u) == 0u)
+            keep |= 0x0000FF00u; /* G */
+        if ((wmask & 0x04u) == 0u)
+            keep |= 0x000000FFu; /* B */
+        if ((wmask & 0x08u) == 0u)
+            keep |= 0xFF000000u; /* A */
+        out_px = (dst_bgra & keep) | (out_px & ~keep);
+    }
+    return out_px;
 }
 
 static DXR_COLD DXR_MAYBE_UNUSED int dxr_run_vs(const DxrPipelineState* pipe, const DxbcVec4* inputs, UINT input_count,
@@ -887,6 +1044,7 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
     float area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
     if (area > -1e-4f && area < 1e-4f)
         return;
+    int is_front = pipe->front_ccw ? (area < 0.0f) : (area > 0.0f);
     if (area < 0.0f)
     {
         if (pipe->cull_mode == 1)
@@ -926,12 +1084,26 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
         max_x = (int)bb->width - 1;
     if (max_y >= (int)bb->height)
         max_y = (int)bb->height - 1;
+    if (pipe->scissor_enable)
+    {
+        if (pipe->scissor_left > min_x)
+            min_x = pipe->scissor_left;
+        if (pipe->scissor_top > min_y)
+            min_y = pipe->scissor_top;
+        if (pipe->scissor_right - 1 < max_x)
+            max_x = pipe->scissor_right - 1;
+        if (pipe->scissor_bottom - 1 < max_y)
+            max_y = pipe->scissor_bottom - 1;
+    }
     if (min_x > max_x || min_y > max_y)
         return;
 
     float inv_area = 1.0f / area;
     DWORD* px = (DWORD*)bb->pixels;
     float* zbuf = pipe->depth.enable ? bb->depth : NULL;
+    BYTE* sbuf = (pipe->stencil.enable && pipe->stencil_buf) ? pipe->stencil_buf : NULL;
+    UINT sbuf_count = sbuf ? pipe->stencil_count : 0u;
+    const DxrStencilFaceOp* sop = is_front ? &pipe->stencil.front : &pipe->stencil.back;
     UINT pitch = bb->width;
     UINT ac = pv0->attr_count;
     if (ac > DXR_MAX_ATTRS)
@@ -978,8 +1150,25 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
             float z = b0 * sz0 + b1 * sz1 + b2 * sz2;
 
             UINT idx = row_idx + (UINT)x;
+            int has_s = (sbuf && idx < sbuf_count) ? 1 : 0;
+            if (has_s)
+            {
+                if (!dxr_stencil_compare(pipe->stencil.ref, sbuf[idx], pipe->stencil.read_mask, sop->func))
+                {
+                    sbuf[idx] =
+                        dxr_stencil_apply_op(sbuf[idx], pipe->stencil.ref, sop->fail_op, pipe->stencil.write_mask);
+                    continue;
+                }
+            }
             if (zbuf && !dxr_depth_compare(z, zbuf[idx], pipe->depth.func))
+            {
+                if (has_s)
+                {
+                    sbuf[idx] = dxr_stencil_apply_op(sbuf[idx], pipe->stencil.ref, sop->depth_fail_op,
+                                                     pipe->stencil.write_mask);
+                }
                 continue;
+            }
 
             float pw0 = b0 * iw0;
             float pw1 = b1 * iw1;
@@ -1022,6 +1211,10 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
                 }
             }
 
+            if (has_s)
+            {
+                sbuf[idx] = dxr_stencil_apply_op(sbuf[idx], pipe->stencil.ref, sop->pass_op, pipe->stencil.write_mask);
+            }
             if (zbuf && pipe->depth.write_enable)
                 zbuf[idx] = z;
             px[idx] = dxr_blend_rgba(&out_col, px[idx], &pipe->blend);

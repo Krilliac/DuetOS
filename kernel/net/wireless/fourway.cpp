@@ -4,6 +4,7 @@
 #include "crypto/aes.h"
 #include "crypto/aes_keywrap.h"
 #include "crypto/prf.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "net/wireless/wifi_diag.h"
 #include "util/random.h"
@@ -180,6 +181,20 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
     diag::RecordOk(diag::Layer::Eapol, "4way-init", sha256 ? 1 : 0, aes_cmac ? 1 : 0);
 }
 
+void FourWaySetExpectedPmkid(FourWayContext& ctx, const u8 pmkid[kEapolPmkidBytes])
+{
+    if (pmkid == nullptr)
+        return;
+    CopyBytes(ctx.expected_pmkid, pmkid, kEapolPmkidBytes);
+    ctx.expected_pmkid_valid = true;
+    ctx.pmkid_verified = false;
+}
+
+void FourWayWipe(FourWayContext& ctx)
+{
+    duetos::crypto::VolatileZero(&ctx, sizeof(ctx));
+}
+
 ::duetos::core::Result<void> FourWayProcessIncoming(FourWayContext& ctx, const u8* frame, u32 len)
 {
     EapolKeyFrame f{};
@@ -224,6 +239,34 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                             static_cast<u64>(ctx.state), 0, 0);
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
         }
+        const u16 m1_kdv = static_cast<u16>(f.key_info & kKiKeyDescriptorVersionMask);
+        if (ctx.aes_cmac && m1_kdv != kKdvAesCmac && m1_kdv != kKdvAkmDefined)
+        {
+            ++ctx.mic_failures;
+            ctx.state = FourWayState::Failed;
+            KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                         "M1 KDV downgrade rejected in AES-CMAC mode", static_cast<u64>(m1_kdv));
+            diag::RecordErr(diag::Layer::Eapol, "4way-m1-kdv", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                            m1_kdv, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+        if (ctx.expected_pmkid_valid)
+        {
+            u8 rx_pmkid[kEapolPmkidBytes] = {};
+            duetos::crypto::ScopeWipe wipe_pmkid{rx_pmkid, sizeof(rx_pmkid)};
+            auto pk = EapolExtractPmkidKde(f.key_data, f.key_data_len, rx_pmkid);
+            if (!pk.has_value() || !duetos::crypto::ConstTimeEqual(rx_pmkid, ctx.expected_pmkid, kEapolPmkidBytes))
+            {
+                ++ctx.mic_failures;
+                ctx.state = FourWayState::Failed;
+                KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                            "M1 PMKID KDE missing or mismatch — handshake aborted");
+                diag::RecordErr(diag::Layer::Eapol, "4way-m1-pmkid",
+                                static_cast<u32>(::duetos::core::ErrorCode::Corrupt), f.key_data_len, 0, 0);
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+            }
+            ctx.pmkid_verified = true;
+        }
         CopyBytes(ctx.anonce, f.key_nonce, 32);
         CopyBytes(ctx.last_replay, f.replay_counter, kEapolReplayBytes);
         ctx.replay_seen = true;
@@ -238,6 +281,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
 
         // Derive PTK.
         u8 seed[76];
+        duetos::crypto::ScopeWipe wipe_seed{seed, sizeof(seed)};
         BuildPrfSeed(ctx.sta_mac, ctx.ap_mac, ctx.snonce, ctx.anonce, seed);
         if (ctx.sha256)
             duetos::crypto::KdfSha256(ctx.pmk, 32, "Pairwise key expansion", seed, 76, kPtkBytes * 8u, ctx.ptk);
@@ -262,7 +306,18 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                             static_cast<u64>(ctx.state), 0, 0);
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
         }
-        // Verify MIC against KCK first.
+        // Verify KDV and MIC against KCK first.
+        const u16 m3_kdv = static_cast<u16>(f.key_info & kKiKeyDescriptorVersionMask);
+        if (ctx.aes_cmac && m3_kdv != kKdvAesCmac && m3_kdv != kKdvAkmDefined)
+        {
+            ++ctx.mic_failures;
+            ctx.state = FourWayState::Failed;
+            KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                         "M3 KDV downgrade rejected in AES-CMAC mode", static_cast<u64>(m3_kdv));
+            diag::RecordErr(diag::Layer::Eapol, "4way-m3-kdv", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                            m3_kdv, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
         const u16 kdv = ctx.aes_cmac ? kKdvAesCmac : kKdvHmacSha1;
         auto vr = EapolMicVerify(frame, len, FourWayKck(ctx), kKckBytes, kdv);
         if (!vr.has_value())
@@ -312,6 +367,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
         // kernel-stack hog on the M3 path.
         constexpr u32 kUnwrapScratchMax = 256;
         u8 unwrapped[kUnwrapScratchMax];
+        duetos::crypto::ScopeWipe wipe_unwrapped{unwrapped, sizeof(unwrapped)};
         if (encrypted)
         {
             if (f.key_data_len < 24u || (f.key_data_len % 8u) != 0u)
@@ -335,6 +391,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                 return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
             }
             duetos::crypto::AesCtx kek_ctx;
+            duetos::crypto::ScopeWipe wipe_kek{&kek_ctx, sizeof(kek_ctx)};
             duetos::crypto::AesKeyExpand128(kek_ctx, FourWayKek(ctx));
             if (!duetos::crypto::AesKeyUnwrap(kek_ctx, f.key_data, f.key_data_len, unwrapped))
             {
@@ -358,6 +415,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
         if (keydata_len > 0)
         {
             u8 gtk[kGtkMaxBytes];
+            duetos::crypto::ScopeWipe wipe_gtk{gtk, sizeof(gtk)};
             u32 gtk_len = 0;
             u8 gtk_idx = 0;
             const GtkKdeResult gr = ExtractGtkKde(keydata, keydata_len, gtk, sizeof(gtk), &gtk_len, &gtk_idx);
@@ -403,8 +461,10 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
 ::duetos::core::Result<void> FourWayBuildOutgoing(const FourWayContext& ctx, const u8* rsn_ie, u32 rsn_ie_len,
                                                   u8* out_buf, u32 cap, u32* out_len)
 {
+    if (out_buf == nullptr || out_len == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     EapolKeyFrame f{};
-    f.version = 2;
+    f.version = ctx.aes_cmac ? 3u : 2u;
     f.packet_type = kEapolPacketTypeKey;
     f.descriptor_type = kEapolKeyDescriptorRsn;
     f.key_length = 16;

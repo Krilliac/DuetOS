@@ -1710,6 +1710,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     case duetos::core::BootIommuMode::Default:
         break;
     }
+    duetos::drivers::iommu::IommuSetIntrRemapRequested(duetos::core::BootIommuIntremapRequested());
     if (duetos::drivers::video::FramebufferAvailable())
     {
         const auto fb_info = duetos::drivers::video::FramebufferGet();

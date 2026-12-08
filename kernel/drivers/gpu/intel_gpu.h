@@ -182,6 +182,71 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
 /// submission support.
 bool IntelQueryGucCaps(const GpuInfo& g, GucArchProfile* out_profile, GucAdsLayout* out_ads);
 
+/// Read-only GuC runtime status populated during `intel::Probe(GpuInfo&)`.
+/// Captures architecture profile, ADS layout, CTB descriptor/ring sizing, and
+/// a validated LRC descriptor template with zero MMIO writes.
+struct IntelGucRuntimeState
+{
+    bool probed = false;
+    bool supported = false;
+    bool safe_mode = false;
+    bool mmio_live = false;
+    bool doorbell_armed = false; // strictly false until silicon GuC upload is verified
+    u16 device_id = 0u;
+    GucArchProfile profile{};
+    GucAdsLayout ads{};
+    u32 ctb_desc_bytes = static_cast<u32>(sizeof(GucCtbDesc));
+    u32 h2g_ring_dwords = 0u;
+    u32 g2h_ring_dwords = 0u;
+    GucLrcDescriptor lrc_template{};
+    u64 lrc_desc64_template = 0ull;
+    u32 prepared_plans = 0u;
+};
+
+/// Formatted GuC submission plan for one GGTT batch buffer on context `lrc_id`.
+/// Contains the validated `GucLrcDescriptor`, `MI_BATCH_BUFFER_START` packet,
+/// and H2G CTB `SCHED_CONTEXT_MODE_SET` + `CONTEXT_SUBMIT` (`H2G_SUBMIT`)
+/// wire packets. Real-silicon GuC doorbell MMIO writes remain fail-closed.
+struct GucSubmissionPlan
+{
+    bool valid = false;
+    bool doorbell_mmio_written = false;
+    u16 device_id = 0u;
+    GucArchProfile profile{};
+    GucAdsLayout ads{};
+    GucLrcDescriptor lrc{};
+    u64 lrc_desc64 = 0ull;
+    u64 batch_buffer_ggtt = 0ull;
+    BatchStartPacket batch_start{};
+    u32 ring_tail_bytes = 0u;
+
+    GucCtbHeader sched_mode_hdr{};
+    u32 sched_mode_transport_dw = 0u;
+    u32 sched_mode_hxg_dw = 0u;
+    u32 sched_mode_payload[kGucSchedContextModePayloadDwords]{};
+
+    GucCtbHeader submit_hdr{};
+    u32 submit_transport_dw = 0u;
+    u32 submit_hxg_dw = 0u;
+    u32 submit_payload[kGucContextSubmitPayloadDwords]{};
+};
+
+/// Return the live read-only GuC runtime state captured by `intel::Probe`.
+const IntelGucRuntimeState& IntelGetGucRuntimeState();
+
+/// Validate GuC capability on `g` and format a `GucSubmissionPlan` carrying
+/// a validated `GucLrcDescriptor` plus H2G `SCHED_CONTEXT_MODE_SET` and
+/// `CONTEXT_SUBMIT` (`H2G_SUBMIT`) CTB command packets for `bb_ggtt_addr` on
+/// `lrc_id`. Performs zero MMIO writes and fails closed with `Unsupported`
+/// when `IntelSafeModeEnabled()` is active, `g` is unverified silicon, or `g`
+/// lacks Gen12+/Xe/Xe2 GuC submission support (e.g. Gen9/Gen11).
+::duetos::core::Result<void> IntelPrepareGucBatchPlan(const GpuInfo& g, u64 bb_ggtt_addr, u32 lrc_id,
+                                                      GucSubmissionPlan* out);
+
+/// Fail-closed GuC doorbell gate. Performs zero MMIO writes and returns
+/// `Unsupported` until real-silicon GuC firmware upload is verified.
+::duetos::core::Result<void> IntelRingGucDoorbell(const GpuInfo& g, const GucSubmissionPlan& plan);
+
 /// Run the v0 probe: liveness reads + arch decode. Populates
 /// `g.probe_reg`, `g.mmio_live`, and `g.arch` in-place. Safe even
 /// when the BAR map failed (skips the actual read).

@@ -110,6 +110,10 @@ constinit sync::AdaptiveMutex g_persist_mutex = {};
 constinit ImageMitigationTable g_mitigation_table = {};
 constinit sync::SpinLock g_mitigation_lock = {};
 
+// Wave 25: Deep Per-Image Exploit Guard policy table (SHA-256 / basename keyed).
+constinit ExploitGuardTable g_exploit_table = {};
+constinit sync::SpinLock g_exploit_lock = {};
+
 // True once a cmdline-seeded exception is in force. `guard status`
 // and the boot log surface this so an operator can never mistake a
 // pre-authorised boot for a clean one.
@@ -1424,7 +1428,53 @@ void MitigationSelfTest()
         return;
     }
 
-    SerialWrite("[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations)\n");
+    // Wave 25: Deep ExploitGuard policy check (CFG bitmap, stack-pivot, unsigned DLL).
+    static CfgTargetBitmap cfg_bmp;
+    constexpr u64 kImgBase = 0x0000000140000000ULL;
+    const bool bmp_ok = cfg_bmp.Init(kImgBase, 0x4000ULL, 4u) && cfg_bmp.MarkValidTarget(kImgBase + 0x100ULL);
+    const char* const kEgName = "selftest-eg-app.exe";
+    const bool eg_set = GuardSetExploitPolicy(kEgName, nullptr, ExploitGuardPolicy::Strict());
+
+    ExploitGuardImageQuery q_dll{};
+    q_dll.image_name = kEgName;
+    q_dll.is_dll = true;
+    q_dll.is_signed = false;
+    q_dll.requests_wx_or_dynamic_code = true;
+    const ExploitGuardQueryResult r_dll = GuardCheckImagePolicy(q_dll);
+    const ExploitGuardQueryResult r_cfg_ok =
+        GuardValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x100ULL);
+    const ExploitGuardQueryResult r_cfg_bad =
+        GuardValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x120ULL);
+
+    ThreadStackBounds sb{};
+    sb.stack_limit = 0x00007FF000000000ULL;
+    sb.stack_base = 0x00007FF000010000ULL;
+    sb.guard_size = 0x1000ULL;
+    ShadowStackCheckState ss{};
+    ss.expected_return_va = kImgBase + 0x100ULL;
+    ss.actual_return_va = kImgBase + 0x100ULL;
+    ss.ssp_limit = 0x00007FF100000000ULL;
+    ss.ssp_base = 0x00007FF100004000ULL;
+    ss.ssp = 0x00007FF100003FF0ULL;
+    ss.cet_active = true;
+
+    const ExploitGuardQueryResult r_sp_ok = GuardCheckStackPivot(kEgName, nullptr, 0x00007FF00000F000ULL, sb, &ss);
+    const ExploitGuardQueryResult r_sp_bad = GuardCheckStackPivot(kEgName, nullptr, 0x0000000000400000ULL, sb, &ss);
+    (void)GuardRemoveExploitPolicyByBasename(kEgName);
+
+    if (!bmp_ok || !eg_set || r_dll.allowed ||
+        (r_dll.violation_mask & (kEgViolationDynamicCode | kEgViolationUnsignedDll)) !=
+            (kEgViolationDynamicCode | kEgViolationUnsignedDll) ||
+        !r_cfg_ok.allowed || r_cfg_bad.allowed || (r_cfg_bad.violation_mask & kEgViolationCfgInvalidTarget) == 0u ||
+        !r_sp_ok.allowed || r_sp_bad.allowed || (r_sp_bad.violation_mask & kEgViolationStackPivot) == 0u)
+    {
+        SerialWrite("[guard-mitigation-selftest] FAIL: Wave 25 ExploitGuard policy check failed\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 13);
+        return;
+    }
+
+    SerialWrite("[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations; "
+                "ExploitGuard CFG/stack-pivot/DLL verified)\n");
 }
 
 } // namespace
@@ -1521,6 +1571,86 @@ MitigationEvalResult GuardCheckImageMitigations(const ImageDescriptor& desc, Rep
         AppendFinding(*report_out, kFindingMitigationViolation, "image failed exploit mitigation policy");
     }
     return res;
+}
+
+bool GuardSetExploitPolicy(const char* image_name, const u8* image_sha256, const ExploitGuardPolicy& policy)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.SetPolicy(image_name, image_sha256, policy);
+}
+
+bool GuardRemoveExploitPolicyBySha256(const u8 image_sha256[kExploitGuardSha256Bytes])
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.RemovePolicyBySha256(image_sha256);
+}
+
+bool GuardRemoveExploitPolicyByBasename(const char* image_name)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.RemovePolicyByBasename(image_name);
+}
+
+void GuardSetDefaultExploitPolicy(const ExploitGuardPolicy& policy)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    g_exploit_table.SetDefaultPolicy(policy);
+}
+
+ExploitGuardPolicy GuardGetDefaultExploitPolicy()
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.DefaultPolicy();
+}
+
+ExploitGuardPolicy GuardGetExploitPolicy(const char* image_name, const u8* image_sha256)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.ResolvePolicy(image_name, image_sha256);
+}
+
+u32 GuardExploitPolicyCount()
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.Count();
+}
+
+void GuardRegisterRopShadowStackHook(RopShadowStackHook hook, void* ctx)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    g_exploit_table.RegisterRopShadowStackHook(hook, ctx);
+}
+
+ExploitGuardAuditCounters GuardExploitAuditCounters()
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.AuditCounters();
+}
+
+void GuardResetExploitAuditCounters()
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    g_exploit_table.ResetAuditCounters();
+}
+
+ExploitGuardQueryResult GuardCheckImagePolicy(const ExploitGuardImageQuery& query)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.CheckImagePolicy(query);
+}
+
+ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
+                                                        const CfgTargetBitmap* bitmap, u64 target_va)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.ValidateIndirectCallTarget(image_name, image_sha256, bitmap, target_va);
+}
+
+ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
+                                             const ThreadStackBounds& bounds, const ShadowStackCheckState* shadow_state)
+{
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return g_exploit_table.CheckStackPivot(image_name, image_sha256, current_rsp, bounds, shadow_state);
 }
 
 bool Gate(const ImageDescriptor& desc)
@@ -1722,6 +1852,10 @@ void GuardInit()
     {
         sync::SpinLockGuard guard(g_mitigation_lock);
         g_mitigation_table.Clear();
+    }
+    {
+        sync::SpinLockGuard guard(g_exploit_lock);
+        g_exploit_table.Clear();
     }
     g_cmdline_seeded = 0;
     arch::SerialWrite("[guard] init (mode=advisory)\n");

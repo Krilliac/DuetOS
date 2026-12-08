@@ -17,9 +17,144 @@
  */
 
 #include "../common/duet_gdi32_32_helpers.h"
+#ifndef DUETOS_WAVE25_HOST_TEST
 #include "gdi32_32_internal.h"
+#endif
 
+#define SYS_GDI_BITBLT 102
 #define SYS_GDI_GET_TEXT_METRICS 226
+#define SYS_GDI_SET_ROP2 229
+
+#define DUET_GDI32_STOCK_DC_BRUSH 0x00010012u
+
+#define GDI32_32_R2_BLACK 1
+#define GDI32_32_R2_NOTMERGEPEN 2
+#define GDI32_32_R2_MASKNOTPEN 3
+#define GDI32_32_R2_NOTCOPYPEN 4
+#define GDI32_32_R2_MASKPENNOT 5
+#define GDI32_32_R2_NOT 6
+#define GDI32_32_R2_XORPEN 7
+#define GDI32_32_R2_NOTMASKPEN 8
+#define GDI32_32_R2_MASKPEN 9
+#define GDI32_32_R2_NOTXORPEN 10
+#define GDI32_32_R2_NOP 11
+#define GDI32_32_R2_MERGENOTPEN 12
+#define GDI32_32_R2_COPYPEN 13
+#define GDI32_32_R2_MERGEPENNOT 14
+#define GDI32_32_R2_MERGEPEN 15
+#define GDI32_32_R2_WHITE 16
+
+/* Pure 32-bit ROP2 colour evaluator (all 16 Win32 ROP2 modes). */
+static inline unsigned int gdi32_32_rop2_apply(int rop2, unsigned int pen, unsigned int dst)
+{
+    const unsigned int p = pen & 0x00FFFFFFu;
+    const unsigned int d = dst & 0x00FFFFFFu;
+    switch (rop2)
+    {
+    case GDI32_32_R2_BLACK:
+        return 0x00000000u;
+    case GDI32_32_R2_NOTMERGEPEN:
+        return (~(d | p)) & 0x00FFFFFFu;
+    case GDI32_32_R2_MASKNOTPEN:
+        return (d & ~p) & 0x00FFFFFFu;
+    case GDI32_32_R2_NOTCOPYPEN:
+        return (~p) & 0x00FFFFFFu;
+    case GDI32_32_R2_MASKPENNOT:
+        return (p & ~d) & 0x00FFFFFFu;
+    case GDI32_32_R2_NOT:
+        return (~d) & 0x00FFFFFFu;
+    case GDI32_32_R2_XORPEN:
+        return (d ^ p) & 0x00FFFFFFu;
+    case GDI32_32_R2_NOTMASKPEN:
+        return (~(d & p)) & 0x00FFFFFFu;
+    case GDI32_32_R2_MASKPEN:
+        return (d & p) & 0x00FFFFFFu;
+    case GDI32_32_R2_NOTXORPEN:
+        return (~(d ^ p)) & 0x00FFFFFFu;
+    case GDI32_32_R2_NOP:
+        return d;
+    case GDI32_32_R2_MERGENOTPEN:
+        return (d | ~p) & 0x00FFFFFFu;
+    case GDI32_32_R2_COPYPEN:
+        return p;
+    case GDI32_32_R2_MERGEPENNOT:
+        return (p | ~d) & 0x00FFFFFFu;
+    case GDI32_32_R2_MERGEPEN:
+        return (d | p) & 0x00FFFFFFu;
+    case GDI32_32_R2_WHITE:
+        return 0x00FFFFFFu;
+    default:
+        return p;
+    }
+}
+
+/* Pure 32-bit partial scanline-band validation & clamping (zero 64-bit div). */
+static inline int gdi32_32_dib_band_clamp(int abs_h, unsigned int start_scan, unsigned int scan_lines,
+                                          unsigned int* out_start, unsigned int* out_lines)
+{
+    if (abs_h <= 0 || scan_lines == 0u || start_scan >= (unsigned int)abs_h)
+        return 0;
+    const unsigned int avail = (unsigned int)abs_h - start_scan;
+    const unsigned int clamped = (scan_lines > avail) ? avail : scan_lines;
+    if (out_start)
+        *out_start = start_scan;
+    if (out_lines)
+        *out_lines = clamped;
+    return 1;
+}
+
+static inline int gdi32_32_dib_band_row_index(int top_down, int abs_h, int sy_rel, unsigned int band_start,
+                                              unsigned int band_lines, unsigned int* out_band_row)
+{
+    if (abs_h <= 0 || sy_rel < 0 || sy_rel >= abs_h || band_lines == 0u)
+        return 0;
+    const unsigned int full_scan = top_down ? (unsigned int)sy_rel : (unsigned int)(abs_h - 1 - sy_rel);
+    if (full_scan < band_start || full_scan - band_start >= band_lines)
+        return 0;
+    if (out_band_row)
+        *out_band_row = full_scan - band_start;
+    return 1;
+}
+
+/* Pure 32-bit 24bpp BGR row unpacker into 32bpp BGRA (`0xFFRRGGBB`). */
+static inline int gdi32_32_unpack_24bpp_row_to_bgra(const unsigned char* src_row, unsigned int src_row_bytes,
+                                                    unsigned int* dst_bgra, int width)
+{
+    if (!src_row || !dst_bgra || width <= 0 || width > 0x07FFFFF0)
+        return 0;
+    if (src_row_bytes < (unsigned int)width * 3u)
+        return 0;
+    for (int x = 0; x < width; ++x)
+    {
+        const unsigned int off = (unsigned int)x * 3u;
+        dst_bgra[x] = ((unsigned int)src_row[off]) | ((unsigned int)src_row[off + 1u] << 8) |
+                      ((unsigned int)src_row[off + 2u] << 16) | 0xFF000000u;
+    }
+    return 1;
+}
+
+/* Pure 32-bit WORD-aligned top-down 24bpp DDB unpacker into 32bpp BGRA. */
+static inline int gdi32_32_unpack_24bpp_ddb_to_bgra(const unsigned char* src_bits, int width, int height,
+                                                    unsigned int* dst_bgra)
+{
+    if (!src_bits || !dst_bgra || width <= 0 || height <= 0)
+        return 0;
+    const int stride = duet_gdi32_ddb_width_bytes(width, 24u);
+    if (stride <= 0)
+        return 0;
+    const unsigned int ustride = (unsigned int)stride;
+    const unsigned int uw = (unsigned int)width;
+    for (int y = 0; y < height; ++y)
+    {
+        const unsigned char* srow = src_bits + (unsigned int)y * ustride;
+        unsigned int* drow = dst_bgra + (unsigned int)y * uw;
+        if (!gdi32_32_unpack_24bpp_row_to_bgra(srow, ustride, drow, width))
+            return 0;
+    }
+    return height;
+}
+
+#ifndef DUETOS_WAVE25_HOST_TEST
 
 /* Bounded per-process state backing GetObjectA/W, per-DC TextAlign /
  * MapMode, and user-mode RectRgn handles. */
@@ -266,6 +401,10 @@ __declspec(dllexport) HFONT __stdcall CreateFontIndirectW(const void* lf)
 #define BLACK_PEN 7
 #define NULL_PEN 8
 #define SYSTEM_FONT 13
+#define DC_BRUSH 18
+
+static COLORREF s_dc_brush_colour = 0x00FFFFFFu;
+static int s_rop2 = GDI32_32_R2_COPYPEN;
 
 __declspec(dllexport) HGDIOBJ __stdcall GetStockObject(int index)
 {
@@ -291,10 +430,43 @@ __declspec(dllexport) HGDIOBJ __stdcall GetStockObject(int index)
         return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_NULL_BRUSH;
     case NULL_PEN:
         return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_NULL_PEN;
+    case DC_BRUSH:
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_DC_BRUSH;
     case SYSTEM_FONT:
     default:
         return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_SYSTEM_FONT;
     }
+}
+
+__declspec(dllexport) COLORREF __stdcall SetDCBrushColor(HDC dc, COLORREF colour)
+{
+    (void)dc;
+    const COLORREF prev = s_dc_brush_colour;
+    s_dc_brush_colour = colour & 0x00FFFFFFu;
+    return prev;
+}
+
+__declspec(dllexport) COLORREF __stdcall GetDCBrushColor(HDC dc)
+{
+    (void)dc;
+    return s_dc_brush_colour;
+}
+
+__declspec(dllexport) int __stdcall SetROP2(HDC dc, int mode)
+{
+    if (mode < 1 || mode > 16)
+        return 0;
+    if (gdi32_is_memdc(dc))
+        (void)duet_syscall2(SYS_GDI_SET_ROP2, (unsigned)(unsigned long)dc, (unsigned)mode);
+    const int prev = s_rop2;
+    s_rop2 = mode;
+    return prev;
+}
+
+__declspec(dllexport) int __stdcall GetROP2(HDC dc)
+{
+    (void)dc;
+    return s_rop2;
 }
 
 /* Currently-selected pen / brush. Real GDI keeps these per-DC; one
@@ -312,13 +484,13 @@ __declspec(dllexport) HGDIOBJ __stdcall SelectObject(HDC dc, HGDIOBJ obj)
     if (!obj)
         return (HGDIOBJ)0;
     const unsigned v = (unsigned)(unsigned long)obj;
-    if ((v & GDI32_TYPE_MASK) == GDI32_PEN_TAG)
+    if ((v & GDI32_TYPE_MASK) == GDI32_PEN_TAG || v == DUET_GDI32_STOCK_NULL_PEN)
     {
         HGDIOBJ prev = s_cur_pen;
         s_cur_pen = obj;
         return prev;
     }
-    if ((v & GDI32_TYPE_MASK) == GDI32_BRUSH_TAG)
+    if ((v & GDI32_TYPE_MASK) == GDI32_BRUSH_TAG || v == DUET_GDI32_STOCK_NULL_BRUSH || v == DUET_GDI32_STOCK_DC_BRUSH)
     {
         HGDIOBJ prev = s_cur_brush;
         s_cur_brush = obj;
@@ -378,14 +550,31 @@ __declspec(dllexport) BOOL __stdcall DeleteObject(HGDIOBJ obj)
     return 1;
 }
 
+static COLORREF s_bk_colour = 0u;
+
+static COLORREF gdi32_resolve_brush_colour(HBRUSH brush)
+{
+    const unsigned v = gdi32_handle_u32(brush);
+    if (v == DUET_GDI32_STOCK_DC_BRUSH)
+        return s_dc_brush_colour;
+    return gdi32_object_colour(brush, GDI32_BRUSH_TAG);
+}
+
+static int gdi32_is_null_brush(HBRUSH brush)
+{
+    return gdi32_handle_u32(brush) == DUET_GDI32_STOCK_NULL_BRUSH ? 1 : 0;
+}
+
 static COLORREF gdi32_pen_colour(void)
 {
-    return gdi32_object_colour(s_cur_pen, GDI32_PEN_TAG);
+    return (COLORREF)gdi32_32_rop2_apply(s_rop2, (unsigned)gdi32_object_colour(s_cur_pen, GDI32_PEN_TAG),
+                                         (unsigned)s_bk_colour);
 }
 
 static COLORREF gdi32_brush_colour(void)
 {
-    return gdi32_object_colour(s_cur_brush, GDI32_BRUSH_TAG);
+    return (COLORREF)gdi32_32_rop2_apply(s_rop2, (unsigned)gdi32_resolve_brush_colour((HBRUSH)s_cur_brush),
+                                         (unsigned)s_bk_colour);
 }
 
 /* ------------------------------------------------------------------
@@ -480,8 +669,8 @@ __declspec(dllexport) HBITMAP __stdcall CreateCompatibleBitmap(HDC dc, int w, in
     return bmp;
 }
 
-/* GAP: 32bpp initial bits only — a 24bpp DDB's WORD-aligned rows do not
- * match the DWORD-aligned DIB stride the kernel expects. */
+/* CreateBitmap — supports 32bpp direct top-down upload AND 24bpp
+ * WORD-aligned DDB unpacking into a temporary 32bpp BGRA buffer. */
 __declspec(dllexport) HBITMAP __stdcall CreateBitmap(int w, int h, UINT planes, UINT bpp, const void* bits)
 {
     if (w <= 0 || h <= 0 || planes != 1u)
@@ -491,7 +680,27 @@ __declspec(dllexport) HBITMAP __stdcall CreateBitmap(int w, int h, UINT planes, 
         return (HBITMAP)0;
     (void)duet_gdi32_obj_put_bitmap(&s_obj_table, gdi32_handle_u32(bmp), w, h, planes, bpp ? bpp : 32u);
     if (bits && bpp == 32u)
+    {
         (void)gdi32_push_dibits(bmp, bits, w, -h, 32u, 0u);
+    }
+    else if (bits && bpp == 24u)
+    {
+        const unsigned need = gdi32_dib_byte_size(w, h, 32u);
+        if (need > 0u && need <= 64u * 1024u * 1024u)
+        {
+            const unsigned tmp = (unsigned)duet_syscall4(SYS_VIRTUAL_ALLOC, need, GDI32_MEM_RESERVE | GDI32_MEM_COMMIT,
+                                                         GDI32_PAGE_READWRITE, 0u);
+            if (tmp != 0u)
+            {
+                if (gdi32_32_unpack_24bpp_ddb_to_bgra((const unsigned char*)bits, w, h,
+                                                      (unsigned int*)(unsigned long)tmp) == h)
+                {
+                    (void)gdi32_push_dibits(bmp, (const void*)(unsigned long)tmp, w, -h, 32u, 0u);
+                }
+                (void)duet_syscall3(SYS_VIRTUAL_FREE, tmp, 0u, GDI32_MEM_RELEASE);
+            }
+        }
+    }
     return bmp;
 }
 
@@ -504,15 +713,16 @@ __declspec(dllexport) INT __stdcall FillRect(HDC dc, const void* lprc, HBRUSH br
     HWND hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd || !lprc)
         return 0;
+    if (gdi32_is_null_brush(brush) || s_rop2 == GDI32_32_R2_NOP)
+        return 1;
     const RECT* rc = (const RECT*)lprc;
     const INT w = rc->right - rc->left;
     const INT h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0)
         return 1;
-    return gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, rc->left, rc->top, w, h,
-                           gdi32_object_colour(brush, GDI32_BRUSH_TAG))
-               ? 1
-               : 0;
+    const COLORREF col =
+        (COLORREF)gdi32_32_rop2_apply(s_rop2, (unsigned)gdi32_resolve_brush_colour(brush), (unsigned)s_bk_colour);
+    return gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, rc->left, rc->top, w, h, col) ? 1 : 0;
 }
 
 __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* lprc, HBRUSH brush)
@@ -520,15 +730,16 @@ __declspec(dllexport) INT __stdcall FrameRect(HDC dc, const void* lprc, HBRUSH b
     HWND hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd || !lprc)
         return 0;
+    if (gdi32_is_null_brush(brush) || s_rop2 == GDI32_32_R2_NOP)
+        return 1;
     const RECT* rc = (const RECT*)lprc;
     const INT w = rc->right - rc->left;
     const INT h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0)
         return 1;
-    return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, rc->left, rc->top, w, h,
-                           gdi32_object_colour(brush, GDI32_BRUSH_TAG))
-               ? 1
-               : 0;
+    const COLORREF col =
+        (COLORREF)gdi32_32_rop2_apply(s_rop2, (unsigned)gdi32_resolve_brush_colour(brush), (unsigned)s_bk_colour);
+    return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, rc->left, rc->top, w, h, col) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall Rectangle(HDC dc, int left, int top, int right, int bottom)
@@ -547,13 +758,16 @@ __declspec(dllexport) BOOL __stdcall Rectangle(HDC dc, int left, int top, int ri
     HWND hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd)
         return 0;
+    if (s_rop2 == GDI32_32_R2_NOP)
+        return 1;
     /* Win32 Rectangle fills with the current brush, then outlines
-     * with the current pen. Both primitives are recorded in that
-     * order so the display-list replay reproduces it. */
-    if (s_cur_brush)
+     * with the current pen. NULL_BRUSH / NULL_PEN skip their pass. */
+    if (s_cur_brush && !gdi32_is_null_brush((HBRUSH)s_cur_brush))
     {
         (void)gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, left, top, w, h, gdi32_brush_colour());
     }
+    if (gdi32_handle_u32(s_cur_pen) == DUET_GDI32_STOCK_NULL_PEN)
+        return 1;
     return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, left, top, w, h, gdi32_pen_colour()) ? 1 : 0;
 }
 
@@ -790,7 +1004,6 @@ __declspec(dllexport) COLORREF __stdcall GetPixel(HDC dc, int x, int y)
 /* Text colour is DC state in Win32, so it lives here rather than in
  * a handle. Same single-DC caveat as the pen / brush. */
 static COLORREF s_text_colour = 0x00FFFFFFu; /* white on the dark client */
-static COLORREF s_bk_colour = 0;
 
 static unsigned gdi32_strnlen(const char* s, int len)
 {
@@ -939,26 +1152,181 @@ __declspec(dllexport) BOOL __stdcall TextOutW(HDC dc, int x, int y, const wchar_
     return gdi32_text_aligned(dc, target, x, y, buf, n);
 }
 
-/* DrawText anchors at the rect's top-left. GAP: no word wrap, no
- * alignment flags, no multi-line layout — revisit when a PE needs
- * DT_CENTER / DT_WORDBREAK to read correctly. */
+/* DrawText — multi-line word wrapping (DT_WORDBREAK), horizontal/vertical
+ * alignment (DT_CENTER, DT_RIGHT, DT_VCENTER, DT_BOTTOM), and rect
+ * measurement (DT_CALCRECT). */
+#define GDI32_DT_CENTER 0x00000001u
+#define GDI32_DT_RIGHT 0x00000002u
+#define GDI32_DT_VCENTER 0x00000004u
+#define GDI32_DT_BOTTOM 0x00000008u
+#define GDI32_DT_WORDBREAK 0x00000010u
+#define GDI32_DT_SINGLELINE 0x00000020u
+#define GDI32_DT_CALCRECT 0x00000400u
+#define GDI32_DT_MAX_LINES 64
+
+static INT gdi32_draw_text_layout(unsigned target, const char* text, unsigned len, RECT* rc, UINT format)
+{
+    int cw = 8, ch = 8, asc = 8;
+    if (target)
+        gdi32_font_metrics(target, &cw, &ch, &asc);
+    if (cw <= 0)
+        cw = 8;
+    if (ch <= 0)
+        ch = 8;
+    (void)asc;
+
+    unsigned line_starts[GDI32_DT_MAX_LINES];
+    unsigned line_lens[GDI32_DT_MAX_LINES];
+    int line_count = 0;
+
+    const int rc_w = rc->right - rc->left;
+    const int rc_h = rc->bottom - rc->top;
+    const int single_line = ((format & GDI32_DT_SINGLELINE) != 0u) ? 1 : 0;
+    const int word_break = (!single_line && (format & GDI32_DT_WORDBREAK) != 0u && rc_w > 0) ? 1 : 0;
+    const unsigned max_chars = word_break ? ((rc_w >= cw) ? (unsigned)(rc_w / cw) : 1u) : 0xFFFFFFFFu;
+
+    if (len == 0u)
+    {
+        line_starts[0] = 0u;
+        line_lens[0] = 0u;
+        line_count = 1;
+    }
+    else if (single_line)
+    {
+        line_starts[0] = 0u;
+        line_lens[0] = len;
+        line_count = 1;
+    }
+    else
+    {
+        unsigned pos = 0u;
+        while (pos < len && line_count < GDI32_DT_MAX_LINES)
+        {
+            unsigned line_start = pos;
+            unsigned hard_end = pos;
+            while (hard_end < len && text[hard_end] != '\n' && text[hard_end] != '\r')
+                ++hard_end;
+            unsigned seg_len = hard_end - line_start;
+            if (word_break && seg_len > max_chars)
+            {
+                unsigned cut = max_chars;
+                unsigned last_sp = 0u;
+                int found_sp = 0;
+                for (unsigned k = 0u; k <= cut && k < seg_len; ++k)
+                {
+                    if (text[line_start + k] == ' ' || text[line_start + k] == '\t')
+                    {
+                        last_sp = k;
+                        found_sp = 1;
+                    }
+                }
+                unsigned emit_len = (found_sp && last_sp > 0u) ? last_sp : cut;
+                while (emit_len > 0u &&
+                       (text[line_start + emit_len - 1u] == ' ' || text[line_start + emit_len - 1u] == '\t'))
+                    --emit_len;
+                line_starts[line_count] = line_start;
+                line_lens[line_count] = emit_len;
+                ++line_count;
+                pos = line_start + ((found_sp && last_sp > 0u) ? last_sp : cut);
+                while (pos < hard_end && (text[pos] == ' ' || text[pos] == '\t'))
+                    ++pos;
+                if (pos == hard_end)
+                {
+                    if (pos < len && text[pos] == '\r')
+                        ++pos;
+                    if (pos < len && text[pos] == '\n')
+                        ++pos;
+                }
+            }
+            else
+            {
+                line_starts[line_count] = line_start;
+                line_lens[line_count] = seg_len;
+                ++line_count;
+                pos = hard_end;
+                if (pos < len && text[pos] == '\r')
+                    ++pos;
+                if (pos < len && text[pos] == '\n')
+                    ++pos;
+            }
+        }
+        if (line_count == 0)
+        {
+            line_starts[0] = 0u;
+            line_lens[0] = 0u;
+            line_count = 1;
+        }
+    }
+
+    int max_w = 0;
+    for (int i = 0; i < line_count; ++i)
+    {
+        const int lw = (int)line_lens[i] * cw;
+        if (lw > max_w)
+            max_w = lw;
+    }
+    const int total_h = line_count * ch;
+
+    if ((format & GDI32_DT_CALCRECT) != 0u)
+    {
+        rc->right = rc->left + max_w;
+        rc->bottom = rc->top + total_h;
+        return total_h;
+    }
+
+    if (!target)
+        return 0;
+
+    int base_y = rc->top;
+    if ((format & GDI32_DT_BOTTOM) != 0u)
+        base_y = rc->bottom - total_h;
+    else if ((format & GDI32_DT_VCENTER) != 0u)
+        base_y = rc->top + (rc_h - total_h) / 2;
+
+    for (int i = 0; i < line_count; ++i)
+    {
+        if (line_lens[i] == 0u)
+            continue;
+        const int lw = (int)line_lens[i] * cw;
+        int x = rc->left;
+        if ((format & GDI32_DT_RIGHT) != 0u)
+            x = rc->right - lw;
+        else if ((format & GDI32_DT_CENTER) != 0u)
+            x = rc->left + (rc_w - lw) / 2;
+        const int y = base_y + i * ch;
+        (void)gdi32_text_core(target, x, y, text + line_starts[i], line_lens[i]);
+    }
+    return total_h;
+}
+
 __declspec(dllexport) INT __stdcall DrawTextA(HDC dc, const char* text, int len, void* rect, UINT format)
 {
-    (void)format;
-    const unsigned target = gdi32_text_target(dc);
-    if (!target || !text || !rect)
+    if (!text || !rect)
         return 0;
-    const RECT* rc = (const RECT*)rect;
-    return gdi32_text_core(target, rc->left, rc->top, text, gdi32_strnlen(text, len)) ? 1 : 0;
+    const unsigned target = gdi32_text_target(dc);
+    if (!target && (format & GDI32_DT_CALCRECT) == 0u)
+        return 0;
+    return gdi32_draw_text_layout(target, text, gdi32_strnlen(text, len), (RECT*)rect, format);
 }
 
 __declspec(dllexport) INT __stdcall DrawTextW(HDC dc, const wchar_t16* text, int len, void* rect, UINT format)
 {
-    (void)format;
-    if (!rect)
+    if (!text || !rect)
         return 0;
-    const RECT* rc = (const RECT*)rect;
-    return TextOutW(dc, rc->left, rc->top, text, len) ? 1 : 0;
+    const unsigned target = gdi32_text_target(dc);
+    if (!target && (format & GDI32_DT_CALCRECT) == 0u)
+        return 0;
+    char buf[512];
+    const unsigned cap = (unsigned)sizeof(buf) - 1u;
+    const unsigned limit = (len < 0) ? cap : ((unsigned)len < cap ? (unsigned)len : cap);
+    unsigned n = 0u;
+    for (; n < limit && text[n] != 0; ++n)
+    {
+        wchar_t16 c = text[n];
+        buf[n] = (c > 0 && c < 0x7F) ? (char)c : '?';
+    }
+    buf[n] = '\0';
+    return gdi32_draw_text_layout(target, buf, n, (RECT*)rect, format);
 }
 
 __declspec(dllexport) COLORREF __stdcall SetTextColor(HDC dc, COLORREF colour)
@@ -1066,13 +1434,26 @@ __declspec(dllexport) INT __stdcall GetDeviceCaps(HDC dc, int index)
     }
 }
 
+static INT gdi32_get_dc_brush_object(int cb, void* out)
+{
+    Duet32LogBrush lb;
+    lb.lbStyle = DUET_GDI32_BS_SOLID;
+    lb.lbColor = (unsigned int)s_dc_brush_colour;
+    lb.lbHatch = 0u;
+    return duet_gdi32_obj_copy_out(&lb, (unsigned int)sizeof(lb), cb, out);
+}
+
 __declspec(dllexport) INT __stdcall GetObjectA(HGDIOBJ obj, int cb, void* out)
 {
+    if (gdi32_handle_u32(obj) == DUET_GDI32_STOCK_DC_BRUSH)
+        return gdi32_get_dc_brush_object(cb, out);
     return duet_gdi32_obj_get_a(&s_obj_table, gdi32_handle_u32(obj), cb, out);
 }
 
 __declspec(dllexport) INT __stdcall GetObjectW(HGDIOBJ obj, int cb, void* out)
 {
+    if (gdi32_handle_u32(obj) == DUET_GDI32_STOCK_DC_BRUSH)
+        return gdi32_get_dc_brush_object(cb, out);
     return duet_gdi32_obj_get_w(&s_obj_table, gdi32_handle_u32(obj), cb, out);
 }
 
@@ -1255,20 +1636,56 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBitmap(HDC dc, const void* heade
     return bmp;
 }
 
-/* GAP: no partial scanline bands — start != 0 or scans != |biHeight|
- * is refused rather than transferring the wrong rows. */
+static __attribute__((noinline)) int gdi32_get_dibits_sys(HBITMAP bmp, void* bits, int w, int h, unsigned fmt,
+                                                          unsigned bytes)
+{
+    return duet_syscall6(SYS_GDI_GET_DIBITS, (unsigned)(unsigned long)bmp, (unsigned)(unsigned long)bits, (unsigned)w,
+                         (unsigned)h, fmt, bytes);
+}
+
+static __attribute__((noinline)) int gdi32_bitblt_win_sys(HWND hwnd, int x, int y, int w, int h, unsigned buf_va)
+{
+    return duet_syscall6(SYS_GDI_BITBLT, (unsigned)(unsigned long)hwnd, (unsigned)x, (unsigned)y, (unsigned)w,
+                         (unsigned)h, buf_va);
+}
+
+/* SetDIBits / GetDIBits — full-image fast path and partial scanline bands
+ * (start != 0 or scans < |biHeight|) staged through a temporary DIB buffer so
+ * non-band rows remain intact and bounds are strictly clamped to |biHeight|. */
 __declspec(dllexport) INT __stdcall SetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, const void* bits,
                                               const void* bi, UINT usage)
 {
     int w = 0, h = 0;
     unsigned bpp = 0u, fmt_flags = 0u;
+    unsigned band_start = 0u, band_lines = 0u;
     (void)dc;
     (void)usage;
     if (!bmp || !bits || !gdi32_dib_header_ex(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
-    if (start != 0u || scans != (UINT)gdi32_dib_rows(h))
+    const int rows = gdi32_dib_rows(h);
+    if (!gdi32_32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
-    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
+    if (band_start == 0u && band_lines == (unsigned)rows)
+        return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
+
+    const unsigned stride = gdi32_dib_stride(w, bpp);
+    const unsigned full_bytes = gdi32_dib_byte_size(w, h, bpp);
+    if (stride == 0u || full_bytes == 0u || full_bytes > 64u * 1024u * 1024u)
+        return 0;
+    const unsigned stage_va = (unsigned)duet_syscall4(SYS_VIRTUAL_ALLOC, full_bytes,
+                                                      GDI32_MEM_RESERVE | GDI32_MEM_COMMIT, GDI32_PAGE_READWRITE, 0u);
+    if (stage_va == 0u)
+        return 0;
+    unsigned char* stage = (unsigned char*)(unsigned long)stage_va;
+    (void)gdi32_get_dibits_sys(bmp, stage, w, h, bpp | fmt_flags, full_bytes);
+    const unsigned band_off = band_start * stride;
+    const unsigned band_bytes = band_lines * stride;
+    const unsigned char* src = (const unsigned char*)bits;
+    for (unsigned i = 0u; i < band_bytes; ++i)
+        stage[band_off + i] = src[i];
+    const int pushed = gdi32_push_dibits(bmp, stage, w, h, bpp, fmt_flags);
+    (void)duet_syscall3(SYS_VIRTUAL_FREE, stage_va, 0u, GDI32_MEM_RELEASE);
+    return (pushed > 0) ? (INT)band_lines : 0;
 }
 
 __declspec(dllexport) INT __stdcall GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, void* bits, void* bi,
@@ -1276,6 +1693,7 @@ __declspec(dllexport) INT __stdcall GetDIBits(HDC dc, HBITMAP bmp, UINT start, U
 {
     int w = 0, h = 0;
     unsigned bpp = 0u, fmt_flags = 0u;
+    unsigned band_start = 0u, band_lines = 0u;
     (void)dc;
     (void)usage;
     if (!bmp || !gdi32_dib_header_ex(bi, &w, &h, &bpp, &fmt_flags))
@@ -1283,13 +1701,163 @@ __declspec(dllexport) INT __stdcall GetDIBits(HDC dc, HBITMAP bmp, UINT start, U
     const int rows = gdi32_dib_rows(h);
     if (!bits)
         return rows;
-    if (start != 0u || scans != (UINT)rows)
+    if (!gdi32_32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
+    const unsigned stride = gdi32_dib_stride(w, bpp);
     const unsigned bytes = gdi32_dib_byte_size(w, h, bpp);
-    if (bytes == 0u)
+    if (stride == 0u || bytes == 0u)
         return 0;
-    return (INT)duet_syscall6(SYS_GDI_GET_DIBITS, (unsigned)(unsigned long)bmp, (unsigned)(unsigned long)bits,
-                              (unsigned)w, (unsigned)h, bpp | fmt_flags, bytes);
+    if (band_start == 0u && band_lines == (unsigned)rows)
+        return (INT)gdi32_get_dibits_sys(bmp, bits, w, h, bpp | fmt_flags, bytes);
+    if (bytes > 64u * 1024u * 1024u)
+        return 0;
+    const unsigned stage_va = (unsigned)duet_syscall4(SYS_VIRTUAL_ALLOC, bytes, GDI32_MEM_RESERVE | GDI32_MEM_COMMIT,
+                                                      GDI32_PAGE_READWRITE, 0u);
+    if (stage_va == 0u)
+        return 0;
+    const int moved = gdi32_get_dibits_sys(bmp, (void*)(unsigned long)stage_va, w, h, bpp | fmt_flags, bytes);
+    if (moved > 0)
+    {
+        const unsigned char* stage = (const unsigned char*)(unsigned long)stage_va;
+        const unsigned band_off = band_start * stride;
+        const unsigned band_bytes = band_lines * stride;
+        unsigned char* dst = (unsigned char*)bits;
+        for (unsigned i = 0u; i < band_bytes; ++i)
+            dst[i] = stage[band_off + i];
+    }
+    (void)duet_syscall3(SYS_VIRTUAL_FREE, stage_va, 0u, GDI32_MEM_RELEASE);
+    return (moved > 0) ? (INT)band_lines : 0;
+}
+
+static INT gdi32_32_stretch_dibits_band(HDC dc, int xDest, int yDest, int DestWidth, int DestHeight, int xSrc, int ySrc,
+                                        int SrcWidth, int SrcHeight, UINT start_scan, UINT scan_lines, int use_band,
+                                        const void* lpBits, const void* lpbmi, UINT iUsage, DWORD rop)
+{
+    (void)iUsage;
+    (void)rop;
+    if (!dc || !lpBits || !lpbmi || SrcWidth <= 0 || SrcHeight <= 0 || DestWidth <= 0 || DestHeight <= 0)
+        return 0;
+    int bi_w = 0, bi_h_raw = 0;
+    unsigned bpp = 0u, fmt_flags = 0u;
+    if (!gdi32_dib_header_ex(lpbmi, &bi_w, &bi_h_raw, &bpp, &fmt_flags))
+        return 0;
+    const int top_down = (bi_h_raw < 0) ? 1 : 0;
+    const int bi_h = gdi32_dib_rows(bi_h_raw);
+    if (bi_h <= 0 || bi_w > 0xFFFF || bi_h > 0xFFFF || SrcWidth > 0xFFFF || SrcHeight > 0xFFFF)
+        return 0;
+    if (gdi32_dib_byte_size(bi_w, bi_h, bpp) == 0u)
+        return 0;
+    unsigned band_start = 0u, band_lines = (unsigned)bi_h;
+    if (use_band && !gdi32_32_dib_band_clamp(bi_h, start_scan, scan_lines, &band_start, &band_lines))
+        return 0;
+    HWND hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return use_band ? (INT)band_lines : SrcHeight;
+    const int dw = (DestWidth > 2048) ? 2048 : DestWidth;
+    const int dh = (DestHeight > 2048) ? 2048 : DestHeight;
+
+    int dy_first = dh;
+    int dy_last = -1;
+    for (int dy = 0; dy < dh; ++dy)
+    {
+        const int sy_rel = ySrc + (int)(((unsigned)dy * (unsigned)SrcHeight) / (unsigned)dh);
+        unsigned band_row = 0u;
+        if (gdi32_32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+        {
+            if (dy < dy_first)
+                dy_first = dy;
+            if (dy > dy_last)
+                dy_last = dy;
+        }
+    }
+    if (dy_last < dy_first)
+        return 0;
+    const int out_h = dy_last - dy_first + 1;
+    const unsigned bytes = (unsigned)dw * (unsigned)out_h * 4u;
+    const unsigned buf_va = (unsigned)duet_syscall4(SYS_VIRTUAL_ALLOC, bytes, GDI32_MEM_RESERVE | GDI32_MEM_COMMIT,
+                                                    GDI32_PAGE_READWRITE, 0u);
+    if (buf_va == 0u)
+        return 0;
+    DWORD* dst = (DWORD*)(unsigned long)buf_va;
+    const unsigned char* src = (const unsigned char*)lpBits;
+    const unsigned src_stride = gdi32_dib_stride(bi_w, bpp);
+    for (int dy = dy_first; dy <= dy_last; ++dy)
+    {
+        int sy_rel = ySrc + (int)(((unsigned)dy * (unsigned)SrcHeight) / (unsigned)dh);
+        if (sy_rel < 0)
+            sy_rel = 0;
+        else if (sy_rel >= bi_h)
+            sy_rel = bi_h - 1;
+        unsigned band_row = 0u;
+        if (!gdi32_32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+            continue;
+        const unsigned char* srow = src + band_row * src_stride;
+        DWORD* drow = dst + (unsigned)(dy - dy_first) * (unsigned)dw;
+        for (int dx = 0; dx < dw; ++dx)
+        {
+            int sx = xSrc + (int)(((unsigned)dx * (unsigned)SrcWidth) / (unsigned)dw);
+            if (sx < 0)
+                sx = 0;
+            else if (sx >= bi_w)
+                sx = bi_w - 1;
+            if (bpp == 32u)
+            {
+                const unsigned char* p = srow + (unsigned)sx * 4u;
+                drow[dx] = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
+            }
+            else if (bpp == 24u)
+            {
+                const unsigned char* p = srow + (unsigned)sx * 3u;
+                drow[dx] = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
+            }
+            else
+            {
+                const unsigned char* p = srow + (unsigned)sx * 2u;
+                const unsigned v = (unsigned)p[0] | ((unsigned)p[1] << 8);
+                unsigned r, g, b;
+                if (fmt_flags & GDI32_DIB_FMT_RGB565)
+                {
+                    const unsigned r5 = (v >> 11) & 0x1Fu;
+                    const unsigned g6 = (v >> 5) & 0x3Fu;
+                    const unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g6 << 2) | (g6 >> 4);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                else
+                {
+                    const unsigned r5 = (v >> 10) & 0x1Fu;
+                    const unsigned g5 = (v >> 5) & 0x1Fu;
+                    const unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g5 << 3) | (g5 >> 2);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                drow[dx] = (DWORD)(b | (g << 8) | (r << 16) | 0xFF000000u);
+            }
+        }
+    }
+    (void)gdi32_bitblt_win_sys(hwnd, xDest, yDest + dy_first, dw, out_h, buf_va);
+    (void)duet_syscall3(SYS_VIRTUAL_FREE, buf_va, 0u, GDI32_MEM_RELEASE);
+    return use_band ? out_h : SrcHeight;
+}
+
+__declspec(dllexport) INT __stdcall StretchDIBits(HDC dc, int xDest, int yDest, int DestWidth, int DestHeight, int xSrc,
+                                                  int ySrc, int SrcWidth, int SrcHeight, const void* lpBits,
+                                                  const void* lpbmi, UINT iUsage, DWORD rop)
+{
+    return gdi32_32_stretch_dibits_band(dc, xDest, yDest, DestWidth, DestHeight, xSrc, ySrc, SrcWidth, SrcHeight, 0u,
+                                        0u, 0, lpBits, lpbmi, iUsage, rop);
+}
+
+__declspec(dllexport) INT __stdcall SetDIBitsToDevice(HDC dc, int xDest, int yDest, DWORD w, DWORD h, int xSrc,
+                                                      int ySrc, UINT StartScan, UINT cLines, const void* lpvBits,
+                                                      const void* lpbmi, UINT ColorUse)
+{
+    if (cLines == 0u || w == 0u || h == 0u)
+        return 0;
+    return gdi32_32_stretch_dibits_band(dc, xDest, yDest, (int)w, (int)h, xSrc, ySrc, (int)w, (int)h, StartScan, cLines,
+                                        1, lpvBits, lpbmi, ColorUse, 0x00CC0020u);
 }
 
 __declspec(dllexport) HPEN __stdcall ExtCreatePen(DWORD style, DWORD width, const void* lb, DWORD style_count,
@@ -1743,3 +2311,4 @@ __declspec(dllexport) BOOL __stdcall OffsetViewportOrgEx(HDC dc, int x, int y, v
 {
     return SetViewportOrgEx(dc, s_vp_org_x + x, s_vp_org_y + y, lppt);
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

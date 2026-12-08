@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/gpu/amd_gpu_cmds.h"
 #include "drivers/gpu/gpu.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -66,8 +67,40 @@ enum class AmdCpFirmwarePath : u8
 /// the boot self-test.
 AmdCpFirmwarePath AmdCpFirmwarePathForFamily(const char* family);
 
+/// Classify the CP firmware path directly from `AmdAsicGen`.
+/// Fail-closed: GFX9/GFX10/GFX10.3 take direct host upload; GFX11/GFX12
+/// require PSP mediation; PreGfx9/Unknown stay unsupported.
+constexpr AmdCpFirmwarePath AmdCpFirmwarePathForAsic(AmdAsicGen asic)
+{
+    switch (asic)
+    {
+    case AmdAsicGen::Gfx9:
+    case AmdAsicGen::Gfx10:
+    case AmdAsicGen::Gfx10_3:
+        return AmdCpFirmwarePath::kDirectHostUpload;
+    case AmdAsicGen::Gfx11:
+    case AmdAsicGen::Gfx12:
+        return AmdCpFirmwarePath::kPspMediated;
+    case AmdAsicGen::PreGfx9:
+    case AmdAsicGen::Unknown:
+    default:
+        return AmdCpFirmwarePath::kUnsupported;
+    }
+}
+
 /// Stable diagnostic label for the generation gate.
 const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path);
+
+/// Encode and atomically emit the post-microcode-upload CP ring initialization
+/// packet sequence (leading `PM4_NOP` + optional `PM4_INDIRECT_BUFFER` +
+/// 64-bit EOP `PM4_RELEASE_MEM`) into `ring` via `amd_gpu_cmds` encoders.
+///
+/// Fail-closed: ONLY direct-host-upload generations (`Gfx9`, `Gfx10`, `Gfx10_3`)
+/// are accepted; `Gfx11`, `Gfx12`, and `Unknown` return `ErrorCode::Unsupported`
+/// with zero ring mutations. Returns total dwords written (including any wrap
+/// NOP padding) on success.
+::duetos::core::Result<u32> AmdCpEmitPostUcodeInitPackets(Pm4RingBuffer* ring, AmdIpGfxGen gen, u64 fence_gpu_va,
+                                                          u64 fence_value, u64 ib_gpu_va = 0u, u32 ib_dwords = 0u);
 
 // Halt the CP, stream PFP/CE/ME (+ RLC if present) microcode through
 // the *_UCODE_DATA registers (ADDR auto-increments from 0; trailing

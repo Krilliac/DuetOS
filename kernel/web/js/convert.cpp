@@ -211,6 +211,8 @@ static Result<JsValue> CallCoercionMethod(Interp& I, const JsValue& callee, cons
     NativeDepthGuard guard(I);
 
     JsFunction* fn = callee.as.fn;
+    if (!fn)
+        return ThrowTypeError(I, "Value is not a function");
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
         return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
     if (fn->nativeId != 0)
@@ -232,6 +234,8 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
 {
     if (v.type != JsType::Object)
         return v;
+    if (!v.as.obj)
+        return ThrowTypeError(I, "Cannot convert object to primitive value");
 
     JS_TRY_ASSIGN(JsValue exotic, GetSymbolMember(I, v, kSymToPrimitive));
     if (exotic.type != JsType::Undefined && exotic.type != JsType::Null)

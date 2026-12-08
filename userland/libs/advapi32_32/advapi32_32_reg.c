@@ -36,7 +36,9 @@
  *     opens is unaffected; one that leaks handles runs out.
  */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #include "../common/duet32_syscall.h"
+#endif
 
 typedef unsigned int DWORD;
 typedef int BOOL;
@@ -83,13 +85,42 @@ typedef unsigned short wchar_t16;
 #define ERROR_INVALID_PARAMETER 87UL
 #define ERROR_MORE_DATA 234UL
 #define ERROR_NO_MORE_ITEMS 259UL
+#define ERROR_UNSUPPORTED_TYPE 1630UL
 
-#define REG_NONE 0UL
-#define REG_SZ 1UL
-#define REG_EXPAND_SZ 2UL
-#define REG_BINARY 3UL
-#define REG_DWORD 4UL
-#define REG_MULTI_SZ 7UL
+#define REG_NONE 0u
+#define REG_SZ 1u
+#define REG_EXPAND_SZ 2u
+#define REG_BINARY 3u
+#define REG_DWORD 4u
+#define REG_MULTI_SZ 7u
+#define REG_QWORD 11u
+
+/* RegGetValue RRF_* restriction & behaviour flags. */
+#define RRF_RT_REG_NONE 0x00000001u
+#define RRF_RT_REG_SZ 0x00000002u
+#define RRF_RT_REG_EXPAND_SZ 0x00000004u
+#define RRF_RT_REG_BINARY 0x00000008u
+#define RRF_RT_REG_DWORD 0x00000010u
+#define RRF_RT_REG_MULTI_SZ 0x00000020u
+#define RRF_RT_REG_QWORD 0x00000040u
+#define RRF_RT_ANY 0x0000FFFFu
+#define RRF_NOEXPAND 0x10000000u
+#define RRF_ZEROONFAILURE 0x20000000u
+
+/* Registry REGSAM access rights. */
+#define REG_KEY_QUERY_VALUE 0x0001u
+#define REG_KEY_SET_VALUE 0x0002u
+#define REG_KEY_CREATE_SUB_KEY 0x0004u
+#define REG_KEY_ENUMERATE_SUB_KEYS 0x0008u
+#define REG_KEY_NOTIFY 0x0010u
+#define REG_KEY_READ 0x00020019u
+#define REG_KEY_WRITE 0x00020006u
+#define REG_KEY_ALL_ACCESS 0x000F003Fu
+#define REG_DELETE_ACCESS 0x00010000u
+#define REG_MAXIMUM_ALLOWED 0x02000000u
+#define REG_GENERIC_ALL 0x10000000u
+#define REG_GENERIC_WRITE 0x40000000u
+#define REG_GENERIC_READ 0x80000000u
 
 /* RegCreateKeyEx disposition out-values. */
 #define REG_CREATED_NEW_KEY 1UL
@@ -99,6 +130,234 @@ typedef unsigned short wchar_t16;
  * names, and the 256-byte path scratch CopyUserAsciiPath uses. */
 #define REG_NAME_MAX 64
 #define REG_PATH_MAX 256
+#define REG_HANDLE_RIGHTS_CAP 16
+
+/* ------------------------------------------------------------------
+ * Wave 25 pure helpers (RRF_* filtering, %VAR% expansion, REGSAM)
+ * ------------------------------------------------------------------ */
+
+static inline DWORD reg_rrf_bit_for_type(DWORD type)
+{
+    switch (type)
+    {
+    case REG_NONE:
+        return RRF_RT_REG_NONE;
+    case REG_SZ:
+        return RRF_RT_REG_SZ;
+    case REG_EXPAND_SZ:
+        return RRF_RT_REG_EXPAND_SZ;
+    case REG_BINARY:
+        return RRF_RT_REG_BINARY;
+    case REG_DWORD:
+        return RRF_RT_REG_DWORD;
+    case REG_MULTI_SZ:
+        return RRF_RT_REG_MULTI_SZ;
+    case REG_QWORD:
+        return RRF_RT_REG_QWORD;
+    default:
+        return 0u;
+    }
+}
+
+/* Win32 contract: requesting RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND
+ * (unless RRF_RT_ANY is specified) is invalid because automatic expansion
+ * converts REG_EXPAND_SZ to REG_SZ. */
+static inline LSTATUS reg_rrf_validate_flags(DWORD flags)
+{
+    const DWORD wanted = flags & RRF_RT_ANY;
+    const int no_expand = ((flags & RRF_NOEXPAND) != 0u) ? 1 : 0;
+    if (!no_expand && wanted != RRF_RT_ANY && (wanted & RRF_RT_REG_EXPAND_SZ) != 0u)
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static inline int reg_rrf_type_allowed(DWORD flags, DWORD actual_type)
+{
+    const DWORD wanted = flags & RRF_RT_ANY;
+    if (wanted == 0u || wanted == RRF_RT_ANY)
+        return 1;
+    return ((wanted & reg_rrf_bit_for_type(actual_type)) != 0u) ? 1 : 0;
+}
+
+static inline int reg_ascii_ieq_n(const char* a, DWORD alen, const char* b)
+{
+    DWORD i = 0u;
+    for (; i < alen && b[i] != '\0'; ++i)
+    {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+    }
+    return (i == alen && b[i] == '\0') ? 1 : 0;
+}
+
+static inline const char* reg_lookup_env_a(const char* name, DWORD len)
+{
+    static const struct
+    {
+        const char* k;
+        const char* v;
+    } k_env[] = {
+        {"SystemRoot", "C:\\Windows"},
+        {"WINDIR", "C:\\Windows"},
+        {"SystemDrive", "C:"},
+        {"COMSPEC", "C:\\Windows\\System32\\cmd.exe"},
+        {"TEMP", "C:\\Temp"},
+        {"TMP", "C:\\Temp"},
+        {"USERNAME", "user"},
+        {"USERPROFILE", "C:\\Users\\user"},
+        {"COMPUTERNAME", "DUETOS"},
+        {"ProgramFiles", "C:\\Program Files"},
+        {"APPDATA", "C:\\Users\\user\\AppData\\Roaming"},
+    };
+    if (!name || len == 0u || len >= 64u)
+        return (const char*)0;
+    for (unsigned i = 0u; i < (unsigned)(sizeof(k_env) / sizeof(k_env[0])); ++i)
+    {
+        if (reg_ascii_ieq_n(name, len, k_env[i].k))
+            return k_env[i].v;
+    }
+    return (const char*)0;
+}
+
+/* Expand %VAR% tokens in a narrow REG_EXPAND_SZ buffer. Unknown tokens
+ * remain verbatim per Win32. Always NUL-terminates; returns byte length
+ * including the terminating NUL. */
+static inline DWORD reg_expand_env_a(const char* src, DWORD src_len, char* dst, DWORD dst_cap)
+{
+    if (!dst || dst_cap == 0u)
+        return 0u;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return 1u;
+    }
+    DWORD in_pos = 0u;
+    DWORD out_pos = 0u;
+    while (in_pos < src_len && src[in_pos] != '\0')
+    {
+        if (src[in_pos] == '%')
+        {
+            DWORD close = in_pos + 1u;
+            while (close < src_len && src[close] != '\0' && src[close] != '%')
+                ++close;
+            if (close < src_len && src[close] == '%' && close > in_pos + 1u)
+            {
+                const char* val = reg_lookup_env_a(src + in_pos + 1u, close - (in_pos + 1u));
+                if (val)
+                {
+                    for (DWORD k = 0u; val[k] != '\0' && out_pos + 1u < dst_cap; ++k)
+                        dst[out_pos++] = val[k];
+                    in_pos = close + 1u;
+                    continue;
+                }
+            }
+        }
+        if (out_pos + 1u < dst_cap)
+            dst[out_pos++] = src[in_pos];
+        ++in_pos;
+    }
+    dst[out_pos++] = '\0';
+    return out_pos;
+}
+
+typedef struct
+{
+    unsigned handle; /* 0 == free slot */
+    DWORD granted;
+} RegHandleRightsSlot;
+
+typedef struct
+{
+    RegHandleRightsSlot slots[REG_HANDLE_RIGHTS_CAP];
+} RegHandleRightsTable;
+
+static inline DWORD reg_normalize_access(DWORD requested)
+{
+    if (requested == 0u || (requested & REG_MAXIMUM_ALLOWED) != 0u || (requested & REG_GENERIC_ALL) != 0u)
+        return REG_KEY_ALL_ACCESS;
+    DWORD granted = requested & 0x001FFFFFu;
+    if ((requested & REG_GENERIC_READ) != 0u)
+        granted |= REG_KEY_READ;
+    if ((requested & REG_GENERIC_WRITE) != 0u)
+        granted |= REG_KEY_WRITE;
+    return granted;
+}
+
+static inline void reg_rights_record(RegHandleRightsTable* tbl, unsigned handle, DWORD requested)
+{
+    if (!tbl || handle == 0u || handle >= 0x80000000u)
+        return;
+    const DWORD granted = reg_normalize_access(requested);
+    int free_idx = -1;
+    for (int i = 0; i < REG_HANDLE_RIGHTS_CAP; ++i)
+    {
+        if (tbl->slots[i].handle == handle)
+        {
+            tbl->slots[i].granted = granted;
+            return;
+        }
+        if (free_idx < 0 && tbl->slots[i].handle == 0u)
+            free_idx = i;
+    }
+    if (free_idx < 0)
+        free_idx = 0;
+    tbl->slots[free_idx].handle = handle;
+    tbl->slots[free_idx].granted = granted;
+}
+
+static inline void reg_rights_remove(RegHandleRightsTable* tbl, unsigned handle)
+{
+    if (!tbl || handle == 0u)
+        return;
+    for (int i = 0; i < REG_HANDLE_RIGHTS_CAP; ++i)
+    {
+        if (tbl->slots[i].handle == handle)
+        {
+            tbl->slots[i].handle = 0u;
+            tbl->slots[i].granted = 0u;
+            return;
+        }
+    }
+}
+
+/* Check whether `handle` holds all bits in `required_mask`. Predefined root
+ * keys (>= 0x80000000) and untracked handles pass through to the kernel. */
+static inline int reg_rights_check(const RegHandleRightsTable* tbl, unsigned handle, DWORD required_mask)
+{
+    if (!tbl || handle == 0u || handle >= 0x80000000u)
+        return 1;
+    for (int i = 0; i < REG_HANDLE_RIGHTS_CAP; ++i)
+    {
+        if (tbl->slots[i].handle == handle)
+            return ((tbl->slots[i].granted & required_mask) == required_mask) ? 1 : 0;
+    }
+    return 1;
+}
+
+static inline int reg_rights_can_delete(const RegHandleRightsTable* tbl, unsigned handle)
+{
+    if (!tbl || handle == 0u || handle >= 0x80000000u)
+        return 1;
+    for (int i = 0; i < REG_HANDLE_RIGHTS_CAP; ++i)
+    {
+        if (tbl->slots[i].handle == handle)
+        {
+            const DWORD g = tbl->slots[i].granted;
+            return ((g & (REG_KEY_CREATE_SUB_KEY | REG_KEY_SET_VALUE | REG_DELETE_ACCESS)) != 0u) ? 1 : 0;
+        }
+    }
+    return 1;
+}
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
+static RegHandleRightsTable s_reg_rights;
 
 /* ------------------------------------------------------------------
  * Local helpers
@@ -214,15 +473,11 @@ static LSTATUS reg_open(HKEY parent, const char* subkey, HKEY* out)
 
 __declspec(dllexport) LONG __stdcall RegOpenKeyExA(HKEY key, const char* subkey, DWORD opts, DWORD access, HKEY* out)
 {
-    /* GAP: `access` (KEY_READ / KEY_WRITE / KEY_WOW64_*) is not
-     * enforced at open time — the kernel gates mutation on kCapFsWrite
-     * inside the SetValue / DeleteValue ops instead, so a nominally
-     * read-only handle that tries to write is refused by the cap gate
-     * rather than by the open. Revisit if a per-handle access mask
-     * lands kernel-side. */
     (void)opts;
-    (void)access;
-    return (LONG)reg_open(key, subkey, out);
+    const LSTATUS st = reg_open(key, subkey, out);
+    if (st == ERROR_SUCCESS && out && *out)
+        reg_rights_record(&s_reg_rights, (unsigned)(unsigned long)*out, access);
+    return (LONG)st;
 }
 
 __declspec(dllexport) LONG __stdcall RegOpenKeyExW(HKEY key, const wchar_t16* subkey, DWORD opts, DWORD access,
@@ -235,12 +490,12 @@ __declspec(dllexport) LONG __stdcall RegOpenKeyExW(HKEY key, const wchar_t16* su
 
 __declspec(dllexport) LONG __stdcall RegOpenKeyA(HKEY key, const char* subkey, HKEY* out)
 {
-    return RegOpenKeyExA(key, subkey, 0, 0, out);
+    return RegOpenKeyExA(key, subkey, 0, REG_KEY_ALL_ACCESS, out);
 }
 
 __declspec(dllexport) LONG __stdcall RegOpenKeyW(HKEY key, const wchar_t16* subkey, HKEY* out)
 {
-    return RegOpenKeyExW(key, subkey, 0, 0, out);
+    return RegOpenKeyExW(key, subkey, 0, REG_KEY_ALL_ACCESS, out);
 }
 
 __declspec(dllexport) LONG __stdcall RegCloseKey(HKEY key)
@@ -251,6 +506,7 @@ __declspec(dllexport) LONG __stdcall RegCloseKey(HKEY key)
     const unsigned raw = (unsigned)(unsigned long)key;
     if (raw >= 0x80000000u)
         return (LONG)ERROR_SUCCESS;
+    reg_rights_remove(&s_reg_rights, raw);
     return (LONG)reg_status_to_win32(duet_syscall2(SYS_REGISTRY, REG_OP_CLOSE, raw));
 }
 
@@ -358,52 +614,124 @@ __declspec(dllexport) LONG __stdcall RegQueryValueExW(HKEY key, const wchar_t16*
     return (LONG)ERROR_SUCCESS;
 }
 
-/* RegGetValueW / A — the "open-less" convenience wrapper. `flags`
- * carries RRF_RT_* type restrictions; the type actually stored is
- * reported through `type` either way.
- *
- * GAP: the RRF_RT_* type filter is not enforced and RRF_NOEXPAND is
- * ignored (the kernel tree stores no REG_EXPAND_SZ values today, so
- * there is nothing to expand). A caller that asked for RRF_RT_DWORD
- * and got a REG_SZ must check `type` itself. */
-__declspec(dllexport) LONG __stdcall RegGetValueA(HKEY key, const char* subkey, const char* value, DWORD flags,
-                                                  DWORD* type, void* data, DWORD* cb)
+static void reg_zero_on_fail(DWORD flags, void* data, const DWORD* cb)
 {
-    (void)flags;
+    if ((flags & RRF_ZEROONFAILURE) != 0u && data && cb)
+    {
+        BYTE* b = (BYTE*)data;
+        const DWORD n = *cb;
+        for (DWORD i = 0u; i < n; ++i)
+            b[i] = 0u;
+    }
+}
+
+/* RegGetValueA / RegGetValueW — open-less convenience query enforcing
+ * RRF_RT_* type masks, RRF_NOEXPAND (%VAR% expansion on REG_EXPAND_SZ
+ * when unset), and RRF_ZEROONFAILURE. */
+static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value, DWORD flags, DWORD* type, void* data,
+                                 DWORD* cb, int wide_out)
+{
+    const LSTATUS flag_st = reg_rrf_validate_flags(flags);
+    if (flag_st != ERROR_SUCCESS)
+    {
+        reg_zero_on_fail(flags, data, cb);
+        return (LONG)flag_st;
+    }
     HKEY scoped = key;
     int opened = 0;
     if (subkey && subkey[0])
     {
         const LSTATUS st = reg_open(key, subkey, &scoped);
         if (st != ERROR_SUCCESS)
+        {
+            reg_zero_on_fail(flags, data, cb);
             return (LONG)st;
+        }
         opened = 1;
     }
-    const LONG rv = RegQueryValueExA(scoped, value, 0, type, (BYTE*)data, cb);
+
+    BYTE stage[REG_DATA_MAX];
+    DWORD need = 0u;
+    DWORD local_type = REG_NONE;
+    const LSTATUS qst = reg_query_raw(scoped, value, &local_type, stage, (DWORD)sizeof(stage), &need);
     if (opened)
         (void)RegCloseKey(scoped);
-    return rv;
+    if (qst != ERROR_SUCCESS && qst != ERROR_MORE_DATA)
+    {
+        reg_zero_on_fail(flags, data, cb);
+        return (LONG)qst;
+    }
+
+    char expanded[REG_DATA_MAX];
+    const BYTE* active = stage;
+    DWORD active_len = (need <= (DWORD)sizeof(stage)) ? need : (DWORD)sizeof(stage);
+    if (local_type == REG_EXPAND_SZ && (flags & RRF_NOEXPAND) == 0u)
+    {
+        active_len = reg_expand_env_a((const char*)stage, active_len, expanded, (DWORD)sizeof(expanded));
+        active = (const BYTE*)expanded;
+        local_type = REG_SZ;
+        need = active_len;
+    }
+
+    if (!reg_rrf_type_allowed(flags, local_type))
+    {
+        reg_zero_on_fail(flags, data, cb);
+        return (LONG)ERROR_UNSUPPORTED_TYPE;
+    }
+
+    if (type)
+        *type = local_type;
+
+    const int is_text = reg_type_is_text(local_type);
+    const DWORD out_bytes = (wide_out && is_text) ? (need * 2u) : need;
+    if (!cb)
+        return (LONG)ERROR_SUCCESS;
+    const DWORD cap = *cb;
+    *cb = out_bytes;
+    if (!data)
+        return (LONG)ERROR_SUCCESS;
+    if (qst == ERROR_MORE_DATA || cap < out_bytes)
+    {
+        if ((flags & RRF_ZEROONFAILURE) != 0u)
+        {
+            BYTE* b = (BYTE*)data;
+            for (DWORD i = 0u; i < cap; ++i)
+                b[i] = 0u;
+        }
+        return (LONG)ERROR_MORE_DATA;
+    }
+    if (wide_out && is_text)
+    {
+        (void)reg_a_to_w((const char*)active, active_len, (wchar_t16*)data, active_len);
+    }
+    else
+    {
+        BYTE* dst = (BYTE*)data;
+        for (DWORD i = 0u; i < active_len; ++i)
+            dst[i] = active[i];
+    }
+    return (LONG)ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LONG __stdcall RegGetValueA(HKEY key, const char* subkey, const char* value, DWORD flags,
+                                                  DWORD* type, void* data, DWORD* cb)
+{
+    return reg_get_value_common(key, subkey, value, flags, type, data, cb, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegGetValueW(HKEY key, const wchar_t16* subkey, const wchar_t16* value,
                                                   DWORD flags, DWORD* type, void* data, DWORD* cb)
 {
-    (void)flags;
-    HKEY scoped = key;
-    int opened = 0;
+    char path[REG_PATH_MAX];
+    char aname[REG_NAME_MAX];
+    const char* sub_a = (const char*)0;
     if (subkey && subkey[0])
     {
-        char path[REG_PATH_MAX];
         reg_w_to_a(subkey, path, sizeof(path));
-        const LSTATUS st = reg_open(key, path, &scoped);
-        if (st != ERROR_SUCCESS)
-            return (LONG)st;
-        opened = 1;
+        sub_a = path;
     }
-    const LONG rv = RegQueryValueExW(scoped, value, 0, type, (BYTE*)data, cb);
-    if (opened)
-        (void)RegCloseKey(scoped);
-    return rv;
+    reg_w_to_a(value, aname, sizeof(aname));
+    return reg_get_value_common(key, sub_a, aname, flags, type, data, cb, 1);
 }
 
 /* ------------------------------------------------------------------
@@ -420,7 +748,10 @@ __declspec(dllexport) LONG __stdcall RegSetValueExA(HKEY key, const char* name, 
                                                     const BYTE* data, DWORD cb)
 {
     (void)reserved;
-    return (LONG)reg_status_to_win32(duet_syscall6(SYS_REGISTRY, REG_OP_SET_VALUE, (unsigned)(unsigned long)key,
+    const unsigned raw_key = (unsigned)(unsigned long)key;
+    if (!reg_rights_check(&s_reg_rights, raw_key, REG_KEY_SET_VALUE))
+        return (LONG)ERROR_ACCESS_DENIED;
+    return (LONG)reg_status_to_win32(duet_syscall6(SYS_REGISTRY, REG_OP_SET_VALUE, raw_key,
                                                    (unsigned)(unsigned long)(name ? name : ""),
                                                    (unsigned)(unsigned long)data, cb, type));
 }
@@ -451,8 +782,11 @@ __declspec(dllexport) LONG __stdcall RegSetValueExW(HKEY key, const wchar_t16* n
 
 __declspec(dllexport) LONG __stdcall RegDeleteValueA(HKEY key, const char* name)
 {
-    return (LONG)reg_status_to_win32(duet_syscall3(SYS_REGISTRY, REG_OP_DELETE_VALUE, (unsigned)(unsigned long)key,
-                                                   (unsigned)(unsigned long)(name ? name : "")));
+    const unsigned raw_key = (unsigned)(unsigned long)key;
+    if (!reg_rights_check(&s_reg_rights, raw_key, REG_KEY_SET_VALUE))
+        return (LONG)ERROR_ACCESS_DENIED;
+    return (LONG)reg_status_to_win32(
+        duet_syscall3(SYS_REGISTRY, REG_OP_DELETE_VALUE, raw_key, (unsigned)(unsigned long)(name ? name : "")));
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteValueW(HKEY key, const wchar_t16* name)
@@ -487,7 +821,6 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
     (void)reserved;
     (void)cls;
     (void)opts;
-    (void)access;
     (void)sa;
     if (!out)
         return (LONG)ERROR_INVALID_PARAMETER;
@@ -498,6 +831,8 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
     const unsigned raw_parent = (unsigned)(unsigned long)key;
     if (raw_parent == 0)
         return (LONG)ERROR_FILE_NOT_FOUND;
+    if (!reg_rights_check(&s_reg_rights, raw_parent, REG_KEY_CREATE_SUB_KEY))
+        return (LONG)ERROR_ACCESS_DENIED;
     if (path[0] == '\0' && (raw_parent == 0x80000000u || raw_parent == 0x80000001u || raw_parent == 0x80000002u ||
                             raw_parent == 0x80000003u || raw_parent == 0x80000005u))
     {
@@ -517,6 +852,7 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
     if (st != ERROR_SUCCESS)
         return (LONG)st;
     *out = (HKEY)(unsigned long)slot[REG_LO];
+    reg_rights_record(&s_reg_rights, slot[REG_LO], access);
     if (disp)
         *disp = (DWORD)disp_val;
     return (LONG)ERROR_SUCCESS;
@@ -533,12 +869,12 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExW(HKEY key, const wchar_t16* 
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyA(HKEY key, const char* subkey, HKEY* out)
 {
-    return RegCreateKeyExA(key, subkey, 0, 0, 0, 0, 0, out, 0);
+    return RegCreateKeyExA(key, subkey, 0, 0, 0, REG_KEY_ALL_ACCESS, 0, out, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyW(HKEY key, const wchar_t16* subkey, HKEY* out)
 {
-    return RegCreateKeyExW(key, subkey, 0, 0, 0, 0, 0, out, 0);
+    return RegCreateKeyExW(key, subkey, 0, 0, 0, REG_KEY_ALL_ACCESS, 0, out, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteKeyA(HKEY key, const char* subkey)
@@ -549,8 +885,11 @@ __declspec(dllexport) LONG __stdcall RegDeleteKeyA(HKEY key, const char* subkey)
      * open key. */
     if (!subkey || subkey[0] == '\0')
         return (LONG)ERROR_INVALID_PARAMETER;
+    const unsigned raw_key = (unsigned)(unsigned long)key;
+    if (!reg_rights_can_delete(&s_reg_rights, raw_key))
+        return (LONG)ERROR_ACCESS_DENIED;
     return (LONG)reg_status_to_win32(
-        duet_syscall3(SYS_REGISTRY, REG_OP_DELETE_KEY, (unsigned)(unsigned long)key, (unsigned)(unsigned long)subkey));
+        duet_syscall3(SYS_REGISTRY, REG_OP_DELETE_KEY, raw_key, (unsigned)(unsigned long)subkey));
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteKeyW(HKEY key, const wchar_t16* subkey)
@@ -812,3 +1151,4 @@ __declspec(dllexport) LONG __stdcall RegQueryInfoKeyW(HKEY key, wchar_t16* cls, 
     }
     return (LONG)reg_query_info(key, subkeys, max_subkey_len, values, max_value_name, max_value_len);
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

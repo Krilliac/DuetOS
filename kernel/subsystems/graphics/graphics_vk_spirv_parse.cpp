@@ -205,8 +205,24 @@ u32 ComputeByteSize(Program* p, u32 type_id)
     }
     case TypeKind::Array:
     {
+        if (t.is_runtime_array)
+        {
+            t.byte_size = 0;
+            break;
+        }
         const u32 elem_size = (t.array_stride != 0) ? t.array_stride : ComputeByteSize(p, t.component_id);
-        t.byte_size = elem_size * t.component_count;
+        if (elem_size == 0xFFFFFFFFu)
+        {
+            t.byte_size = 0xFFFFFFFFu;
+            break;
+        }
+        const u64 total = static_cast<u64>(elem_size) * static_cast<u64>(t.component_count);
+        if (total > 0x00FFFFFFull)
+        {
+            t.byte_size = 0xFFFFFFFFu;
+            break;
+        }
+        t.byte_size = static_cast<u32>(total);
         break;
     }
     case TypeKind::Struct:
@@ -263,6 +279,7 @@ bool AssignStorage(Program* p, VariableRecord& var)
         h = &p->uniform;
         break;
     case StorageClass::Workgroup:
+        p->has_workgroup_storage = true;
         h = &p->workgroup;
         break;
     case StorageClass::StorageBuffer:
@@ -280,13 +297,22 @@ bool AssignStorage(Program* p, VariableRecord& var)
     }
     if (h == nullptr)
         return false;
-    const u32 size = AlignUp4(var.byte_size);
-    if (h->used + size > kMaxStorageBytes)
+    if (var.byte_size > kMaxStorageBytes)
     {
         // UBOs bound via descriptor_data[] are read directly from their
         // host-visible VkBuffer backing rather than copied into the fixed
         // uniform heap, so large UBO declarations (e.g. uniform arrays)
         // must still succeed parsing cleanly.
+        if (var.storage == StorageClass::Uniform)
+        {
+            var.storage_offset = 0;
+            return true;
+        }
+        return false;
+    }
+    const u32 size = AlignUp4(var.byte_size);
+    if (size > kMaxStorageBytes || h->used > kMaxStorageBytes - size)
+    {
         if (var.storage == StorageClass::Uniform)
         {
             var.storage_offset = 0;
@@ -456,12 +482,15 @@ bool BuildTypesAndConstants(Program* p)
                 return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Array;
+            t.is_runtime_array = false;
             t.component_id = p->words[i + 2];
             // OpTypeArray's length is an id pointing at an OpConstant of int type.
             const u32 len_id = p->words[i + 3];
             if (len_id >= kMaxIds || p->id_kinds[len_id] != IdKind::Constant)
                 return false;
             ConstantRecord& c = p->constants[p->id_to_index[len_id]];
+            if (c.components[0].bits == 0u)
+                return false;
             t.component_count = c.components[0].bits;
             break;
         }
@@ -471,6 +500,7 @@ bool BuildTypesAndConstants(Program* p)
                 return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Array;
+            t.is_runtime_array = true;
             t.component_id = p->words[i + 2];
             t.component_count = 0; // runtime-sized; bounds checked against descriptor_data_size
             break;
@@ -881,6 +911,43 @@ bool BuildFunctionsAndInstructions(Program* p)
                 // so the fragment rasterizer routes them through 2x2-quad execution.
                 if (op >= 207u && op <= 215u)
                     p->has_derivatives = true;
+                // Validate and flag workgroup/memory barriers and integer atomics.
+                if (op == 224u) // OpControlBarrier
+                {
+                    if (wc < 4u)
+                        return false;
+                    p->has_barriers = true;
+                }
+                else if (op == 225u) // OpMemoryBarrier
+                {
+                    if (wc < 3u)
+                        return false;
+                    p->has_barriers = true;
+                }
+                else if (op == 227u || op == 232u || op == 233u) // OpAtomicLoad / IIncrement / IDecrement
+                {
+                    if (wc < 6u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 228u) // OpAtomicStore
+                {
+                    if (wc < 5u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 230u) // OpAtomicCompareExchange
+                {
+                    if (wc < 9u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 229u || (op >= 234u && op <= 242u)) // Exchange/IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/Xor
+                {
+                    if (wc < 7u)
+                        return false;
+                    p->has_atomics = true;
+                }
             }
             break;
         }

@@ -294,7 +294,7 @@ void EapolEncodeAkmSuiteSelector(EapolAkmSuite akm, u8 out_selector[4])
     CmacDoubleSubkey(sub_l, k1);
     CmacDoubleSubkey(k1, k2);
 
-    const u32 num_blocks = (data_len == 0u) ? 1u : ((data_len + 15u) / 16u);
+    const u32 num_blocks = EapolCmacBlockCount(data_len);
     const bool last_complete = (data_len > 0u) && ((data_len & 15u) == 0u);
 
     for (u32 blk = 0; blk + 1u < num_blocks; ++blk)
@@ -638,8 +638,19 @@ void EapolSelfTest()
     KASSERT(!vr3.has_value(), "net/wireless/eapol", "EAPOL MIC verify accepted tampered header");
     frame[0] ^= 0x01u;
 
-    // AES-128-CMAC (RFC 4493 §4 empty-message KAT + WPA3-SAE AKM MIC round-trip).
+    // AES-128-CMAC (block-count u32 wrap-freedom + RFC 4493 §4 empty-message KAT + WPA3-SAE AKM MIC round-trip).
     {
+        KASSERT(EapolCmacBlockCount(0u) == 1u, "net/wireless/eapol", "CMAC block count(0) failed");
+        KASSERT(EapolCmacBlockCount(1u) == 1u, "net/wireless/eapol", "CMAC block count(1) failed");
+        KASSERT(EapolCmacBlockCount(16u) == 1u, "net/wireless/eapol", "CMAC block count(16) failed");
+        KASSERT(EapolCmacBlockCount(17u) == 2u, "net/wireless/eapol", "CMAC block count(17) failed");
+        KASSERT(EapolCmacBlockCount(0xFFFFFFF0u) == 0x0FFFFFFFu, "net/wireless/eapol",
+                "CMAC block count(0xFFFFFFF0) failed");
+        KASSERT(EapolCmacBlockCount(0xFFFFFFF1u) == 0x10000000u, "net/wireless/eapol",
+                "CMAC block count(0xFFFFFFF1) wrapped");
+        KASSERT(EapolCmacBlockCount(0xFFFFFFFFu) == 0x10000000u, "net/wireless/eapol",
+                "CMAC block count(0xFFFFFFFF) wrapped");
+
         const u8 rfc_key[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
                                 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
         const u8 want_empty[16] = {0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28,

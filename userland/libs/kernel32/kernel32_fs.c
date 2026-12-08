@@ -1,11 +1,101 @@
-#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
+#if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
+#endif
+
+#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
+/* Case-insensitive ASCII DOS wildcard glob matcher for FindFirstFile /
+ * FindNextFile. Iterative O(N*M) two-pointer backtracking (zero recursion,
+ * O(1) stack):
+ *   - '*' matches 0 or more characters
+ *   - '?' matches any single character
+ *   - empty pattern "" matches any non-null name (unfiltered walk)
+ *   - "*.*" matches any non-empty name (including dotless names)
+ *   - trailing ".*" matches names with or without an extension (e.g. "foo.*"
+ *     matches both "foo" and "foo.txt")
+ *   - trailing "*." matches names with no dot in the matched suffix */
+static inline int duet_dos_glob_lower_a(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (int)(unsigned char)(c + ('a' - 'A'));
+    return (int)(unsigned char)c;
+}
+
+static inline int duet_win32_dos_glob_match(const char* pattern, const char* name)
+{
+    if (pattern == (const char*)0 || pattern[0] == '\0')
+        return (name != (const char*)0) ? 1 : 0;
+    if (name == (const char*)0)
+        return 0;
+    /* Win32 FindFirstFile DOS-glob semantics: "*.*" matches any non-empty
+     * entry (including dotless directory names like "encodings"). */
+    if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == '\0')
+        return name[0] != '\0' ? 1 : 0;
+
+    const char* p = pattern;
+    const char* n = name;
+    const char* star_p = (const char*)0;
+    const char* star_n = (const char*)0;
+
+    while (*n != '\0')
+    {
+        if (*p == '*')
+        {
+            while (*p == '*')
+                ++p;
+            /* Trailing "*." matches iff remaining name contains no '.'. */
+            if (p[0] == '.' && p[1] == '\0')
+            {
+                const char* scan = n;
+                while (*scan != '\0' && *scan != '.')
+                    ++scan;
+                if (*scan == '\0')
+                    return 1;
+                if (star_p != (const char*)0)
+                {
+                    p = star_p;
+                    ++star_n;
+                    n = star_n;
+                    continue;
+                }
+                return 0;
+            }
+            star_p = p;
+            star_n = n;
+            continue;
+        }
+        if (*p == '?' || (*p != '\0' && duet_dos_glob_lower_a(*p) == duet_dos_glob_lower_a(*n)))
+        {
+            ++p;
+            ++n;
+            continue;
+        }
+        if (star_p != (const char*)0)
+        {
+            p = star_p;
+            ++star_n;
+            n = star_n;
+            continue;
+        }
+        return 0;
+    }
+
+    while (*p == '*')
+        ++p;
+    /* Win32 trailing ".*" or "." also matches end-of-name with no extension
+     * (e.g. "foo.*" matches "foo", "foo." matches "foo"). */
+    if (p[0] == '.' && p[1] == '*' && p[2] == '\0')
+        return 1;
+    if (p[0] == '.' && p[1] == '\0')
+        return 1;
+    return (*p == '\0') ? 1 : 0;
+}
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+
+#if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 
 /* ------------------------------------------------------------------
  * File system — Find*, Copy/Move/Delete, dir ops.
- * All report "not found" / ACCESS_DENIED to keep real programs
- * on their graceful-failure paths.
  * ------------------------------------------------------------------ */
 
 /* SYS_DIR_OPEN  = 154,  rdi = const char* path. Returns handle on
@@ -21,19 +111,15 @@
  * 592 bytes / WIN32_FIND_DATAA 320 bytes, starting with FILETIME * 3
  * + DWORD * 4 + name fields — see the struct + _Static_asserts below).
  *
- * FindFirstFile* + FindNextFile* both hand a 320-byte WIN32_FIND_DATA
- * to user code — we zero-fill the leading FILETIME / size DWORDs we
- * don't have data for, then fill cFileName from report.name. The
- * caller's `void*` is treated as opaque storage; we never read it.
+ * FindFirstFile* + FindNextFile* both hand a 320/592-byte WIN32_FIND_DATA
+ * to user code — we fill FILETIME / size DWORDs and cFileName from
+ * report.name, filtering every entry against the normalized DOS wildcard
+ * pattern (`*` and `?`, case-insensitive ASCII) via
+ * `duet_win32_dos_glob_match`.
  *
- * Path filter (e.g. "C:\\dir\\*.txt") is NOT honoured — we walk
- * every entry the kernel returns. Sub-GAP: glob filtering. The
- * Win32 enumeration habit is to walk every entry then match
- * cFileName client-side anyway, so most callers don't notice.
- *
- * Path translation: strip a trailing "\\*" / "\\*.*" wildcard, then
- * convert backslashes to forward slashes so the kernel's "/disk/<idx>"
- * routing recognises the path.
+ * Path translation: split the trailing glob leaf into `pattern_out`,
+ * convert backslashes to forward slashes, and map drive prefixes into
+ * the kernel's "/disk/<idx>" routing.
  */
 struct Win32DirEntryReport_t
 {
@@ -456,69 +542,21 @@ static void NormalizePathW(const wchar_t16* in, char* out, unsigned long out_cap
     out[use_cap - 1] = '\0';
 }
 
-/* Case-insensitive Win32 glob matcher. Honours '*' (match any
- * run, including empty) and '?' (match exactly one char).
- * Recursion is bounded by `*` count + pattern length; with the
- * 63-byte pattern cap from NormalizePath* this is safe.
- *
- * Empty pattern means "match anything" (no filter set). */
-static int FindGlobLowerA(char c)
-{
-    if (c >= 'A' && c <= 'Z')
-        return c + ('a' - 'A');
-    return (int)(unsigned char)c;
-}
 static int FindGlobMatch(const char* pattern, const char* name)
 {
-    if (pattern == 0 || pattern[0] == '\0')
-        return 1;
-    if (name == 0)
-        return 0;
-    /* Win32 FindFirstFile DOS-glob semantics: "*.*" matches any non-empty
-     * entry (including dotless directory names like "encodings"). */
-    if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == '\0')
-        return name[0] != '\0';
-    while (*pattern)
-    {
-        /* Win32 trailing ".*" also matches end-of-name with no extension
-         * (e.g. "foo.*" matches "foo", "enc*.*" matches "encodings"). */
-        if (pattern[0] == '.' && pattern[1] == '*' && pattern[2] == '\0' && *name == '\0')
-            return 1;
-        if (*pattern == '*')
-        {
-            ++pattern;
-            if (*pattern == '\0')
-                return 1;
-            for (;;)
-            {
-                if (FindGlobMatch(pattern, name))
-                    return 1;
-                if (*name == '\0')
-                    return 0;
-                ++name;
-            }
-        }
-        if (*name == '\0')
-            return 0;
-        if (*pattern != '?' && FindGlobLowerA(*pattern) != FindGlobLowerA(*name))
-            return 0;
-        ++pattern;
-        ++name;
-    }
-    return *name == '\0';
+    return duet_win32_dos_glob_match(pattern, name);
 }
 
 /* Per-handle pattern table — FindFirstFile installs a slot,
- * FindNextFile looks it up, FindClose retires it. 8 slots cover
- * a typical Win32 PE's nested enumerations (most PEs have one
- * outer + one inner enumerate at a time). */
+ * FindNextFile looks it up, FindClose retires it. 16 slots cover
+ * nested Win32 directory enumerations cleanly. */
 struct FindHandleSlot
 {
     long long handle;
     int in_use;
     char pattern[64];
 };
-static struct FindHandleSlot g_find_slots[8];
+static struct FindHandleSlot g_find_slots[16];
 
 static void FindSlotInstall(long long h, const char* pattern)
 {
@@ -2492,8 +2530,9 @@ __declspec(dllexport) BOOL GetVersionExW(void* info)
     return 1;
 }
 
-#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY && !DUETOS_WAVE25_HOST_TEST */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #ifdef DUETOS_VERIFY_VERSION_IMPL_ONLY
 typedef unsigned int DWORD;
 typedef int BOOL;
@@ -4105,3 +4144,4 @@ __declspec(dllexport) void* AddDllDirectory(const wchar_t16* NewDirectory)
     return (void*)0xD11D0001ULL;
 }
 #endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+#endif /* !DUETOS_WAVE25_HOST_TEST */

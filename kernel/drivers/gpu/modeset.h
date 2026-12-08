@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/gpu/display_connector.h"
+#include "drivers/gpu/intel_display.h"
 #include "util/types.h"
 
 /*
@@ -136,5 +137,58 @@ bool DisplayConnectorModeInfo(u32 connector_idx, DisplayConnectorTiming* out_act
 
 /// Query selectable modes for `connector_idx` from the global topology.
 bool DisplayQueryConnectorModes(u32 connector_idx, DisplayMode* out_modes, u32 cap, u32* out_count);
+
+// ---- Live multi-connector hotplug, EDID sync & signal planning ----
+
+enum class DisplaySignalKind : u8
+{
+    None = 0u,
+    DisplayPort, // eDP or external DisplayPort (DPCD CR+EQ link training + M/N)
+    Hdmi,        // HDMI (TMDS clock + CTA-861 AVI InfoFrame)
+    Virtual,     // Virtual / QEMU virtio-gpu / firmware scanout
+};
+
+struct DisplayConnectorSignalPlan
+{
+    bool valid = false;
+    u32 connector_idx = kDisplayInvalidConnector;
+    DisplayConnectorKind connector_kind = DisplayConnectorKind::None;
+    DisplaySignalKind signal_kind = DisplaySignalKind::None;
+    u8 ddi_port = 0u;
+    bool edid_valid = false;
+    u64 last_hpd_ms = 0ull;
+    DisplayConnectorTiming timing{};
+
+    // Populated when `signal_kind == DisplaySignalKind::DisplayPort` (eDP / DP).
+    intel::IntelDpLinkPlan dp_plan{};
+
+    // Populated when `signal_kind == DisplaySignalKind::Hdmi`.
+    intel::IntelHdmiTmdsPlan hdmi_tmds{};
+    intel::HdmiAviInfoFrameConfig hdmi_avi_cfg{};
+    intel::HdmiAviInfoFrame hdmi_avi{};
+};
+
+/// Register a physical (or virtual) connector in `DisplayTopologyGlobal()`.
+/// Returns its connector index (0..kDisplayMaxConnectors-1) or
+/// `kDisplayInvalidConnector` if full or invalid.
+u32 DisplayRegisterPhysicalConnector(DisplayConnectorKind kind, u8 ddi_port, const char* name);
+
+/// Handle a live hotplug (HPD) connect or disconnect event for `connector_idx`.
+/// Updates `DisplayTopologyGlobal()`, applies EDID preferred timing via
+/// `DisplaySelectModeFromEdidBytes` (or CVT-RBv1 fallback), runs deterministic
+/// primary-connector failover if the active primary disconnected, and populates
+/// HDMI AVI InfoFrame / DPCD link-training signal-plan metadata on the
+/// connector. Returns true iff `connector_idx` is registered and handled.
+bool DisplayHandleHotplugEvent(u32 connector_idx, bool connected, const u8* edid_bytes, u32 edid_len, u64 now_ms);
+
+/// Query the computed signal plan for connected connector `connector_idx`:
+/// HDMI TMDS + CTA-861 AVI InfoFrame for HDMI connectors, DPCD lane-count /
+/// link-rate CR+EQ training parameters for DP/eDP connectors, or virtual
+/// scanout timing for Virtual connectors. Returns false and clears `*out` if
+/// `out == nullptr`, unregistered, or disconnected.
+bool DisplayGetConnectorSignalPlan(u32 connector_idx, DisplayConnectorSignalPlan* out);
+
+/// Reset `DisplayTopologyGlobal()` and all cached connector signal plans.
+void DisplayResetTopology(u32 debounce_ms = kDisplayDefaultHpdDebounceMs);
 
 } // namespace duetos::drivers::gpu

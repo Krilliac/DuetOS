@@ -744,4 +744,603 @@ inline bool DecodeReadyIu(const u8* buf, usize len, ReadyIu* out)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 25: Freestanding UAS Live Transport Queue (`UasTransportQueue`)
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kUasQueueMaxSlots = 32u;
+
+enum class UasDataDir : u8
+{
+    None = 0,
+    DataIn = 1,  // Device -> Host (ReadReady IU 0x06)
+    DataOut = 2, // Host -> Device (WriteReady IU 0x07)
+};
+
+enum class UasSlotState : u8
+{
+    Free = 0,
+    CommandQueued,
+    DataPhaseReady,
+    DataComplete,
+    AbortPending,
+    Completed,
+    Aborted,
+    ErrorOverlapped,
+    ErrorProtocol,
+};
+
+enum class UasEnqueueStatus : u8
+{
+    Ok = 0,
+    InvalidArgs,
+    QueueFull,
+    InvalidTag,
+    OverlappedTag,
+    EncodeFailed,
+};
+
+enum class UasMatchResult : u8
+{
+    UnknownTag = 0,
+    SenseMatched,
+    TaskMgmtCompleted,
+    TaskMgmtFailed,
+    OverlappedTag,
+    ProtocolError,
+};
+
+struct UasQueueSlot
+{
+    bool occupied;
+    bool is_tmf;
+    u16 tag;
+    u16 target_task_tag;
+    u16 abort_tmf_tag;
+    u8 tmf_function;
+    u64 lun;
+    UasDataDir dir;
+    UasSlotState state;
+    u8 cdb_len;
+    u8 cdb[kCommandIuMaxCdbBytes];
+    u32 expected_bytes;
+    u32 transferred_bytes;
+    u8 scsi_status;
+    u16 status_qualifier;
+    u8 response_code;
+    bool has_sense;
+    u16 sense_len;
+    u8 sense_copied;
+    u8 sense_data[kSenseIuMaxSenseCopy];
+};
+
+namespace detail
+{
+
+inline constexpr u32 UasPopcount32(u32 v)
+{
+    u32 count = 0u;
+    while (v != 0u)
+    {
+        v &= (v - 1u);
+        ++count;
+    }
+    return count;
+}
+
+inline constexpr bool UasStateIsTerminal(UasSlotState st)
+{
+    return st == UasSlotState::Completed || st == UasSlotState::Aborted || st == UasSlotState::ErrorOverlapped ||
+           st == UasSlotState::ErrorProtocol;
+}
+
+} // namespace detail
+
+/// Compute the negotiated UAS stream depth from a parsed `UasPipeMap` and the
+/// host xHCI controller's stream ceiling. Returns 1 for High-Speed UAS
+/// (pipes without SuperSpeed stream companions) and `min(dev_streams, host_cap,
+/// kUasQueueMaxSlots)` for SuperSpeed UAS. Returns 0 if `pipes` is invalid.
+inline constexpr u16 UasNegotiateStreamCount(const UasPipeMap& pipes, u16 host_max_streams = kUasQueueMaxSlots)
+{
+    if (!pipes.valid || !pipes.HasAllPipes())
+    {
+        return 0u;
+    }
+    u16 min_dev = pipes.status_max_streams;
+    if (pipes.data_in_max_streams < min_dev)
+    {
+        min_dev = pipes.data_in_max_streams;
+    }
+    if (pipes.data_out_max_streams < min_dev)
+    {
+        min_dev = pipes.data_out_max_streams;
+    }
+    if (min_dev == 0u || host_max_streams == 0u)
+    {
+        return 1u;
+    }
+    u16 negotiated = (min_dev < host_max_streams) ? min_dev : host_max_streams;
+    if (negotiated > static_cast<u16>(kUasQueueMaxSlots))
+    {
+        negotiated = static_cast<u16>(kUasQueueMaxSlots);
+    }
+    return (negotiated == 0u) ? 1u : negotiated;
+}
+
+/// Freestanding fixed-capacity UAS transport queue managing stream-tag
+/// allocation (`1..max_streams`), Command IU enqueue, ReadReady/WriteReady
+/// data-phase transitions, Sense IU & Response IU completion matching,
+/// overlapped-tag detection (both host-side and device Response IU 0x0A),
+/// and Task Management IU (`ABORT TASK`) lifecycle.
+struct UasTransportQueue
+{
+    u16 max_streams;
+    u16 next_tag_hint;
+    u32 active_mask;
+    UasQueueSlot slots[kUasQueueMaxSlots];
+
+    u64 enqueued_count;
+    u64 completed_count;
+    u64 aborted_count;
+    u64 overlapped_tag_count;
+    u64 protocol_error_count;
+
+    void Init(u16 negotiated_streams = static_cast<u16>(kUasQueueMaxSlots))
+    {
+        detail::ZeroMem(this, sizeof(*this));
+        if (negotiated_streams == 0u)
+        {
+            max_streams = 1u;
+        }
+        else if (negotiated_streams > static_cast<u16>(kUasQueueMaxSlots))
+        {
+            max_streams = static_cast<u16>(kUasQueueMaxSlots);
+        }
+        else
+        {
+            max_streams = negotiated_streams;
+        }
+        next_tag_hint = kTagUntagged; // 1
+    }
+
+    bool InitFromPipeMap(const UasPipeMap& pipes, u16 host_max_streams = static_cast<u16>(kUasQueueMaxSlots))
+    {
+        const u16 streams = UasNegotiateStreamCount(pipes, host_max_streams);
+        if (streams == 0u)
+        {
+            detail::ZeroMem(this, sizeof(*this));
+            return false;
+        }
+        Init(streams);
+        return true;
+    }
+
+    void Reset()
+    {
+        const u16 saved_max = (max_streams == 0u) ? 1u : max_streams;
+        Init(saved_max);
+    }
+
+    u16 MaxStreams() const { return max_streams; }
+
+    u32 ActiveCount() const { return detail::UasPopcount32(active_mask); }
+
+    bool IsTagActive(u16 tag) const
+    {
+        if (tag < kTagUntagged || tag > max_streams || max_streams == 0u)
+        {
+            return false;
+        }
+        return (active_mask & (1u << static_cast<u32>(tag - 1u))) != 0u;
+    }
+
+    /// Allocate the next free stream tag in `1..max_streams` (does not mark it
+    /// active until enqueued). Returns 0 when all `max_streams` tags are busy.
+    u16 AllocateTag() const
+    {
+        if (max_streams == 0u || max_streams > static_cast<u16>(kUasQueueMaxSlots))
+        {
+            return 0u;
+        }
+        const u16 start =
+            (next_tag_hint >= kTagUntagged && next_tag_hint <= max_streams) ? next_tag_hint : kTagUntagged;
+        for (u16 step = 0u; step < max_streams; ++step)
+        {
+            const u16 cand = static_cast<u16>(
+                ((static_cast<u32>(start - 1u) + static_cast<u32>(step)) % static_cast<u32>(max_streams)) + 1u);
+            if ((active_mask & (1u << static_cast<u32>(cand - 1u))) == 0u)
+            {
+                return cand;
+            }
+        }
+        return 0u;
+    }
+
+    /// Enqueue a SCSI command with an explicit stream `tag` (`1..max_streams`).
+    /// Rejects an already-active `tag` with `UasEnqueueStatus::OverlappedTag`
+    /// and increments `overlapped_tag_count`.
+    UasEnqueueStatus EnqueueCommandWithTag(u16 tag, u64 lun, const u8* cdb, u8 cdb_len, UasDataDir dir,
+                                           u32 expected_bytes, u8* out_wire, usize out_cap, usize* out_wire_len,
+                                           u8 priority = 0u, u8 task_attr = kTaskAttrSimple)
+    {
+        if (out_wire_len != nullptr)
+        {
+            *out_wire_len = 0u;
+        }
+        if (max_streams == 0u || max_streams > static_cast<u16>(kUasQueueMaxSlots))
+        {
+            return UasEnqueueStatus::InvalidArgs;
+        }
+        if (tag < kTagUntagged || tag > max_streams)
+        {
+            return UasEnqueueStatus::InvalidTag;
+        }
+        if (cdb == nullptr || cdb_len == 0u || cdb_len > kCommandIuMaxCdbBytes || out_wire == nullptr)
+        {
+            return UasEnqueueStatus::InvalidArgs;
+        }
+        if (dir == UasDataDir::None && expected_bytes != 0u)
+        {
+            return UasEnqueueStatus::InvalidArgs;
+        }
+        if ((dir == UasDataDir::DataIn || dir == UasDataDir::DataOut) && expected_bytes == 0u)
+        {
+            return UasEnqueueStatus::InvalidArgs;
+        }
+
+        const u32 idx = static_cast<u32>(tag - 1u);
+        const u32 bit = 1u << idx;
+        if ((active_mask & bit) != 0u)
+        {
+            ++overlapped_tag_count;
+            return UasEnqueueStatus::OverlappedTag;
+        }
+
+        CommandIu cmd{};
+        cmd.tag = tag;
+        cmd.priority = priority;
+        cmd.task_attr = task_attr;
+        cmd.lun = lun;
+        cmd.cdb_len = cdb_len;
+        for (u8 i = 0u; i < cdb_len; ++i)
+        {
+            cmd.cdb[i] = cdb[i];
+        }
+
+        usize wire_len = 0u;
+        if (!EncodeCommandIu(cmd, out_wire, out_cap, &wire_len))
+        {
+            return UasEnqueueStatus::EncodeFailed;
+        }
+
+        UasQueueSlot& slot = slots[idx];
+        detail::ZeroMem(&slot, sizeof(slot));
+        slot.occupied = true;
+        slot.is_tmf = false;
+        slot.tag = tag;
+        slot.lun = lun;
+        slot.dir = dir;
+        slot.state = UasSlotState::CommandQueued;
+        slot.cdb_len = cdb_len;
+        for (u8 i = 0u; i < cdb_len; ++i)
+        {
+            slot.cdb[i] = cdb[i];
+        }
+        slot.expected_bytes = expected_bytes;
+
+        active_mask |= bit;
+        next_tag_hint = static_cast<u16>((static_cast<u32>(tag) % static_cast<u32>(max_streams)) + 1u);
+        ++enqueued_count;
+        if (out_wire_len != nullptr)
+        {
+            *out_wire_len = wire_len;
+        }
+        return UasEnqueueStatus::Ok;
+    }
+
+    /// Allocate the next free stream tag (`1..max_streams`) and enqueue a
+    /// Command IU into `out_wire`.
+    UasEnqueueStatus EnqueueCommand(u64 lun, const u8* cdb, u8 cdb_len, UasDataDir dir, u32 expected_bytes,
+                                    u8* out_wire, usize out_cap, usize* out_wire_len, u16* out_tag, u8 priority = 0u,
+                                    u8 task_attr = kTaskAttrSimple)
+    {
+        if (out_tag != nullptr)
+        {
+            *out_tag = 0u;
+        }
+        if (out_tag == nullptr)
+        {
+            return UasEnqueueStatus::InvalidArgs;
+        }
+        const u16 tag = AllocateTag();
+        if (tag == 0u)
+        {
+            return UasEnqueueStatus::QueueFull;
+        }
+        const UasEnqueueStatus st = EnqueueCommandWithTag(tag, lun, cdb, cdb_len, dir, expected_bytes, out_wire,
+                                                          out_cap, out_wire_len, priority, task_attr);
+        if (st == UasEnqueueStatus::Ok)
+        {
+            *out_tag = tag;
+        }
+        return st;
+    }
+
+    /// Process a decoded Read Ready (0x06) or Write Ready (0x07) IU, advancing
+    /// the matching command slot from `CommandQueued` to `DataPhaseReady` and
+    /// verifying data-direction agreement.
+    bool OnReadyIu(const ReadyIu& ready)
+    {
+        if (!IsTagActive(ready.tag))
+        {
+            ++protocol_error_count;
+            return false;
+        }
+        UasQueueSlot& slot = slots[static_cast<u32>(ready.tag - 1u)];
+        if (slot.is_tmf || slot.state != UasSlotState::CommandQueued)
+        {
+            ++protocol_error_count;
+            return false;
+        }
+        const bool want_in = (ready.iu_id == kIuIdReadReady);
+        const bool want_out = (ready.iu_id == kIuIdWriteReady);
+        if ((want_in && slot.dir != UasDataDir::DataIn) || (want_out && slot.dir != UasDataDir::DataOut) ||
+            (!want_in && !want_out))
+        {
+            ++protocol_error_count;
+            return false;
+        }
+        slot.state = UasSlotState::DataPhaseReady;
+        return true;
+    }
+
+    bool OnReadyIuBytes(const u8* buf, usize len)
+    {
+        ReadyIu ready{};
+        if (!DecodeReadyIu(buf, len, &ready))
+        {
+            ++protocol_error_count;
+            return false;
+        }
+        return OnReadyIu(ready);
+    }
+
+    /// Record completion of the bulk Data-In or Data-Out transfer for `tag`.
+    bool MarkDataTransferred(u16 tag, u32 bytes_transferred)
+    {
+        if (!IsTagActive(tag))
+        {
+            return false;
+        }
+        UasQueueSlot& slot = slots[static_cast<u32>(tag - 1u)];
+        if (slot.is_tmf || slot.dir == UasDataDir::None)
+        {
+            return false;
+        }
+        if (slot.state != UasSlotState::DataPhaseReady && slot.state != UasSlotState::CommandQueued)
+        {
+            return false;
+        }
+        if (bytes_transferred > slot.expected_bytes)
+        {
+            ++protocol_error_count;
+            return false;
+        }
+        slot.transferred_bytes = bytes_transferred;
+        slot.state = UasSlotState::DataComplete;
+        return true;
+    }
+
+    /// Match an incoming Sense IU (ID 0x03) against an active command slot.
+    UasMatchResult OnSenseIu(const SenseIu& sense)
+    {
+        if (!IsTagActive(sense.tag))
+        {
+            return UasMatchResult::UnknownTag;
+        }
+        UasQueueSlot& slot = slots[static_cast<u32>(sense.tag - 1u)];
+        if (slot.is_tmf || detail::UasStateIsTerminal(slot.state))
+        {
+            ++protocol_error_count;
+            return UasMatchResult::ProtocolError;
+        }
+
+        slot.scsi_status = sense.scsi_status;
+        slot.status_qualifier = sense.status_qualifier;
+        slot.has_sense = true;
+        slot.sense_len = sense.sense_len;
+        const u8 copy_len =
+            (sense.sense_copied <= kSenseIuMaxSenseCopy) ? sense.sense_copied : static_cast<u8>(kSenseIuMaxSenseCopy);
+        slot.sense_copied = copy_len;
+        for (u8 i = 0u; i < copy_len; ++i)
+        {
+            slot.sense_data[i] = sense.sense_data[i];
+        }
+        slot.state = UasSlotState::Completed;
+        ++completed_count;
+        return UasMatchResult::SenseMatched;
+    }
+
+    UasMatchResult OnSenseIuBytes(const u8* buf, usize len)
+    {
+        SenseIu sense{};
+        if (!DecodeSenseIu(buf, len, &sense))
+        {
+            ++protocol_error_count;
+            return UasMatchResult::ProtocolError;
+        }
+        return OnSenseIu(sense);
+    }
+
+    /// Allocate a fresh tag and encode a Task Management IU (`ABORT TASK`,
+    /// function 0x01) targeting an active in-flight command `target_tag`.
+    bool EnqueueAbortTask(u16 target_tag, u64 lun, u16* out_tmf_tag, u8* out_wire, usize out_cap, usize* out_wire_len)
+    {
+        if (out_tmf_tag != nullptr)
+        {
+            *out_tmf_tag = 0u;
+        }
+        if (out_wire_len != nullptr)
+        {
+            *out_wire_len = 0u;
+        }
+        if (out_tmf_tag == nullptr || out_wire == nullptr || !IsTagActive(target_tag))
+        {
+            return false;
+        }
+        UasQueueSlot& target = slots[static_cast<u32>(target_tag - 1u)];
+        if (target.is_tmf || detail::UasStateIsTerminal(target.state) || target.abort_tmf_tag != 0u)
+        {
+            return false;
+        }
+
+        const u16 tmf_tag = AllocateTag();
+        if (tmf_tag == 0u)
+        {
+            return false;
+        }
+
+        TaskMgmtIu tmf{};
+        tmf.tag = tmf_tag;
+        tmf.function = kTmfAbortTask;
+        tmf.task_tag = target_tag;
+        tmf.lun = lun;
+        usize wire_len = 0u;
+        if (!EncodeTaskMgmtIu(tmf, out_wire, out_cap, &wire_len))
+        {
+            return false;
+        }
+
+        const u32 tmf_idx = static_cast<u32>(tmf_tag - 1u);
+        UasQueueSlot& tmf_slot = slots[tmf_idx];
+        detail::ZeroMem(&tmf_slot, sizeof(tmf_slot));
+        tmf_slot.occupied = true;
+        tmf_slot.is_tmf = true;
+        tmf_slot.tag = tmf_tag;
+        tmf_slot.target_task_tag = target_tag;
+        tmf_slot.tmf_function = kTmfAbortTask;
+        tmf_slot.lun = lun;
+        tmf_slot.state = UasSlotState::CommandQueued;
+
+        target.state = UasSlotState::AbortPending;
+        target.abort_tmf_tag = tmf_tag;
+
+        active_mask |= (1u << tmf_idx);
+        next_tag_hint = static_cast<u16>((static_cast<u32>(tmf_tag) % static_cast<u32>(max_streams)) + 1u);
+        ++enqueued_count;
+        *out_tmf_tag = tmf_tag;
+        if (out_wire_len != nullptr)
+        {
+            *out_wire_len = wire_len;
+        }
+        return true;
+    }
+
+    /// Match an incoming Response IU (ID 0x04) against an active command or
+    /// Task Management IU slot. Handles Overlapped Tag (0x0A), Task Management
+    /// completion (0x00/0x08), and protocol/TMF failure codes cleanly.
+    UasMatchResult OnResponseIu(const ResponseIu& rsp)
+    {
+        if (!IsTagActive(rsp.tag))
+        {
+            return UasMatchResult::UnknownTag;
+        }
+        UasQueueSlot& slot = slots[static_cast<u32>(rsp.tag - 1u)];
+        slot.response_code = rsp.response_code;
+
+        if (rsp.response_code == kRespOverlappedTag)
+        {
+            slot.state = UasSlotState::ErrorOverlapped;
+            ++overlapped_tag_count;
+            return UasMatchResult::OverlappedTag;
+        }
+
+        if (slot.is_tmf)
+        {
+            if (rsp.response_code == kRespTaskMgmtComplete || rsp.response_code == kRespTaskMgmtSucceeded)
+            {
+                slot.state = UasSlotState::Completed;
+                ++completed_count;
+                if (slot.tmf_function == kTmfAbortTask && IsTagActive(slot.target_task_tag))
+                {
+                    UasQueueSlot& target = slots[static_cast<u32>(slot.target_task_tag - 1u)];
+                    if (!target.is_tmf && !detail::UasStateIsTerminal(target.state))
+                    {
+                        target.state = UasSlotState::Aborted;
+                        target.abort_tmf_tag = 0u;
+                        ++aborted_count;
+                    }
+                }
+                return UasMatchResult::TaskMgmtCompleted;
+            }
+            slot.state = UasSlotState::ErrorProtocol;
+            ++protocol_error_count;
+            return UasMatchResult::TaskMgmtFailed;
+        }
+
+        slot.state = UasSlotState::ErrorProtocol;
+        ++protocol_error_count;
+        return UasMatchResult::ProtocolError;
+    }
+
+    UasMatchResult OnResponseIuBytes(const u8* buf, usize len)
+    {
+        ResponseIu rsp{};
+        if (!DecodeResponseIu(buf, len, &rsp))
+        {
+            ++protocol_error_count;
+            return UasMatchResult::ProtocolError;
+        }
+        return OnResponseIu(rsp);
+    }
+
+    /// Inspect an active slot without freeing its stream tag.
+    bool GetSlot(u16 tag, UasQueueSlot* out_slot) const
+    {
+        if (out_slot == nullptr || !IsTagActive(tag))
+        {
+            return false;
+        }
+        *out_slot = slots[static_cast<u32>(tag - 1u)];
+        return true;
+    }
+
+    /// Reap a terminal (`Completed` / `Aborted` / `ErrorOverlapped` /
+    /// `ErrorProtocol`) slot into `*out_slot` and release its stream tag back
+    /// to the pool.
+    bool ReapCompleted(u16 tag, UasQueueSlot* out_slot = nullptr)
+    {
+        if (!IsTagActive(tag))
+        {
+            return false;
+        }
+        const u32 idx = static_cast<u32>(tag - 1u);
+        UasQueueSlot& slot = slots[idx];
+        if (!detail::UasStateIsTerminal(slot.state))
+        {
+            return false;
+        }
+        if (out_slot != nullptr)
+        {
+            *out_slot = slot;
+        }
+        detail::ZeroMem(&slot, sizeof(slot));
+        active_mask &= ~(1u << idx);
+        return true;
+    }
+
+    /// Force-release an active slot (e.g. after USB port reset or disconnect).
+    bool ForceReleaseTag(u16 tag)
+    {
+        if (!IsTagActive(tag))
+        {
+            return false;
+        }
+        const u32 idx = static_cast<u32>(tag - 1u);
+        detail::ZeroMem(&slots[idx], sizeof(slots[idx]));
+        active_mask &= ~(1u << idx);
+        return true;
+    }
+};
+
 } // namespace duetos::drivers::usb::uas

@@ -281,11 +281,19 @@ static DXBC_MAYBE_UNUSED inline UINT dxbc_word(const BYTE* base, UINT idx)
     return dxbc_read_u32(base + (SIZE_T)idx * 4u);
 }
 
+static DXBC_MAYBE_UNUSED inline int dxbc_isfinite(float x)
+{
+    return (x == x) && ((x - x) == 0.0f);
+}
+
+static DXBC_MAYBE_UNUSED inline float dxbc_finite_or_zero(float x)
+{
+    return dxbc_isfinite(x) ? x : 0.0f;
+}
+
 static DXBC_MAYBE_UNUSED inline float dxbc_clamp01(float x)
 {
-    if (x != x)
-        return 0.0f;
-    if (x < 0.0f)
+    if (!dxbc_isfinite(x) || x < 0.0f)
         return 0.0f;
     if (x > 1.0f)
         return 1.0f;
@@ -343,29 +351,31 @@ static DXBC_MAYBE_UNUSED inline float dxbc_round_nef(float x)
 
 static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_sqrtf(float x)
 {
-    if (!(x > 0.0f))
+    if (!dxbc_isfinite(x) || x <= 0.0f)
         return 0.0f;
     UINT bits = dxbc_f2u(x);
     bits = (bits >> 1) + 0x1FC00000u;
     float g = dxbc_u2f(bits);
-    if (!(g > 0.0f))
+    if (!dxbc_isfinite(g) || g <= 0.0f)
         g = 1.0f;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 6; ++i)
         g = 0.5f * (g + x / g);
-    return g;
+    return dxbc_finite_or_zero(g);
 }
 
 static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_rsqf(float x)
 {
-    if (!(x > 0.0f))
+    if (!dxbc_isfinite(x) || x <= 0.0f)
         return 0.0f;
     float s = dxbc_sqrtf(x);
-    return (s > 0.0f) ? (1.0f / s) : 0.0f;
+    if (!dxbc_isfinite(s) || s <= 0.0f)
+        return 0.0f;
+    return dxbc_finite_or_zero(1.0f / s);
 }
 
 static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_log2f(float x)
 {
-    if (!(x > 0.0f))
+    if (!dxbc_isfinite(x) || x <= 0.0f)
         return -1e30f;
     UINT bits = dxbc_f2u(x);
     int exp_i = (int)((bits >> 23) & 0xFFu) - 127;
@@ -375,12 +385,12 @@ static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_log2f(float x)
     float t = (m - 1.0f) / (m + 1.0f);
     float t2 = t * t;
     float ln_m = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.20000000f + t2 * 0.14285715f)));
-    return (float)exp_i + ln_m * 1.44269504f;
+    return dxbc_finite_or_zero((float)exp_i + ln_m * 1.44269504f);
 }
 
 static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_exp2f(float x)
 {
-    if (x != x)
+    if (!dxbc_isfinite(x))
         return 0.0f;
     if (x < -126.0f)
         return 0.0f;
@@ -393,7 +403,7 @@ static DXBC_COLD DXBC_MAYBE_UNUSED float dxbc_exp2f(float x)
     float y = f * 0.69314718f;
     float p = 1.0f + y * (1.0f + y * (0.5f + y * (0.16666667f + y * (0.04166667f + y * 0.00833333f))));
     UINT exp_bits = (UINT)(k + 127) << 23;
-    return dxbc_u2f(exp_bits) * p;
+    return dxbc_finite_or_zero(dxbc_u2f(exp_bits) * p);
 }
 
 static DXBC_COLD DXBC_MAYBE_UNUSED void dxbc_sincosf(float x, float* out_s, float* out_c)
@@ -505,9 +515,9 @@ static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_sample_2d(const DxbcTexture2D* 
     DxbcVec4 zero = {{0.0f, 0.0f, 0.0f, 1.0f}};
     if (!tex || !tex->pixels || tex->width == 0u || tex->height == 0u)
         return zero;
-    if (u != u)
+    if (!dxbc_isfinite(u))
         u = 0.0f;
-    if (v != v)
+    if (!dxbc_isfinite(v))
         v = 0.0f;
     UINT filter = samp ? samp->filter : DXBC_FILTER_NEAREST;
     UINT addr_u = (samp && samp->addr_u != 0u) ? samp->addr_u : DXBC_ADDR_WRAP;
@@ -565,6 +575,39 @@ static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_sample_2d(const DxbcTexture2D* 
     int ix = dxbc_addr_coord((int)su, w, addr_u);
     int iy = dxbc_addr_coord((int)sv, h, addr_v);
     return dxbc_tex_fetch(tex, ix, iy);
+}
+
+/* Explicit-LOD 2D texture sample (used by DXBC sample_l). For lod < 1.0 uses
+ * base mip sampling; for lod >= 1.0 performs a clamped 4-tap box filter over
+ * the mip footprint so explicit LOD downsampling works cleanly without NaNs. */
+static DXBC_COLD DXBC_MAYBE_UNUSED DxbcVec4 dxbc_sample_2d_lod(const DxbcTexture2D* tex, const DxbcSampler* samp,
+                                                               float u, float v, float lod)
+{
+    DxbcVec4 zero = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    if (!tex || !tex->pixels || tex->width == 0u || tex->height == 0u)
+        return zero;
+    if (!dxbc_isfinite(u))
+        u = 0.0f;
+    if (!dxbc_isfinite(v))
+        v = 0.0f;
+    if (!dxbc_isfinite(lod) || lod < 1.0f || (tex->width <= 1u && tex->height <= 1u))
+        return dxbc_sample_2d(tex, samp, u, v);
+    int mip = (int)dxbc_floorf(lod);
+    if (mip < 1)
+        mip = 1;
+    else if (mip > 3)
+        mip = 3;
+    float scale = (float)(1u << (UINT)(mip - 1));
+    float du = 0.5f * scale / (float)tex->width;
+    float dv = 0.5f * scale / (float)tex->height;
+    DxbcVec4 c00 = dxbc_sample_2d(tex, samp, u - du, v - dv);
+    DxbcVec4 c10 = dxbc_sample_2d(tex, samp, u + du, v - dv);
+    DxbcVec4 c01 = dxbc_sample_2d(tex, samp, u - du, v + dv);
+    DxbcVec4 c11 = dxbc_sample_2d(tex, samp, u + du, v + dv);
+    DxbcVec4 out;
+    for (int k = 0; k < 4; ++k)
+        out.c[k] = 0.25f * (c00.c[k] + c10.c[k] + c01.c[k] + c11.c[k]);
+    return out;
 }
 
 /* ---------------------------------------------------------------- *
@@ -1029,11 +1072,12 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
                 float av = a.c[k];
                 float bv = b.c[k];
                 if (op == DXBC_OP_ADD)
-                    res.c[k] = av + bv;
+                    res.c[k] = dxbc_finite_or_zero(av + bv);
                 else if (op == DXBC_OP_MUL)
-                    res.c[k] = av * bv;
+                    res.c[k] = dxbc_finite_or_zero(av * bv);
                 else if (op == DXBC_OP_DIV)
-                    res.c[k] = (bv != 0.0f) ? (av / bv) : 0.0f;
+                    res.c[k] =
+                        (!dxbc_isfinite(av) || !dxbc_isfinite(bv) || bv == 0.0f) ? 0.0f : dxbc_finite_or_zero(av / bv);
                 else if (op == DXBC_OP_MIN)
                     res.c[k] = (av < bv) ? av : bv;
                 else if (op == DXBC_OP_MAX)
@@ -1071,7 +1115,7 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
             for (int k = 0; k < 4; ++k)
             {
                 if (op == DXBC_OP_MAD)
-                    res.c[k] = a.c[k] * b.c[k] + c.c[k];
+                    res.c[k] = dxbc_finite_or_zero(a.c[k] * b.c[k] + c.c[k]);
                 else
                     res.c[k] = (dxbc_f2u(a.c[k]) != 0u) ? b.c[k] : c.c[k];
             }
@@ -1094,6 +1138,7 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
             float sum = 0.0f;
             for (int k = 0; k < comps; ++k)
                 sum += a.c[k] * b.c[k];
+            sum = dxbc_finite_or_zero(sum);
             DxbcVec4 res = {{sum, sum, sum, sum}};
             dxbc_write_dst(st, &dst, &res, sat);
             pc = inst_end;
@@ -1124,7 +1169,7 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
                 else if (op == DXBC_OP_RSQ)
                     res.c[k] = dxbc_rsqf(av);
                 else if (op == DXBC_OP_RCP)
-                    res.c[k] = (av != 0.0f) ? (1.0f / av) : 0.0f;
+                    res.c[k] = (!dxbc_isfinite(av) || av == 0.0f) ? 0.0f : dxbc_finite_or_zero(1.0f / av);
                 else if (op == DXBC_OP_FRC)
                     res.c[k] = av - dxbc_floorf(av);
                 else if (op == DXBC_OP_ROUND_NI)
@@ -1174,7 +1219,16 @@ static DXBC_COLD DXBC_MAYBE_UNUSED int dxbc_exec(const DxbcProgram* prog, DxbcSt
             DxbcVec4 uv = dxbc_read_src(st, &addr);
             const DxbcTexture2D* tex = (res_op.index0 < DXBC_MAX_TEXTURES) ? &st->tex[res_op.index0] : NULL;
             const DxbcSampler* samp = (samp_op.index0 < DXBC_MAX_SAMPLERS) ? &st->samp[samp_op.index0] : NULL;
-            DxbcVec4 sampled = dxbc_sample_2d(tex, samp, uv.c[0], uv.c[1]);
+            DxbcVec4 sampled;
+            if (op == DXBC_OP_SAMPLE_L)
+            {
+                DxbcVec4 lod_v = dxbc_read_src(st, &lod_op);
+                sampled = dxbc_sample_2d_lod(tex, samp, uv.c[0], uv.c[1], lod_v.c[0]);
+            }
+            else
+            {
+                sampled = dxbc_sample_2d(tex, samp, uv.c[0], uv.c[1]);
+            }
             DxbcVec4 swz;
             for (int k = 0; k < 4; ++k)
                 swz.c[k] = sampled.c[res_op.swizzle[k] & 3u];

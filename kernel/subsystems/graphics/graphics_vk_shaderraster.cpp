@@ -2,6 +2,7 @@
 #include "subsystems/graphics/graphics_vk_spirv.h"
 
 #include "drivers/video/framebuffer.h"
+#include "mm/kheap.h"
 #include "util/soft_float.h"
 
 /*
@@ -277,13 +278,27 @@ bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingS
     return spirv::ReadOutputLocation(fs, 0, color_bits_out, 16u);
 }
 
-inline void StoreFragmentPixel(bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt, u32 fb_w, u32 px, u32 py,
-                               const u32 color_bits[4])
+inline void StoreFragmentPixel(const RasterState& st, bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt,
+                               u32 fb_w, u32 px, u32 py, const u32 color_bits[4])
 {
     if (!rt_scanout && rt_backing != nullptr)
     {
         const u64 off = (static_cast<u64>(py) * fb_w + px) * rt_bpt;
-        PackPixelSf32ToFormat(rt_format, color_bits, rt_backing + off);
+        if (st.blend_enable || st.color_blend.enable || st.color_blend.color_write_mask != 0x0Fu)
+        {
+            u32 dst_bits[4]{};
+            UnpackPixelFormatToSf32(rt_format, rt_backing + off, dst_bits);
+            vk_depth::ColorBlendState eff = st.color_blend;
+            if (st.blend_enable)
+                eff.enable = true;
+            u32 out_bits[4]{};
+            BlendSf32Color(color_bits, dst_bits, eff, out_bits);
+            PackPixelSf32ToFormat(rt_format, out_bits, rt_backing + off);
+        }
+        else
+        {
+            PackPixelSf32ToFormat(rt_format, color_bits, rt_backing + off);
+        }
     }
     else if (rt_scanout)
     {
@@ -358,7 +373,9 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
 DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, i32 minx, i32 miny, i32 maxx,
                                         i32 maxy, i64 area2, bool ccw, spirv::Program* fs, const RasterState& st,
                                         u32 fb_w, u32 fb_h, bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt,
-                                        DepthSurface* dsurf, const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
+                                        DepthSurface* dsurf, StencilSurface* ssurf, bool stencil_enabled,
+                                        const vk_depth::StencilOpState& stencil_st,
+                                        const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
                                         const VaryingSnapshot* vdivw, bool persp, Sf32 inv_w0, Sf32 inv_w1, Sf32 inv_w2,
                                         bool depth_test, Sf32 z0, Sf32 z1, Sf32 z2)
 {
@@ -401,8 +418,9 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
 
             spirv::QuadFragmentInputs quad_in[4]{};
             u16 lane_z[4]{};
-            bool lane_depth_pass[4] = {true, true, true, true};
-            bool any_depth_pass = false;
+            u8 lane_stored_s[4]{};
+            bool lane_pass[4] = {true, true, true, true};
+            bool any_pass = false;
 
             for (u32 l = 0; l < 4u; ++l)
             {
@@ -421,24 +439,54 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                 quad_in[l].frag_coord[2] = Sf32ToBits(fcz);
                 quad_in[l].frag_coord[3] = Sf32ToBits(::duetos::core::Sf32One());
 
-                if (covered[l] && depth_test && dsurf != nullptr)
+                if (covered[l])
                 {
                     const u32 ux = static_cast<u32>(lpx[l]);
                     const u32 uy = static_cast<u32>(lpy[l]);
-                    if (ux >= dsurf->w || uy >= dsurf->h)
+                    if (stencil_enabled)
                     {
-                        lane_depth_pass[l] = false;
+                        if (ssurf == nullptr || ux >= ssurf->w || uy >= ssurf->h)
+                        {
+                            lane_pass[l] = false;
+                        }
+                        else
+                        {
+                            const u64 si = static_cast<u64>(uy) * ssurf->w + ux;
+                            lane_stored_s[l] = ssurf->data[si];
+                            if (!vk_depth::EvaluateStencilCompare(lane_stored_s[l], stencil_st))
+                            {
+                                ssurf->data[si] = vk_depth::UpdateStencilByte(
+                                    lane_stored_s[l], stencil_st.fail_op, stencil_st.reference, stencil_st.write_mask);
+                                lane_pass[l] = false;
+                            }
+                        }
                     }
-                    else
+                    if (lane_pass[l] && depth_test && dsurf != nullptr)
                     {
-                        lane_z[l] = EncodeNdcDepthU16(fcz);
-                        const u64 zi = static_cast<u64>(uy) * dsurf->w + ux;
-                        if (!DepthCompareOp(lane_z[l], dsurf->data[zi], st.depth_compare))
-                            lane_depth_pass[l] = false;
+                        if (ux >= dsurf->w || uy >= dsurf->h)
+                        {
+                            lane_pass[l] = false;
+                        }
+                        else
+                        {
+                            lane_z[l] = EncodeNdcDepthU16(fcz);
+                            const u64 zi = static_cast<u64>(uy) * dsurf->w + ux;
+                            if (!DepthCompareOp(lane_z[l], dsurf->data[zi], st.depth_compare))
+                            {
+                                if (stencil_enabled && ssurf != nullptr && ux < ssurf->w && uy < ssurf->h)
+                                {
+                                    const u64 si = static_cast<u64>(uy) * ssurf->w + ux;
+                                    ssurf->data[si] =
+                                        vk_depth::UpdateStencilByte(lane_stored_s[l], stencil_st.depth_fail_op,
+                                                                    stencil_st.reference, stencil_st.write_mask);
+                                }
+                                lane_pass[l] = false;
+                            }
+                        }
                     }
                 }
-                if (covered[l] && lane_depth_pass[l])
-                    any_depth_pass = true;
+                if (covered[l] && lane_pass[l])
+                    any_pass = true;
 
                 const u32 vcap = (varying_n < spirv::kMaxQuadVaryings) ? varying_n : spirv::kMaxQuadVaryings;
                 quad_in[l].varying_count = vcap;
@@ -487,7 +535,7 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                 }
             }
 
-            if (!any_depth_pass)
+            if (!any_pass)
                 continue;
 
             spirv::QuadFragmentOutputs quad_out[4]{};
@@ -496,7 +544,7 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
 
             for (u32 l = 0; l < 4u; ++l)
             {
-                if (!covered[l] || !lane_depth_pass[l] || !quad_out[l].ok || quad_out[l].killed)
+                if (!covered[l] || !lane_pass[l] || !quad_out[l].ok || quad_out[l].killed)
                     continue;
                 const u32 ux = static_cast<u32>(lpx[l]);
                 const u32 uy = static_cast<u32>(lpy[l]);
@@ -504,7 +552,13 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                     continue;
                 if (depth_test && dsurf != nullptr && st.depth_write && ux < dsurf->w && uy < dsurf->h)
                     dsurf->data[static_cast<u64>(uy) * dsurf->w + ux] = lane_z[l];
-                StoreFragmentPixel(rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, ux, uy, quad_out[l].color_bits);
+                if (stencil_enabled && ssurf != nullptr && ux < ssurf->w && uy < ssurf->h)
+                {
+                    const u64 si = static_cast<u64>(uy) * ssurf->w + ux;
+                    ssurf->data[si] = vk_depth::UpdateStencilByte(lane_stored_s[l], stencil_st.pass_op,
+                                                                  stencil_st.reference, stencil_st.write_mask);
+                }
+                StoreFragmentPixel(st, rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, ux, uy, quad_out[l].color_bits);
                 ++painted;
                 if (painted >= kMaxPaintedPixels)
                     return;
@@ -642,16 +696,30 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
 
     const bool persp = (inv_w_per_vertex_bits != nullptr);
 
-    // Per-render-target depth-test setup: obeys st.depth_test,
-    // st.depth_write, and st.depth_compare on both scanout and
-    // off-screen image targets. When depth_test is disabled, no depth
-    // surface is allocated (zero allocation overhead).
+    // Per-render-target depth & stencil setup: obeys st.depth_test,
+    // st.depth_write, st.depth_compare, and st.stencil_test on both scanout
+    // and off-screen image targets. When disabled, no surface is allocated
+    // (zero allocation overhead).
     const VkImage depth_key = rt_scanout ? kScanoutDepthKey : st.rt_image;
+    const u64 owner_pid = CurrentOwnerPid();
     const DepthSurfaceLease depth_lease = (st.depth_test && z_per_vertex_bits != nullptr)
-                                              ? DepthSurfaceAcquireForTarget(depth_key, CurrentOwnerPid(), fb_w, fb_h)
+                                              ? DepthSurfaceAcquireForTarget(depth_key, owner_pid, fb_w, fb_h)
                                               : DepthSurfaceLease{};
     DepthSurface* dsurf = depth_lease.Get();
     const bool depth_test = (dsurf != nullptr && dsurf->data != nullptr);
+    const bool is_front_face = (ccw == (st.front_face == 0u));
+    const vk_depth::StencilOpState& stencil_st = is_front_face ? st.stencil_front : st.stencil_back;
+    if (st.stencil_test && (static_cast<u32>(stencil_st.compare_op) > 7u ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.fail_op)) ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.pass_op)) ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.depth_fail_op))))
+        return;
+    const StencilSurfaceLease stencil_lease =
+        st.stencil_test ? StencilSurfaceAcquireForTarget(depth_key, owner_pid, fb_w, fb_h) : StencilSurfaceLease{};
+    StencilSurface* ssurf = stencil_lease.Get();
+    const bool stencil_enabled = st.stencil_test && (ssurf != nullptr && ssurf->data != nullptr);
+    if (st.stencil_test && !stencil_enabled)
+        return;
     Sf32 z0{0}, z1{0}, z2{0};
     if (depth_test)
     {
@@ -689,8 +757,8 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     if (fs->has_derivatives)
     {
         PaintTriangleQuad(ax, ay, bx, by, cx, cy, minx, miny, maxx, maxy, area2, ccw, fs, st, fb_w, fb_h, rt_scanout,
-                          rt_backing, rt_format, rt_bpt, dsurf, varyings_per_vertex, varying_n, vdivw, persp, inv_w0,
-                          inv_w1, inv_w2, depth_test, z0, z1, z2);
+                          rt_backing, rt_format, rt_bpt, dsurf, ssurf, stencil_enabled, stencil_st, varyings_per_vertex,
+                          varying_n, vdivw, persp, inv_w0, inv_w1, inv_w2, depth_test, z0, z1, z2);
         if (rt_scanout)
         {
             drivers::video::FramebufferAddDamage(static_cast<u32>(minx), static_cast<u32>(miny),
@@ -717,8 +785,25 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(w1), s_inv_area2);
             const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(w2), s_inv_area2);
 
-            // Early-Z test before running the fragment shader; depth write
-            // is deferred until after the FS completes without OpKill.
+            // Stencil test (runs before depth test per Vulkan spec).
+            u8 stored_s = 0u;
+            u64 si = 0u;
+            if (stencil_enabled)
+            {
+                if (static_cast<u32>(px) >= ssurf->w || static_cast<u32>(py) >= ssurf->h)
+                    continue;
+                si = static_cast<u64>(py) * ssurf->w + static_cast<u64>(px);
+                stored_s = ssurf->data[si];
+                if (!vk_depth::EvaluateStencilCompare(stored_s, stencil_st))
+                {
+                    ssurf->data[si] = vk_depth::UpdateStencilByte(stored_s, stencil_st.fail_op, stencil_st.reference,
+                                                                  stencil_st.write_mask);
+                    continue;
+                }
+            }
+
+            // Early-Z test before running the fragment shader; depth & stencil
+            // pass writes are deferred until after the FS completes without OpKill.
             u16 z_new = 0u;
             u64 zi = 0u;
             if (depth_test)
@@ -729,7 +814,14 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                 z_new = EncodeNdcDepthU16(z_pix);
                 zi = static_cast<u64>(py) * dsurf->w + static_cast<u64>(px);
                 if (!DepthCompareOp(z_new, dsurf->data[zi], st.depth_compare))
+                {
+                    if (stencil_enabled)
+                    {
+                        ssurf->data[si] = vk_depth::UpdateStencilByte(stored_s, stencil_st.depth_fail_op,
+                                                                      stencil_st.reference, stencil_st.write_mask);
+                    }
                     continue;
+                }
             }
 
             VaryingDerivs derivs[kMaxVaryings]{};
@@ -799,7 +891,12 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                 continue;
             if (depth_test && st.depth_write)
                 dsurf->data[zi] = z_new;
-            StoreFragmentPixel(rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, static_cast<u32>(px),
+            if (stencil_enabled)
+            {
+                ssurf->data[si] = vk_depth::UpdateStencilByte(stored_s, stencil_st.pass_op, stencil_st.reference,
+                                                              stencil_st.write_mask);
+            }
+            StoreFragmentPixel(st, rt_scanout, rt_backing, rt_format, rt_bpt, fb_w, static_cast<u32>(px),
                                static_cast<u32>(py), color_bits);
             ++painted;
             if (painted >= kMaxPaintedPixels)
@@ -937,6 +1034,375 @@ bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
     return true;
 }
 
+// -------------------------------------------------------------------
+// Per-render-target 8-bit software stencil surfaces & Sf32 color blend.
+// -------------------------------------------------------------------
+//
+// Keyed identically to `DepthSurface` (`kScanoutDepthKey` == 0 for the
+// live scanout framebuffer, or the off-screen `VkImage` handle). All
+// `KMalloc`/`KFree` calls run strictly outside `g_vk_lock`.
+
+namespace
+{
+
+struct StencilSurfaceEntry
+{
+    bool active;
+    bool retiring;
+    u32 pins;
+    VkImage key;
+    StencilSurface surface;
+};
+
+StencilSurfaceEntry g_stencil_surfaces[kMaxDepthSurfaces]{};
+
+void FillStencilU8(u8* data, u64 count, u8 value)
+{
+    for (u64 i = 0; i < count; ++i)
+        data[i] = value;
+}
+
+bool StencilTargetOwnedLocked(VkImage key, u64 owner_pid)
+{
+    if (key == kScanoutDepthKey)
+        return owner_pid == 0;
+    if (!HandleInRange(key, kImageBase))
+        return false;
+    return PoolIsLiveForCaller(g_image_pool, SlotOf(key, kImageBase), owner_pid);
+}
+
+::duetos::core::Sf32 EvalBlendFactorSf32(vk_depth::VkBlendFactor factor, const ::duetos::core::Sf32 src[4],
+                                         const ::duetos::core::Sf32 dst[4], u32 ch)
+{
+    using ::duetos::core::Sf32One;
+    using ::duetos::core::Sf32Sub;
+    using ::duetos::core::Sf32Zero;
+    switch (factor)
+    {
+    case vk_depth::VkBlendFactor::Zero:
+        return Sf32Zero();
+    case vk_depth::VkBlendFactor::One:
+        return Sf32One();
+    case vk_depth::VkBlendFactor::SrcColor:
+        return src[ch];
+    case vk_depth::VkBlendFactor::OneMinusSrcColor:
+        return Sf32Sub(Sf32One(), src[ch]);
+    case vk_depth::VkBlendFactor::DstColor:
+        return dst[ch];
+    case vk_depth::VkBlendFactor::OneMinusDstColor:
+        return Sf32Sub(Sf32One(), dst[ch]);
+    case vk_depth::VkBlendFactor::SrcAlpha:
+        return src[3];
+    case vk_depth::VkBlendFactor::OneMinusSrcAlpha:
+        return Sf32Sub(Sf32One(), src[3]);
+    case vk_depth::VkBlendFactor::DstAlpha:
+        return dst[3];
+    case vk_depth::VkBlendFactor::OneMinusDstAlpha:
+        return Sf32Sub(Sf32One(), dst[3]);
+    default:
+        return Sf32Zero();
+    }
+}
+
+::duetos::core::Sf32 EvalBlendOpSf32(vk_depth::VkBlendOp op, ::duetos::core::Sf32 s, ::duetos::core::Sf32 sf,
+                                     ::duetos::core::Sf32 d, ::duetos::core::Sf32 df)
+{
+    using ::duetos::core::Sf32Add;
+    using ::duetos::core::Sf32Max;
+    using ::duetos::core::Sf32Min;
+    using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32Sub;
+    switch (op)
+    {
+    case vk_depth::VkBlendOp::Add:
+        return Sf32Add(Sf32Mul(s, sf), Sf32Mul(d, df));
+    case vk_depth::VkBlendOp::Subtract:
+        return Sf32Sub(Sf32Mul(s, sf), Sf32Mul(d, df));
+    case vk_depth::VkBlendOp::ReverseSubtract:
+        return Sf32Sub(Sf32Mul(d, df), Sf32Mul(s, sf));
+    case vk_depth::VkBlendOp::Min:
+        return Sf32Min(s, d);
+    case vk_depth::VkBlendOp::Max:
+        return Sf32Max(s, d);
+    default:
+        return s;
+    }
+}
+
+} // namespace
+
+void BlendSf32Color(const u32 src_bits[4], const u32 dst_bits[4], const vk_depth::ColorBlendState& blend,
+                    u32 out_bits[4])
+{
+    if (src_bits == nullptr || dst_bits == nullptr || out_bits == nullptr)
+        return;
+    Sf32 src[4] = {Sf32FromBits(src_bits[0]), Sf32FromBits(src_bits[1]), Sf32FromBits(src_bits[2]),
+                   Sf32FromBits(src_bits[3])};
+    Sf32 dst[4] = {Sf32FromBits(dst_bits[0]), Sf32FromBits(dst_bits[1]), Sf32FromBits(dst_bits[2]),
+                   Sf32FromBits(dst_bits[3])};
+    Sf32 res[4] = {src[0], src[1], src[2], src[3]};
+    if (blend.enable)
+    {
+        for (u32 c = 0u; c < 3u; ++c)
+        {
+            const Sf32 sf = EvalBlendFactorSf32(blend.src_color_factor, src, dst, c);
+            const Sf32 df = EvalBlendFactorSf32(blend.dst_color_factor, src, dst, c);
+            res[c] = EvalBlendOpSf32(blend.color_blend_op, src[c], sf, dst[c], df);
+        }
+        const Sf32 sfa = EvalBlendFactorSf32(blend.src_alpha_factor, src, dst, 3u);
+        const Sf32 dfa = EvalBlendFactorSf32(blend.dst_alpha_factor, src, dst, 3u);
+        res[3] = EvalBlendOpSf32(blend.alpha_blend_op, src[3], sfa, dst[3], dfa);
+    }
+    for (u32 c = 0u; c < 4u; ++c)
+    {
+        const bool write_ch = ((blend.color_write_mask & (1u << c)) != 0u);
+        out_bits[c] = write_ch ? Sf32ToBits(res[c]) : dst_bits[c];
+    }
+}
+
+void StencilSurfaceReleaseSlot(u32 slot)
+{
+    if (slot >= kMaxDepthSurfaces)
+        return;
+    u8* to_free = nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        auto& e = g_stencil_surfaces[slot];
+        if (e.active && e.pins > 0u)
+        {
+            --e.pins;
+            if (e.retiring && e.pins == 0u)
+            {
+                to_free = e.surface.data;
+                e = StencilSurfaceEntry{};
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+}
+
+StencilSurfaceLease StencilSurfaceAcquireForTarget(VkImage key, u64 owner_pid, u32 w, u32 h)
+{
+    if (w == 0u || h == 0u || w > 16384u || h > 16384u)
+        return StencilSurfaceLease{};
+    const u64 count = static_cast<u64>(w) * static_cast<u64>(h);
+    if (count == 0u || count > 64ull * 1024ull * 1024ull)
+        return StencilSurfaceLease{};
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!StencilTargetOwnedLocked(key, owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return StencilSurfaceLease{};
+        }
+        for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+        {
+            auto& e = g_stencil_surfaces[i];
+            if (e.active && !e.retiring && e.key == key && e.surface.data != nullptr && e.surface.w == w &&
+                e.surface.h == h)
+            {
+                ++e.pins;
+                StencilSurface* out = &e.surface;
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return StencilSurfaceLease{out, i};
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    auto* fresh = static_cast<u8*>(mm::KMalloc(count));
+    if (fresh == nullptr)
+        return StencilSurfaceLease{};
+    FillStencilU8(fresh, count, 0u);
+
+    StencilSurface* out_surf = nullptr;
+    u32 out_slot = kMaxDepthSurfaces;
+    u8* to_free = nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!StencilTargetOwnedLocked(key, owner_pid))
+        {
+            to_free = fresh;
+        }
+        else
+        {
+            u32 existing = kMaxDepthSurfaces;
+            u32 free_slot = kMaxDepthSurfaces;
+            for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+            {
+                auto& e = g_stencil_surfaces[i];
+                if (e.active && !e.retiring && e.key == key)
+                {
+                    existing = i;
+                    break;
+                }
+                if (!e.active && free_slot == kMaxDepthSurfaces)
+                    free_slot = i;
+            }
+            if (existing != kMaxDepthSurfaces)
+            {
+                auto& e = g_stencil_surfaces[existing];
+                if (e.surface.data != nullptr && e.surface.w == w && e.surface.h == h)
+                {
+                    ++e.pins;
+                    out_surf = &e.surface;
+                    out_slot = existing;
+                    to_free = fresh;
+                }
+                else if (e.pins == 0u)
+                {
+                    to_free = e.surface.data;
+                    e.surface.data = fresh;
+                    e.surface.w = w;
+                    e.surface.h = h;
+                    e.pins = 1u;
+                    out_surf = &e.surface;
+                    out_slot = existing;
+                }
+                else if (free_slot != kMaxDepthSurfaces)
+                {
+                    e.retiring = true;
+                    auto& ne = g_stencil_surfaces[free_slot];
+                    ne.active = true;
+                    ne.retiring = false;
+                    ne.pins = 1u;
+                    ne.key = key;
+                    ne.surface = StencilSurface{fresh, w, h};
+                    out_surf = &ne.surface;
+                    out_slot = free_slot;
+                }
+                else
+                {
+                    to_free = fresh;
+                }
+            }
+            else if (free_slot != kMaxDepthSurfaces)
+            {
+                auto& ne = g_stencil_surfaces[free_slot];
+                ne.active = true;
+                ne.retiring = false;
+                ne.pins = 1u;
+                ne.key = key;
+                ne.surface = StencilSurface{fresh, w, h};
+                out_surf = &ne.surface;
+                out_slot = free_slot;
+            }
+            else
+            {
+                to_free = fresh;
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+    return StencilSurfaceLease{out_surf, out_slot};
+}
+
+void StencilSurfaceClearForTarget(VkImage key, u64 owner_pid, u8 value)
+{
+    StencilSurface* surf = nullptr;
+    u32 slot = kMaxDepthSurfaces;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (StencilTargetOwnedLocked(key, owner_pid))
+        {
+            for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+            {
+                auto& e = g_stencil_surfaces[i];
+                if (e.active && !e.retiring && e.key == key && e.surface.data != nullptr)
+                {
+                    ++e.pins;
+                    surf = &e.surface;
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (surf == nullptr)
+        return;
+    const StencilSurfaceLease lease{surf, slot};
+    FillStencilU8(surf->data, static_cast<u64>(surf->w) * static_cast<u64>(surf->h), value);
+}
+
+u8* StencilSurfaceDetachLocked(VkImage key)
+{
+    for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+    {
+        auto& e = g_stencil_surfaces[i];
+        if (e.active && !e.retiring && e.key == key)
+        {
+            if (e.pins == 0u)
+            {
+                u8* data = e.surface.data;
+                e = StencilSurfaceEntry{};
+                return data;
+            }
+            e.retiring = true;
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+void StencilSurfaceFreeForTarget(VkImage key)
+{
+    u8* to_free = nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        to_free = StencilSurfaceDetachLocked(key);
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+}
+
+void StencilSurfaceFreeAll()
+{
+    u8* to_free[kMaxDepthSurfaces]{};
+    u32 count = 0u;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+        {
+            auto& e = g_stencil_surfaces[i];
+            if (!e.active)
+                continue;
+            if (e.pins == 0u)
+            {
+                if (e.surface.data != nullptr && count < kMaxDepthSurfaces)
+                    to_free[count++] = e.surface.data;
+                e = StencilSurfaceEntry{};
+            }
+            else
+            {
+                e.retiring = true;
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    for (u32 i = 0u; i < count; ++i)
+        mm::KFree(to_free[i]);
+}
+
+u32 StencilSurfaceLiveCount()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 n = 0u;
+    for (u32 i = 0u; i < kMaxDepthSurfaces; ++i)
+    {
+        if (g_stencil_surfaces[i].active)
+            ++n;
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return n;
+}
+
 u32 BytesPerTexelForFormat(u32 format)
 {
     switch (format)
@@ -956,6 +1422,8 @@ u32 BytesPerTexelForFormat(u32 format)
     case kVkFormatR8G8B8Unorm:
     case kVkFormatB8G8R8Unorm:
         return 3u; // RGB8 / BGR8
+    case kVkFormatR16G16B16A16Sfloat:
+        return 8u; // R16G16B16A16_SFLOAT
     default:
         return 4u; // unknown — caller's bounds check still applies
     }
@@ -1187,6 +1655,17 @@ void PackPixelArgbToFormat(u32 format, u32 argb, u8* dst)
         dst[1] = g;
         dst[2] = r;
         break;
+    case kVkFormatR16G16B16A16Sfloat:
+    {
+        const u32 f32[4] = {
+            Sf32ToBits(U8ToSf32Unorm(r)),
+            Sf32ToBits(U8ToSf32Unorm(g)),
+            Sf32ToBits(U8ToSf32Unorm(b)),
+            Sf32ToBits(U8ToSf32Unorm(a)),
+        };
+        (void)vk_depth::PackRgba16fPixel(f32, dst);
+        break;
+    }
     default:
         break;
     }
@@ -1240,6 +1719,16 @@ u32 UnpackPixelFormatToArgb(u32 format, const u8* src)
     case kVkFormatB8G8R8Unorm:
         return 0xFF000000u | (static_cast<u32>(src[2]) << 16) | (static_cast<u32>(src[1]) << 8) |
                static_cast<u32>(src[0]);
+    case kVkFormatR16G16B16A16Sfloat:
+    {
+        u32 f32[4]{};
+        (void)vk_depth::UnpackRgba16fPixel(src, f32);
+        const u32 r = Sf32ToUnormBitsRounded(f32[0], 255u);
+        const u32 g = Sf32ToUnormBitsRounded(f32[1], 255u);
+        const u32 b = Sf32ToUnormBitsRounded(f32[2], 255u);
+        const u32 a = Sf32ToUnormBitsRounded(f32[3], 255u);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
     default:
         return 0xFF000000u;
     }
@@ -1302,6 +1791,9 @@ void PackPixelSf32ToFormat(u32 format, const u32 rgba_sf32[4], u8* dst)
         dst[0] = Sf32ToU8Unorm(rgba_sf32[2]);
         dst[1] = Sf32ToU8Unorm(rgba_sf32[1]);
         dst[2] = Sf32ToU8Unorm(rgba_sf32[0]);
+        break;
+    case kVkFormatR16G16B16A16Sfloat:
+        (void)vk_depth::PackRgba16fPixel(rgba_sf32, dst);
         break;
     default:
         break;
@@ -1380,6 +1872,9 @@ void UnpackPixelFormatToSf32(u32 format, const u8* src, u32 out_rgba_sf32[4])
         out_rgba_sf32[0] = Sf32ToBits(U8ToSf32Unorm(src[2]));
         out_rgba_sf32[1] = Sf32ToBits(U8ToSf32Unorm(src[1]));
         out_rgba_sf32[2] = Sf32ToBits(U8ToSf32Unorm(src[0]));
+        break;
+    case kVkFormatR16G16B16A16Sfloat:
+        (void)vk_depth::UnpackRgba16fPixel(src, out_rgba_sf32);
         break;
     default:
         break;

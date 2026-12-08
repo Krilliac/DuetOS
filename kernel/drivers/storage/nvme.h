@@ -278,6 +278,13 @@ const NvmeCmbInfo* NvmeControllerCmbInfo(u32 ctrl_idx);
 /// offline, out of range, or unsupported).
 bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out);
 
+/// Issue a multi-range NVM Dataset Management / TRIM (Opcode 0x09, AD=1)
+/// command against namespace slot `ns_idx` on controller `ctrl_idx`.
+/// Strictly refuses with zero hardware commands issued when `no-disk-write` /
+/// `BootNoDiskWrite()` is active, controller/namespace is offline, or any range
+/// overflows namespace capacity.
+bool NvmeSubmitDsmTrim(u32 ctrl_idx, u32 ns_idx, const NvmeDsmRange* ranges, u32 range_count);
+
 /// First LBA of the reserved crash-dump region — the start of the
 /// DuetOS-owned kDuetCrashDumpTypeGuid partition, bounds-checked sane.
 /// Returns 0 when no namespace OR no owned/sane region exists (e.g. a

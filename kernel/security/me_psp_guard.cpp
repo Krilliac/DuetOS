@@ -18,6 +18,8 @@ constinit u64 g_refused_config_writes = 0;
 constinit bool g_init_done = false;
 constinit bool g_network_blocks_installed = false;
 constinit bool g_activated = false;
+constinit CsmeHardwarePosture g_csme_posture = {};
+constinit AmdPspHardwarePosture g_amd_psp_posture = {};
 
 constexpr u64 kPageMask = 0xFFFULL;
 
@@ -168,6 +170,8 @@ void MePspGuardInit()
     g_refused_config_writes = 0;
     g_network_blocks_installed = false;
     g_activated = false;
+    g_csme_posture = CsmeHardwarePosture{};
+    g_amd_psp_posture = AmdPspHardwarePosture{};
     g_init_done = true;
 }
 
@@ -379,6 +383,180 @@ u64 MePspGuardRefusalCount()
     return g_refused_calls;
 }
 
+const char* CsmeOperationModeName(CsmeOperationMode mode)
+{
+    switch (mode)
+    {
+    case CsmeOperationMode::Unavailable:
+        return "unavailable";
+    case CsmeOperationMode::Normal:
+        return "normal";
+    case CsmeOperationMode::HapDisabled:
+        return "hap-disabled";
+    case CsmeOperationMode::Recovery:
+        return "recovery";
+    case CsmeOperationMode::Manufacturing:
+        return "manufacturing";
+    case CsmeOperationMode::Debug:
+        return "debug";
+    case CsmeOperationMode::SecurityOverride:
+        return "security-override";
+    case CsmeOperationMode::Unknown:
+        return "unknown";
+    }
+    return "?";
+}
+
+CsmeHardwarePosture DecodeIntelCsmePosture(u32 hfsts1, u32 hfsts2)
+{
+    CsmeHardwarePosture out{};
+    out.raw_hfsts1 = hfsts1;
+    out.raw_hfsts2 = hfsts2;
+
+    // Unbacked / detached PCI config space reads all-1s or all-0s — fail closed.
+    if (hfsts1 == 0xFFFFFFFFu || hfsts1 == 0x00000000u)
+    {
+        out.valid = false;
+        out.mode = CsmeOperationMode::Unavailable;
+        return out;
+    }
+
+    out.valid = true;
+    out.working_state = static_cast<u8>(hfsts1 & kHfsts1WorkingStateMask);
+    out.raw_operation_mode = static_cast<u8>((hfsts1 & kHfsts1OpModeMask) >> kHfsts1OpModeShift);
+    out.error_code = static_cast<u8>((hfsts1 & kHfsts1ErrorCodeMask) >> kHfsts1ErrorCodeShift);
+    out.reset_count = static_cast<u8>((hfsts1 & kHfsts1ResetCountMask) >> kHfsts1ResetCountShift);
+    out.fw_init_complete = (hfsts1 & kHfsts1FwInitComplete) != 0u;
+    out.manufacturing_mode = (hfsts1 & kHfsts1ManufacturingMode) != 0u;
+    out.fpt_bad = (hfsts1 & kHfsts1FptBad) != 0u;
+    out.bup_load_failure = (hfsts1 & kHfsts1BupLoadFailure) != 0u;
+    out.flash_descriptor_override = (out.raw_operation_mode == kCsmeRawOpModeSecOverrideJumper) ||
+                                    (out.raw_operation_mode == kCsmeRawOpModeSecOverrideMei);
+
+    const bool hfsts2_valid = (hfsts2 != 0xFFFFFFFFu);
+    if (hfsts2_valid)
+    {
+        out.boot_phase = static_cast<u8>((hfsts2 & kHfsts2PhaseMask) >> kHfsts2PhaseShift);
+        out.nftp_load_failure = (hfsts2 & kHfsts2NftpLoadFailure) != 0u;
+        out.recovery_forced = (hfsts2 & kHfsts2ForceBootRecovery) != 0u;
+        out.power_gated = (hfsts2 & kHfsts2PowerGated) != 0u;
+    }
+
+    if (out.raw_operation_mode == kCsmeRawOpModeSoftTempDisable ||
+        out.raw_operation_mode == kCsmeRawOpModeHapAltDisable || out.working_state == kCsmeWorkStateDisabled)
+    {
+        out.mode = CsmeOperationMode::HapDisabled;
+    }
+    else if (out.working_state == kCsmeWorkStateRecovery || out.recovery_forced || out.fpt_bad || out.bup_load_failure)
+    {
+        out.mode = CsmeOperationMode::Recovery;
+    }
+    else if (out.flash_descriptor_override)
+    {
+        out.mode = CsmeOperationMode::SecurityOverride;
+    }
+    else if (out.manufacturing_mode)
+    {
+        out.mode = CsmeOperationMode::Manufacturing;
+    }
+    else if (out.raw_operation_mode == kCsmeRawOpModeDebug || out.raw_operation_mode == kCsmeRawOpModeEnhancedDebug)
+    {
+        out.mode = CsmeOperationMode::Debug;
+    }
+    else if (out.raw_operation_mode == kCsmeRawOpModeNormal)
+    {
+        out.mode = CsmeOperationMode::Normal;
+    }
+    else
+    {
+        out.mode = CsmeOperationMode::Unknown;
+    }
+
+    return out;
+}
+
+const char* AmdPspModeName(AmdPspMode mode)
+{
+    switch (mode)
+    {
+    case AmdPspMode::Unavailable:
+        return "unavailable";
+    case AmdPspMode::Operational:
+        return "operational";
+    case AmdPspMode::Recovery:
+        return "recovery";
+    case AmdPspMode::Fault:
+        return "fault";
+    }
+    return "?";
+}
+
+AmdPspHardwarePosture DecodeAmdPspPosture(u32 c2pmsg_status, u32 cpuid_8000001f_eax)
+{
+    AmdPspHardwarePosture out{};
+    out.raw_c2pmsg_status = c2pmsg_status;
+    out.raw_cpuid_8000001f_eax = cpuid_8000001f_eax;
+
+    if (cpuid_8000001f_eax != 0xFFFFFFFFu)
+    {
+        out.sme_supported = (cpuid_8000001f_eax & kAmdCpuid8000001fSme) != 0u;
+        out.sev_supported = (cpuid_8000001f_eax & kAmdCpuid8000001fSev) != 0u;
+        out.sev_es_supported = (cpuid_8000001f_eax & kAmdCpuid8000001fSevEs) != 0u;
+        out.sev_snp_supported = (cpuid_8000001f_eax & kAmdCpuid8000001fSevSnp) != 0u;
+    }
+
+    if (c2pmsg_status == 0xFFFFFFFFu || c2pmsg_status == 0x00000000u)
+    {
+        out.valid = false;
+        out.mode = AmdPspMode::Unavailable;
+        return out;
+    }
+
+    out.valid = true;
+    out.status_code = static_cast<u16>(c2pmsg_status & kPspC2pMsgStatusMask);
+    out.psp_ready = (c2pmsg_status & kPspC2pMsgReady) != 0u;
+    out.recovery_mode = (c2pmsg_status & kPspC2pMsgRecovery) != 0u;
+    out.platform_secure_boot = (c2pmsg_status & kPspC2pMsgFusedSecureBoot) != 0u;
+    out.debug_locked = (c2pmsg_status & kPspC2pMsgDebugLockOn) != 0u;
+    out.ftpm_enabled = (c2pmsg_status & kPspC2pMsgFtpmEnabled) != 0u;
+    out.tsme_enabled = (c2pmsg_status & kPspC2pMsgTsmeEnabled) != 0u;
+    out.rom_armor_enabled = (c2pmsg_status & kPspC2pMsgRomArmorEnabled) != 0u;
+
+    if (out.recovery_mode)
+    {
+        out.mode = AmdPspMode::Recovery;
+    }
+    else if (!out.psp_ready || out.status_code != 0u)
+    {
+        out.mode = AmdPspMode::Fault;
+    }
+    else
+    {
+        out.mode = AmdPspMode::Operational;
+    }
+    return out;
+}
+
+void MePspGuardRecordCsmePosture(u32 hfsts1, u32 hfsts2)
+{
+    g_csme_posture = DecodeIntelCsmePosture(hfsts1, hfsts2);
+}
+
+void MePspGuardRecordAmdPspPosture(u32 c2pmsg_status, u32 cpuid_8000001f_eax)
+{
+    g_amd_psp_posture = DecodeAmdPspPosture(c2pmsg_status, cpuid_8000001f_eax);
+}
+
+CsmeHardwarePosture MePspGuardCsmePosture()
+{
+    return g_csme_posture;
+}
+
+AmdPspHardwarePosture MePspGuardAmdPspPosture()
+{
+    return g_amd_psp_posture;
+}
+
 void MePspGuardSelfTest()
 {
     // Drive the policy module through a tight set of asserts. We
@@ -450,6 +628,33 @@ void MePspGuardSelfTest()
 
     if (g_refused_calls < refused_before + 3)
         fail("refusal counter did not increment");
+
+    // 2b. Read-only CSME & AMD PSP hardware posture decoders.
+    const CsmeHardwarePosture csme_norm =
+        DecodeIntelCsmePosture(static_cast<u32>(kCsmeWorkStateNormal) | kHfsts1FwInitComplete, 0u);
+    if (!csme_norm.valid || csme_norm.mode != CsmeOperationMode::Normal || !csme_norm.fw_init_complete)
+        fail("csme normal decode mismatch");
+
+    const CsmeHardwarePosture csme_hap =
+        DecodeIntelCsmePosture(static_cast<u32>(kCsmeWorkStateDisabled) |
+                                   (static_cast<u32>(kCsmeRawOpModeSoftTempDisable) << kHfsts1OpModeShift),
+                               kHfsts2PowerGated);
+    if (!csme_hap.valid || csme_hap.mode != CsmeOperationMode::HapDisabled || !csme_hap.power_gated)
+        fail("csme hap decode mismatch");
+
+    const CsmeHardwarePosture csme_absent = DecodeIntelCsmePosture(0xFFFFFFFFu, 0xFFFFFFFFu);
+    if (csme_absent.valid || csme_absent.mode != CsmeOperationMode::Unavailable)
+        fail("csme absent decode did not fail closed");
+
+    const AmdPspHardwarePosture psp_ok =
+        DecodeAmdPspPosture(kPspC2pMsgReady | kPspC2pMsgFusedSecureBoot | kPspC2pMsgFtpmEnabled,
+                            kAmdCpuid8000001fSme | kAmdCpuid8000001fSev | kAmdCpuid8000001fSevSnp);
+    if (!psp_ok.valid || psp_ok.mode != AmdPspMode::Operational || !psp_ok.ftpm_enabled || !psp_ok.sev_snp_supported)
+        fail("amd psp operational decode mismatch");
+
+    const AmdPspHardwarePosture psp_absent = DecodeAmdPspPosture(0xFFFFFFFFu, 0u);
+    if (psp_absent.valid || psp_absent.mode != AmdPspMode::Unavailable)
+        fail("amd psp absent decode did not fail closed");
 
     // 3. Tear synthetic entry down — restore exact pre-selftest state.
     g_devices[synth_idx] = FencedDevice{};

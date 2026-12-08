@@ -108,7 +108,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `input` | 8 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
-| `net` | 23 | `kernel/drivers/net/` |
+| `net` | 26 | `kernel/drivers/net/` |
 | `npu` | 1 | `kernel/drivers/npu/` |
 | `pci` | 2 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |

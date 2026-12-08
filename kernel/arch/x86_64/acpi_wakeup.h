@@ -125,6 +125,28 @@ enum class FacsWakePolicyStatus : u8
     WriteDidNotStick,
 };
 
+constexpr const char* FacsWakePolicyStatusName(FacsWakePolicyStatus s)
+{
+    switch (s)
+    {
+    case FacsWakePolicyStatus::Ok:
+        return "ok";
+    case FacsWakePolicyStatus::NullTable:
+        return "null-table";
+    case FacsWakePolicyStatus::BadSignature:
+        return "bad-signature";
+    case FacsWakePolicyStatus::TruncatedLength:
+        return "truncated-length";
+    case FacsWakePolicyStatus::InvalidVector:
+        return "invalid-vector";
+    case FacsWakePolicyStatus::Unsupported64BitWake:
+        return "unsupported-64bit-wake";
+    case FacsWakePolicyStatus::WriteDidNotStick:
+        return "write-did-not-stick";
+    }
+    return "unknown";
+}
+
 struct FacsWakeArmResult
 {
     FacsWakePolicyStatus status = FacsWakePolicyStatus::NullTable;
@@ -134,6 +156,21 @@ struct FacsWakeArmResult
     u64 written_x_vector64 = 0ULL;
     bool cleared_x_vector = false;
     bool cleared_64bit_ospm_flag = false;
+    bool rolled_back = false;
+    u32 prev_vector32 = 0u;
+    u64 prev_x_vector64 = 0ULL;
+    u32 prev_ospm_flags = 0u;
+};
+
+/// Optional volatile I/O callback table for `WriteAcpiWakeVectorChecked`.
+/// Null hooks fall back to direct volatile LE reads/writes on `facs_bytes`.
+struct FacsIoOps
+{
+    u32 (*read32)(u32 offset, void* ctx) = nullptr;
+    void (*write32)(u32 offset, u32 value, void* ctx) = nullptr;
+    u64 (*read64)(u32 offset, void* ctx) = nullptr;
+    void (*write64)(u32 offset, u64 value, void* ctx) = nullptr;
+    void* ctx = nullptr;
 };
 
 namespace detail
@@ -164,12 +201,52 @@ inline void FacsWriteVolatileLe64(volatile u8* p, u64 v)
     FacsWriteVolatileLe32(p + 4, static_cast<u32>((v >> 32u) & 0xFFFFFFFFULL));
 }
 
+inline u32 FacsIoRead32(volatile u8* facs, u32 off, const FacsIoOps* io)
+{
+    if (io != nullptr && io->read32 != nullptr)
+    {
+        return io->read32(off, io->ctx);
+    }
+    return FacsReadVolatileLe32(facs + off);
+}
+
+inline void FacsIoWrite32(volatile u8* facs, u32 off, u32 val, const FacsIoOps* io)
+{
+    if (io != nullptr && io->write32 != nullptr)
+    {
+        io->write32(off, val, io->ctx);
+        return;
+    }
+    FacsWriteVolatileLe32(facs + off, val);
+}
+
+inline u64 FacsIoRead64(volatile u8* facs, u32 off, const FacsIoOps* io)
+{
+    if (io != nullptr && io->read64 != nullptr)
+    {
+        return io->read64(off, io->ctx);
+    }
+    return FacsReadVolatileLe64(facs + off);
+}
+
+inline void FacsIoWrite64(volatile u8* facs, u32 off, u64 val, const FacsIoOps* io)
+{
+    if (io != nullptr && io->write64 != nullptr)
+    {
+        io->write64(off, val, io->ctx);
+        return;
+    }
+    FacsWriteVolatileLe64(facs + off, val);
+}
+
 } // namespace detail
 
 /// Program a 32-bit real-mode S3 waking vector into an ACPI FACS table per
 /// ACPI 6.5 §5.2.10, hardened for UEFI / OVMF real-silicon firmware:
 ///   - Validates signature `"FACS"`, table length `>= 64`, and real-mode
 ///     vector bounds (`0 < vec < 1 MiB`, 16-byte aligned).
+///   - Snapshots prior waking-vector & OSPM flags before mutating FACS so any
+///     read-back verification mismatch cleanly rolls back all three fields.
 ///   - Unconditionally zeroes 64-bit `X_FIRMWARE_WAKING_VECTOR` (offset 24)
 ///     whenever the FACS spans offset 32 (even if `version == 0`), so UEFI
 ///     firmware never jumps to a stale 64-bit waking vector instead of the
@@ -177,7 +254,8 @@ inline void FacsWriteVolatileLe64(volatile u8* p, u64 v)
 ///   - Clears `OspmFlags` bit 0 (`64BIT_WAKE_F`, offset 36) if present.
 ///   - Writes 32-bit `FIRMWARE_WAKING_VECTOR` (offset 12) and verifies every
 ///     field via volatile read-back.
-inline FacsWakeArmResult FacsApplyRealModeWakingVector(u8* facs_bytes, u32 facs_buf_len, u32 real_mode_vector)
+inline FacsWakeArmResult FacsApplyRealModeWakingVector(u8* facs_bytes, u32 facs_buf_len, u32 real_mode_vector,
+                                                       const FacsIoOps* io = nullptr)
 {
     FacsWakeArmResult res{};
     if (facs_bytes == nullptr)
@@ -215,41 +293,56 @@ inline FacsWakeArmResult FacsApplyRealModeWakingVector(u8* facs_bytes, u32 facs_
     res.version = facs[kFacsOffVersion];
     res.facs_flags = detail::FacsReadVolatileLe32(facs + kFacsOffFlags);
 
+    // Snapshot pre-write state so a partial or failed write can roll back cleanly.
+    const u32 prev_vec32 = detail::FacsIoRead32(facs, kFacsOffFirmwareWakingVector, io);
+    const u64 prev_xvec64 = detail::FacsIoRead64(facs, kFacsOffXFirmwareWakingVector, io);
+    const u32 prev_ospm = detail::FacsIoRead32(facs, kFacsOffOspmFlags, io);
+    res.prev_vector32 = prev_vec32;
+    res.prev_x_vector64 = prev_xvec64;
+    res.prev_ospm_flags = prev_ospm;
+
     // Zero 64-bit X_FIRMWARE_WAKING_VECTOR on every >= 64-byte FACS so
     // UEFI/OVMF firmware never prefers a stale 64-bit vector over 0x9000.
-    detail::FacsWriteVolatileLe64(facs + kFacsOffXFirmwareWakingVector, 0ULL);
+    detail::FacsIoWrite64(facs, kFacsOffXFirmwareWakingVector, 0ULL, io);
     res.cleared_x_vector = true;
 
     // Clear OSPM 64BIT_WAKE_F (offset 36, bit 0) when the FACS covers it.
-    const u32 ospm_before = detail::FacsReadVolatileLe32(facs + kFacsOffOspmFlags);
-    const u32 ospm_after = ospm_before & ~kFacsOspmFlag64BitWake;
-    detail::FacsWriteVolatileLe32(facs + kFacsOffOspmFlags, ospm_after);
-    res.cleared_64bit_ospm_flag = (ospm_before & kFacsOspmFlag64BitWake) != 0u;
+    const u32 ospm_after = prev_ospm & ~kFacsOspmFlag64BitWake;
+    detail::FacsIoWrite32(facs, kFacsOffOspmFlags, ospm_after, io);
+    res.cleared_64bit_ospm_flag = (prev_ospm & kFacsOspmFlag64BitWake) != 0u;
 
     // Publish the 32-bit real-mode waking vector last.
-    detail::FacsWriteVolatileLe32(facs + kFacsOffFirmwareWakingVector, real_mode_vector);
+    detail::FacsIoWrite32(facs, kFacsOffFirmwareWakingVector, real_mode_vector, io);
 
     // Read back all programmed fields to verify the FACS mapping is writable.
-    const u32 rb_vec32 = detail::FacsReadVolatileLe32(facs + kFacsOffFirmwareWakingVector);
-    const u64 rb_xvec64 = detail::FacsReadVolatileLe64(facs + kFacsOffXFirmwareWakingVector);
-    const u32 rb_ospm = detail::FacsReadVolatileLe32(facs + kFacsOffOspmFlags);
+    const u32 rb_vec32 = detail::FacsIoRead32(facs, kFacsOffFirmwareWakingVector, io);
+    const u64 rb_xvec64 = detail::FacsIoRead64(facs, kFacsOffXFirmwareWakingVector, io);
+    const u32 rb_ospm = detail::FacsIoRead32(facs, kFacsOffOspmFlags, io);
     if (rb_vec32 != real_mode_vector || rb_xvec64 != 0ULL || (rb_ospm & kFacsOspmFlag64BitWake) != 0u)
     {
+        // Roll back all three waking-vector fields to pre-write values.
+        detail::FacsIoWrite32(facs, kFacsOffFirmwareWakingVector, prev_vec32, io);
+        detail::FacsIoWrite64(facs, kFacsOffXFirmwareWakingVector, prev_xvec64, io);
+        detail::FacsIoWrite32(facs, kFacsOffOspmFlags, prev_ospm, io);
         res.status = FacsWakePolicyStatus::WriteDidNotStick;
+        res.rolled_back = true;
         return res;
     }
 
     res.status = FacsWakePolicyStatus::Ok;
     res.written_vector32 = rb_vec32;
     res.written_x_vector64 = rb_xvec64;
+    res.rolled_back = false;
     return res;
 }
 
 /// Companion ACPI §5.2.10 policy helper for 64-bit protected/long-mode FACS
 /// waking vectors: requires FACS version >= 1 and `64BIT_WAKE_SUPPORTED_F`,
 /// zeroes 32-bit `FIRMWARE_WAKING_VECTOR`, writes `X_FIRMWARE_WAKING_VECTOR`,
-/// and sets `OspmFlags` bit 0 (`64BIT_WAKE_F`).
-inline FacsWakeArmResult FacsApply64BitWakingVector(u8* facs_bytes, u32 facs_buf_len, u64 wake64_vector)
+/// sets `OspmFlags` bit 0 (`64BIT_WAKE_F`), verifies read-back, and rolls back
+/// all three fields cleanly on read-back failure.
+inline FacsWakeArmResult FacsApply64BitWakingVector(u8* facs_bytes, u32 facs_buf_len, u64 wake64_vector,
+                                                    const FacsIoOps* io = nullptr)
 {
     FacsWakeArmResult res{};
     if (facs_bytes == nullptr)
@@ -262,7 +355,7 @@ inline FacsWakeArmResult FacsApply64BitWakingVector(u8* facs_bytes, u32 facs_buf
         res.status = FacsWakePolicyStatus::TruncatedLength;
         return res;
     }
-    if (wake64_vector == 0ULL)
+    if (wake64_vector == 0ULL || (wake64_vector & 0xFULL) != 0ULL || wake64_vector >= kAcpiWakeMaxPhys64)
     {
         res.status = FacsWakePolicyStatus::InvalidVector;
         return res;
@@ -291,23 +384,37 @@ inline FacsWakeArmResult FacsApply64BitWakingVector(u8* facs_bytes, u32 facs_buf
         return res;
     }
 
-    detail::FacsWriteVolatileLe32(facs + kFacsOffFirmwareWakingVector, 0u);
-    detail::FacsWriteVolatileLe64(facs + kFacsOffXFirmwareWakingVector, wake64_vector);
-    const u32 ospm_after = detail::FacsReadVolatileLe32(facs + kFacsOffOspmFlags) | kFacsOspmFlag64BitWake;
-    detail::FacsWriteVolatileLe32(facs + kFacsOffOspmFlags, ospm_after);
+    // Snapshot pre-write state so a partial or failed write can roll back cleanly.
+    const u32 prev_vec32 = detail::FacsIoRead32(facs, kFacsOffFirmwareWakingVector, io);
+    const u64 prev_xvec64 = detail::FacsIoRead64(facs, kFacsOffXFirmwareWakingVector, io);
+    const u32 prev_ospm = detail::FacsIoRead32(facs, kFacsOffOspmFlags, io);
+    res.prev_vector32 = prev_vec32;
+    res.prev_x_vector64 = prev_xvec64;
+    res.prev_ospm_flags = prev_ospm;
 
-    const u32 rb_vec32 = detail::FacsReadVolatileLe32(facs + kFacsOffFirmwareWakingVector);
-    const u64 rb_xvec64 = detail::FacsReadVolatileLe64(facs + kFacsOffXFirmwareWakingVector);
-    const u32 rb_ospm = detail::FacsReadVolatileLe32(facs + kFacsOffOspmFlags);
+    detail::FacsIoWrite32(facs, kFacsOffFirmwareWakingVector, 0u, io);
+    detail::FacsIoWrite64(facs, kFacsOffXFirmwareWakingVector, wake64_vector, io);
+    const u32 ospm_after = prev_ospm | kFacsOspmFlag64BitWake;
+    detail::FacsIoWrite32(facs, kFacsOffOspmFlags, ospm_after, io);
+
+    const u32 rb_vec32 = detail::FacsIoRead32(facs, kFacsOffFirmwareWakingVector, io);
+    const u64 rb_xvec64 = detail::FacsIoRead64(facs, kFacsOffXFirmwareWakingVector, io);
+    const u32 rb_ospm = detail::FacsIoRead32(facs, kFacsOffOspmFlags, io);
     if (rb_vec32 != 0u || rb_xvec64 != wake64_vector || (rb_ospm & kFacsOspmFlag64BitWake) == 0u)
     {
+        // Roll back all three waking-vector fields to pre-write values.
+        detail::FacsIoWrite32(facs, kFacsOffFirmwareWakingVector, prev_vec32, io);
+        detail::FacsIoWrite64(facs, kFacsOffXFirmwareWakingVector, prev_xvec64, io);
+        detail::FacsIoWrite32(facs, kFacsOffOspmFlags, prev_ospm, io);
         res.status = FacsWakePolicyStatus::WriteDidNotStick;
+        res.rolled_back = true;
         return res;
     }
 
     res.status = FacsWakePolicyStatus::Ok;
     res.written_vector32 = rb_vec32;
     res.written_x_vector64 = rb_xvec64;
+    res.rolled_back = false;
     return res;
 }
 
@@ -328,6 +435,20 @@ enum class AcpiWakeVectorKind : u8
     RealMode32 = 1,
     LongMode64 = 2,
 };
+
+constexpr const char* AcpiWakeVectorKindName(AcpiWakeVectorKind kind)
+{
+    switch (kind)
+    {
+    case AcpiWakeVectorKind::RealMode32:
+        return "real-mode-32";
+    case AcpiWakeVectorKind::LongMode64:
+        return "long-mode-64";
+    case AcpiWakeVectorKind::None:
+        break;
+    }
+    return "none";
+}
 
 enum class AcpiWakePlanStatus : u8
 {
@@ -638,27 +759,89 @@ constexpr AcpiWakeVectorPlan AcpiWakePlanVector(const AcpiWakePlanRequest& req)
     return plan;
 }
 
-/// Apply a validated `AcpiWakeVectorPlan` directly to a writable FACS buffer.
-inline FacsWakeArmResult FacsApplyWakePlan(u8* facs_bytes, u32 facs_buf_len, const AcpiWakeVectorPlan& plan)
+/// Convenience alias for `AcpiWakePlanVector` taking a populated request.
+constexpr AcpiWakeVectorPlan PlanAcpiWakeVector(const AcpiWakePlanRequest& req)
+{
+    return AcpiWakePlanVector(req);
+}
+
+/// Parse & validate FACS signature/length from `facs_bytes` and plan a 32-bit
+/// real-mode or 64-bit long-mode waking vector per ACPI 6.5 §5.2.10.
+/// Strictly read-only (never mutates `facs_bytes`).
+inline AcpiWakeVectorPlan PlanAcpiWakeVector(const u8* facs_bytes, u32 facs_buf_len, AcpiWakeFirmwareMode firmware_mode,
+                                             bool prefer_64bit_wake, u64 real_mode_wake_phys,
+                                             u64 wake64_entry_phys = 0ULL, bool verify_hardware_signature = false,
+                                             u32 expected_hardware_signature = 0u,
+                                             u64 trampoline_blob_bytes = 0x1000ULL)
+{
+    AcpiWakePlanRequest req{};
+    if (!FacsParseHeaderMetadata(facs_bytes, facs_buf_len, &req))
+    {
+        AcpiWakeVectorPlan invalid{};
+        invalid.status = AcpiWakePlanStatus::InvalidFacs;
+        return invalid;
+    }
+    req.firmware_mode = firmware_mode;
+    req.prefer_64bit_wake = prefer_64bit_wake;
+    req.verify_hardware_signature = verify_hardware_signature;
+    req.expected_hardware_signature = expected_hardware_signature;
+    req.real_mode_wake_phys = real_mode_wake_phys;
+    req.wake64_entry_phys = wake64_entry_phys;
+    req.trampoline_blob_bytes = trampoline_blob_bytes;
+    return AcpiWakePlanVector(req);
+}
+
+/// Apply a validated `AcpiWakeVectorPlan` to a writable FACS buffer with
+/// pre-write signature/length validation, volatile read-back verification, and
+/// clean rollback of `FIRMWARE_WAKING_VECTOR`, `X_FIRMWARE_WAKING_VECTOR`, and
+/// `OspmFlags` if any programmed field fails to stick.
+inline FacsWakeArmResult WriteAcpiWakeVectorChecked(u8* facs_bytes, u32 facs_buf_len, const AcpiWakeVectorPlan& plan,
+                                                    const FacsIoOps* io = nullptr)
 {
     FacsWakeArmResult res{};
     if (plan.status != AcpiWakePlanStatus::Ok)
     {
-        res.status = (plan.status == AcpiWakePlanStatus::Unsupported64BitWake)
-                         ? FacsWakePolicyStatus::Unsupported64BitWake
-                         : FacsWakePolicyStatus::InvalidVector;
+        if (plan.status == AcpiWakePlanStatus::Unsupported64BitWake)
+        {
+            res.status = FacsWakePolicyStatus::Unsupported64BitWake;
+        }
+        else if (plan.status == AcpiWakePlanStatus::InvalidFacs)
+        {
+            if (facs_bytes == nullptr)
+            {
+                res.status = FacsWakePolicyStatus::NullTable;
+            }
+            else if (facs_buf_len < kFacsMinLength)
+            {
+                res.status = FacsWakePolicyStatus::TruncatedLength;
+            }
+            else
+            {
+                res.status = FacsWakePolicyStatus::BadSignature;
+            }
+        }
+        else
+        {
+            res.status = FacsWakePolicyStatus::InvalidVector;
+        }
         return res;
     }
     if (plan.kind == AcpiWakeVectorKind::LongMode64)
     {
-        return FacsApply64BitWakingVector(facs_bytes, facs_buf_len, plan.x_firmware_waking_vector);
+        return FacsApply64BitWakingVector(facs_bytes, facs_buf_len, plan.x_firmware_waking_vector, io);
     }
     if (plan.kind == AcpiWakeVectorKind::RealMode32)
     {
-        return FacsApplyRealModeWakingVector(facs_bytes, facs_buf_len, plan.firmware_waking_vector);
+        return FacsApplyRealModeWakingVector(facs_bytes, facs_buf_len, plan.firmware_waking_vector, io);
     }
     res.status = FacsWakePolicyStatus::InvalidVector;
     return res;
+}
+
+/// Apply a validated `AcpiWakeVectorPlan` directly to a writable FACS buffer.
+inline FacsWakeArmResult FacsApplyWakePlan(u8* facs_bytes, u32 facs_buf_len, const AcpiWakeVectorPlan& plan)
+{
+    return WriteAcpiWakeVectorChecked(facs_bytes, facs_buf_len, plan, nullptr);
 }
 
 /// Copy the trampoline to `kAcpiWakePhys`, seed its parameter block
@@ -698,5 +881,35 @@ u32 AcpiWakeLastResumedAps();
 /// Retrieve the boot-time FACS `HardwareSignature` latched on the first
 /// successful FACS inspection. Returns false if no FACS was observed yet.
 bool AcpiWakeBootFacsHardwareSignature(u32* out_sig);
+
+/// Strictly read-only diagnostic snapshot of FACS & S3 waking-vector readiness.
+struct AcpiWakeReadinessSnapshot
+{
+    bool facs_present = false;
+    bool facs_valid = false;
+    bool supports_64bit_wake = false;
+    bool wake_page_valid = false;
+    bool boot_hw_sig_valid = false;
+    u8 facs_version = 0u;
+    u32 facs_length = 0u;
+    u32 facs_flags = 0u;
+    u32 facs_hw_sig = 0u;
+    u32 boot_hw_sig = 0u;
+    u64 facs_phys = 0ULL;
+    u64 wake_page_phys = kAcpiWakePhys;
+    AcpiWakeVectorKind planned_kind = AcpiWakeVectorKind::None;
+    AcpiWakePlanStatus plan_status = AcpiWakePlanStatus::InvalidFacs;
+    FacsWakePolicyStatus last_arm_status = FacsWakePolicyStatus::NullTable;
+    u32 resume_count = 0u;
+    u32 last_parked_aps = 0u;
+    u32 last_resumed_aps = 0u;
+    u32 arm_attempts = 0u;
+    u32 arm_successes = 0u;
+    u32 arm_rollbacks = 0u;
+};
+
+/// Populate a strictly read-only snapshot of ACPI FACS and waking-vector
+/// readiness without mutating FACS or trampoline memory.
+void AcpiWakeQueryReadiness(AcpiWakeReadinessSnapshot* out);
 
 } // namespace duetos::arch

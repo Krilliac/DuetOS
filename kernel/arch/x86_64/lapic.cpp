@@ -355,10 +355,23 @@ void ApicModeSelfTest()
     }
     // The mode-normalised ID must match what PerCpu recorded for
     // the CPU we're running on (stamped via LapicCurrentId()).
+    // Mask local IRQs across the CurrentCpu() + LapicCurrentId() pair so the
+    // SMP scheduler cannot preempt and migrate this task to another CPU
+    // between the two reads (FL-12).
+    const u64 saved_rflags = ReadRflags();
+    Cli();
     cpu::PerCpu* self = cpu::CurrentCpu();
-    if (self != nullptr && LapicCurrentId() != self->lapic_id)
+    const u32 hw_id = LapicCurrentId();
+    const u32 percpu_id = (self != nullptr) ? self->lapic_id : hw_id;
+    const bool mismatch = (self != nullptr) && (hw_id != percpu_id);
+    if ((saved_rflags & 0x200ULL) != 0)
     {
-        core::PanicWithValue("arch/lapic", "ApicModeSelfTest: LAPIC id round-trip mismatch", LapicCurrentId());
+        Sti();
+    }
+    if (mismatch)
+    {
+        core::PanicWithValue("arch/lapic", "ApicModeSelfTest: LAPIC id round-trip mismatch",
+                             (static_cast<u64>(percpu_id) << 32) | static_cast<u64>(hw_id));
     }
     SerialWrite(mode_x2 ? "[apic-mode-selftest] PASS (x2apic)\n" : "[apic-mode-selftest] PASS (xapic)\n");
 }

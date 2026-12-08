@@ -373,6 +373,12 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 #define GL_DECAL 0x2101u
 #define GL_REPLACE 0x1E01u
 #define GL_ADD 0x0104u
+#define GL_KEEP 0x1E00u
+#define GL_INCR 0x1E02u
+#define GL_DECR 0x1E03u
+#define GL_INVERT 0x150Au
+#define GL_INCR_WRAP 0x8507u
+#define GL_DECR_WRAP 0x8508u
 
 #define GL_CULL_FACE 0x0B44u
 #define GL_DEPTH_TEST 0x0B71u
@@ -415,7 +421,16 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 #define GL_MAX_VIEWPORT_DIMS 0x0D3Au
 #define GL_COLOR_CLEAR_VALUE 0x0C22u
 #define GL_DEPTH_CLEAR_VALUE 0x0B73u
+#define GL_DEPTH_FUNC 0x0B74u
 #define GL_DEPTH_WRITEMASK 0x0B72u
+#define GL_STENCIL_CLEAR_VALUE 0x0B91u
+#define GL_STENCIL_FUNC 0x0B92u
+#define GL_STENCIL_VALUE_MASK 0x0B93u
+#define GL_STENCIL_FAIL 0x0B94u
+#define GL_STENCIL_PASS_DEPTH_FAIL 0x0B95u
+#define GL_STENCIL_PASS_DEPTH_PASS 0x0B96u
+#define GL_STENCIL_REF 0x0B97u
+#define GL_STENCIL_WRITEMASK 0x0B98u
 #define GL_COLOR_WRITEMASK 0x0C23u
 #define GL_PACK_ALIGNMENT 0x0D05u
 #define GL_UNPACK_ALIGNMENT 0x0CF5u
@@ -575,6 +590,7 @@ typedef struct
     int buf_h;
     DWORD* color_buf; /* BGRA8888 (0xAARRGGBB) top-down for VkOp_PresentClient */
     float* depth_buf;
+    BYTE* stencil_buf;
     float clear_r, clear_g, clear_b, clear_a;
     double clear_depth;
     int clear_stencil;
@@ -596,6 +612,20 @@ typedef struct
     int texture_2d;
     GLenum tex_env_mode;
     int stencil_test;
+    GLenum stencil_func;
+    GLint stencil_ref;
+    GLuint stencil_value_mask;
+    GLuint stencil_write_mask;
+    GLenum stencil_sfail;
+    GLenum stencil_dpfail;
+    GLenum stencil_dppass;
+    GLenum stencil_back_func;
+    GLint stencil_back_ref;
+    GLuint stencil_back_value_mask;
+    GLuint stencil_back_write_mask;
+    GLenum stencil_back_sfail;
+    GLenum stencil_back_dpfail;
+    GLenum stencil_back_dppass;
     int multisample;
     int framebuffer_srgb;
     int color_mask[4];
@@ -749,7 +779,7 @@ static int gl_ensure_buffers(GlContext* ctx, int w, int h)
         w = 1920;
     if (h > 1200)
         h = 1200;
-    if (ctx->color_buf && ctx->depth_buf && ctx->buf_w == w && ctx->buf_h == h)
+    if (ctx->color_buf && ctx->depth_buf && ctx->stencil_buf && ctx->buf_w == w && ctx->buf_h == h)
         return 1;
     if (ctx->color_buf)
     {
@@ -761,15 +791,23 @@ static int gl_ensure_buffers(GlContext* ctx, int w, int h)
         gl_vfree(ctx->depth_buf);
         ctx->depth_buf = NULL;
     }
+    if (ctx->stencil_buf)
+    {
+        gl_vfree(ctx->stencil_buf);
+        ctx->stencil_buf = NULL;
+    }
     SIZE_T npx = (SIZE_T)w * (SIZE_T)h;
     ctx->color_buf = (DWORD*)gl_valloc(npx * sizeof(DWORD));
     ctx->depth_buf = (float*)gl_valloc(npx * sizeof(float));
-    if (!ctx->color_buf || !ctx->depth_buf)
+    ctx->stencil_buf = (BYTE*)gl_valloc(npx * sizeof(BYTE));
+    if (!ctx->color_buf || !ctx->depth_buf || !ctx->stencil_buf)
     {
         gl_vfree(ctx->color_buf);
         gl_vfree(ctx->depth_buf);
+        gl_vfree(ctx->stencil_buf);
         ctx->color_buf = NULL;
         ctx->depth_buf = NULL;
+        ctx->stencil_buf = NULL;
         ctx->buf_w = 0;
         ctx->buf_h = 0;
         return 0;
@@ -780,6 +818,7 @@ static int gl_ensure_buffers(GlContext* ctx, int w, int h)
     {
         ctx->color_buf[i] = 0xFF000000u;
         ctx->depth_buf[i] = 1.0f;
+        ctx->stencil_buf[i] = 0u;
     }
     return 1;
 }
@@ -1040,7 +1079,91 @@ static int gl_depth_pass(GLenum func, float z, float cur_z)
     }
 }
 
-static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, float g, float b, float a)
+static int gl_is_valid_cmp_func(GLenum func)
+{
+    return func >= GL_NEVER && func <= GL_ALWAYS;
+}
+
+static int gl_is_valid_stencil_op(GLenum op)
+{
+    return op == GL_KEEP || op == GL_ZERO || op == GL_REPLACE || op == GL_INCR || op == GL_DECR || op == GL_INVERT ||
+           op == GL_INCR_WRAP || op == GL_DECR_WRAP;
+}
+
+static BYTE gl_clamp_stencil_ref(GLint ref)
+{
+    if (ref < 0)
+        return 0u;
+    if (ref > 255)
+        return 255u;
+    return (BYTE)ref;
+}
+
+static int gl_stencil_pass(GLenum func, GLint ref, BYTE buf_val, GLuint mask)
+{
+    BYTE m = (BYTE)(mask & 0xFFu);
+    UINT a = (UINT)(gl_clamp_stencil_ref(ref) & m);
+    UINT b = (UINT)(buf_val & m);
+    switch (func)
+    {
+    case GL_NEVER:
+        return 0;
+    case GL_LESS:
+        return a < b;
+    case GL_EQUAL:
+        return a == b;
+    case GL_LEQUAL:
+        return a <= b;
+    case GL_GREATER:
+        return a > b;
+    case GL_NOTEQUAL:
+        return a != b;
+    case GL_GEQUAL:
+        return a >= b;
+    case GL_ALWAYS:
+    default:
+        return 1;
+    }
+}
+
+static BYTE gl_stencil_apply(BYTE cur, GLint ref, GLenum op, GLuint write_mask)
+{
+    BYTE next = cur;
+    BYTE cref = gl_clamp_stencil_ref(ref);
+    switch (op)
+    {
+    case GL_ZERO:
+        next = 0u;
+        break;
+    case GL_REPLACE:
+        next = cref;
+        break;
+    case GL_INCR:
+        next = (cur < 255u) ? (BYTE)(cur + 1u) : (BYTE)255u;
+        break;
+    case GL_DECR:
+        next = (cur > 0u) ? (BYTE)(cur - 1u) : (BYTE)0u;
+        break;
+    case GL_INVERT:
+        next = (BYTE)(~cur);
+        break;
+    case GL_INCR_WRAP:
+        next = (BYTE)((cur + 1u) & 0xFFu);
+        break;
+    case GL_DECR_WRAP:
+        next = (BYTE)((cur - 1u) & 0xFFu);
+        break;
+    case GL_KEEP:
+    default:
+        next = cur;
+        break;
+    }
+    BYTE wm = (BYTE)(write_mask & 0xFFu);
+    return (BYTE)((cur & (BYTE)(~wm)) | (next & wm));
+}
+
+static void gl_write_pixel_face(GlContext* ctx, int x, int y_gl, float z, float r, float g, float b, float a,
+                                int is_front)
 {
     if (x < 0 || x >= ctx->buf_w || y_gl < 0 || y_gl >= ctx->buf_h)
         return;
@@ -1051,13 +1174,36 @@ static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, fl
     }
     int py = ctx->buf_h - 1 - y_gl;
     SIZE_T idx = (SIZE_T)py * (SIZE_T)ctx->buf_w + (SIZE_T)x;
+    int use_stencil = (ctx->stencil_test && ctx->stencil_buf) ? 1 : 0;
+    GLenum s_func = is_front ? ctx->stencil_func : ctx->stencil_back_func;
+    GLint s_ref = is_front ? ctx->stencil_ref : ctx->stencil_back_ref;
+    GLuint s_vmask = is_front ? ctx->stencil_value_mask : ctx->stencil_back_value_mask;
+    GLuint s_wmask = is_front ? ctx->stencil_write_mask : ctx->stencil_back_write_mask;
+    GLenum s_sfail = is_front ? ctx->stencil_sfail : ctx->stencil_back_sfail;
+    GLenum s_dpfail = is_front ? ctx->stencil_dpfail : ctx->stencil_back_dpfail;
+    GLenum s_dppass = is_front ? ctx->stencil_dppass : ctx->stencil_back_dppass;
+
+    if (use_stencil)
+    {
+        if (!gl_stencil_pass(s_func, s_ref, ctx->stencil_buf[idx], s_vmask))
+        {
+            ctx->stencil_buf[idx] = gl_stencil_apply(ctx->stencil_buf[idx], s_ref, s_sfail, s_wmask);
+            return;
+        }
+    }
     if (ctx->depth_test)
     {
         if (!gl_depth_pass(ctx->depth_func, z, ctx->depth_buf[idx]))
+        {
+            if (use_stencil)
+                ctx->stencil_buf[idx] = gl_stencil_apply(ctx->stencil_buf[idx], s_ref, s_dpfail, s_wmask);
             return;
+        }
         if (ctx->depth_mask)
             ctx->depth_buf[idx] = z;
     }
+    if (use_stencil)
+        ctx->stencil_buf[idx] = gl_stencil_apply(ctx->stencil_buf[idx], s_ref, s_dppass, s_wmask);
     r = gl_clamp01(r);
     g = gl_clamp01(g);
     b = gl_clamp01(b);
@@ -1077,20 +1223,41 @@ static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, fl
         GLenum da_f = ctx->blend_dst_a;
         GLenum eq_rgb = ctx->blend_eq_rgb ? ctx->blend_eq_rgb : GL_FUNC_ADD;
         GLenum eq_a = ctx->blend_eq_a ? ctx->blend_eq_a : GL_FUNC_ADD;
-        r = gl_clamp01(gl_blend_combine(eq_rgb, sr * gl_blend_factor(srgb, sr, sa, dr, da),
-                                        dr * gl_blend_factor(drgb, sr, sa, dr, da)));
-        g = gl_clamp01(gl_blend_combine(eq_rgb, sg * gl_blend_factor(srgb, sg, sa, dg, da),
-                                        dg * gl_blend_factor(drgb, sg, sa, dg, da)));
-        b = gl_clamp01(gl_blend_combine(eq_rgb, sb * gl_blend_factor(srgb, sb, sa, db, da),
-                                        db * gl_blend_factor(drgb, sb, sa, db, da)));
-        a = gl_clamp01(gl_blend_combine(eq_a, sa * gl_blend_factor(sa_f, sa, sa, da, da),
-                                        da * gl_blend_factor(da_f, sa, sa, da, da)));
+        if (eq_rgb == GL_MIN || eq_rgb == GL_MAX)
+        {
+            r = gl_clamp01(gl_blend_combine(eq_rgb, sr, dr));
+            g = gl_clamp01(gl_blend_combine(eq_rgb, sg, dg));
+            b = gl_clamp01(gl_blend_combine(eq_rgb, sb, db));
+        }
+        else
+        {
+            r = gl_clamp01(gl_blend_combine(eq_rgb, sr * gl_blend_factor(srgb, sr, sa, dr, da),
+                                            dr * gl_blend_factor(drgb, sr, sa, dr, da)));
+            g = gl_clamp01(gl_blend_combine(eq_rgb, sg * gl_blend_factor(srgb, sg, sa, dg, da),
+                                            dg * gl_blend_factor(drgb, sg, sa, dg, da)));
+            b = gl_clamp01(gl_blend_combine(eq_rgb, sb * gl_blend_factor(srgb, sb, sa, db, da),
+                                            db * gl_blend_factor(drgb, sb, sa, db, da)));
+        }
+        if (eq_a == GL_MIN || eq_a == GL_MAX)
+        {
+            a = gl_clamp01(gl_blend_combine(eq_a, sa, da));
+        }
+        else
+        {
+            a = gl_clamp01(gl_blend_combine(eq_a, sa * gl_blend_factor(sa_f, sa, sa, da, da),
+                                            da * gl_blend_factor(da_f, sa, sa, da, da)));
+        }
     }
     BYTE nr = ctx->color_mask[0] ? (BYTE)(r * 255.0f + 0.5f) : (BYTE)((dst >> 16) & 0xFFu);
     BYTE ng = ctx->color_mask[1] ? (BYTE)(g * 255.0f + 0.5f) : (BYTE)((dst >> 8) & 0xFFu);
     BYTE nb = ctx->color_mask[2] ? (BYTE)(b * 255.0f + 0.5f) : (BYTE)(dst & 0xFFu);
     BYTE na = ctx->color_mask[3] ? (BYTE)(a * 255.0f + 0.5f) : (BYTE)((dst >> 24) & 0xFFu);
     ctx->color_buf[idx] = ((DWORD)na << 24) | ((DWORD)nr << 16) | ((DWORD)ng << 8) | (DWORD)nb;
+}
+
+static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, float g, float b, float a)
+{
+    gl_write_pixel_face(ctx, x, y_gl, z, r, g, b, a, 1);
 }
 
 static void gl_xform_to_clip(const GlContext* ctx, const GlVert* in, GlVert* out, int use_matrices)
@@ -1175,9 +1342,9 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
     if (!gl_isfinite(area) || gl_fabsf(area) < 1e-5f)
         return;
     /* Area > 0 is CW in GL screen space (Y up), area < 0 is CCW. */
+    int is_front = (ctx->front_face == GL_CCW) ? (area < 0.0f) : (area > 0.0f);
     if (ctx->cull_face)
     {
-        int is_front = (ctx->front_face == GL_CCW) ? (area < 0.0f) : (area > 0.0f);
         if (ctx->cull_mode == GL_FRONT_AND_BACK)
             return;
         if (ctx->cull_mode == GL_FRONT && is_front)
@@ -1229,6 +1396,17 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
         maxx = ctx->buf_w - 1;
     if (maxy >= ctx->buf_h)
         maxy = ctx->buf_h - 1;
+    if (ctx->scissor_test)
+    {
+        if (ctx->sc_x > minx)
+            minx = ctx->sc_x;
+        if (ctx->sc_y > miny)
+            miny = ctx->sc_y;
+        if (ctx->sc_x + ctx->sc_w - 1 < maxx)
+            maxx = ctx->sc_x + ctx->sc_w - 1;
+        if (ctx->sc_y + ctx->sc_h - 1 < maxy)
+            maxy = ctx->sc_y + ctx->sc_h - 1;
+    }
     if (minx > maxx || miny > maxy)
         return;
     float inv_area = 1.0f / area;
@@ -1271,7 +1449,7 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
                 float tv = (pw0 * v0->v + pw1 * v1->v + pw2 * v2->v) * inv_pw;
                 gl_sample_tex2d(ctx, tex_unit, u, tv, &r, &g, &b, &a);
             }
-            gl_write_pixel(ctx, x, y, z, r, g, b, a);
+            gl_write_pixel_face(ctx, x, y, z, r, g, b, a, is_front);
         }
     }
 }
@@ -1618,6 +1796,20 @@ __declspec(dllexport) HGLRC wglCreateContext(HDC hdc)
     ctx->depth_func = GL_LESS;
     ctx->depth_near = 0.0f;
     ctx->depth_far = 1.0f;
+    ctx->stencil_func = GL_ALWAYS;
+    ctx->stencil_ref = 0;
+    ctx->stencil_value_mask = 0xFFu;
+    ctx->stencil_write_mask = 0xFFu;
+    ctx->stencil_sfail = GL_KEEP;
+    ctx->stencil_dpfail = GL_KEEP;
+    ctx->stencil_dppass = GL_KEEP;
+    ctx->stencil_back_func = GL_ALWAYS;
+    ctx->stencil_back_ref = 0;
+    ctx->stencil_back_value_mask = 0xFFu;
+    ctx->stencil_back_write_mask = 0xFFu;
+    ctx->stencil_back_sfail = GL_KEEP;
+    ctx->stencil_back_dpfail = GL_KEEP;
+    ctx->stencil_back_dppass = GL_KEEP;
     ctx->blend_src_rgb = GL_ONE;
     ctx->blend_dst_rgb = GL_ZERO;
     ctx->blend_src_a = GL_ONE;
@@ -1664,6 +1856,7 @@ __declspec(dllexport) BOOL wglDeleteContext(HGLRC hglrc)
     }
     gl_vfree(ctx->color_buf);
     gl_vfree(ctx->depth_buf);
+    gl_vfree(ctx->stencil_buf);
     gl_memzero(ctx, sizeof(*ctx));
     return 1;
 }
@@ -2001,6 +2194,18 @@ __declspec(dllexport) void glClear(GLbitfield mask)
                 row[x] = dz;
         }
     }
+    if ((mask & GL_STENCIL_BUFFER_BIT) != 0u && ctx->stencil_buf)
+    {
+        BYTE cv = (BYTE)(ctx->clear_stencil & 0xFF);
+        BYTE wm = (BYTE)(ctx->stencil_write_mask & 0xFFu);
+        for (int yg = y0; yg < y1; ++yg)
+        {
+            int py = ctx->buf_h - 1 - yg;
+            BYTE* row = ctx->stencil_buf + (SIZE_T)py * (SIZE_T)ctx->buf_w;
+            for (int x = x0; x < x1; ++x)
+                row[x] = (BYTE)((row[x] & (BYTE)(~wm)) | (cv & wm));
+        }
+    }
 }
 
 __declspec(dllexport) void glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
@@ -2267,6 +2472,33 @@ __declspec(dllexport) void glGetIntegerv(GLenum pname, GLint* params)
     case GL_VERTEX_ARRAY_BINDING:
         params[0] = ctx ? (GLint)ctx->bound_vao : 0;
         break;
+    case GL_DEPTH_FUNC:
+        params[0] = ctx ? (GLint)ctx->depth_func : (GLint)GL_LESS;
+        break;
+    case GL_STENCIL_CLEAR_VALUE:
+        params[0] = ctx ? (GLint)ctx->clear_stencil : 0;
+        break;
+    case GL_STENCIL_FUNC:
+        params[0] = ctx ? (GLint)ctx->stencil_func : (GLint)GL_ALWAYS;
+        break;
+    case GL_STENCIL_VALUE_MASK:
+        params[0] = ctx ? (GLint)ctx->stencil_value_mask : 0xFF;
+        break;
+    case GL_STENCIL_FAIL:
+        params[0] = ctx ? (GLint)ctx->stencil_sfail : (GLint)GL_KEEP;
+        break;
+    case GL_STENCIL_PASS_DEPTH_FAIL:
+        params[0] = ctx ? (GLint)ctx->stencil_dpfail : (GLint)GL_KEEP;
+        break;
+    case GL_STENCIL_PASS_DEPTH_PASS:
+        params[0] = ctx ? (GLint)ctx->stencil_dppass : (GLint)GL_KEEP;
+        break;
+    case GL_STENCIL_REF:
+        params[0] = ctx ? ctx->stencil_ref : 0;
+        break;
+    case GL_STENCIL_WRITEMASK:
+        params[0] = ctx ? (GLint)ctx->stencil_write_mask : 0xFF;
+        break;
     default:
         params[0] = 0;
         break;
@@ -2346,8 +2578,14 @@ __declspec(dllexport) void glCullFace(GLenum mode)
 
 __declspec(dllexport) void glDepthFunc(GLenum func)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->depth_func = func;
+    if (!g_cur_ctx)
+        return;
+    if (!gl_is_valid_cmp_func(func))
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    g_cur_ctx->depth_func = func;
 }
 
 __declspec(dllexport) void glDepthMask(GLboolean flag)
@@ -2442,21 +2680,106 @@ __declspec(dllexport) void glPolygonOffset(GLfloat factor, GLfloat units)
 
 __declspec(dllexport) void glStencilFunc(GLenum func, GLint ref, GLuint mask)
 {
-    (void)func;
-    (void)ref;
-    (void)mask;
+    if (!g_cur_ctx)
+        return;
+    if (!gl_is_valid_cmp_func(func))
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    g_cur_ctx->stencil_func = func;
+    g_cur_ctx->stencil_ref = ref;
+    g_cur_ctx->stencil_value_mask = mask;
+    g_cur_ctx->stencil_back_func = func;
+    g_cur_ctx->stencil_back_ref = ref;
+    g_cur_ctx->stencil_back_value_mask = mask;
 }
 
 __declspec(dllexport) void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass)
 {
-    (void)sfail;
-    (void)dpfail;
-    (void)dppass;
+    if (!g_cur_ctx)
+        return;
+    if (!gl_is_valid_stencil_op(sfail) || !gl_is_valid_stencil_op(dpfail) || !gl_is_valid_stencil_op(dppass))
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    g_cur_ctx->stencil_sfail = sfail;
+    g_cur_ctx->stencil_dpfail = dpfail;
+    g_cur_ctx->stencil_dppass = dppass;
+    g_cur_ctx->stencil_back_sfail = sfail;
+    g_cur_ctx->stencil_back_dpfail = dpfail;
+    g_cur_ctx->stencil_back_dppass = dppass;
 }
 
 __declspec(dllexport) void glStencilMask(GLuint mask)
 {
-    (void)mask;
+    if (!g_cur_ctx)
+        return;
+    g_cur_ctx->stencil_write_mask = mask;
+    g_cur_ctx->stencil_back_write_mask = mask;
+}
+
+static void glStencilFuncSeparate_impl(GLenum face, GLenum func, GLint ref, GLuint mask)
+{
+    if (!g_cur_ctx)
+        return;
+    if (!gl_is_valid_cmp_func(func) || (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK))
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
+    {
+        g_cur_ctx->stencil_func = func;
+        g_cur_ctx->stencil_ref = ref;
+        g_cur_ctx->stencil_value_mask = mask;
+    }
+    if (face == GL_BACK || face == GL_FRONT_AND_BACK)
+    {
+        g_cur_ctx->stencil_back_func = func;
+        g_cur_ctx->stencil_back_ref = ref;
+        g_cur_ctx->stencil_back_value_mask = mask;
+    }
+}
+
+static void glStencilOpSeparate_impl(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass)
+{
+    if (!g_cur_ctx)
+        return;
+    if (!gl_is_valid_stencil_op(sfail) || !gl_is_valid_stencil_op(dpfail) || !gl_is_valid_stencil_op(dppass) ||
+        (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK))
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
+    {
+        g_cur_ctx->stencil_sfail = sfail;
+        g_cur_ctx->stencil_dpfail = dpfail;
+        g_cur_ctx->stencil_dppass = dppass;
+    }
+    if (face == GL_BACK || face == GL_FRONT_AND_BACK)
+    {
+        g_cur_ctx->stencil_back_sfail = sfail;
+        g_cur_ctx->stencil_back_dpfail = dpfail;
+        g_cur_ctx->stencil_back_dppass = dppass;
+    }
+}
+
+static void glStencilMaskSeparate_impl(GLenum face, GLuint mask)
+{
+    if (!g_cur_ctx)
+        return;
+    if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK)
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
+        g_cur_ctx->stencil_write_mask = mask;
+    if (face == GL_BACK || face == GL_FRONT_AND_BACK)
+        g_cur_ctx->stencil_back_write_mask = mask;
 }
 
 __declspec(dllexport) void glPixelStorei(GLenum pname, GLint param)
@@ -3219,19 +3542,6 @@ __declspec(dllexport) void glTexSubImage2D(GLenum target, GLint level, GLint xof
     gl_upload_tex_rows(tex, xoff, yoff, width, height, format, (const BYTE*)pixels, ctx->unpack_align);
 }
 
-__declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y,
-                                               GLsizei w, GLsizei h)
-{
-    (void)target;
-    (void)level;
-    (void)xoff;
-    (void)yoff;
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
-}
-
 static GlTexture* gl_bound_tex2d(void)
 {
     GlContext* ctx = g_cur_ctx;
@@ -3243,22 +3553,95 @@ static GlTexture* gl_bound_tex2d(void)
     return &g_textures[tid - 1];
 }
 
+__declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y,
+                                               GLsizei w, GLsizei h)
+{
+    GlContext* ctx = g_cur_ctx;
+    if (!ctx)
+        return;
+    if (target != GL_TEXTURE_2D)
+    {
+        ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    if (level < 0 || xoff < 0 || yoff < 0 || w < 0 || h < 0)
+    {
+        ctx->error_code = GL_INVALID_VALUE;
+        return;
+    }
+    if (level != 0 || w == 0 || h == 0 || !ctx->color_buf)
+        return;
+    GlTexture* tex = gl_bound_tex2d();
+    if (!tex || !tex->rgba)
+    {
+        ctx->error_code = GL_INVALID_OPERATION;
+        return;
+    }
+    if (w > tex->width || h > tex->height || xoff > tex->width - w || yoff > tex->height - h)
+    {
+        ctx->error_code = GL_INVALID_VALUE;
+        return;
+    }
+    for (int ry = 0; ry < h; ++ry)
+    {
+        long long yg = (long long)y + (long long)ry;
+        if (yg < 0 || yg >= (long long)ctx->buf_h)
+            continue;
+        int py = ctx->buf_h - 1 - (int)yg;
+        const DWORD* srow = ctx->color_buf + (SIZE_T)py * (SIZE_T)ctx->buf_w;
+        DWORD* drow = tex->rgba + (SIZE_T)(yoff + ry) * (SIZE_T)tex->width;
+        for (int rx = 0; rx < w; ++rx)
+        {
+            long long xg = (long long)x + (long long)rx;
+            if (xg < 0 || xg >= (long long)ctx->buf_w)
+                continue;
+            drow[xoff + rx] = srow[(int)xg];
+        }
+    }
+}
+
 __declspec(dllexport) void glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
-    if (target != GL_TEXTURE_2D)
+    if (!g_cur_ctx)
         return;
+    if (target != GL_TEXTURE_2D)
+    {
+        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        return;
+    }
     GlTexture* tex = gl_bound_tex2d();
     if (!tex)
         return;
     GLenum v = (GLenum)param;
     if (pname == GL_TEXTURE_MIN_FILTER)
-        tex->min_filter = v;
+    {
+        if (v == GL_NEAREST || v == GL_LINEAR || v == GL_NEAREST_MIPMAP_NEAREST || v == GL_LINEAR_MIPMAP_NEAREST ||
+            v == GL_NEAREST_MIPMAP_LINEAR || v == GL_LINEAR_MIPMAP_LINEAR)
+            tex->min_filter = v;
+        else
+            g_cur_ctx->error_code = GL_INVALID_ENUM;
+    }
     else if (pname == GL_TEXTURE_MAG_FILTER)
-        tex->mag_filter = v;
+    {
+        if (v == GL_NEAREST || v == GL_LINEAR)
+            tex->mag_filter = v;
+        else
+            g_cur_ctx->error_code = GL_INVALID_ENUM;
+    }
     else if (pname == GL_TEXTURE_WRAP_S)
-        tex->wrap_s = v;
+    {
+        if (v == GL_REPEAT || v == GL_CLAMP_TO_EDGE || v == GL_CLAMP || v == GL_MIRRORED_REPEAT)
+            tex->wrap_s = v;
+        else
+            g_cur_ctx->error_code = GL_INVALID_ENUM;
+    }
     else if (pname == GL_TEXTURE_WRAP_T)
-        tex->wrap_t = v;
+    {
+        if (v == GL_REPEAT || v == GL_CLAMP_TO_EDGE || v == GL_CLAMP || v == GL_MIRRORED_REPEAT)
+            tex->wrap_t = v;
+        else
+            g_cur_ctx->error_code = GL_INVALID_ENUM;
+    }
 }
 
 __declspec(dllexport) void glTexParameteriv(GLenum target, GLenum pname, const GLint* params)
@@ -4600,9 +4983,9 @@ static const WglProcEntry kWglProcs[] = {
     {"glInvalidateFramebuffer", (PROC)gl_void_nop},
     {"glSampleCoverage", (PROC)gl_void_nop},
     {"glSamplerParameteriv", (PROC)gl_void_nop},
-    {"glStencilFuncSeparate", (PROC)gl_void_nop},
-    {"glStencilMaskSeparate", (PROC)gl_void_nop},
-    {"glStencilOpSeparate", (PROC)gl_void_nop},
+    {"glStencilFuncSeparate", (PROC)glStencilFuncSeparate_impl},
+    {"glStencilMaskSeparate", (PROC)glStencilMaskSeparate_impl},
+    {"glStencilOpSeparate", (PROC)glStencilOpSeparate_impl},
     {"glQueryCounter", (PROC)gl_void_nop},
     {"glProgramBinary", (PROC)gl_void_nop},
     {"glProgramParameteri", (PROC)gl_void_nop},
@@ -4686,6 +5069,10 @@ static const WglProcEntry kWglProcs[] = {
     {"glCullFace", (PROC)glCullFace},
     {"glDepthFunc", (PROC)glDepthFunc},
     {"glDepthMask", (PROC)glDepthMask},
+    {"glStencilFunc", (PROC)glStencilFunc},
+    {"glStencilOp", (PROC)glStencilOp},
+    {"glStencilMask", (PROC)glStencilMask},
+    {"glClearStencil", (PROC)glClearStencil},
     {"glColorMask", (PROC)glColorMask},
     {"glBlendFunc", (PROC)glBlendFunc},
 };

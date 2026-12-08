@@ -14,11 +14,17 @@
 # Env vars:
 #   DUETOS_PRESET   — kernel preset (default x86_64-debug)
 #   DUETOS_TIMEOUT  — wall-clock cap in seconds (default 60)
-#   IOMMU_VENDOR    — "intel" (default) or "amd" — picks which
-#                     QEMU IOMMU device to plug in. Both paths
-#                     exist in the kernel; default to intel
-#                     because it matches the slice that introduced
-#                     this script.
+#   IOMMU_VENDOR    — "intel" (default), "amd", or "intel-intremap" — picks
+#                     which QEMU IOMMU device to plug in. Both paths exist in
+#                     the kernel; default to intel because it matches the slice
+#                     that introduced this script. "intel-intremap" is a
+#                     shorthand for IOMMU_VENDOR=intel IOMMU_INTREMAP=1.
+#   IOMMU_INTREMAP  — "0" (default) or "1". When 1, attaches
+#                     `intel-iommu,intremap=on` (for intel), builds a minimal
+#                     sidecar ISO passing `iommu=intremap` on the Multiboot2
+#                     cmdline (matching tools/qemu/run.sh's DUETOS_EXTRA_CMDLINE
+#                     pattern), and verifies the live `[vtd] intremap enabled`
+#                     + `[iommu] intremap active` sentinels.
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -26,34 +32,113 @@
 #   - VtdInit() actually maps the IOMMU register window and decodes
 #     CAP / ECAP from real hardware (well, QEMU's emulation of it).
 #   - Both self-tests still pass alongside the live decode.
+#   - With IOMMU_INTREMAP=1 (or IOMMU_VENDOR=intel-intremap): live VT-d IRTA /
+#     SIRTP / QI / IEC / GCMD.IRE activation succeeds against QEMU's emulated
+#     intel-iommu with intremap=on.
 #
 # Expected boot-log markers (greppable):
 #     [dmar] present=yes haw=...
 #     [vtd] iommu[0] base=... ver=1.0 mgaw=39 ...
 #     [vtd-selftest] PASS
-#
-# Future slices that program the IOMMU (RTADDR, GCMD.TE, IOTLB
-# invalidate) should add their own grep-able sentinels here so a
-# single run of this script verifies the whole stack.
+#     (with IOMMU_INTREMAP=1):
+#     [vtd] intremap enabled irta=...
+#     [iommu] intremap active vendor=intel
 
 set -euo pipefail
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-60}"
 VENDOR="${IOMMU_VENDOR:-intel}"
+INTREMAP="${IOMMU_INTREMAP:-0}"
 
+if [[ "${VENDOR}" == "intel-intremap" ]]; then
+    VENDOR="intel"
+    INTREMAP="1"
+fi
+
+EXTRA_EXPECT_LINES=()
 case "${VENDOR}" in
-    intel) IOMMU_DEVICE="intel-iommu,intremap=off"; EXPECT_LINE="^\[vtd\] iommu\[0\] base=" ;;
-    amd)   IOMMU_DEVICE="amd-iommu"; EXPECT_LINE="^\[ivrs\] ivhd\[0\] type=" ;;
-    *)     echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd)" >&2; exit 2 ;;
+    intel)
+        if [[ "${INTREMAP}" == "1" ]]; then
+            IOMMU_DEVICE="intel-iommu,intremap=on"
+            EXTRA_EXPECT_LINES=(
+                "^\[vtd\] intremap enabled irta="
+                "^\[iommu\] intremap active vendor=intel"
+            )
+        else
+            IOMMU_DEVICE="intel-iommu,intremap=off"
+        fi
+        EXPECT_LINE="^\[vtd\] iommu\[0\] base="
+        ;;
+    amd)
+        IOMMU_DEVICE="amd-iommu"
+        EXPECT_LINE="^\[ivrs\] ivhd\[0\] type="
+        if [[ "${INTREMAP}" == "1" ]]; then
+            EXTRA_EXPECT_LINES=(
+                "^\[iommu\] intremap active vendor=amd"
+            )
+        fi
+        ;;
+    *)
+        echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd|intel-intremap)" >&2
+        exit 2
+        ;;
 esac
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
+BOOT_ISO="${BUILD_DIR}/duetos.iso"
 
-if [[ ! -f "${BUILD_DIR}/duetos.iso" ]]; then
-    echo "iommu-smoke: no ISO at ${BUILD_DIR}/duetos.iso — run 'ninja duetos.iso' first" >&2
+if [[ "${INTREMAP}" == "1" ]]; then
+    KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
+    if [[ ! -f "${KERNEL_ELF}" ]]; then
+        echo "iommu-smoke: no kernel ELF at ${KERNEL_ELF} — build preset ${PRESET} first" >&2
+        exit 2
+    fi
+    if ! command -v grub-mkrescue >/dev/null 2>&1; then
+        echo "iommu-smoke: IOMMU_INTREMAP=1 requires grub-mkrescue to pass iommu=intremap" >&2
+        exit 2
+    fi
+    INTREMAP_CMDLINE="boot=desktop autologin=1 iommu=intremap"
+    if [[ -n "${DUETOS_EXTRA_CMDLINE:-}" ]]; then
+        INTREMAP_CMDLINE="${INTREMAP_CMDLINE} ${DUETOS_EXTRA_CMDLINE}"
+    fi
+    INTREMAP_STAGE="${BUILD_DIR}/iommu-intremap-iso-stage"
+    INTREMAP_ISO="${BUILD_DIR}/duetos-iommu-intremap.iso"
+    rm -rf "${INTREMAP_STAGE}"
+    mkdir -p "${INTREMAP_STAGE}/boot/grub"
+    cp "${KERNEL_ELF}" "${INTREMAP_STAGE}/boot/duetos-kernel.elf"
+    cat > "${INTREMAP_STAGE}/boot/grub/grub.cfg" <<EOF
+if loadfont unicode ; then
+    insmod gfxterm
+    if [ "\${feature_all_video_module}" = "y" ] ; then
+        insmod all_video
+    else
+        insmod vbe
+        insmod vga
+        insmod efi_gop
+        insmod efi_uga
+    fi
+    set gfxmode=1024x768x32
+    set gfxpayload=keep
+    terminal_output gfxterm
+fi
+set timeout=0
+set default=0
+menuentry "DuetOS — IOMMU intremap smoke" {
+    multiboot2 /boot/duetos-kernel.elf ${INTREMAP_CMDLINE}
+    boot
+}
+EOF
+    grub-mkrescue --compress=xz -o "${INTREMAP_ISO}" "${INTREMAP_STAGE}" >/dev/null 2>&1
+    if [[ ! -f "${INTREMAP_ISO}" ]]; then
+        echo "iommu-smoke: failed to build intremap sidecar ISO ${INTREMAP_ISO}" >&2
+        exit 2
+    fi
+    BOOT_ISO="${INTREMAP_ISO}"
+elif [[ ! -f "${BOOT_ISO}" ]]; then
+    echo "iommu-smoke: no ISO at ${BOOT_ISO} — run 'ninja duetos.iso' first" >&2
     exit 2
 fi
 
@@ -84,17 +169,36 @@ timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -device "${IOMMU_DEVICE}" \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${OVMF_VARS}" \
-    -drive "file=${BUILD_DIR}/duetos.iso,index=2,media=cdrom,readonly=on,format=raw" \
+    -drive "file=${BOOT_ISO},index=2,media=cdrom,readonly=on,format=raw" \
     -boot d \
     > "${LOG}" 2>&1 || true
 
-if grep -qE "${EXPECT_LINE}" "${LOG}"; then
-    echo "iommu-smoke: OK — live ${VENDOR^^} IOMMU decode succeeded"
-    grep -E "^\[dmar|^\[vtd|^\[ivrs" "${LOG}"
-    exit 0
-else
+if ! grep -qE "${EXPECT_LINE}" "${LOG}"; then
     echo "iommu-smoke: FAIL — no '${EXPECT_LINE}' in boot log" >&2
     echo "Last 30 lines of ${LOG}:"
     tail -30 "${LOG}" >&2
     exit 1
 fi
+
+for extra_pat in "${EXTRA_EXPECT_LINES[@]}"; do
+    if ! grep -qE "${extra_pat}" "${LOG}"; then
+        echo "iommu-smoke: FAIL — missing intremap sentinel '${extra_pat}' in boot log" >&2
+        echo "Last 40 lines of ${LOG}:"
+        tail -40 "${LOG}" >&2
+        exit 1
+    fi
+done
+
+if [[ "${INTREMAP}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then
+    echo "iommu-smoke: FAIL — crash signature detected during intremap boot" >&2
+    grep -nE "PANIC|DUETOS CRASH|triple fault" "${LOG}" | head -10 >&2
+    exit 1
+fi
+
+if [[ "${INTREMAP}" == "1" ]]; then
+    echo "iommu-smoke: OK — live ${VENDOR^^} IOMMU + intremap activation succeeded"
+else
+    echo "iommu-smoke: OK — live ${VENDOR^^} IOMMU decode succeeded"
+fi
+grep -E "^\[dmar|^\[vtd|^\[ivrs|^\[amdvi|^\[iommu" "${LOG}"
+exit 0

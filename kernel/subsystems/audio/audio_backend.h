@@ -737,38 +737,108 @@ bool AudioToggleOwnerMute(duetos::u64 owner_pid);
 /// Query effective per-PID volume scaling `[0..100]` and mute state.
 duetos::u8 AudioEffectiveOwnerVolume(duetos::u64 owner_pid, bool* out_muted);
 
-/// Output device backend selector (Intel HDA vs USB Audio Class 1.0/2.0).
+/// Output device backend selector (Intel HDA analog, USB Audio Class 1.0/2.0,
+/// or Intel HDA HDMI/DisplayPort digital audio).
 enum class AudioOutputBackend : duetos::u8
 {
     Hda = 0,
     UsbAudio = 1,
+    HdaHdmi = 2,
 };
 
 /// Resolve the effective output backend given the operator preference and
 /// live hardware availability. Automatically falls back to `Hda` if the
-/// active USB Audio device is hot-unplugged, or uses `UsbAudio` when HDA
-/// is absent and USB Audio is attached.
+/// active USB Audio or HDA HDMI/DP sink is hot-unplugged, or uses `UsbAudio`
+/// when HDA is absent and USB Audio is attached.
 constexpr AudioOutputBackend AudioResolveEffectiveBackend(AudioOutputBackend preferred, bool hda_active,
-                                                          bool usb_audio_active)
+                                                          bool usb_audio_active, bool hda_hdmi_active = false)
 {
     if (preferred == AudioOutputBackend::UsbAudio)
         return usb_audio_active ? AudioOutputBackend::UsbAudio : AudioOutputBackend::Hda;
+    if (preferred == AudioOutputBackend::HdaHdmi)
+    {
+        if (hda_hdmi_active)
+            return AudioOutputBackend::HdaHdmi;
+        if (hda_active)
+            return AudioOutputBackend::Hda;
+        return usb_audio_active ? AudioOutputBackend::UsbAudio : AudioOutputBackend::Hda;
+    }
     if (!hda_active && usb_audio_active)
         return AudioOutputBackend::UsbAudio;
     return AudioOutputBackend::Hda;
 }
 
-/// Select the preferred audio output backend (`Hda` or `UsbAudio`).
-/// Selecting `UsbAudio` fails (returns false) if no playback-capable USB
-/// Audio device is currently attached.
+/// Live capability snapshot for the active output endpoint (`Hda`, `HdaHdmi`,
+/// or `UsbAudio`).
+struct AudioEndpointCaps
+{
+    bool valid;
+    AudioOutputBackend backend;
+    duetos::u32 active_sample_rate_hz;
+    duetos::u32 preferred_sample_rate_hz;
+    duetos::u8 max_channels;
+    duetos::u8 active_channels;
+    duetos::u8 bits_per_sample;
+    bool supports_volume_control;
+    bool supports_mute_control;
+    bool supports_uac2_clock;
+    bool hdmi_eld_valid;
+    bool hdmi_hdcp;
+    duetos::u8 volume_pct;
+    bool muted;
+    char name[24];
+};
+
+/// Select the preferred audio output backend (`Hda`, `UsbAudio`, or `HdaHdmi`).
+/// Selecting `UsbAudio` fails (returns false) if no playback-capable USB Audio
+/// device is currently attached; selecting `HdaHdmi` fails if no HDMI/DP pin
+/// has valid PD+ELDV.
 bool AudioSetOutputBackend(AudioOutputBackend backend);
 
 /// Effective currently-active output backend (reflects automatic fallback
-/// to `Hda` if a selected USB Audio device is hot-unplugged).
+/// to `Hda` if a selected USB Audio or HDMI/DP sink is hot-unplugged).
 AudioOutputBackend AudioGetOutputBackend();
 
 /// True iff a playback-capable USB Audio Class 1.0/2.0 device is attached.
 bool AudioIsUsbAudioAvailable();
+
+/// True iff a connected HDA HDMI/DP digital audio sink with valid PD+ELDV is
+/// available.
+bool AudioIsHdaHdmiAvailable();
+
+/// Populate `*out` with live capabilities of the currently active output
+/// endpoint. Returns false if `out == nullptr` or no backend is active.
+bool AudioGetActiveEndpointCapabilities(AudioEndpointCaps* out);
+
+/// Request a live output sample rate on the active endpoint:
+///   - `UsbAudio`: clamps/validates against parsed UAC 2.0 clock ranges,
+///     stages `CS_SAM_FREQ_CONTROL` `SET CUR`, and updates `UsbAudioIsochPacer`.
+///   - `HdaHdmi`: validates against cached ELD v2 LPCM SADs (falling back to
+///     `HdaEldBestLpcmRate`) and re-dispatches HDA HDMI codec verbs.
+///   - `Hda`: returns the fixed 48 kHz analog mixer rate when active.
+/// Returns the applied sample rate in Hz, or 0 on failure / inactive backend.
+duetos::u32 AudioRequestSampleRate(duetos::u32 sample_rate_hz);
+
+/// Current active output sample rate in Hz (`kSampleRateHz` by default).
+duetos::u32 AudioGetActiveSampleRate();
+
+/// Convert arbitrary interleaved S16LE input PCM (`src_channels` in 1..8,
+/// `src_rate_hz` in [8000, 384000] Hz) using `hda_hdmi`'s fixed-point
+/// ITU-R BS.775 downmixer and 4-point Hermite resampler, and mix the resulting
+/// stereo frames into the active mixer ring (at `frame_offset`) or active UAC
+/// 2.0 playback ring. Returns output stereo frames written.
+duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame_count, duetos::u32 src_rate_hz,
+                                   duetos::u8 src_channels, duetos::u32 frame_offset = 0u);
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset audio backend state for hosted tests, optionally activating a host
+/// backing buffer for the 48 kHz stereo S16LE mixer ring (zero real HDA MMIO).
+void AudioHostTestReset(bool activate_hda_ring = true);
+
+/// Read-only view of the host-test 48 kHz stereo S16LE mixer ring
+/// (`kBufferFrames * kChannels` samples), or nullptr if not activated.
+const duetos::i16* AudioHostTestMixerRing();
+#endif
 
 /// Tear down: stop the stream, free DMA, clear state. Idempotent.
 ::duetos::core::Result<void> Shutdown();

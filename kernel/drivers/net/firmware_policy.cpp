@@ -1,7 +1,9 @@
 #include "drivers/net/firmware_policy.h"
 
+#ifndef DUETOS_HOST_TEST
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#endif
 
 namespace duetos::drivers::net
 {
@@ -41,9 +43,40 @@ constexpr FirmwareSourceFacts kSources[] = {
      "linux-firmware mediatek/ blobs",
      "redistributable binary firmware under MediaTek's firmware licence; no open replacement available", false, false,
      false, true, true, true},
+    {FirmwareFamily::RealtekRtw89, FirmwareSourceKind::RedistributableBinary, FirmwareDisposition::RuntimePackage,
+     "rtw89", "Realtek RTL8852AE / RTL8852BE / RTL8852CE / RTL8922AE Wi-Fi 6/6E/7 PCIe",
+     "linux-firmware rtw89/rtw8852{a,b,c}_fw*.bin and rtw8922a_fw.bin",
+     "redistributable binary firmware under Realtek's firmware licence; out-of-tree runtime package only", false, false,
+     false, true, true, true},
+    {FirmwareFamily::QualcommAth11k, FirmwareSourceKind::RedistributableBinary, FirmwareDisposition::RuntimePackage,
+     "ath11k", "Qualcomm QCA6390 / WCN6855 / QCN9074 Wi-Fi 6/6E PCIe",
+     "linux-firmware ath11k/{QCA6390,WCN6855,QCN9074}/hw*/{amss,m3,board-2}.bin",
+     "redistributable binary firmware under Qualcomm's firmware licence; out-of-tree runtime package only", false,
+     false, false, true, true, true},
+    {FirmwareFamily::QualcommAth12k, FirmwareSourceKind::RedistributableBinary, FirmwareDisposition::RuntimePackage,
+     "ath12k", "Qualcomm WCN7850 Wi-Fi 7 PCIe", "linux-firmware ath12k/WCN7850/hw2.0/{amss,m3,board-2}.bin",
+     "redistributable binary firmware under Qualcomm's firmware licence; out-of-tree runtime package only", false,
+     false, false, true, true, true},
 };
 
 constexpr u32 kSourceCount = sizeof(kSources) / sizeof(kSources[0]);
+
+constexpr OfflineFirmwarePathPolicy kOfflinePaths[] = {
+    {0x10ECu, 0x8852u, FirmwareFamily::RealtekRtw89, "rtw89/rtw8852a_fw.bin", nullptr, nullptr},
+    {0x10ECu, 0xB852u, FirmwareFamily::RealtekRtw89, "rtw89/rtw8852b_fw-1.bin", nullptr, nullptr},
+    {0x10ECu, 0xC852u, FirmwareFamily::RealtekRtw89, "rtw89/rtw8852c_fw.bin", nullptr, nullptr},
+    {0x10ECu, 0x8922u, FirmwareFamily::RealtekRtw89, "rtw89/rtw8922a_fw.bin", nullptr, nullptr},
+    {0x17CBu, 0x1101u, FirmwareFamily::QualcommAth11k, "ath11k/QCA6390/hw2.0/amss.bin", "ath11k/QCA6390/hw2.0/m3.bin",
+     "ath11k/QCA6390/hw2.0/board-2.bin"},
+    {0x17CBu, 0x1103u, FirmwareFamily::QualcommAth11k, "ath11k/WCN6855/hw2.0/amss.bin", "ath11k/WCN6855/hw2.0/m3.bin",
+     "ath11k/WCN6855/hw2.0/board-2.bin"},
+    {0x17CBu, 0x1104u, FirmwareFamily::QualcommAth11k, "ath11k/QCN9074/hw1.0/amss.bin", "ath11k/QCN9074/hw1.0/m3.bin",
+     "ath11k/QCN9074/hw1.0/board-2.bin"},
+    {0x17CBu, 0x1107u, FirmwareFamily::QualcommAth12k, "ath12k/WCN7850/hw2.0/amss.bin", "ath12k/WCN7850/hw2.0/m3.bin",
+     "ath12k/WCN7850/hw2.0/board-2.bin"},
+};
+
+constexpr u32 kOfflinePathCount = sizeof(kOfflinePaths) / sizeof(kOfflinePaths[0]);
 
 bool Streq(const char* a, const char* b)
 {
@@ -79,6 +112,12 @@ const char* FirmwareFamilyName(FirmwareFamily family)
         return "rtl88xx";
     case FirmwareFamily::MediatekMt76:
         return "mediatek-mt76";
+    case FirmwareFamily::RealtekRtw89:
+        return "realtek-rtw89";
+    case FirmwareFamily::QualcommAth11k:
+        return "qualcomm-ath11k";
+    case FirmwareFamily::QualcommAth12k:
+        return "qualcomm-ath12k";
     }
     return "unknown";
 }
@@ -135,6 +174,53 @@ const FirmwareSourceFacts* FirmwarePolicyFindByName(const char* short_name)
     return nullptr;
 }
 
+const OfflineFirmwarePathPolicy* FirmwarePolicyFindOfflinePath(u16 vendor_id, u16 device_id)
+{
+    for (u32 i = 0; i < kOfflinePathCount; ++i)
+    {
+        if (kOfflinePaths[i].vendor_id == vendor_id && kOfflinePaths[i].device_id == device_id)
+            return &kOfflinePaths[i];
+    }
+    return nullptr;
+}
+
+bool FirmwarePolicyIsOfflineRelativePathSafe(const char* path)
+{
+    if (path == nullptr || path[0] == '\0' || path[0] == '/')
+        return false;
+
+    u32 seg_len = 0;
+    u32 dot_count = 0;
+    u32 total_len = 0;
+    for (u32 i = 0; path[i] != '\0'; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(path[i]);
+        ++total_len;
+        if (total_len > 255u)
+            return false;
+        if (c < 0x21u || c > 0x7Eu || c == '\\' || c == ':')
+            return false;
+        if (c == '/')
+        {
+            if (seg_len == 0u)
+                return false;
+            if (dot_count == seg_len && (seg_len == 1u || seg_len == 2u))
+                return false;
+            seg_len = 0;
+            dot_count = 0;
+            continue;
+        }
+        ++seg_len;
+        if (c == '.')
+            ++dot_count;
+    }
+    if (seg_len == 0u)
+        return false;
+    if (dot_count == seg_len && (seg_len == 1u || seg_len == 2u))
+        return false;
+    return true;
+}
+
 bool FirmwarePolicyCanBundle(const FirmwareSourceFacts& facts)
 {
     return facts.disposition == FirmwareDisposition::Preferred && facts.source_available &&
@@ -151,6 +237,7 @@ bool FirmwarePolicyCanLoadRuntime(const FirmwareSourceFacts& facts)
 
 void FirmwarePolicySelfTest()
 {
+#ifndef DUETOS_HOST_TEST
     const FirmwareSourceFacts* iwl = FirmwarePolicyFind(FirmwareFamily::IntelIwlwifi);
     KASSERT(iwl != nullptr, "drivers/net/firmware_policy", "missing iwlwifi policy");
     KASSERT(!FirmwarePolicyCanBundle(*iwl), "drivers/net/firmware_policy", "iwlwifi blob should not bundle");
@@ -177,12 +264,32 @@ void FirmwarePolicySelfTest()
     KASSERT(!FirmwarePolicyCanBundle(*mt76), "drivers/net/firmware_policy", "mt76 blob should not bundle");
     KASSERT(FirmwarePolicyCanLoadRuntime(*mt76), "drivers/net/firmware_policy", "mt76 should be runtime-loadable");
 
+    const FirmwareSourceFacts* rtw89 = FirmwarePolicyFind(FirmwareFamily::RealtekRtw89);
+    KASSERT(rtw89 != nullptr, "drivers/net/firmware_policy", "missing rtw89 policy");
+    KASSERT(!FirmwarePolicyCanBundle(*rtw89), "drivers/net/firmware_policy", "rtw89 blob should not bundle");
+    KASSERT(FirmwarePolicyCanLoadRuntime(*rtw89), "drivers/net/firmware_policy", "rtw89 should be runtime-loadable");
+
+    const FirmwareSourceFacts* ath11k = FirmwarePolicyFind(FirmwareFamily::QualcommAth11k);
+    KASSERT(ath11k != nullptr, "drivers/net/firmware_policy", "missing ath11k policy");
+    KASSERT(!FirmwarePolicyCanBundle(*ath11k), "drivers/net/firmware_policy", "ath11k blob should not bundle");
+    KASSERT(FirmwarePolicyCanLoadRuntime(*ath11k), "drivers/net/firmware_policy", "ath11k should be runtime-loadable");
+
+    const FirmwareSourceFacts* ath12k = FirmwarePolicyFind(FirmwareFamily::QualcommAth12k);
+    KASSERT(ath12k != nullptr, "drivers/net/firmware_policy", "missing ath12k policy");
+    KASSERT(!FirmwarePolicyCanBundle(*ath12k), "drivers/net/firmware_policy", "ath12k blob should not bundle");
+    KASSERT(FirmwarePolicyCanLoadRuntime(*ath12k), "drivers/net/firmware_policy", "ath12k should be runtime-loadable");
+
+    const OfflineFirmwarePathPolicy* wcn7850_fw = FirmwarePolicyFindOfflinePath(0x17CBu, 0x1107u);
+    KASSERT(wcn7850_fw != nullptr && FirmwarePolicyIsOfflineRelativePathSafe(wcn7850_fw->primary_path),
+            "drivers/net/firmware_policy", "wcn7850 offline path policy missing or unsafe");
+
     KASSERT(FirmwarePolicyFindByName("does-not-exist") == nullptr, "drivers/net/firmware_policy",
             "unknown firmware name should miss");
     KASSERT(FirmwareDispositionName(FirmwareDisposition::Preferred)[0] == 'p', "drivers/net/firmware_policy",
             "disposition name mismatch");
 
     arch::SerialWrite("[firmware-policy] selftest pass\n");
+#endif
 }
 
 } // namespace duetos::drivers::net

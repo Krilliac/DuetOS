@@ -404,6 +404,54 @@ void ApplyFlexShorthand(ComputedStyle& cs, const char* val)
     }
 }
 
+void ApplyGridLineShorthand(GridLine& startOut, GridLine& endOut, const char* val)
+{
+    if (val == nullptr)
+    {
+        return;
+    }
+    const char* slash = nullptr;
+    for (const char* p = val; *p != '\0'; ++p)
+    {
+        if (*p == '/')
+        {
+            if (slash != nullptr)
+            {
+                return; // multiple '/' tokens -> invalid shorthand
+            }
+            slash = p;
+        }
+    }
+    if (slash == nullptr)
+    {
+        GridLine st{};
+        if (ParseGridLine(val, st))
+        {
+            startOut = st;
+            endOut = GridLine::AutoVal();
+        }
+        return;
+    }
+    const u32 leftLen = static_cast<u32>(slash - val);
+    if (leftLen == 0 || leftLen >= 64u)
+    {
+        return;
+    }
+    char leftBuf[64];
+    for (u32 i = 0; i < leftLen; ++i)
+    {
+        leftBuf[i] = val[i];
+    }
+    leftBuf[leftLen] = '\0';
+    GridLine st{};
+    GridLine en{};
+    if (ParseGridLine(leftBuf, st) && ParseGridLine(slash + 1, en))
+    {
+        startOut = st;
+        endOut = en;
+    }
+}
+
 } // namespace
 
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
@@ -992,6 +1040,52 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         {
             cs.gridTemplateRows = (cnt > 0) ? val : nullptr;
         }
+        return;
+    }
+    if (StrEq(prop, "grid-column-start"))
+    {
+        GridLine gl{};
+        if (ParseGridLine(val, gl))
+        {
+            cs.gridColumnStart = gl;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-column-end"))
+    {
+        GridLine gl{};
+        if (ParseGridLine(val, gl))
+        {
+            cs.gridColumnEnd = gl;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-row-start"))
+    {
+        GridLine gl{};
+        if (ParseGridLine(val, gl))
+        {
+            cs.gridRowStart = gl;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-row-end"))
+    {
+        GridLine gl{};
+        if (ParseGridLine(val, gl))
+        {
+            cs.gridRowEnd = gl;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-column"))
+    {
+        ApplyGridLineShorthand(cs.gridColumnStart, cs.gridColumnEnd, val);
+        return;
+    }
+    if (StrEq(prop, "grid-row"))
+    {
+        ApplyGridLineShorthand(cs.gridRowStart, cs.gridRowEnd, val);
         return;
     }
     if (StrEq(prop, "flex-grow"))

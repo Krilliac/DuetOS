@@ -391,10 +391,24 @@ struct D2dRenderTarget
     void BlendPixel(i32 x, i32 y, u32 argb, u8 coverage = 255u) noexcept;
 };
 
+/// Push a bounded clip rectangle (intersected with the active clip) onto
+/// `rt`'s fixed-depth clip stack (`kMaxClipDepth`).
+bool D2dPushClipRect(D2dRenderTarget& rt, D2dRect rect) noexcept;
+
+/// Push a bounded clip rectangle given in 16.16 fixed-point `(x, y, w, h)`.
+bool D2dPushClipRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h) noexcept;
+
+/// Pop the top clip rectangle from `rt`'s clip stack.
+bool D2dPopClipRect(D2dRenderTarget& rt) noexcept;
+
+/// Return the current clip-stack nesting depth of `rt`.
+u32 D2dGetClipDepth(const D2dRenderTarget& rt) noexcept;
+
 enum class D2dBrushKind : u8
 {
     Solid = 0,
     LinearGradient = 1,
+    RadialGradient = 2,
 };
 
 struct D2dBrush
@@ -404,21 +418,53 @@ struct D2dBrush
     u32 color1;
     D2dPoint start;
     D2dPoint end;
+    D2dPoint focal{0, 0};
 
     static constexpr D2dBrush MakeSolid(u32 argb) noexcept
     {
-        return D2dBrush{D2dBrushKind::Solid, argb, argb, D2dPoint{0, 0}, D2dPoint{0, 0}};
+        return D2dBrush{D2dBrushKind::Solid, argb, argb, D2dPoint{0, 0}, D2dPoint{0, 0}, D2dPoint{0, 0}};
     }
 
     static constexpr D2dBrush MakeLinearGradient(D2dPoint grad_start, D2dPoint grad_end, u32 start_argb,
                                                  u32 end_argb) noexcept
     {
-        return D2dBrush{D2dBrushKind::LinearGradient, start_argb, end_argb, grad_start, grad_end};
+        return D2dBrush{D2dBrushKind::LinearGradient, start_argb, end_argb, grad_start, grad_end, D2dPoint{0, 0}};
+    }
+
+    static constexpr D2dBrush MakeRadialGradient(D2dPoint center, Fx16_16 radius_x, Fx16_16 radius_y, u32 inner_argb,
+                                                 u32 outer_argb, D2dPoint origin_offset = D2dPoint{0, 0}) noexcept
+    {
+        return D2dBrush{D2dBrushKind::RadialGradient, inner_argb,   outer_argb, center,
+                        D2dPoint{radius_x, radius_y}, origin_offset};
     }
 };
 
-/// Evaluate a solid or linear-gradient brush at 16.16 pixel-center `(px, py)`.
+struct D2dRadialGradientBrush
+{
+    D2dPoint center;
+    D2dPoint origin_offset; // focal offset from center in 16.16 px (0,0 = concentric)
+    Fx16_16 radius_x;
+    Fx16_16 radius_y;
+    u32 inner_color;
+    u32 outer_color;
+
+    static constexpr D2dRadialGradientBrush Make(D2dPoint c, Fx16_16 rx, Fx16_16 ry, u32 inner_argb, u32 outer_argb,
+                                                 D2dPoint focal_offset = D2dPoint{0, 0}) noexcept
+    {
+        return D2dRadialGradientBrush{c, focal_offset, rx, ry, inner_argb, outer_argb};
+    }
+
+    constexpr D2dBrush ToBrush() const noexcept
+    {
+        return D2dBrush::MakeRadialGradient(center, radius_x, radius_y, inner_color, outer_color, origin_offset);
+    }
+};
+
+/// Evaluate a solid, linear-gradient, or radial-gradient brush at 16.16 pixel-center `(px, py)`.
 u32 D2dSampleBrush(const D2dBrush& brush, Fx16_16 px, Fx16_16 py) noexcept;
+
+/// Evaluate a radial-gradient brush directly at 16.16 pixel-center `(px, py)` in pure 16.16 integer math.
+u32 D2dSampleRadialGradient(const D2dRadialGradientBrush& brush, Fx16_16 px, Fx16_16 py) noexcept;
 
 // ---------------------------------------------------------------------------
 // Direct2D Path Builder, Flattened Polyline & Rasterizer Operations
@@ -462,6 +508,14 @@ struct D2dPolyline
     void Reset() noexcept;
 };
 
+struct D2dFlattenStats
+{
+    u32 quad_subdivisions;
+    u32 cubic_subdivisions;
+    u32 max_depth_reached;
+    Fx16_16 effective_tolerance;
+};
+
 struct D2dPathBuilder
 {
     D2dPathCmd cmds[kMaxPathCmds];
@@ -476,8 +530,10 @@ struct D2dPathBuilder
     bool AddRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h) noexcept;
 
     /// Adaptive De Casteljau subdivision flattening into caller-owned `out`.
-    /// Default flatness tolerance is 0.25 px (`kFxOne / 4`).
-    bool Flatten(D2dPolyline& out, Fx16_16 flatness_tol = (kFxOne / 4)) const noexcept;
+    /// Default flatness tolerance is 0.25 px (`kFxOne / 4`). Optional
+    /// `out_stats` reports adaptive subdivision counts and max depth reached.
+    bool Flatten(D2dPolyline& out, Fx16_16 flatness_tol = (kFxOne / 4),
+                 D2dFlattenStats* out_stats = nullptr) const noexcept;
 };
 
 enum class D2dFillRule : u8
@@ -568,6 +624,24 @@ enum class DWriteTextAlignment : u8
     Trailing = 2,
 };
 
+enum class DWriteTrimmingGranularity : u8
+{
+    None = 0,
+    Character = 1,
+    Word = 2,
+};
+
+struct DWriteTrimmingMetrics
+{
+    bool is_trimmed;
+    u32 trimmed_line_index;
+    u32 visible_chars_before_ellipsis;
+    u32 omitted_char_count;
+    Fx16_16 ellipsis_x;
+    Fx16_16 ellipsis_width;
+    Fx16_16 trimmed_line_width;
+};
+
 struct DWriteLineMetrics
 {
     u32 start_index;
@@ -581,6 +655,9 @@ struct DWriteLineMetrics
     Fx16_16 height;
     Fx16_16 baseline;
     bool has_newline;
+    bool has_ellipsis = false;
+    Fx16_16 ellipsis_x = kFxZero;
+    Fx16_16 ellipsis_width = kFxZero;
 };
 
 struct DWriteGlyphRun
@@ -635,6 +712,21 @@ struct DWriteTextLayout
 
     Fx16_16 total_width;
     Fx16_16 total_height;
+
+    Fx16_16 tab_stop_width = kFxZero;
+    DWriteTrimmingGranularity trimming_granularity = DWriteTrimmingGranularity::None;
+    bool disable_word_wrap = false;
+    DWriteTrimmingMetrics trimming{};
+
+    /// Configure explicit tab-stop spacing in 16.16 px (<= 0 uses font default
+    /// 4x space/em-advance tab stop).
+    void SetTabStopWidth(Fx16_16 width) noexcept;
+
+    /// Configure ellipsis (`...`) trimming granularity and soft word-wrapping.
+    void SetTrimming(DWriteTrimmingGranularity granularity, bool enable_word_wrap = true) noexcept;
+
+    /// Compute the 16.16 advance from `current_x` to the next tab stop.
+    Fx16_16 NextTabStopAdvance(Fx16_16 current_x) const noexcept;
 
     /// Shape, greedy word-wrap, align, and generate glyph runs for `utf8_text`
     /// (`text_len` bytes, clamped to `kMaxTextChars`). `layout_max_width <= 0`

@@ -159,6 +159,158 @@ void MePspGuardActivate();
 /// overlapped a fenced range. Resets to 0 only by `MePspGuardInit`.
 u64 MePspGuardRefusalCount();
 
+// ---------------------------------------------------------------------------
+// Wave 25: Read-Only Hardware Posture Decoders (Intel CSME & AMD PSP/ASP).
+// Strictly read-only value decoders over caller-supplied register snapshots —
+// ZERO PCI configuration writes and ZERO MMIO writes.
+// ---------------------------------------------------------------------------
+
+// Intel CSME HECI1 PCI config space offsets (read-only observation).
+inline constexpr u8 kCsmePciRegHfsts1 = 0x40u;
+inline constexpr u8 kCsmePciRegHfsts2 = 0x48u;
+
+// Intel CSME HFSTS1 bitfields.
+inline constexpr u32 kHfsts1WorkingStateMask = 0x0000000Fu;
+inline constexpr u32 kHfsts1ManufacturingMode = 1u << 4u;
+inline constexpr u32 kHfsts1FptBad = 1u << 5u;
+inline constexpr u32 kHfsts1OpStateShift = 6u;
+inline constexpr u32 kHfsts1OpStateMask = 0x7u << kHfsts1OpStateShift;
+inline constexpr u32 kHfsts1FwInitComplete = 1u << 9u;
+inline constexpr u32 kHfsts1BupLoadFailure = 1u << 10u;
+inline constexpr u32 kHfsts1FwUpdateInProgress = 1u << 11u;
+inline constexpr u32 kHfsts1ErrorCodeShift = 12u;
+inline constexpr u32 kHfsts1ErrorCodeMask = 0xFu << kHfsts1ErrorCodeShift;
+inline constexpr u32 kHfsts1OpModeShift = 16u;
+inline constexpr u32 kHfsts1OpModeMask = 0xFu << kHfsts1OpModeShift;
+inline constexpr u32 kHfsts1ResetCountShift = 20u;
+inline constexpr u32 kHfsts1ResetCountMask = 0xFu << kHfsts1ResetCountShift;
+
+// Intel CSME HFSTS1 Current Working State values.
+inline constexpr u8 kCsmeWorkStateReset = 0u;
+inline constexpr u8 kCsmeWorkStateInit = 1u;
+inline constexpr u8 kCsmeWorkStateRecovery = 2u;
+inline constexpr u8 kCsmeWorkStateDisabled = 4u;
+inline constexpr u8 kCsmeWorkStateNormal = 5u;
+
+// Intel CSME HFSTS1 Operation Mode values.
+inline constexpr u8 kCsmeRawOpModeNormal = 0u;
+inline constexpr u8 kCsmeRawOpModeDebug = 2u;
+inline constexpr u8 kCsmeRawOpModeSoftTempDisable = 3u; // HAP / AltMeDisable
+inline constexpr u8 kCsmeRawOpModeSecOverrideJumper = 4u;
+inline constexpr u8 kCsmeRawOpModeSecOverrideMei = 5u;
+inline constexpr u8 kCsmeRawOpModeEnhancedDebug = 6u;
+inline constexpr u8 kCsmeRawOpModeHapAltDisable = 7u;
+
+// Intel CSME HFSTS2 bitfields.
+inline constexpr u32 kHfsts2NftpLoadFailure = 1u << 0u;
+inline constexpr u32 kHfsts2MfsFailure = 1u << 4u;
+inline constexpr u32 kHfsts2LowPowerState = 1u << 7u;
+inline constexpr u32 kHfsts2PowerGated = 1u << 8u;
+inline constexpr u32 kHfsts2ForceBootRecovery = 1u << 10u;
+inline constexpr u32 kHfsts2FwUpdSafeBoot = 1u << 12u;
+inline constexpr u32 kHfsts2PhaseShift = 24u;
+inline constexpr u32 kHfsts2PhaseMask = 0xFu << kHfsts2PhaseShift;
+
+enum class CsmeOperationMode : u8
+{
+    Unavailable = 0,
+    Normal = 1,
+    HapDisabled = 2,
+    Recovery = 3,
+    Manufacturing = 4,
+    Debug = 5,
+    SecurityOverride = 6,
+    Unknown = 7,
+};
+
+const char* CsmeOperationModeName(CsmeOperationMode mode);
+
+/// Decoded read-only Intel CSME hardware posture from HFSTS1 + HFSTS2.
+struct CsmeHardwarePosture
+{
+    bool valid;
+    u32 raw_hfsts1;
+    u32 raw_hfsts2;
+    u8 working_state;
+    u8 raw_operation_mode;
+    u8 error_code;
+    u8 reset_count;
+    u8 boot_phase;
+    CsmeOperationMode mode;
+    bool fw_init_complete;
+    bool manufacturing_mode;
+    bool flash_descriptor_override;
+    bool fpt_bad;
+    bool bup_load_failure;
+    bool nftp_load_failure;
+    bool recovery_forced;
+    bool power_gated;
+};
+
+/// Pure read-only decoder for Intel CSME HFSTS1 (PCI 0x40) and HFSTS2 (PCI 0x48).
+/// Fails closed (`valid = false`, `mode = Unavailable`) on unbacked all-0xFF /
+/// all-0x00 PCI reads. Performs ZERO PCI config writes.
+CsmeHardwarePosture DecodeIntelCsmePosture(u32 hfsts1, u32 hfsts2);
+
+// AMD PSP / ASP C2PMSG security status bits (read-only observation).
+inline constexpr u32 kPspC2pMsgStatusMask = 0x0000FFFFu;
+inline constexpr u32 kPspC2pMsgRomArmorEnabled = 1u << 25u;
+inline constexpr u32 kPspC2pMsgTsmeEnabled = 1u << 26u;
+inline constexpr u32 kPspC2pMsgFtpmEnabled = 1u << 27u;
+inline constexpr u32 kPspC2pMsgDebugLockOn = 1u << 28u;
+inline constexpr u32 kPspC2pMsgFusedSecureBoot = 1u << 29u;
+inline constexpr u32 kPspC2pMsgRecovery = 1u << 30u;
+inline constexpr u32 kPspC2pMsgReady = 1u << 31u;
+
+// AMD64 CPUID Fn8000_001F EAX memory encryption capability bits.
+inline constexpr u32 kAmdCpuid8000001fSme = 1u << 0u;
+inline constexpr u32 kAmdCpuid8000001fSev = 1u << 1u;
+inline constexpr u32 kAmdCpuid8000001fPageFlushMsr = 1u << 2u;
+inline constexpr u32 kAmdCpuid8000001fSevEs = 1u << 3u;
+inline constexpr u32 kAmdCpuid8000001fSevSnp = 1u << 4u;
+
+enum class AmdPspMode : u8
+{
+    Unavailable = 0,
+    Operational = 1,
+    Recovery = 2,
+    Fault = 3,
+};
+
+const char* AmdPspModeName(AmdPspMode mode);
+
+/// Decoded read-only AMD PSP/ASP security & memory-encryption capability posture.
+struct AmdPspHardwarePosture
+{
+    bool valid;
+    u32 raw_c2pmsg_status;
+    u32 raw_cpuid_8000001f_eax;
+    u16 status_code;
+    AmdPspMode mode;
+    bool psp_ready;
+    bool recovery_mode;
+    bool platform_secure_boot;
+    bool debug_locked;
+    bool ftpm_enabled;
+    bool tsme_enabled;
+    bool rom_armor_enabled;
+    bool sme_supported;
+    bool sev_supported;
+    bool sev_es_supported;
+    bool sev_snp_supported;
+};
+
+/// Pure read-only decoder for AMD PSP/ASP `PSP_C2PMSG` status word and CPUID
+/// Fn8000_001F EAX SME/SEV/SEV-ES/SEV-SNP capability posture. Fails closed on
+/// unbacked all-0xFF / all-0x00 `c2pmsg_status`. Performs ZERO hardware writes.
+AmdPspHardwarePosture DecodeAmdPspPosture(u32 c2pmsg_status, u32 cpuid_8000001f_eax);
+
+/// Record and query the last read-only hardware posture snapshots observed at boot.
+void MePspGuardRecordCsmePosture(u32 hfsts1, u32 hfsts2);
+void MePspGuardRecordAmdPspPosture(u32 c2pmsg_status, u32 cpuid_8000001f_eax);
+CsmeHardwarePosture MePspGuardCsmePosture();
+AmdPspHardwarePosture MePspGuardAmdPspPosture();
+
 /// Boot self-test. Asserts:
 ///   - Tag lookup is wired up for every CoProcessor enumerator.
 ///   - The forbidden-range check correctly accepts a benign

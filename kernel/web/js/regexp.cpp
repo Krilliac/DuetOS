@@ -1182,45 +1182,177 @@ Frag QuantOptional(ReCompiler& c, const Frag& atom, bool lazy)
     return Frag{code, total};
 }
 
-// Wrap `atom` in `*` semantics: L0: Split(body, end) ; body ; Jmp L0.
+// Single-instruction consuming atoms (Char/CodePoint/Any/Class) always advance
+// at least one byte and contain no captures, so they never need zero-width loop
+// guards or capture-reset instructions.
+bool IsTrivialNonEmptyAtom(const Frag& atom)
+{
+    if (atom.len != 1 || !atom.code)
+        return false;
+    const ReOp op = atom.code[0].op;
+    return op == ReOp::Char || op == ReOp::CodePoint || op == ReOp::Any || op == ReOp::Class;
+}
+
+// Compute the lowest loop-guard slot strictly above any loop slot already used
+// inside `atom` (bottom-up allocation for nested quantifiers).
+u32 NextFreeLoopSlot(const Frag& atom)
+{
+    u32 nextSlot = 0;
+    for (u32 i = 0; i < atom.len; ++i)
+    {
+        const ReOp op = atom.code[i].op;
+        if (op == ReOp::LoopMark || op == ReOp::LoopCheck || op == ReOp::LoopClear || op == ReOp::LoopStep)
+        {
+            if (atom.code[i].n + 1u > nextSlot)
+                nextSlot = atom.code[i].n + 1u;
+        }
+    }
+    return nextSlot;
+}
+
+// Find the contiguous capture-slot range [firstSlot, endSlot) written by any
+// ReOp::Save instructions inside `atom`. Returns true if any capture exists.
+bool FindFragCaptureRange(const Frag& atom, u32& firstSlot, u32& endSlot)
+{
+    u32 lo = 0xFFFFFFFFu;
+    u32 hi = 0;
+    for (u32 i = 0; i < atom.len; ++i)
+    {
+        if (atom.code[i].op == ReOp::Save)
+        {
+            const u32 slot = atom.code[i].n;
+            if (slot < lo)
+                lo = slot;
+            if (slot + 1u > hi)
+                hi = slot + 1u;
+        }
+    }
+    if (lo == 0xFFFFFFFFu)
+    {
+        firstSlot = 0;
+        endSlot = 0;
+        return false;
+    }
+    firstSlot = lo;
+    endSlot = hi;
+    return true;
+}
+
+// Wrap `atom` in `*` semantics:
+//   Trivial non-empty atom:  L0: Split(body, end) ; body ; Jmp L0.
+//   General/nullable atom:   L0: Split(body, end) ; LoopMark ; body ; LoopCheck ; Jmp L0.
 Frag QuantStar(ReCompiler& c, const Frag& atom, bool lazy)
 {
-    if (!c.ok || !c.Charge(2))
+    const u32 loopSlot = NextFreeLoopSlot(atom);
+    const bool useGuard = !IsTrivialNonEmptyAtom(atom) && (loopSlot < kReMaxLoopSlots);
+    if (!useGuard)
+    {
+        if (!c.ok || !c.Charge(2))
+            return Frag{nullptr, 0};
+        u32 total = 1 + atom.len + 1; // Split + body + Jmp
+        ReInst* code = c.NewCode(total);
+        if (!code)
+            return Frag{nullptr, 0};
+        u32 end = total;
+        code[0].op = ReOp::Split;
+        code[0].x = lazy ? end : 1;
+        code[0].y = lazy ? 1 : end;
+        for (u32 i = 0; i < atom.len; ++i)
+        {
+            ReInst s = atom.code[i];
+            RebaseInst(s, 1u);
+            code[1 + i] = s;
+        }
+        code[1 + atom.len].op = ReOp::Jmp;
+        code[1 + atom.len].x = 0; // loop back to the Split
+        return Frag{code, total};
+    }
+
+    if (!c.ok || !c.Charge(4))
         return Frag{nullptr, 0};
-    u32 total = 1 + atom.len + 1; // Split + body + Jmp
+    u32 firstCap = 0;
+    u32 endCap = 0;
+    FindFragCaptureRange(atom, firstCap, endCap);
+
+    const u32 total = 4u + atom.len; // Split + LoopMark + body + LoopCheck + Jmp
     ReInst* code = c.NewCode(total);
     if (!code)
         return Frag{nullptr, 0};
-    u32 end = total;
     code[0].op = ReOp::Split;
-    code[0].x = lazy ? end : 1;
-    code[0].y = lazy ? 1 : end;
+    code[0].x = lazy ? total : 1u;
+    code[0].y = lazy ? 1u : total;
+    code[1].op = ReOp::LoopMark;
+    code[1].n = loopSlot;
+    code[1].x = firstCap;
+    code[1].y = endCap;
     for (u32 i = 0; i < atom.len; ++i)
     {
         ReInst s = atom.code[i];
-        RebaseInst(s, 1u);
-        code[1 + i] = s;
+        RebaseInst(s, 2u);
+        code[2u + i] = s;
     }
-    code[1 + atom.len].op = ReOp::Jmp;
-    code[1 + atom.len].x = 0; // loop back to the Split
+    code[2u + atom.len].op = ReOp::LoopCheck;
+    code[2u + atom.len].n = loopSlot;
+    code[3u + atom.len].op = ReOp::Jmp;
+    code[3u + atom.len].x = 0;
     return Frag{code, total};
 }
 
-// Wrap `atom` in `+` semantics: body ; L: Split(body, end).
+// Wrap `atom` in `+` semantics:
+//   Trivial non-empty atom:  body ; Split(body, end).
+//   General/nullable atom:   LoopClear ; [ClearCaps] ; body ; LoopStep ; Split(1, end).
 Frag QuantPlus(ReCompiler& c, const Frag& atom, bool lazy)
 {
-    if (!c.ok || !c.Charge(1))
+    const u32 loopSlot = NextFreeLoopSlot(atom);
+    const bool useGuard = !IsTrivialNonEmptyAtom(atom) && (loopSlot < kReMaxLoopSlots);
+    if (!useGuard)
+    {
+        if (!c.ok || !c.Charge(1))
+            return Frag{nullptr, 0};
+        u32 total = atom.len + 1;
+        ReInst* code = c.NewCode(total);
+        if (!code)
+            return Frag{nullptr, 0};
+        for (u32 i = 0; i < atom.len; ++i)
+            code[i] = atom.code[i]; // internal targets unchanged (base 0)
+        u32 split = atom.len;
+        code[split].op = ReOp::Split;
+        code[split].x = lazy ? total : 0; // back to body start (index 0)
+        code[split].y = lazy ? 0 : total;
+        return Frag{code, total};
+    }
+
+    u32 firstCap = 0;
+    u32 endCap = 0;
+    const bool hasCaps = FindFragCaptureRange(atom, firstCap, endCap);
+    const u32 bodyOff = hasCaps ? 2u : 1u;
+    const u32 extra = bodyOff + 2u; // LoopClear + [ClearCaps] + LoopStep + Split
+    if (!c.ok || !c.Charge(extra))
         return Frag{nullptr, 0};
-    u32 total = atom.len + 1;
+    const u32 total = extra + atom.len;
     ReInst* code = c.NewCode(total);
     if (!code)
         return Frag{nullptr, 0};
+    code[0].op = ReOp::LoopClear;
+    code[0].n = loopSlot;
+    if (hasCaps)
+    {
+        code[1].op = ReOp::ClearCaps;
+        code[1].x = firstCap;
+        code[1].y = endCap;
+    }
     for (u32 i = 0; i < atom.len; ++i)
-        code[i] = atom.code[i]; // internal targets unchanged (base 0)
-    u32 split = atom.len;
+    {
+        ReInst s = atom.code[i];
+        RebaseInst(s, bodyOff);
+        code[bodyOff + i] = s;
+    }
+    code[bodyOff + atom.len].op = ReOp::LoopStep;
+    code[bodyOff + atom.len].n = loopSlot;
+    const u32 split = bodyOff + atom.len + 1u;
     code[split].op = ReOp::Split;
-    code[split].x = lazy ? total : 0; // back to body start (index 0)
-    code[split].y = lazy ? 0 : total;
+    code[split].x = lazy ? total : 1u; // loop head (ClearCaps if present, else body)
+    code[split].y = lazy ? 1u : total;
     return Frag{code, total};
 }
 
@@ -1241,7 +1373,7 @@ Frag ApplyQuantifier(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
     // quantifier like `a{999999}` fails immediately with Overflow instead of
     // burning quadratic arena space during FragConcat.
     const u64 extraMandatory = (lo > 1) ? static_cast<u64>(lo - 1) * static_cast<u64>(atom.len) : 0;
-    const u64 extraTail = (hi == kReNoCap) ? (2ULL + ((lo > 0) ? static_cast<u64>(atom.len) : 0ULL))
+    const u64 extraTail = (hi == kReNoCap) ? (4ULL + ((lo > 0) ? static_cast<u64>(atom.len) : 0ULL))
                                            : static_cast<u64>(hi - lo) * (1ULL + static_cast<u64>(atom.len));
     if (lo > kReMaxProgram || (hi != kReNoCap && (hi - lo) > kReMaxProgram) ||
         extraMandatory + extraTail > static_cast<u64>(c.instBudget))

@@ -18,9 +18,199 @@
  * except where a divergence is called out inline.
  */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #include "kernel32_32_internal.h"
 #include "kernel32_32_fmtmsg.h"
 #include "../common/duet_seh32.h"
+#else
+typedef unsigned int DWORD;
+typedef unsigned int UINT;
+typedef int BOOL;
+typedef void* HANDLE;
+#endif
+
+/* ------------------------------------------------------------------
+ * Per-heap policy tracking (HeapSetInformation / HeapQueryInformation)
+ * Shared with Wave 25 host unit tests.
+ * ------------------------------------------------------------------ */
+
+#define K32_32_HEAP_POLICY_CAP 16
+#define K32_32_HEAP_COMPAT_INFO 0
+#define K32_32_HEAP_ENABLE_TERM_ON_CORRUPT 1
+#define K32_32_HEAP_OPTIMIZE_RESOURCES 3
+
+typedef struct
+{
+    unsigned heap_handle; /* 0 == free slot */
+    unsigned compat_mode; /* 0=standard, 1=lookaside, 2=LFH */
+    int terminate_on_corruption;
+} K32_32_HeapPolicySlot;
+
+typedef struct
+{
+    K32_32_HeapPolicySlot slots[K32_32_HEAP_POLICY_CAP];
+    int process_terminate_on_corruption;
+} K32_32_HeapPolicyTable;
+
+static inline int k32_32_heap_policy_find(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl || heap_handle == 0u)
+        return -1;
+    for (int i = 0; i < K32_32_HEAP_POLICY_CAP; ++i)
+    {
+        if (tbl->slots[i].heap_handle == heap_handle)
+            return i;
+    }
+    return -1;
+}
+
+static inline int k32_32_heap_policy_alloc(K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl || heap_handle == 0u)
+        return -1;
+    const int existing = k32_32_heap_policy_find(tbl, heap_handle);
+    if (existing >= 0)
+        return existing;
+    for (int i = 0; i < K32_32_HEAP_POLICY_CAP; ++i)
+    {
+        if (tbl->slots[i].heap_handle == 0u)
+        {
+            tbl->slots[i].heap_handle = heap_handle;
+            tbl->slots[i].compat_mode = 0u;
+            tbl->slots[i].terminate_on_corruption = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static inline BOOL k32_32_heap_policy_set(K32_32_HeapPolicyTable* tbl, unsigned heap_handle, int info_class,
+                                          const void* info, unsigned info_len, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    if (!tbl)
+    {
+        if (out_err)
+            *out_err = 87u;
+        return 0;
+    }
+    if (info_class == K32_32_HEAP_COMPAT_INFO)
+    {
+        if (heap_handle == 0u || !info || info_len < 4u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)info;
+        const unsigned mode = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+        if (mode > 2u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        const int idx = k32_32_heap_policy_alloc(tbl, heap_handle);
+        if (idx < 0)
+        {
+            if (out_err)
+                *out_err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
+            return 0;
+        }
+        tbl->slots[idx].compat_mode = mode;
+        return 1;
+    }
+    if (info_class == K32_32_HEAP_ENABLE_TERM_ON_CORRUPT)
+    {
+        /* Win32 contract: HeapInformation must be NULL and length 0. */
+        if (info != (const void*)0 || info_len != 0u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        if (heap_handle == 0u)
+        {
+            tbl->process_terminate_on_corruption = 1;
+            return 1;
+        }
+        const int idx = k32_32_heap_policy_alloc(tbl, heap_handle);
+        if (idx < 0)
+        {
+            tbl->process_terminate_on_corruption = 1;
+            return 1;
+        }
+        tbl->slots[idx].terminate_on_corruption = 1;
+        return 1;
+    }
+    if (info_class == K32_32_HEAP_OPTIMIZE_RESOURCES)
+    {
+        if (!info || info_len < 8u)
+        {
+            if (out_err)
+                *out_err = 87u;
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)info;
+        const unsigned ver = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+        if (ver != 1u)
+        {
+            if (out_err)
+                *out_err = 87u;
+            return 0;
+        }
+        return 1;
+    }
+    if (out_err)
+        *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+    return 0;
+}
+
+static inline BOOL k32_32_heap_policy_query(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle, int info_class,
+                                            void* info, unsigned info_len, unsigned* ret_len, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    if (!tbl || heap_handle == 0u || info_class != K32_32_HEAP_COMPAT_INFO)
+    {
+        if (out_err)
+            *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    if (ret_len)
+        *ret_len = 4u;
+    if (!info || info_len < 4u)
+    {
+        if (out_err)
+            *out_err = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+        return 0;
+    }
+    const int idx = k32_32_heap_policy_find(tbl, heap_handle);
+    const unsigned mode = (idx >= 0) ? tbl->slots[idx].compat_mode : 0u;
+    unsigned char* dst = (unsigned char*)info;
+    dst[0] = (unsigned char)(mode & 0xFFu);
+    dst[1] = (unsigned char)((mode >> 8) & 0xFFu);
+    dst[2] = (unsigned char)((mode >> 16) & 0xFFu);
+    dst[3] = (unsigned char)((mode >> 24) & 0xFFu);
+    return 1;
+}
+
+#ifdef DUETOS_WAVE25_HOST_TEST
+static inline int k32_32_heap_terminate_enabled(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl)
+        return 0;
+    if (tbl->process_terminate_on_corruption)
+        return 1;
+    const int idx = k32_32_heap_policy_find(tbl, heap_handle);
+    return (idx >= 0 && tbl->slots[idx].terminate_on_corruption) ? 1 : 0;
+}
+#endif
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
+static K32_32_HeapPolicyTable s_heap_policies;
 
 void __stdcall SetLastError(DWORD err);
 BOOL __stdcall IsDebuggerPresent(void);
@@ -194,26 +384,33 @@ __declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD
  * Heap policy
  * ------------------------------------------------------------------ */
 
-/* HeapSetInformation selects a heap policy — the low-fragmentation
- * heap, or terminate-on-corruption. Neither is a property a caller
- * can observe through this API; both are advisory. Reporting success
- * is what Windows does for every policy it already satisfies, and a
- * FALSE return would send a hardened CRT down an abort path over a
- * hint it does not actually need. */
-// GAP: the requested heap policy is not applied - the kernel heap has
-// one implementation and no LFH / terminate-on-corruption modes.
+/* HeapSetInformation / HeapQueryInformation — validates and persists
+ * per-heap compatibility mode (0=standard, 1=lookaside, 2=LFH) and
+ * per-heap/process-wide HeapEnableTerminationOnCorruption latches in
+ * `s_heap_policies`, failing closed with ERROR_INVALID_PARAMETER on
+ * unknown classes or malformed inputs. */
 __declspec(dllexport) BOOL __stdcall HeapSetInformation(HANDLE HeapHandle, int HeapInformationClass,
                                                         void* HeapInformation, unsigned HeapInformationLength)
 {
-    (void)HeapHandle;
-    (void)HeapInformation;
-    (void)HeapInformationLength;
-    /* HeapCompatibilityInformation (0) and HeapEnableTerminationOnCorruption (1)
-     * are accepted; any unknown class fails closed, matching 64-bit kernel32. */
-    if (HeapInformationClass == 0 || HeapInformationClass == 1)
-        return 1;
-    SetLastError(87u /* ERROR_INVALID_PARAMETER */);
-    return 0;
+    DWORD err = 0u;
+    const BOOL ok = k32_32_heap_policy_set(&s_heap_policies, (unsigned)(unsigned long)HeapHandle, HeapInformationClass,
+                                           HeapInformation, HeapInformationLength, &err);
+    if (!ok && err != 0u)
+        SetLastError(err);
+    return ok;
+}
+
+__declspec(dllexport) BOOL __stdcall HeapQueryInformation(HANDLE HeapHandle, int HeapInformationClass,
+                                                          void* HeapInformation, unsigned HeapInformationLength,
+                                                          unsigned* ReturnLength)
+{
+    DWORD err = 0u;
+    const BOOL ok =
+        k32_32_heap_policy_query(&s_heap_policies, (unsigned)(unsigned long)HeapHandle, HeapInformationClass,
+                                 HeapInformation, HeapInformationLength, ReturnLength, &err);
+    if (!ok && err != 0u)
+        SetLastError(err);
+    return ok;
 }
 
 /* ------------------------------------------------------------------
@@ -2347,3 +2544,4 @@ __declspec(dllexport) char* __stdcall lstrcpynA(char* dst, const char* src, int 
     dst[i] = '\0';
     return dst;
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

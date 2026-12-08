@@ -56,6 +56,7 @@ inline constexpr u16 kVendorAquantia = 0x1D6A; // Marvell/Aquantia AQtion 10G/5G
 inline constexpr u16 kVendorMellanox = 0x15B3;
 inline constexpr u16 kVendorRedHatVirt = 0x1AF4; // virtio-net
 inline constexpr u16 kVendorAmd = 0x1022;        // AMD PCnet (VirtualBox default NIC)
+inline constexpr u16 kVendorQualcomm = 0x17CB;   // Qualcomm Technologies (ath11k/ath12k PCIe Wi-Fi 6/6E/7)
 
 namespace nic_ids
 {
@@ -77,6 +78,8 @@ enum class WirelessBackend : u8
     BroadcomBcma,
     BroadcomBrcmfmac,
     MediaTekMt76,
+    QualcommAth11k,
+    QualcommAth12k,
 };
 
 using WirelessBackendMask = u16;
@@ -865,6 +868,71 @@ constexpr bool RealtekWirelessProbeEligible(u16 did)
     return false;
 }
 
+/// Specific Realtek rtw89 Wi-Fi 6/6E/7 PCIe chip family classification.
+/// Narrower than `RealtekWirelessBackendFromDeviceId` (which tracks the full
+/// upstream rtw89 candidate list); this names the four Wave 25 staging targets.
+enum class Rtw89ChipFamily : u8
+{
+    None = 0,
+    Rtl8852a, // RTL8852AE Wi-Fi 6 (10EC:8852)
+    Rtl8852b, // RTL8852BE Wi-Fi 6 (10EC:B852)
+    Rtl8852c, // RTL8852CE Wi-Fi 6E (10EC:C852)
+    Rtl8922a, // RTL8922AE Wi-Fi 7 (10EC:8922)
+};
+
+constexpr Rtw89ChipFamily Rtw89ChipFamilyFromDeviceId(u16 did)
+{
+    switch (did)
+    {
+    case 0x8852:
+        return Rtw89ChipFamily::Rtl8852a;
+    case 0xB852:
+        return Rtw89ChipFamily::Rtl8852b;
+    case 0xC852:
+        return Rtw89ChipFamily::Rtl8852c;
+    case 0x8922:
+        return Rtw89ChipFamily::Rtl8922a;
+    default:
+        return Rtw89ChipFamily::None;
+    }
+}
+
+constexpr const char* Rtw89ChipTag(u16 did)
+{
+    switch (Rtw89ChipFamilyFromDeviceId(did))
+    {
+    case Rtw89ChipFamily::Rtl8852a:
+        return "rtw89-8852ae";
+    case Rtw89ChipFamily::Rtl8852b:
+        return "rtw89-8852be";
+    case Rtw89ChipFamily::Rtl8852c:
+        return "rtw89-8852ce";
+    case Rtw89ChipFamily::Rtl8922a:
+        return "rtw89-8922ae";
+    case Rtw89ChipFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+constexpr const char* Rtw89FirmwarePath(u16 did)
+{
+    switch (Rtw89ChipFamilyFromDeviceId(did))
+    {
+    case Rtw89ChipFamily::Rtl8852a:
+        return "rtw89/rtw8852a_fw.bin";
+    case Rtw89ChipFamily::Rtl8852b:
+        return "rtw89/rtw8852b_fw-1.bin";
+    case Rtw89ChipFamily::Rtl8852c:
+        return "rtw89/rtw8852c_fw.bin";
+    case Rtw89ChipFamily::Rtl8922a:
+        return "rtw89/rtw8922a_fw.bin";
+    case Rtw89ChipFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
 enum class RealtekWiredFamily : u8
 {
     None = 0,
@@ -1321,6 +1389,116 @@ constexpr u32 BcmChipNameFormat(u16 chip_id, char* buf, u32 buf_len)
 }
 
 // ---------------------------------------------------------------
+// Qualcomm ath11k / ath12k wireless (vendor 0x17CB).
+// ---------------------------------------------------------------
+
+enum class QualcommWirelessFamily : u8
+{
+    None = 0,
+    Qca6390, // QCA6390 Wi-Fi 6 (17CB:1101, ath11k)
+    Wcn6855, // WCN6855 Wi-Fi 6E (17CB:1103, ath11k)
+    Qcn9074, // QCN9074 Wi-Fi 6E (17CB:1104, ath11k)
+    Wcn7850, // WCN7850 Wi-Fi 7 (17CB:1107, ath12k)
+};
+
+/// Explicit Qualcomm ath11k/ath12k PCIe device-ID classification.
+constexpr QualcommWirelessFamily QualcommWirelessFamilyFromDeviceId(u16 did)
+{
+    switch (did)
+    {
+    case 0x1101:
+        return QualcommWirelessFamily::Qca6390;
+    case 0x1103:
+        return QualcommWirelessFamily::Wcn6855;
+    case 0x1104:
+        return QualcommWirelessFamily::Qcn9074;
+    case 0x1107:
+        return QualcommWirelessFamily::Wcn7850;
+    default:
+        return QualcommWirelessFamily::None;
+    }
+}
+
+constexpr WirelessBackend QualcommWirelessBackendFromDeviceId(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+    case QualcommWirelessFamily::Wcn6855:
+    case QualcommWirelessFamily::Qcn9074:
+        return WirelessBackend::QualcommAth11k;
+    case QualcommWirelessFamily::Wcn7850:
+        return WirelessBackend::QualcommAth12k;
+    case QualcommWirelessFamily::None:
+    default:
+        return WirelessBackend::None;
+    }
+}
+
+constexpr const char* QualcommWirelessTag(u16 did)
+{
+    switch (QualcommWirelessBackendFromDeviceId(did))
+    {
+    case WirelessBackend::QualcommAth11k:
+        return "ath11k-pci";
+    case WirelessBackend::QualcommAth12k:
+        return "ath12k-pci";
+    default:
+        return nullptr;
+    }
+}
+
+constexpr const char* QualcommWirelessChipTag(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+        return "ath11k-qca6390";
+    case QualcommWirelessFamily::Wcn6855:
+        return "ath11k-wcn6855";
+    case QualcommWirelessFamily::Qcn9074:
+        return "ath11k-qcn9074";
+    case QualcommWirelessFamily::Wcn7850:
+        return "ath12k-wcn7850";
+    case QualcommWirelessFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+/// Qualcomm ath11k/ath12k PCIe MHI/BHI registers reside in BAR0.
+/// Classification metadata only — never authorizes live MMIO.
+constexpr u8 QualcommWirelessPreferredMmioBar(u16 did)
+{
+    return QualcommWirelessBackendFromDeviceId(did) == WirelessBackend::None ? kInvalidPciBar : 0;
+}
+
+/// Live MMIO remains strictly fail-closed [HW-GATED] until hardware bring-up is audited.
+constexpr bool QualcommWirelessProbeEligible(u16 did)
+{
+    (void)did;
+    return false;
+}
+
+constexpr const char* QualcommFirmwarePath(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+        return "ath11k/QCA6390/hw2.0/amss.bin";
+    case QualcommWirelessFamily::Wcn6855:
+        return "ath11k/WCN6855/hw2.0/amss.bin";
+    case QualcommWirelessFamily::Qcn9074:
+        return "ath11k/QCN9074/hw1.0/amss.bin";
+    case QualcommWirelessFamily::Wcn7850:
+        return "ath12k/WCN7850/hw2.0/amss.bin";
+    case QualcommWirelessFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+// ---------------------------------------------------------------
 // Family-string heuristics.
 // ---------------------------------------------------------------
 
@@ -1350,7 +1528,8 @@ constexpr bool NicFamilyLooksWireless(const char* family)
            StrPrefixMatches(family, "mt7915") || StrPrefixMatches(family, "mt7916") ||
            StrPrefixMatches(family, "mt7921") || StrPrefixMatches(family, "mt7922") ||
            StrPrefixMatches(family, "mt7925") || StrPrefixMatches(family, "mt7902") ||
-           StrPrefixMatches(family, "mt7920") || StrPrefixMatches(family, "mt7927");
+           StrPrefixMatches(family, "mt7920") || StrPrefixMatches(family, "mt7927") ||
+           StrPrefixMatches(family, "ath11k") || StrPrefixMatches(family, "ath12k");
 }
 
 } // namespace nic_ids

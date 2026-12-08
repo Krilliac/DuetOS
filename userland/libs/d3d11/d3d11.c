@@ -237,6 +237,8 @@ static D11_COLD void d3d11_vk_try_attach(DxBackBuffer* bb)
 
 static const DxGuid kIID_ID3D11Device = {0xdb6f6ddb, 0xac77, 0x4e88, {0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40}};
 static const DxGuid kIID_ID3D11Device1 = {0xa04bfb29, 0x08ef, 0x43d6, {0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86}};
+static const DxGuid kIID_ID3D11On12Device = {
+    0x85611e73, 0x70a9, 0x490e, {0x96, 0x14, 0xa9, 0xe3, 0x02, 0x77, 0x79, 0x04}};
 static const DxGuid kIID_ID3D11DeviceContext = {
     0xc0bfa96c, 0xe089, 0x44fb, {0x8e, 0xaf, 0x26, 0xf8, 0x79, 0x61, 0x90, 0xda}};
 static const DxGuid kIID_ID3D11DeviceContext1 = {
@@ -306,6 +308,8 @@ typedef struct ID3D11Texture2DImpl
     DxBackBuffer* bb;
     BOOL owns_bb; /* if 1, dtor frees bb; otherwise it's owned by a swap chain */
     UINT format;  /* DXGI_FORMAT_B8G8R8A8_UNORM = 87 by default */
+    BYTE* stencil;
+    UINT stencil_count;
 } ID3D11Texture2DImpl;
 
 struct ID3D11Texture2DVtbl
@@ -345,12 +349,43 @@ static ULONG tx_Release(ID3D11Texture2DImpl* self)
 {
     if (--self->refcount == 0)
     {
+        if (self->stencil)
+            dx_heap_free(self->stencil);
         if (self->owns_bb && self->bb)
             d3d11_bb_destroy(self->bb);
         dx_heap_free(self);
         return 0;
     }
     return self->refcount;
+}
+
+static D11_COLD int d3d11_tex_ensure_stencil(ID3D11Texture2DImpl* tex)
+{
+    if (!tex || !tex->bb || tex->bb->width == 0u || tex->bb->height == 0u)
+        return 0;
+    UINT count = tex->bb->width * tex->bb->height;
+    if (tex->stencil && tex->stencil_count == count)
+        return 1;
+    if (tex->stencil)
+    {
+        dx_heap_free(tex->stencil);
+        tex->stencil = NULL;
+        tex->stencil_count = 0u;
+    }
+    tex->stencil = (BYTE*)dx_heap_alloc((SIZE_T)count);
+    if (!tex->stencil)
+        return 0;
+    dx_memzero(tex->stencil, (SIZE_T)count);
+    tex->stencil_count = count;
+    return 1;
+}
+
+static D11_COLD void d3d11_tex_clear_stencil(ID3D11Texture2DImpl* tex, BYTE val)
+{
+    if (!d3d11_tex_ensure_stencil(tex))
+        return;
+    for (UINT i = 0u; i < tex->stencil_count; ++i)
+        tex->stencil[i] = val;
 }
 
 static void tx_GetType(ID3D11Texture2DImpl* self, UINT* type)
@@ -1399,6 +1434,17 @@ typedef struct ID3D11StateImpl
     BOOL depth_enable;
     BOOL depth_write;
     UINT depth_func;
+    BOOL stencil_enable;
+    BYTE stencil_read_mask;
+    BYTE stencil_write_mask;
+    UINT front_fail_op;
+    UINT front_depth_fail_op;
+    UINT front_pass_op;
+    UINT front_func;
+    UINT back_fail_op;
+    UINT back_depth_fail_op;
+    UINT back_pass_op;
+    UINT back_func;
     UINT cull_mode; /* 0 = none, 1 = back, 2 = front */
     BOOL front_ccw;
     BOOL scissor_enable;
@@ -1463,6 +1509,17 @@ static D11_COLD void state_GetDesc(ID3D11StateImpl* self, void* desc)
         *(BOOL*)(d + 0) = self->depth_enable;
         *(UINT*)(d + 4) = self->depth_write ? 1u : 0u;
         *(UINT*)(d + 8) = self->depth_func;
+        *(BOOL*)(d + 12) = self->stencil_enable;
+        d[16] = self->stencil_read_mask;
+        d[17] = self->stencil_write_mask;
+        *(UINT*)(d + 20) = self->front_fail_op;
+        *(UINT*)(d + 24) = self->front_depth_fail_op;
+        *(UINT*)(d + 28) = self->front_pass_op;
+        *(UINT*)(d + 32) = self->front_func;
+        *(UINT*)(d + 36) = self->back_fail_op;
+        *(UINT*)(d + 40) = self->back_depth_fail_op;
+        *(UINT*)(d + 44) = self->back_pass_op;
+        *(UINT*)(d + 48) = self->back_func;
     }
     else if (self->kind == 0u)
     {
@@ -1522,6 +1579,17 @@ static D11_COLD ID3D11StateImpl* state_alloc(UINT kind)
     s->depth_enable = 1;
     s->depth_write = 1;
     s->depth_func = DXR_CMP_LESS;
+    s->stencil_enable = 0;
+    s->stencil_read_mask = 0xFFu;
+    s->stencil_write_mask = 0xFFu;
+    s->front_fail_op = DXR_STENCIL_OP_KEEP;
+    s->front_depth_fail_op = DXR_STENCIL_OP_KEEP;
+    s->front_pass_op = DXR_STENCIL_OP_KEEP;
+    s->front_func = DXR_CMP_ALWAYS;
+    s->back_fail_op = DXR_STENCIL_OP_KEEP;
+    s->back_depth_fail_op = DXR_STENCIL_OP_KEEP;
+    s->back_pass_op = DXR_STENCIL_OP_KEEP;
+    s->back_func = DXR_CMP_ALWAYS;
     s->cull_mode = 0u;
     s->samp_filter = DXBC_FILTER_NEAREST;
     s->samp_addr_u = DXBC_ADDR_WRAP;
@@ -1673,10 +1741,19 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
 static D11_COLD void ctx_ClearDepthStencilView(ID3D11ContextImpl* self, void* dsv, UINT flags, float depth_val,
                                                BYTE stencil)
 {
-    (void)stencil;
     if (!self)
         return;
-    if ((flags & 1u) != 0u)
+    ID3D11Texture2DImpl* target_tex = NULL;
+    if (dsv)
+    {
+        ID3D11DSVImpl* dv = (ID3D11DSVImpl*)dsv;
+        if (dv->lpVtbl == &g_dsv_vtbl && dv->tex && dv->tex->bb)
+            target_tex = dv->tex;
+    }
+    if (!target_tex && self->current_rtv && self->current_rtv->tex && self->current_rtv->tex->bb)
+        target_tex = self->current_rtv->tex;
+
+    if ((flags & 1u) != 0u && target_tex && target_tex->bb)
     {
         if (depth_val != depth_val)
             depth_val = 1.0f;
@@ -1684,18 +1761,11 @@ static D11_COLD void ctx_ClearDepthStencilView(ID3D11ContextImpl* self, void* ds
             depth_val = 0.0f;
         else if (depth_val > 1.0f)
             depth_val = 1.0f;
-        int cleared_dsv = 0;
-        if (dsv)
-        {
-            ID3D11DSVImpl* dv = (ID3D11DSVImpl*)dsv;
-            if (dv->lpVtbl == &g_dsv_vtbl && dv->tex && dv->tex->bb)
-            {
-                d3d11_bb_clear_depth(dv->tex->bb, depth_val);
-                cleared_dsv = 1;
-            }
-        }
-        if (!cleared_dsv && self->current_rtv && self->current_rtv->tex && self->current_rtv->tex->bb)
-            d3d11_bb_clear_depth(self->current_rtv->tex->bb, depth_val);
+        d3d11_bb_clear_depth(target_tex->bb, depth_val);
+    }
+    if ((flags & 2u) != 0u && target_tex)
+    {
+        d3d11_tex_clear_stencil(target_tex, stencil);
     }
     self->has_drawn_since_clear = 0;
 }
@@ -2851,6 +2921,60 @@ static D11_COLD int ctx_bind_draw_bb(ID3D11ContextImpl* self, DxBackBuffer* out_
     return 1;
 }
 
+static D11_COLD void ctx_fill_stencil_and_rs(ID3D11ContextImpl* self, DxrPipelineState* pipe, const DxBackBuffer* bb)
+{
+    if (!self || !pipe)
+        return;
+    if (self->current_dss && self->current_dss->stencil_enable)
+    {
+        ID3D11Texture2DImpl* stex = NULL;
+        if (self->current_dsv && self->current_dsv->tex && self->current_dsv->tex->bb &&
+            self->current_dsv->tex->bb->width == bb->width && self->current_dsv->tex->bb->height == bb->height)
+        {
+            stex = self->current_dsv->tex;
+        }
+        else if (self->current_rtv && self->current_rtv->tex)
+        {
+            stex = self->current_rtv->tex;
+        }
+        if (stex && d3d11_tex_ensure_stencil(stex))
+        {
+            pipe->stencil.enable = 1;
+            pipe->stencil.read_mask = self->current_dss->stencil_read_mask;
+            pipe->stencil.write_mask = self->current_dss->stencil_write_mask;
+            pipe->stencil.ref = (BYTE)(self->current_stencil_ref & 0xFFu);
+            pipe->stencil.front.fail_op = self->current_dss->front_fail_op;
+            pipe->stencil.front.depth_fail_op = self->current_dss->front_depth_fail_op;
+            pipe->stencil.front.pass_op = self->current_dss->front_pass_op;
+            pipe->stencil.front.func = self->current_dss->front_func;
+            pipe->stencil.back.fail_op = self->current_dss->back_fail_op;
+            pipe->stencil.back.depth_fail_op = self->current_dss->back_depth_fail_op;
+            pipe->stencil.back.pass_op = self->current_dss->back_pass_op;
+            pipe->stencil.back.func = self->current_dss->back_func;
+            pipe->stencil_buf = stex->stencil;
+            pipe->stencil_count = stex->stencil_count;
+        }
+    }
+    if (self->current_bs)
+    {
+        for (int i = 0; i < 4; ++i)
+            pipe->blend.blend_factor[i] = self->current_blend_factor[i];
+        pipe->blend.write_mask = self->current_bs->rt_write_mask;
+    }
+    if (self->current_rs)
+    {
+        pipe->front_ccw = self->current_rs->front_ccw;
+        if (self->current_rs->scissor_enable && self->scissor_count > 0u)
+        {
+            pipe->scissor_enable = 1;
+            pipe->scissor_left = (int)self->scissor_rect[0];
+            pipe->scissor_top = (int)self->scissor_rect[1];
+            pipe->scissor_right = (int)self->scissor_rect[2];
+            pipe->scissor_bottom = (int)self->scissor_rect[3];
+        }
+    }
+}
+
 static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DState* st, UINT i0, UINT i1, UINT i2)
 {
     DxBackBuffer draw_bb;
@@ -2881,6 +3005,7 @@ static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DSta
         pipe.blend.dst_blend_alpha = self->current_bs->dst_blend_alpha;
         pipe.blend.blend_op_alpha = self->current_bs->blend_op_alpha;
     }
+    ctx_fill_stencil_and_rs(self, &pipe, &draw_bb);
     if (st->tex && st->tex->bb && st->tex->bb->pixels)
     {
         pipe.ps_tex[0].pixels = st->tex->bb->pixels;
@@ -3048,7 +3173,8 @@ static int d3d11_vk_batch_begin(ID3D11ContextImpl* self, UINT vertex_records, ID
     /* 3D draws with VS transform constant buffers or OM/texture pipeline state
      * need the programmable/Z-buffered software rasterizer; flush any prior
      * Vulkan clear into bb->pixels first so draws composite cleanly. */
-    if (vs_cb || self->current_dsv || (self->current_dss && self->current_dss->depth_enable) ||
+    if (vs_cb || self->current_dsv ||
+        (self->current_dss && (self->current_dss->depth_enable || self->current_dss->stencil_enable)) ||
         (self->current_bs && self->current_bs->blend_enable) || self->ps_srv[0])
     {
         d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
@@ -3261,6 +3387,7 @@ static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineSt
         pipe->blend.blend_op_alpha = self->current_bs->blend_op_alpha;
     }
     pipe->cull_mode = self->current_rs ? (int)self->current_rs->cull_mode : 0;
+    ctx_fill_stencil_and_rs(self, pipe, bb);
     if (self->viewport_w > 0 && self->viewport_h > 0)
     {
         pipe->vp_x = self->viewport_x;
@@ -4116,6 +4243,11 @@ struct ID3D11DeviceImpl
     ULONG refcount;
     ID3D11ContextImpl* immediate;
     UINT feature_level;
+    void* d3d12_device;
+    void* d3d12_queue0;
+    UINT d3d12_num_queues;
+    UINT d3d12_node_mask;
+    UINT d3d12_flags;
 };
 
 /* ---------------------------------------------------------------- *
@@ -4136,6 +4268,7 @@ typedef struct D11DxgiObj
 static void* g_d11_dxgi_dev_vtbl[16];
 static void* g_d11_dxgi_ad_vtbl[18];
 static void* g_d11_dxgi_fac_vtbl[28];
+static void* g_d11_on12_vtbl[8];
 
 static D11DxgiObj* d11_dxgi_fac_alloc(ID3D11DeviceImpl* dev);
 static D11DxgiObj* d11_dxgi_ad_alloc(ID3D11DeviceImpl* dev);
@@ -4355,12 +4488,70 @@ static D11_COLD HRESULT d11_dxgi_dev_GetAdapter(D11DxgiObj* self, void** out)
     *out = d11_dxgi_ad_alloc(self->dev);
     return *out ? DX_S_OK : DX_E_OUTOFMEMORY;
 }
+static D11_COLD HRESULT d11_on12_QI(D11DxgiObj* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (dx_guid_eq(riid, &kIID_ID3D11Device) && self->dev)
+    {
+        dev_AddRef(self->dev);
+        *out = self->dev;
+        return DX_S_OK;
+    }
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D11On12Device))
+    {
+        self->refcount++;
+        *out = self;
+        return DX_S_OK;
+    }
+    *out = NULL;
+    return DX_E_NOINTERFACE;
+}
+static D11_COLD HRESULT d11_on12_CreateWrappedResource(D11DxgiObj* self, void* res12, const void* flags11,
+                                                       UINT in_state, UINT out_state, REFIID riid, void** out)
+{
+    (void)self;
+    (void)flags11;
+    (void)in_state;
+    (void)out_state;
+    (void)riid;
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (!res12)
+        return DX_E_INVALIDARG;
+    DxBackBuffer* bb = d3d11_bb_create(NULL, 64, 64);
+    if (!bb)
+        return DX_E_OUTOFMEMORY;
+    ID3D11Texture2DImpl* t = tex_wrap(bb, /*owns_bb=*/1);
+    if (!t)
+    {
+        d3d11_bb_destroy(bb);
+        return DX_E_OUTOFMEMORY;
+    }
+    *out = t;
+    return DX_S_OK;
+}
+static void d11_on12_TransitionWrappedResources(D11DxgiObj* self, void* const* resources, UINT num_resources)
+{
+    (void)self;
+    (void)resources;
+    (void)num_resources;
+}
 static D11_COLD void d11_dxgi_init_vtbls_once(void)
 {
     static int inited = 0;
     if (inited)
         return;
     inited = 1;
+    for (int i = 0; i < 8; ++i)
+        g_d11_on12_vtbl[i] = DX_HSTUB;
+    g_d11_on12_vtbl[0] = (void*)d11_on12_QI;
+    g_d11_on12_vtbl[1] = (void*)d11_dxgi_AddRef;
+    g_d11_on12_vtbl[2] = (void*)d11_dxgi_Release;
+    g_d11_on12_vtbl[3] = (void*)d11_on12_CreateWrappedResource;
+    g_d11_on12_vtbl[4] = (void*)d11_on12_TransitionWrappedResources;
+    g_d11_on12_vtbl[5] = (void*)d11_on12_TransitionWrappedResources;
     for (int i = 0; i < 16; ++i)
         g_d11_dxgi_dev_vtbl[i] = DX_HSTUB;
     g_d11_dxgi_dev_vtbl[0] = (void*)d11_dxgi_dev_QI;
@@ -4422,6 +4613,10 @@ static D11DxgiObj* d11_dxgi_fac_alloc(ID3D11DeviceImpl* dev)
 {
     return d11_dxgi_alloc_with_vtbl(g_d11_dxgi_fac_vtbl, dev);
 }
+static D11DxgiObj* d11_on12_alloc(ID3D11DeviceImpl* dev)
+{
+    return d11_dxgi_alloc_with_vtbl(g_d11_on12_vtbl, dev);
+}
 
 static D11_COLD HRESULT dev_QueryInterface(ID3D11DeviceImpl* self, REFIID riid, void** out)
 {
@@ -4432,6 +4627,17 @@ static D11_COLD HRESULT dev_QueryInterface(ID3D11DeviceImpl* self, REFIID riid, 
     {
         self->refcount++;
         *out = self;
+        return DX_S_OK;
+    }
+    if (self->d3d12_device && dx_guid_eq(riid, &kIID_ID3D11On12Device))
+    {
+        D11DxgiObj* o = d11_on12_alloc(self);
+        if (!o)
+        {
+            *out = NULL;
+            return DX_E_OUTOFMEMORY;
+        }
+        *out = o;
         return DX_S_OK;
     }
     if (dx_guid_eq(riid, &kIID_IDXGIDevice) || dx_guid_eq(riid, &kIID_IDXGIDevice1) ||
@@ -4603,6 +4809,33 @@ static D11_COLD HRESULT dev_CreateDepthStencilState(ID3D11DeviceImpl* self, cons
         UINT df = *(const UINT*)(d + 8);
         if (df >= DXR_CMP_NEVER && df <= DXR_CMP_ALWAYS)
             s->depth_func = df;
+        s->stencil_enable = (*(const BOOL*)(d + 12)) ? 1 : 0;
+        s->stencil_read_mask = d[16];
+        s->stencil_write_mask = d[17];
+        UINT ff = *(const UINT*)(d + 20);
+        UINT fdf = *(const UINT*)(d + 24);
+        UINT fp = *(const UINT*)(d + 28);
+        UINT ffn = *(const UINT*)(d + 32);
+        UINT bf = *(const UINT*)(d + 36);
+        UINT bdf = *(const UINT*)(d + 40);
+        UINT bp = *(const UINT*)(d + 44);
+        UINT bfn = *(const UINT*)(d + 48);
+        if (ff >= DXR_STENCIL_OP_KEEP && ff <= DXR_STENCIL_OP_DECR)
+            s->front_fail_op = ff;
+        if (fdf >= DXR_STENCIL_OP_KEEP && fdf <= DXR_STENCIL_OP_DECR)
+            s->front_depth_fail_op = fdf;
+        if (fp >= DXR_STENCIL_OP_KEEP && fp <= DXR_STENCIL_OP_DECR)
+            s->front_pass_op = fp;
+        if (ffn >= DXR_CMP_NEVER && ffn <= DXR_CMP_ALWAYS)
+            s->front_func = ffn;
+        if (bf >= DXR_STENCIL_OP_KEEP && bf <= DXR_STENCIL_OP_DECR)
+            s->back_fail_op = bf;
+        if (bdf >= DXR_STENCIL_OP_KEEP && bdf <= DXR_STENCIL_OP_DECR)
+            s->back_depth_fail_op = bdf;
+        if (bp >= DXR_STENCIL_OP_KEEP && bp <= DXR_STENCIL_OP_DECR)
+            s->back_pass_op = bp;
+        if (bfn >= DXR_CMP_NEVER && bfn <= DXR_CMP_ALWAYS)
+            s->back_func = bfn;
     }
     *out = s;
     return DX_S_OK;
@@ -5228,18 +5461,18 @@ __declspec(dllexport) D11_COLD HRESULT D3D11CreateDevice(void* adapter, INT driv
             *ctx = NULL;
         return DX_E_OUTOFMEMORY;
     }
-    if (device)
-        *device = d;
-    else
-        dev_Release(d);
     if (obtained_fl)
-        *obtained_fl = 0xb000;
+        *obtained_fl = d->feature_level;
     if (ctx)
     {
         if (d->immediate)
             ctx_AddRef(d->immediate);
         *ctx = d->immediate;
     }
+    if (device)
+        *device = d;
+    else
+        dev_Release(d);
     return DX_S_OK;
 }
 
@@ -5322,27 +5555,96 @@ __declspec(dllexport) UINT DuetOS_D3D11_PeekBackendKind(void* swapchain)
     return (sc->bb && sc->bb == g_d3d11_vk_bb && g_d3d11_vk.active) ? 1u : 0u;
 }
 
-/* STUB: D3D11On12CreateDevice — UnityPlayer (D3D12 interop probe) imports this.
- * Return E_NOINTERFACE / E_NOTIMPL cleanly so callers fall back to native D3D11. */
-__declspec(dllexport) HRESULT D3D11On12CreateDevice(void* pDevice, UINT Flags, const UINT* pFeatureLevels,
-                                                    UINT FeatureLevels, void* const* ppCommandQueues, UINT NumQueues,
-                                                    UINT NodeMask, void** ppDevice, void** ppImmediateContext,
-                                                    UINT* pChosenFeatureLevel)
+static D11_COLD int d11_is_supported_feature_level(UINT fl)
 {
-    (void)pDevice;
-    (void)Flags;
-    (void)pFeatureLevels;
-    (void)FeatureLevels;
-    (void)ppCommandQueues;
-    (void)NumQueues;
-    (void)NodeMask;
+    switch (fl)
+    {
+    case 0xb100u: /* D3D_FEATURE_LEVEL_11_1 */
+    case 0xb000u: /* D3D_FEATURE_LEVEL_11_0 */
+    case 0xa100u: /* D3D_FEATURE_LEVEL_10_1 */
+    case 0xa000u: /* D3D_FEATURE_LEVEL_10_0 */
+    case 0x9300u: /* D3D_FEATURE_LEVEL_9_3 */
+    case 0x9200u: /* D3D_FEATURE_LEVEL_9_2 */
+    case 0x9100u: /* D3D_FEATURE_LEVEL_9_1 */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* D3D11On12CreateDevice — D3D11-on-12 interop factory. Validates the caller's
+ * D3D12 device descriptor, optional command queues, and requested feature
+ * levels, then creates a refcounted D3D11 software device + immediate context
+ * bound to the caller's device descriptor (exposing IID_ID3D11On12Device). */
+__declspec(dllexport) D11_COLD HRESULT D3D11On12CreateDevice(void* pDevice, UINT Flags, const UINT* pFeatureLevels,
+                                                             UINT FeatureLevels, void* const* ppCommandQueues,
+                                                             UINT NumQueues, UINT NodeMask, void** ppDevice,
+                                                             void** ppImmediateContext, UINT* pChosenFeatureLevel)
+{
     if (ppDevice)
         *ppDevice = NULL;
     if (ppImmediateContext)
         *ppImmediateContext = NULL;
     if (pChosenFeatureLevel)
-        *pChosenFeatureLevel = 0;
-    return DX_E_NOTIMPL;
+        *pChosenFeatureLevel = 0u;
+
+    if (!pDevice)
+        return DX_E_INVALIDARG;
+    if (NumQueues > 0u && (!ppCommandQueues || NumQueues > 64u))
+        return DX_E_INVALIDARG;
+    if (ppCommandQueues && NumQueues > 0u)
+    {
+        for (UINT i = 0u; i < NumQueues; ++i)
+        {
+            if (!ppCommandQueues[i])
+                return DX_E_INVALIDARG;
+        }
+    }
+    if (FeatureLevels > 0u && !pFeatureLevels)
+        return DX_E_INVALIDARG;
+
+    UINT chosen_fl = 0xb000u; /* D3D_FEATURE_LEVEL_11_0 default */
+    if (pFeatureLevels && FeatureLevels > 0u)
+    {
+        int found = 0;
+        for (UINT i = 0u; i < FeatureLevels; ++i)
+        {
+            if (d11_is_supported_feature_level(pFeatureLevels[i]))
+            {
+                chosen_fl = pFeatureLevels[i];
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            return DX_E_INVALIDARG;
+    }
+
+    dx_gfx_trace(1);
+    ID3D11DeviceImpl* d = dev_alloc();
+    if (!d)
+        return DX_E_OUTOFMEMORY;
+
+    d->feature_level = chosen_fl;
+    d->d3d12_device = pDevice;
+    d->d3d12_flags = Flags;
+    d->d3d12_node_mask = NodeMask;
+    d->d3d12_num_queues = NumQueues;
+    d->d3d12_queue0 = (ppCommandQueues && NumQueues > 0u) ? ppCommandQueues[0] : NULL;
+
+    if (pChosenFeatureLevel)
+        *pChosenFeatureLevel = chosen_fl;
+    if (ppImmediateContext)
+    {
+        if (d->immediate)
+            ctx_AddRef(d->immediate);
+        *ppImmediateContext = d->immediate;
+    }
+    if (ppDevice)
+        *ppDevice = d;
+    else
+        dev_Release(d);
+    return DX_S_OK;
 }
 
 #if defined(__clang__) && !defined(DUETOS_D3D11_HOST_SHIM)

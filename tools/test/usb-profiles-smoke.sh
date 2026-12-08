@@ -65,8 +65,18 @@ strip_trailing_slashes()
 
 check_ancestors_not_device()
 {
-    local p="$1"
-    local cur="${p}"
+    local cur
+    cur="$(strip_trailing_slashes "$1")"
+    local depth="${2:-0}"
+
+    if [[ -z "${cur}" ]] || (( depth > 16 )); then
+        return 1
+    fi
+
+    if is_device_like_path "${cur}"; then
+        return 1
+    fi
+
     while [[ ! -e "${cur}" && ! -L "${cur}" ]]; do
         local parent
         parent="$(dirname -- "${cur}")"
@@ -74,15 +84,60 @@ check_ancestors_not_device()
             break
         fi
         cur="${parent}"
-    done
-    if [[ -e "${cur}" || -L "${cur}" ]]; then
-        if is_device_like_path "${cur}" || [[ -b "${cur}" || -c "${cur}" || -p "${cur}" ]]; then
+        if is_device_like_path "${cur}"; then
             return 1
         fi
+    done
+
+    if [[ -e "${cur}" || -L "${cur}" ]]; then
+        if is_device_like_path "${cur}" || [[ -b "${cur}" || -c "${cur}" || -p "${cur}" || -S "${cur}" ]]; then
+            return 1
+        fi
+
         if [[ -d "${cur}" ]]; then
             local resolved
-            resolved="$(cd "${cur}" && pwd -P)"
+            if ! resolved="$(cd -- "${cur}" 2>/dev/null && pwd -P)"; then
+                return 1
+            fi
             if is_device_like_path "${resolved}"; then
+                return 1
+            fi
+        fi
+
+        local parent_dir
+        parent_dir="$(dirname -- "${cur}")"
+        local base_name
+        base_name="$(basename -- "${cur}")"
+        local resolved_parent=""
+        if [[ -d "${parent_dir}" ]]; then
+            if ! resolved_parent="$(cd -- "${parent_dir}" 2>/dev/null && pwd -P)"; then
+                return 1
+            fi
+            local resolved_candidate="${resolved_parent}"
+            if [[ "${base_name}" != "/" && "${base_name}" != "." ]]; then
+                resolved_candidate="${resolved_parent%/}/${base_name}"
+            fi
+            if is_device_like_path "${resolved_parent}" || is_device_like_path "${resolved_candidate}"; then
+                return 1
+            fi
+        fi
+
+        if [[ -L "${cur}" ]]; then
+            if [[ ! -e "${cur}" ]]; then
+                return 1
+            fi
+            local link_target=""
+            if command -v readlink >/dev/null 2>&1; then
+                link_target="$(readlink -- "${cur}" 2>/dev/null || true)"
+            fi
+            if [[ -z "${link_target}" ]] || is_device_like_path "${link_target}"; then
+                return 1
+            fi
+            local next_target="${link_target}"
+            if [[ "${link_target}" != /* && "${link_target}" != [A-Za-z]:* && -n "${resolved_parent}" ]]; then
+                next_target="${resolved_parent%/}/${link_target}"
+            fi
+            if ! check_ancestors_not_device "${next_target}" $((depth + 1)); then
                 return 1
             fi
         fi
@@ -198,9 +253,17 @@ if is_device_like_path "${KERNEL_ELF}" || [[ -b "${KERNEL_ELF}" || -c "${KERNEL_
     echo "error: kernel ELF not found or not a regular file: ${KERNEL_ELF}" >&2
     exit 2
 fi
+if ! check_ancestors_not_device "${KERNEL_ELF}"; then
+    echo "error: refusing device-like kernel path: ${KERNEL_ELF}" >&2
+    exit 2
+fi
 if [[ -n "${UEFI_DIRECT}" ]]; then
     if is_device_like_path "${UEFI_DIRECT}" || [[ -b "${UEFI_DIRECT}" || -c "${UEFI_DIRECT}" || -p "${UEFI_DIRECT}" || -S "${UEFI_DIRECT}" || ! -f "${UEFI_DIRECT}" ]]; then
         echo "error: UEFI direct loader not found or not a regular file: ${UEFI_DIRECT}" >&2
+        exit 2
+    fi
+    if ! check_ancestors_not_device "${UEFI_DIRECT}"; then
+        echo "error: refusing device-like UEFI direct loader path: ${UEFI_DIRECT}" >&2
         exit 2
     fi
 fi
@@ -248,7 +311,7 @@ fi
 echo "[usb-profiles-smoke] building all 4 turnkey regular-file profiles into ${OUT_DIR_CHECK}"
 bash "${MAKE_PROFILES}" "${BUILD_ARGS[@]}"
 
-OUT_DIR_CANON="$(cd "${OUT_DIR_CHECK}" && pwd -P)"
+OUT_DIR_CANON="$(cd -- "${OUT_DIR_CHECK}" && pwd -P)"
 if is_device_like_path "${OUT_DIR_CANON}"; then
     echo "error: refusing device-like resolved --out-dir: ${OUT_DIR_CANON}" >&2
     exit 2

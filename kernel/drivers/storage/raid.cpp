@@ -238,6 +238,167 @@ i32 RaidExecuteStripedOrLinear(RaidArray& arr, RaidIoOp op, u64 lba, u32 count, 
     return 0;
 }
 
+i32 RaidExecuteRaid5Read(RaidArray& arr, u64 lba, u32 count, void* buf)
+{
+    auto* dst = static_cast<u8*>(buf);
+    const u32 ss = arr.sector_size;
+    auto* stripe_buf = static_cast<u8*>(mm::KMalloc(static_cast<u64>(arr.member_count) * static_cast<u64>(ss)));
+    if (stripe_buf == nullptr)
+    {
+        return -1;
+    }
+
+    i32 rc = 0;
+    for (u32 s = 0u; s < count; ++s)
+    {
+        Raid5StripeLocation loc{};
+        if (!Raid5LocateSector(arr.member_count, arr.chunk_sectors, lba + s, &loc))
+        {
+            rc = -1;
+            break;
+        }
+        u8* out_sec = dst + static_cast<u64>(s) * static_cast<u64>(ss);
+        if (arr.member_health[loc.data_member] == RaidMemberHealth::Online &&
+            BlockDeviceRead(arr.member_handles[loc.data_member], loc.member_lba, 1u, out_sec) == 0)
+        {
+            continue;
+        }
+        if (arr.member_health[loc.data_member] == RaidMemberHealth::Online)
+        {
+            arr.member_health[loc.data_member] = RaidMemberHealth::Faulted;
+            ++arr.failover_count;
+            KLOG_WARN_V("drivers/raid", "RAID-5 degraded read failover; marked member faulted", loc.data_member);
+        }
+
+        const u8* ptrs[kRaidMaxMembers] = {};
+        bool peers_ok = true;
+        for (u32 m = 0u; m < arr.member_count; ++m)
+        {
+            if (m == loc.data_member)
+            {
+                continue;
+            }
+            if (arr.member_health[m] != RaidMemberHealth::Online)
+            {
+                peers_ok = false;
+                break;
+            }
+            u8* slot = stripe_buf + static_cast<u64>(m) * static_cast<u64>(ss);
+            if (BlockDeviceRead(arr.member_handles[m], loc.member_lba, 1u, slot) != 0)
+            {
+                arr.member_health[m] = RaidMemberHealth::Faulted;
+                ++arr.failover_count;
+                peers_ok = false;
+                break;
+            }
+            ptrs[m] = slot;
+        }
+        if (!peers_ok ||
+            !Raid5ReconstructDegradedBlock(ptrs, arr.member_health, arr.member_count, loc.data_member, ss, out_sec))
+        {
+            rc = -1;
+            break;
+        }
+    }
+
+    mm::KFree(stripe_buf);
+    return rc;
+}
+
+i32 RaidExecuteRaid5Write(RaidArray& arr, u64 lba, u32 count, const void* buf)
+{
+    const auto* src = static_cast<const u8*>(buf);
+    const u32 ss = arr.sector_size;
+    auto* stripe_buf = static_cast<u8*>(mm::KMalloc(static_cast<u64>(arr.member_count + 1u) * static_cast<u64>(ss)));
+    if (stripe_buf == nullptr)
+    {
+        return -1;
+    }
+    u8* parity_buf = stripe_buf + static_cast<u64>(arr.member_count) * static_cast<u64>(ss);
+
+    i32 rc = 0;
+    for (u32 s = 0u; s < count; ++s)
+    {
+        Raid5StripeLocation loc{};
+        if (!Raid5LocateSector(arr.member_count, arr.chunk_sectors, lba + s, &loc))
+        {
+            rc = -1;
+            break;
+        }
+        const u8* new_data = src + static_cast<u64>(s) * static_cast<u64>(ss);
+
+        // Read all other data members in the stripe (requires healthy peer data).
+        const u8* data_ptrs[kRaidMaxMembers] = {};
+        u32 data_idx = 0u;
+        bool peers_ok = true;
+        for (u32 m = 0u; m < arr.member_count; ++m)
+        {
+            if (m == loc.parity_member)
+            {
+                continue;
+            }
+            if (m == loc.data_member)
+            {
+                data_ptrs[data_idx++] = new_data;
+                continue;
+            }
+            if (arr.member_health[m] != RaidMemberHealth::Online)
+            {
+                peers_ok = false;
+                break;
+            }
+            u8* slot = stripe_buf + static_cast<u64>(m) * static_cast<u64>(ss);
+            if (BlockDeviceRead(arr.member_handles[m], loc.member_lba, 1u, slot) != 0)
+            {
+                arr.member_health[m] = RaidMemberHealth::Faulted;
+                ++arr.failover_count;
+                peers_ok = false;
+                break;
+            }
+            data_ptrs[data_idx++] = slot;
+        }
+        if (!peers_ok || !Raid5ComputeParity(data_ptrs, data_idx, ss, parity_buf))
+        {
+            rc = -1;
+            break;
+        }
+
+        u32 wrote_ok = 0u;
+        if (arr.member_health[loc.data_member] == RaidMemberHealth::Online)
+        {
+            if (BlockDeviceWrite(arr.member_handles[loc.data_member], loc.member_lba, 1u, new_data) == 0)
+            {
+                ++wrote_ok;
+            }
+            else
+            {
+                arr.member_health[loc.data_member] = RaidMemberHealth::Faulted;
+                ++arr.failover_count;
+            }
+        }
+        if (arr.member_health[loc.parity_member] == RaidMemberHealth::Online)
+        {
+            if (BlockDeviceWrite(arr.member_handles[loc.parity_member], loc.member_lba, 1u, parity_buf) == 0)
+            {
+                ++wrote_ok;
+            }
+            else
+            {
+                arr.member_health[loc.parity_member] = RaidMemberHealth::Faulted;
+                ++arr.failover_count;
+            }
+        }
+        if (wrote_ok == 0u)
+        {
+            rc = -1;
+            break;
+        }
+    }
+
+    mm::KFree(stripe_buf);
+    return rc;
+}
+
 i32 RaidBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     if (cookie == nullptr || buf == nullptr || count == 0u)
@@ -260,6 +421,10 @@ i32 RaidBlockRead(void* cookie, u64 lba, u32 count, void* buf)
         return -1;
     }
 
+    if (arr.level == RaidLevel::Raid5)
+    {
+        return RaidExecuteRaid5Read(arr, lba, count, buf);
+    }
     if (arr.level != RaidLevel::Raid1)
     {
         return RaidExecuteStripedOrLinear(arr, RaidIoOp::Read, lba, count, buf);
@@ -310,6 +475,10 @@ i32 RaidBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
         return -1;
     }
 
+    if (arr.level == RaidLevel::Raid5)
+    {
+        return RaidExecuteRaid5Write(arr, lba, count, buf);
+    }
     if (arr.level != RaidLevel::Raid1)
     {
         return RaidExecuteStripedOrLinear(arr, RaidIoOp::Write, lba, count, const_cast<void*>(buf));
@@ -359,6 +528,28 @@ i32 RaidBlockFlush(void* cookie)
         return -1;
     }
 
+    if (arr.level == RaidLevel::Raid5)
+    {
+        u32 flushed = 0u;
+        for (u32 m = 0u; m < arr.member_count; ++m)
+        {
+            if (arr.member_health[m] != RaidMemberHealth::Online &&
+                arr.member_health[m] != RaidMemberHealth::Rebuilding)
+            {
+                continue;
+            }
+            if (BlockDeviceFlush(arr.member_handles[m]) == 0)
+            {
+                ++flushed;
+            }
+            else
+            {
+                arr.member_health[m] = RaidMemberHealth::Faulted;
+                ++arr.failover_count;
+            }
+        }
+        return (flushed >= arr.member_count - 1u) ? 0 : -1;
+    }
     if (arr.level != RaidLevel::Raid1)
     {
         for (u32 m = 0u; m < arr.member_count; ++m)
@@ -417,6 +608,12 @@ i32 RaidBlockDiscard(void* cookie, u64 lba, u32 count)
         return -1;
     }
 
+    if (arr.level == RaidLevel::Raid5)
+    {
+        // Refuse blind per-member discard on RAID-5 because unmapping data
+        // sectors without recomputing parity corrupts stripe XOR consistency.
+        return -1;
+    }
     if (arr.level != RaidLevel::Raid1)
     {
         return RaidExecuteStripedOrLinear(arr, RaidIoOp::Discard, lba, count, nullptr);
@@ -472,7 +669,11 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
     {
         return kRaidInvalidArray;
     }
-    if (cfg.level == RaidLevel::Raid0 && cfg.chunk_sectors == 0u)
+    if (cfg.level == RaidLevel::Raid5 && cfg.member_count < 3u)
+    {
+        return kRaidInvalidArray;
+    }
+    if ((cfg.level == RaidLevel::Raid0 || cfg.level == RaidLevel::Raid5) && cfg.chunk_sectors == 0u)
     {
         return kRaidInvalidArray;
     }
@@ -567,7 +768,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
         arr.block_handle = kRaidInvalidBlockHandle;
         arr.level = cfg.level;
         arr.sector_size = common_ss;
-        arr.chunk_sectors = (cfg.level == RaidLevel::Raid0) ? cfg.chunk_sectors : 0u;
+        arr.chunk_sectors = (cfg.level == RaidLevel::Raid0 || cfg.level == RaidLevel::Raid5) ? cfg.chunk_sectors : 0u;
         arr.array_sectors = array_sectors;
         arr.generation = 1u;
         arr.member_count = cfg.member_count;
@@ -836,6 +1037,89 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
     core::LogWith2Values(core::LogLevel::Info, "drivers/raid", "RAID-1 online rebuild complete", "member", member_idx,
                          "generation", arr.generation);
     return true;
+}
+
+bool RaidVerifyArrayParity(u32 array_id, u64 lba, u32 count)
+{
+    if (array_id >= kRaidMaxArrays || count == 0u)
+    {
+        return false;
+    }
+    RaidArray& arr = g_arrays[array_id];
+    RaidLockScope guard(arr.lock);
+    if (!arr.active || (arr.level != RaidLevel::Raid1 && arr.level != RaidLevel::Raid5))
+    {
+        return false;
+    }
+    if (lba >= arr.array_sectors || static_cast<u64>(count) > (arr.array_sectors - lba))
+    {
+        return false;
+    }
+
+    const u32 ss = arr.sector_size;
+    auto* stripe_buf = static_cast<u8*>(mm::KMalloc(static_cast<u64>(arr.member_count) * static_cast<u64>(ss)));
+    if (stripe_buf == nullptr)
+    {
+        return false;
+    }
+
+    bool ok = true;
+    for (u32 s = 0u; s < count && ok; ++s)
+    {
+        const u8* ptrs[kRaidMaxMembers] = {};
+        if (arr.level == RaidLevel::Raid1)
+        {
+            for (u32 m = 0u; m < arr.member_count; ++m)
+            {
+                if (arr.member_health[m] != RaidMemberHealth::Online)
+                {
+                    continue;
+                }
+                u8* slot = stripe_buf + static_cast<u64>(m) * static_cast<u64>(ss);
+                if (BlockDeviceRead(arr.member_handles[m], lba + s, 1u, slot) != 0)
+                {
+                    ok = false;
+                    break;
+                }
+                ptrs[m] = slot;
+            }
+            if (ok && !Raid1VerifyMirrorConsistency(ptrs, arr.member_health, arr.member_count, ss))
+            {
+                ok = false;
+            }
+        }
+        else
+        {
+            Raid5StripeLocation loc{};
+            if (!Raid5LocateSector(arr.member_count, arr.chunk_sectors, lba + s, &loc))
+            {
+                ok = false;
+                break;
+            }
+            for (u32 m = 0u; m < arr.member_count; ++m)
+            {
+                if (arr.member_health[m] != RaidMemberHealth::Online)
+                {
+                    ok = false;
+                    break;
+                }
+                u8* slot = stripe_buf + static_cast<u64>(m) * static_cast<u64>(ss);
+                if (BlockDeviceRead(arr.member_handles[m], loc.member_lba, 1u, slot) != 0)
+                {
+                    ok = false;
+                    break;
+                }
+                ptrs[m] = slot;
+            }
+            if (ok && !Raid5VerifyStripeParity(ptrs, arr.member_count, ss))
+            {
+                ok = false;
+            }
+        }
+    }
+
+    mm::KFree(stripe_buf);
+    return ok;
 }
 
 void RaidSelfTest()

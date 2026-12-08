@@ -20,6 +20,72 @@ namespace duetos::drivers::gpu
 namespace
 {
 
+struct CachedConnectorSignalPlan
+{
+    u32 topology_generation = 0u;
+    DisplayConnectorSignalPlan plan{};
+};
+
+CachedConnectorSignalPlan g_connector_signal_plans[kDisplayMaxConnectors]{};
+
+DisplayConnectorSignalPlan BuildConnectorSignalPlan(const DisplayConnector& conn, u32 connector_idx, u64 last_hpd_ms)
+{
+    DisplayConnectorSignalPlan plan{};
+    if (!conn.registered || conn.state != DisplayConnectionState::Connected)
+        return plan;
+
+    const DisplayConnectorTiming& timing = conn.active_mode.valid ? conn.active_mode : conn.preferred_mode;
+    plan.connector_idx = connector_idx;
+    plan.connector_kind = conn.kind;
+    plan.ddi_port = conn.ddi_port;
+    plan.edid_valid = conn.edid_valid;
+    plan.last_hpd_ms = last_hpd_ms;
+    plan.timing = timing;
+
+    if (!timing.valid || timing.width == 0u || timing.height == 0u)
+        return plan;
+
+    switch (conn.kind)
+    {
+    case DisplayConnectorKind::Edp:
+    case DisplayConnectorKind::DisplayPort:
+        plan.signal_kind = DisplaySignalKind::DisplayPort;
+        plan.dp_plan =
+            intel::PlanIntelDpLinkForTiming(timing.dtd, /*bpc=*/8u, intel::DpLinkRate::Hbr3, /*max_lanes=*/4u);
+        plan.valid = plan.dp_plan.valid;
+        break;
+    case DisplayConnectorKind::Hdmi:
+        plan.signal_kind = DisplaySignalKind::Hdmi;
+        plan.hdmi_tmds = intel::ComputeIntelHdmiTmdsClock(timing.dtd.pixel_clock_khz, /*bpc=*/8u);
+        plan.hdmi_avi_cfg = intel::PlanIntelHdmiAviConfigForTiming(timing.dtd);
+        plan.hdmi_avi = intel::EncodeHdmiAviInfoFrame(plan.hdmi_avi_cfg);
+        plan.valid = plan.hdmi_tmds.valid && intel::VerifyHdmiAviInfoFrameChecksum(plan.hdmi_avi);
+        break;
+    case DisplayConnectorKind::Virtual:
+        plan.signal_kind = DisplaySignalKind::Virtual;
+        plan.valid = true;
+        break;
+    case DisplayConnectorKind::None:
+        break;
+    }
+    return plan;
+}
+
+void RefreshConnectorSignalPlan(const DisplayTopologyManager& mgr, u32 connector_idx, u64 hpd_ms, bool update_hpd_ms)
+{
+    if (connector_idx >= kDisplayMaxConnectors)
+        return;
+    const DisplayConnector* conn = DisplayTopologyGetConnector(mgr, connector_idx);
+    if (conn == nullptr || conn->state != DisplayConnectionState::Connected)
+    {
+        g_connector_signal_plans[connector_idx] = CachedConnectorSignalPlan{};
+        return;
+    }
+    const u64 stamp_ms = update_hpd_ms ? hpd_ms : g_connector_signal_plans[connector_idx].plan.last_hpd_ms;
+    g_connector_signal_plans[connector_idx].plan = BuildConnectorSignalPlan(*conn, connector_idx, stamp_ms);
+    g_connector_signal_plans[connector_idx].topology_generation = mgr.generation;
+}
+
 // Ensure the global connector topology reflects a live virtio-gpu / firmware
 // virtual scanout whenever no physical connectors have been registered yet.
 void SyncVirtualConnectorFromScanout()
@@ -45,6 +111,7 @@ void SyncVirtualConnectorFromScanout()
         (void)DisplayTopologyNotifyHpd(&mgr, idx, true, 0ull);
         (void)DisplayTopologySetConnectorMode(&mgr, idx, static_cast<u16>(w), static_cast<u16>(h),
                                               kDisplayFallbackRefreshMhz);
+        RefreshConnectorSignalPlan(mgr, idx, 0ull, /*update_hpd_ms=*/true);
     }
     mgr.debounce_ms = prev_debounce;
 }
@@ -93,7 +160,14 @@ bool DisplaySetMode(u32 width, u32 height)
 
     const auto& cur = VirtioGpuScanoutInfo();
     if (cur.width == width && cur.height == height)
+    {
+        SyncVirtualConnectorFromScanout();
+        DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+        const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+        if (primary != kDisplayInvalidConnector && width <= 0xFFFFu && height <= 0xFFFFu)
+            RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
         return true; // already there
+    }
 
     // 1) virtio-gpu: tear the old resource + backing down, build a new
     //    resource/backing/scanout at the requested geometry. The reset
@@ -154,6 +228,7 @@ bool DisplaySetMode(u32 width, u32 height)
     {
         (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
                                               kDisplayFallbackRefreshMhz);
+        RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
     }
 
     arch::SerialWrite("[modeset] resolution changed to ");
@@ -203,6 +278,75 @@ bool DisplayQueryConnectorModes(u32 connector_idx, DisplayMode* out_modes, u32 c
 {
     SyncVirtualConnectorFromScanout();
     return DisplayBuildConnectorModeList(DisplayTopologyGlobal(), connector_idx, out_modes, cap, out_count);
+}
+
+u32 DisplayRegisterPhysicalConnector(DisplayConnectorKind kind, u8 ddi_port, const char* name)
+{
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const u32 idx = DisplayTopologyRegisterConnector(&mgr, kind, ddi_port, name);
+    if (idx != kDisplayInvalidConnector && idx < kDisplayMaxConnectors)
+        g_connector_signal_plans[idx] = CachedConnectorSignalPlan{};
+    return idx;
+}
+
+bool DisplayHandleHotplugEvent(u32 connector_idx, bool connected, const u8* edid_bytes, u32 edid_len, u64 now_ms)
+{
+    DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    if (connector_idx >= kDisplayMaxConnectors || !mgr.connectors[connector_idx].registered)
+        return false;
+
+    const u32 prev_debounce = mgr.debounce_ms;
+    mgr.debounce_ms = 0u;
+    (void)DisplayTopologyNotifyHpd(&mgr, connector_idx, connected, now_ms);
+    mgr.debounce_ms = prev_debounce;
+
+    if (connected)
+    {
+        (void)DisplayTopologyApplyEdid(&mgr, connector_idx, edid_bytes, edid_len);
+        RefreshConnectorSignalPlan(mgr, connector_idx, now_ms, /*update_hpd_ms=*/true);
+    }
+    else
+    {
+        g_connector_signal_plans[connector_idx] = CachedConnectorSignalPlan{};
+        const u32 new_primary = DisplayTopologyGetSnapshot(mgr).primary_index;
+        if (new_primary != kDisplayInvalidConnector)
+            RefreshConnectorSignalPlan(mgr, new_primary, 0ull, /*update_hpd_ms=*/false);
+    }
+    return true;
+}
+
+bool DisplayGetConnectorSignalPlan(u32 connector_idx, DisplayConnectorSignalPlan* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = DisplayConnectorSignalPlan{};
+    if (connector_idx >= kDisplayMaxConnectors)
+        return false;
+
+    SyncVirtualConnectorFromScanout();
+    const DisplayTopologyManager& mgr = DisplayTopologyGlobal();
+    const DisplayConnector* conn = DisplayTopologyGetConnector(mgr, connector_idx);
+    if (conn == nullptr || conn->state != DisplayConnectionState::Connected)
+    {
+        g_connector_signal_plans[connector_idx] = CachedConnectorSignalPlan{};
+        return false;
+    }
+
+    CachedConnectorSignalPlan& cached = g_connector_signal_plans[connector_idx];
+    if (cached.topology_generation != mgr.generation || !cached.plan.valid || cached.plan.connector_kind != conn->kind)
+    {
+        RefreshConnectorSignalPlan(mgr, connector_idx, 0ull, /*update_hpd_ms=*/false);
+    }
+
+    *out = cached.plan;
+    return out->valid;
+}
+
+void DisplayResetTopology(u32 debounce_ms)
+{
+    DisplayTopologyInit(&DisplayTopologyGlobal(), debounce_ms);
+    for (u32 i = 0u; i < kDisplayMaxConnectors; ++i)
+        g_connector_signal_plans[i] = CachedConnectorSignalPlan{};
 }
 
 } // namespace duetos::drivers::gpu

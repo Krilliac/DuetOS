@@ -31,6 +31,12 @@ inline constexpr u32 kGucCtbMaxMsgDwords = kGucCtbHeaderDwords + kGucCtbMaxPaylo
 inline constexpr u32 kGucMaxPendingFences = 32u;
 inline constexpr u32 kGucMaxContextId = 65535u;
 inline constexpr u32 kGucPageBytes = 4096u;
+inline constexpr u32 kGucDefaultH2gRingDwords = 1024u; // 4 KiB H2G CTB ring
+inline constexpr u32 kGucDefaultG2hRingDwords = 1024u; // 4 KiB G2H CTB ring
+inline constexpr u32 kGucDefaultLrcRingBytes = 16384u; // 16 KiB per-context ring
+inline constexpr u64 kGucDefaultLrcaBaseGgtt = 0x00100000ull;
+inline constexpr u64 kGucDefaultRingBaseGgtt = 0x08000000ull;
+inline constexpr u32 kGucLrcSlotStrideBytes = 16u * kGucPageBytes;
 
 // CTB descriptor status bits (shared between Host and GuC).
 inline constexpr u32 kGucCtbStatusOk = 0u;
@@ -307,6 +313,8 @@ inline constexpr u64 kGucLrcDescAddrMask = 0x00000000FFFFF000ull;
 
 bool GucLrcValidate(u16 device_id, const GucLrcDescriptor& desc);
 u64 GucEncodeLrcDesc64(u16 device_id, const GucLrcDescriptor& desc);
+bool GucBuildLrcTemplate(u16 device_id, u32 context_id, GucEngineClass engine_class, u8 engine_instance,
+                         bool privileged, GucLrcDescriptor* out_lrc, u64* out_desc64);
 
 // ---- GuC H2G Action Encoders & Decoders ---------------------------
 

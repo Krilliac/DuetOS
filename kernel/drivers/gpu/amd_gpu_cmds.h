@@ -80,6 +80,34 @@ constexpr WriteDataPacket EncodeWriteData(u64 dst, u32 value)
              static_cast<u32>((dst >> 32u) & 0xFFFFFFFFu), value}};
 }
 
+/// Alias matching the `EncodePm4*` naming convention for PM4 Type-3 WRITE_DATA.
+constexpr WriteDataPacket EncodePm4WriteData(u64 dst, u32 value)
+{
+    return EncodeWriteData(dst, value);
+}
+
+/// Map PCI ASIC classification (`AmdAsicGen`) to the IP Discovery generation enum.
+constexpr AmdIpGfxGen AmdIpGfxGenFromAsicGen(AmdAsicGen asic)
+{
+    switch (asic)
+    {
+    case AmdAsicGen::Gfx9:
+        return AmdIpGfxGen::Gfx9;
+    case AmdAsicGen::Gfx10:
+        return AmdIpGfxGen::Gfx10;
+    case AmdAsicGen::Gfx10_3:
+        return AmdIpGfxGen::Gfx10_3;
+    case AmdAsicGen::Gfx11:
+        return AmdIpGfxGen::Gfx11;
+    case AmdAsicGen::Gfx12:
+        return AmdIpGfxGen::Gfx12;
+    case AmdAsicGen::PreGfx9:
+    case AmdAsicGen::Unknown:
+    default:
+        return AmdIpGfxGen::Unknown;
+    }
+}
+
 // =========================================================================
 // PM4 NOP
 // =========================================================================
@@ -447,11 +475,19 @@ class AmdPm4RingBuffer
     }
 
     bool IsInitialized() const { return m_buf != nullptr && m_size_dwords != 0u; }
+    u32* Data() const { return m_buf; }
     u32 SizeDwords() const { return m_size_dwords; }
     u32 RingMask() const { return m_ring_mask; }
     u32 Wptr() const { return m_wptr; }
     u32 Rptr() const { return m_rptr; }
     u32 WrapPadDwords() const { return m_wrap_pad_dwords; }
+
+    void SetWptr(u32 new_wptr)
+    {
+        if (!IsInitialized())
+            return;
+        m_wptr = new_wptr & m_ring_mask;
+    }
 
     void SetRptr(u32 new_rptr)
     {
@@ -591,6 +627,9 @@ class AmdPm4RingBuffer
     u32 m_wrap_pad_dwords = 0u;
 };
 
+/// Concise alias for the wrap-safe PM4 Type-3 ring buffer emitter.
+using Pm4RingBuffer = AmdPm4RingBuffer;
+
 // =========================================================================
 // SDMA v5 / v6 Packet Encoders (GFX10 / GFX10.3 SDMA v5; GFX11 / GFX12 SDMA v6+)
 // =========================================================================
@@ -600,6 +639,13 @@ enum class AmdSdmaVersion : u8
     V5 = 5, // SDMA 5.0 / 5.2 (GFX10 / GFX10.3): 22-bit byte count (max 4 MiB)
     V6 = 6, // SDMA 6.0+ (GFX11 / GFX12): 30-bit byte count (max 1 GiB)
 };
+
+/// Select SDMA packet format version from ASIC generation.
+/// GFX11/GFX12 use SDMA v6+ (30-bit count); GFX9/GFX10/GFX10.3 use SDMA v5 (22-bit count).
+constexpr AmdSdmaVersion AmdSdmaVersionForAsic(AmdAsicGen asic)
+{
+    return (asic == AmdAsicGen::Gfx11 || asic == AmdAsicGen::Gfx12) ? AmdSdmaVersion::V6 : AmdSdmaVersion::V5;
+}
 
 // SDMA packet opcodes (shared across SDMA v5 and v6+).
 inline constexpr u8 kSdmaOpNop = 0x00u;

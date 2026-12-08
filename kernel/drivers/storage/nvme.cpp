@@ -34,6 +34,7 @@
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "core/init.h"
 #include "core/panic.h"
 #include "debug/probes.h"
@@ -99,19 +100,6 @@ constexpr u8 kAdminOpSetFeatures = 0x09;
 constexpr u8 kIoOpFlush = 0x00;
 constexpr u8 kIoOpWrite = 0x01;
 constexpr u8 kIoOpRead = 0x02;
-constexpr u8 kIoOpDatasetManagement = 0x09;
-
-// DSM range descriptor: 16 bytes per range, little-endian. NVMe Base Spec §5.5.1.
-struct DsmRange
-{
-    u32 context_attrs; // Access freq / latency hints — leave 0.
-    u32 length_in_lbs; // Range length in logical blocks.
-    u64 starting_lba;  // 64-bit LBA.
-};
-static_assert(sizeof(DsmRange) == 16, "NVMe DSM range descriptor must be 16 bytes");
-
-// DSM Attribute bits in CDW11. AD = Attribute - Deallocate (TRIM hint).
-constexpr u32 kDsmAttrDeallocate = 1U << 2;
 
 // Queue sizing caps. One 4 KiB page per SQ (64 x 64 B) and CQ (256 x 16 B).
 constexpr u32 kAdminQueueEntriesCap = 8;
@@ -809,7 +797,7 @@ bool IdentifyController(Controller& ctrl)
             }
 
             // Look up real-hardware NVMe quirks by PCI VID/DID + model string.
-            ctrl.quirks = NvmeLookupQuirks(ctrl.pci_vendor_id, ctrl.pci_device_id, ctrl.id_caps.model);
+            ctrl.quirks = NvmeLookupQuirk(ctrl.pci_vendor_id, ctrl.pci_device_id, ctrl.id_caps.model);
             if (ctrl.quirks.matched)
             {
                 core::LogWithString(core::LogLevel::Info, "drivers/nvme", "quirk profile matched", "drive",
@@ -818,6 +806,12 @@ bool IdentifyController(Controller& ctrl)
                                      "max_qd", ctrl.quirks.max_queue_depth);
                 ctrl.io_queue_entries =
                     NvmeApplyQueueDepthQuirk(kIoQueueEntriesCap, ctrl.max_queue_entries, ctrl.quirks);
+            }
+            if (ctrl.id_caps.hmb_supported)
+            {
+                const u64 rec_hmb = NvmeHmbRecommendedBytes(ctrl.id_caps, ctrl.quirks);
+                core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "  HMB recommended bytes (0=disabled)",
+                                   rec_hmb);
             }
         }
     }
@@ -936,7 +930,7 @@ u32 IdentifyActiveNamespaceList(Controller& ctrl, u32* out_nsids, u32 cap)
     if (SubmitAndWait(ctrl, ctrl.admin, e))
     {
         const u8* bytes = static_cast<const u8*>(mm::PhysToVirt(buf));
-        found = NvmeParseActiveNamespaceList(bytes, out_nsids, cap);
+        found = NvmeParseActiveNsList(bytes, static_cast<usize>(mm::kPageSize), out_nsids, cap);
     }
     mm::FreeFrame(buf);
     return found;
@@ -1193,7 +1187,7 @@ bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out
 
 i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
 {
-    if (write && !NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (write && !NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return -1;
     }
@@ -1288,7 +1282,7 @@ i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 i32 NvmeBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockWrite", "lba", lba, "count", count);
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return -1;
     }
@@ -1304,7 +1298,7 @@ i32 NvmeBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 i32 NvmeBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/nvme", "NvmeBlockFlush");
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return 0;
     }
@@ -1330,10 +1324,59 @@ i32 NvmeBlockFlush(void* cookie)
     return 0;
 }
 
+bool SubmitDsmTrimInternal(Controller& ctrl, const NvmeNamespaceDesc& ns, const NvmeDsmRange* ranges, u32 range_count)
+{
+    const bool no_disk_write = NvmeNoDiskWriteEnabled();
+    if (!NvmeWriteMutationAllowed(no_disk_write))
+    {
+        return false;
+    }
+    if (!__atomic_load_n(&ctrl.online, __ATOMIC_SEQ_CST))
+    {
+        return false;
+    }
+    if (!NvmeValidateDsmRanges(ranges, range_count, ns.sector_count))
+    {
+        return false;
+    }
+
+    const mm::PhysAddr range_phys = AllocZeroedPage();
+    if (range_phys == 0)
+    {
+        KLOG_ERROR("drivers/nvme", "DSM range page allocation failed");
+        return false;
+    }
+
+    auto* range_buf = static_cast<u8*>(mm::PhysToVirt(range_phys));
+    usize wire_bytes = 0u;
+    NvmeDsmCommand dsm_cmd{};
+    if (!NvmeFormatDsmRanges(ranges, range_count, ns.sector_count, no_disk_write, /*read_only=*/false, range_buf,
+                             static_cast<usize>(mm::kPageSize), &wire_bytes) ||
+        wire_bytes != static_cast<usize>(range_count) * static_cast<usize>(kNvmeDsmRangeWireBytes) ||
+        !NvmeBuildDsmTrimCommand(ns.nsid, ns.sector_count, ranges, range_count, range_phys, no_disk_write,
+                                 /*read_only=*/false, &dsm_cmd))
+    {
+        mm::FreeFrame(range_phys);
+        return false;
+    }
+
+    SqEntry e{};
+    e.cdw0 = dsm_cmd.cdw0;
+    e.nsid = dsm_cmd.nsid;
+    e.prp1 = dsm_cmd.prp1;
+    e.prp2 = dsm_cmd.prp2;
+    e.cdw10 = dsm_cmd.cdw10;
+    e.cdw11 = dsm_cmd.cdw11;
+
+    const bool ok = SubmitAndWait(ctrl, ctrl.io, e);
+    mm::FreeFrame(range_phys);
+    return ok;
+}
+
 i32 NvmeBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/nvme", "NvmeBlockDiscard", "lba", lba, "count", count);
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return -1;
     }
@@ -1348,38 +1391,8 @@ i32 NvmeBlockDiscard(void* cookie, u64 lba, u32 count)
     {
         return -1;
     }
-    if (!__atomic_load_n(&ctrl->online, __ATOMIC_SEQ_CST))
-    {
-        return -1;
-    }
-    const u64 last = lba + (count - 1u);
-    if (last < lba || last >= ns.sector_count)
-    {
-        return -1;
-    }
-
-    const mm::PhysAddr range_phys = AllocZeroedPage();
-    if (range_phys == 0)
-    {
-        KLOG_ERROR("drivers/nvme", "DSM range page allocation failed");
-        return -1;
-    }
-    auto* ranges = static_cast<DsmRange*>(mm::PhysToVirt(range_phys));
-    ranges[0].context_attrs = 0;
-    ranges[0].length_in_lbs = count;
-    ranges[0].starting_lba = lba;
-
-    SqEntry e{};
-    e.cdw0 = kIoOpDatasetManagement;
-    e.nsid = ns.nsid;
-    e.prp1 = range_phys;
-    e.prp2 = 0;
-    e.cdw10 = 0;
-    e.cdw11 = kDsmAttrDeallocate;
-
-    const bool ok = SubmitAndWait(*ctrl, ctrl->io, e);
-    mm::FreeFrame(range_phys);
-    return ok ? 0 : -1;
+    const NvmeDsmRange range{0u, count, lba};
+    return SubmitDsmTrimInternal(*ctrl, ns, &range, 1u) ? 0 : -1;
 }
 
 constinit bool g_panic_last_ok = false;
@@ -1729,7 +1742,7 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     PanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return 0;
     }
@@ -2298,7 +2311,7 @@ void NvmeSetNoDiskWrite(bool enable)
 
 bool NvmeNoDiskWriteEnabled()
 {
-    return __atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE) || ::duetos::core::BootNoDiskWrite();
 }
 
 bool NvmeAvailable()
@@ -2412,6 +2425,26 @@ bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out)
     return ReadSmartLogInternal(g_ctrls[ctrl_idx], out);
 }
 
+bool NvmeSubmitDsmTrim(u32 ctrl_idx, u32 ns_idx, const NvmeDsmRange* ranges, u32 range_count)
+{
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
+    {
+        return false;
+    }
+    if (!NvmeControllerOnline(ctrl_idx) || ns_idx >= g_ctrls[ctrl_idx].ns_count || ns_idx >= kNvmeMaxNamespaces)
+    {
+        return false;
+    }
+    NvmeIoFlightScope flight;
+    Controller& ctrl = g_ctrls[ctrl_idx];
+    const NvmeNamespaceDesc& ns = ctrl.namespaces[ns_idx];
+    if (!ns.active || ns.nsid == 0u || ns.sector_count == 0u)
+    {
+        return false;
+    }
+    return SubmitDsmTrimInternal(ctrl, ns, ranges, range_count);
+}
+
 u64 NvmeDumpReservedLba()
 {
     if (!NvmeAvailable())
@@ -2434,7 +2467,7 @@ u64 NvmeDumpReservedLba()
 
 bool NvmePanicWriteDump(const u8* bytes, u64 len)
 {
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         g_panic_last_ok = false;
         g_panic_last_bytes = 0;
@@ -2471,7 +2504,7 @@ u64 NvmeFixJournalReservedLba()
 
 bool NvmePanicWriteFixJournal(const u8* bytes, u64 len)
 {
-    if (!NvmeWriteMutationAllowed(__atomic_load_n(&g_nvme_no_disk_write, __ATOMIC_ACQUIRE)))
+    if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return false;
     }

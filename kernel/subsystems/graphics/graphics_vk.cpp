@@ -1717,14 +1717,16 @@ void VkDestroyImage(VkDevice dev, VkImage img)
         return;
     const u64 caller = CurrentOwnerPid();
     u16* depth_to_free = nullptr;
+    u8* stencil_to_free = nullptr;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         const u32 slot = SlotOf(img, kImageBase);
         if (PoolIsLiveForCaller(g_image_pool, slot, caller))
         {
-            // Detach the keyed depth entry BEFORE freeing the image slot
-            // so a concurrently recycled slot can never alias this buffer.
+            // Detach keyed depth & stencil entries BEFORE freeing the image
+            // slot so a concurrently recycled slot can never alias them.
             depth_to_free = DepthSurfaceDetachLocked(img);
+            stencil_to_free = StencilSurfaceDetachLocked(img);
             g_image_data[slot] = ImageRecord{};
             (void)PoolFree(g_image_pool, slot);
         }
@@ -1732,6 +1734,8 @@ void VkDestroyImage(VkDevice dev, VkImage img)
     }
     if (depth_to_free != nullptr)
         mm::KFree(depth_to_free);
+    if (stencil_to_free != nullptr)
+        mm::KFree(stencil_to_free);
 }
 
 VkResult VkBindImageMemory(VkDevice dev, VkImage img, VkDeviceMemory mem, u64 offset)
@@ -4084,6 +4088,8 @@ u32 VkReapByOwner(u64 pid)
 
     u16* detached_depths[kMaxDepthSurfaces]{};
     u32 detached_depth_count = 0;
+    u8* detached_stencils[kMaxDepthSurfaces]{};
+    u32 detached_stencil_count = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
 
@@ -4100,6 +4106,9 @@ u32 VkReapByOwner(u64 pid)
                         u16* d = DepthSurfaceDetachLocked(sc.images[i]);
                         if (d != nullptr && detached_depth_count < kMaxDepthSurfaces)
                             detached_depths[detached_depth_count++] = d;
+                        u8* st = StencilSurfaceDetachLocked(sc.images[i]);
+                        if (st != nullptr && detached_stencil_count < kMaxDepthSurfaces)
+                            detached_stencils[detached_stencil_count++] = st;
                         g_image_data[islot] = ImageRecord{};
                         if (PoolFree(g_image_pool, islot))
                             ++reaped;
@@ -4118,9 +4127,13 @@ u32 VkReapByOwner(u64 pid)
         {
             if (PoolIsLive(g_image_pool, s) && g_image_pool.owner_pid[s] == pid)
             {
-                u16* d = DepthSurfaceDetachLocked(HandleFor(kImageBase, s));
+                const VkImage img_h = HandleFor(kImageBase, s);
+                u16* d = DepthSurfaceDetachLocked(img_h);
                 if (d != nullptr && detached_depth_count < kMaxDepthSurfaces)
                     detached_depths[detached_depth_count++] = d;
+                u8* st = StencilSurfaceDetachLocked(img_h);
+                if (st != nullptr && detached_stencil_count < kMaxDepthSurfaces)
+                    detached_stencils[detached_stencil_count++] = st;
             }
         }
         reap_zero_pool(g_image_pool, g_image_data);
@@ -4170,6 +4183,8 @@ u32 VkReapByOwner(u64 pid)
 
     for (u32 i = 0; i < detached_depth_count; ++i)
         mm::KFree(detached_depths[i]);
+    for (u32 i = 0; i < detached_stencil_count; ++i)
+        mm::KFree(detached_stencils[i]);
     // iteratively outside g_vk_lock to avoid kPoolCapacity-sized stack frames.
     for (u32 s = 0; s < kPoolCapacity;)
     {

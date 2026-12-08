@@ -983,6 +983,7 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     // reset caught signal dispositions and clear_child_tid, tear down old AS mappings.
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
+    LinuxMsealReleaseProcess(caller->pid);
     LinuxClearChildTidForExec(sched::CurrentTaskId());
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
@@ -1274,7 +1275,15 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoNanosleep(frame->rdi, frame->rsi);
         break;
     case kSysMprotect:
-        rv = DoMprotect(frame->rdi, frame->rsi, frame->rdx);
+        if (const auto* cp = core::CurrentProcess();
+            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
+        {
+            rv = kEPERM;
+        }
+        else
+        {
+            rv = DoMprotect(frame->rdi, frame->rsi, frame->rdx);
+        }
         break;
     case kSysPread:
         rv = DoPread64(frame->rdi, frame->rsi, frame->rdx, static_cast<i64>(frame->r10));
@@ -1319,7 +1328,7 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoRtSigreturn(frame);
         break;
     case kSysSigaltstack:
-        rv = DoSigaltstack(frame->rdi, frame->rsi);
+        rv = DoSigaltstack(frame->rdi, frame->rsi, frame->rsp);
         break;
     case kSysSchedYield:
         rv = DoSchedYield();
@@ -1389,8 +1398,16 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
     case kSysMunmap:
-        (void)fs::IoUringUnmapRange(core::CurrentProcess(), frame->rdi, frame->rsi);
-        rv = DoMunmap(frame->rdi, frame->rsi);
+        if (const auto* cp = core::CurrentProcess();
+            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
+        {
+            rv = kEPERM;
+        }
+        else
+        {
+            (void)fs::IoUringUnmapRange(core::CurrentProcess(), frame->rdi, frame->rsi);
+            rv = DoMunmap(frame->rdi, frame->rsi);
+        }
         break;
     case kSysArchPrctl:
         rv = DoArchPrctl(frame->rdi, frame->rsi);
@@ -1413,7 +1430,15 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoPause();
         break;
     case kSysMremap:
-        rv = DoMremap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        if (const auto* cp = core::CurrentProcess();
+            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
+        {
+            rv = kEPERM;
+        }
+        else
+        {
+            rv = DoMremap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        }
         break;
     case kSysMsync:
         rv = DoMsync(frame->rdi, frame->rsi, frame->rdx);

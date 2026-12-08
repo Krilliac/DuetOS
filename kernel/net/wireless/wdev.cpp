@@ -1,7 +1,9 @@
 #include "net/wireless/wdev.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
+#include "net/wireless/mlme.h"
 #include "net/wireless/wifi_diag.h"
 #include "time/tick.h"
 
@@ -113,6 +115,27 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
     diag::RecordOk(diag::Layer::Wdev, "state-change", static_cast<u64>(prev), static_cast<u64>(s), wdev->wdev_id);
 }
 
+void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
+{
+    if (wdev == nullptr)
+        return;
+    const bool keep_fw_fail = preserve_failure_diag && (wdev->fw.state == FourWayState::Failed);
+    const u32 saved_mic_failures = wdev->fw.mic_failures;
+    SaeWipe(wdev->sae);
+    wdev->sae_active = false;
+    duetos::crypto::VolatileZero(wdev->sae_pmkid, sizeof(wdev->sae_pmkid));
+    wdev->sae_pmkid_valid = false;
+    FourWayWipe(wdev->fw);
+    if (keep_fw_fail)
+    {
+        wdev->fw.state = FourWayState::Failed;
+        wdev->fw.mic_failures = saved_mic_failures;
+    }
+    wdev->active_akm = EapolAkmSuite::None;
+    duetos::crypto::VolatileZero(wdev->active_rsn_ie, sizeof(wdev->active_rsn_ie));
+    wdev->active_rsn_ie_len = 0;
+}
+
 ::duetos::core::Result<void> WirelessDeliverBeacon(WirelessDevice* wdev, const WirelessFrameRx& f)
 {
     if (wdev == nullptr)
@@ -160,10 +183,7 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
     if (wdev == nullptr || f.frame == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     diag::RecordOk(diag::Layer::Mlme, "mgmt-rx", f.frame_len, f.channel, wdev->wdev_id);
-    // The MLME state machine reads from a deferred queue. v0
-    // wires the dispatcher into mlme.cpp; this delivery point
-    // just logs.
-    return ::duetos::core::Result<void>{};
+    return MlmeHandleMgmtFrame(wdev, f);
 }
 
 ::duetos::core::Result<void> WirelessDeliverEapol(WirelessDevice* wdev, const WirelessFrameRx& f)
@@ -178,6 +198,20 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
         KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "EAPOL incoming process failed",
                      static_cast<u64>(pr.error()));
         diag::RecordErr(diag::Layer::Eapol, "eapol-rx-err", static_cast<u32>(pr.error()), 0, 0, 0);
+        if (wdev->fw.state == FourWayState::Failed)
+        {
+            if (wdev->sae_active)
+            {
+                SaeWipe(wdev->sae);
+                wdev->sae_active = false;
+                duetos::crypto::VolatileZero(wdev->sae_pmkid, sizeof(wdev->sae_pmkid));
+                wdev->sae_pmkid_valid = false;
+                duetos::crypto::VolatileZero(wdev->fw.pmk, sizeof(wdev->fw.pmk));
+                duetos::crypto::VolatileZero(wdev->fw.ptk, sizeof(wdev->fw.ptk));
+                duetos::crypto::VolatileZero(wdev->fw.gtk, sizeof(wdev->fw.gtk));
+            }
+            WirelessSetState(wdev, WirelessOpState::Failed);
+        }
         return pr;
     }
 
@@ -190,11 +224,18 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
     {
         u8 m2[512];
         u32 m2_len = 0;
-        // Caller (MLME) is expected to have stashed an RSN IE for
-        // us to include. v0 builds the default WPA2-PSK RSN IE.
-        const u8 rsn[22] = {0x30, 0x14, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00,
-                            0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, 0x00, 0x00};
-        auto br = FourWayBuildOutgoing(wdev->fw, rsn, sizeof(rsn), m2, sizeof(m2), &m2_len);
+        u8 fallback_rsn[48] = {};
+        const u8* rsn_ptr = wdev->active_rsn_ie;
+        u32 rsn_len = wdev->active_rsn_ie_len;
+        if (rsn_len == 0)
+        {
+            rsn_len = (wdev->active_akm == EapolAkmSuite::Sae)
+                          ? MlmeBuildSaeRsnIe(wdev->sae_pmkid_valid ? wdev->sae_pmkid : nullptr, fallback_rsn,
+                                              static_cast<u32>(sizeof(fallback_rsn)))
+                          : MlmeBuildDefaultRsnIe(fallback_rsn, static_cast<u32>(sizeof(fallback_rsn)));
+            rsn_ptr = fallback_rsn;
+        }
+        auto br = FourWayBuildOutgoing(wdev->fw, rsn_ptr, rsn_len, m2, static_cast<u32>(sizeof(m2)), &m2_len);
         if (!br.has_value())
         {
             KLOG_ERROR_AV(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "M2 build failed",
@@ -227,6 +268,7 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
         if (wdev->ops.InstallKey != nullptr && wdev->fw.ptk_valid)
         {
             WirelessKeyInstallRequest k{};
+            duetos::crypto::ScopeWipe wipe_k{&k, sizeof(k)};
             CopyBytes(k.mac, wdev->connected_bssid, 6);
             CopyBytes(k.key, FourWayTk(wdev->fw), kTkBytes);
             k.key_len = kTkBytes;
@@ -248,6 +290,7 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
         if (wdev->fw.gtk_valid && wdev->ops.InstallKey != nullptr)
         {
             WirelessKeyInstallRequest gk{};
+            duetos::crypto::ScopeWipe wipe_gk{&gk, sizeof(gk)};
             for (u32 i = 0; i < 6; ++i)
                 gk.mac[i] = 0xFF;
             CopyBytes(gk.key, wdev->fw.gtk, wdev->fw.gtk_len);

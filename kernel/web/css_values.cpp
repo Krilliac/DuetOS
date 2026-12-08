@@ -832,4 +832,65 @@ bool ParseGridTrackList(const char* s, GridTrack* out, u32 cap, u32& countOut)
     return countOut > 0;
 }
 
+bool ParseGridLine(const char* s, GridLine& out)
+{
+    if (s == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    if (*s == '\0')
+    {
+        return false;
+    }
+    if (TokEq(s, "auto", false))
+    {
+        const char* q = s + 4;
+        while (IsSpace(*q))
+        {
+            ++q;
+        }
+        if (*q == '\0')
+        {
+            out = GridLine::AutoVal();
+            return true;
+        }
+        return false;
+    }
+    if (TokEq(s, "span", false) && (s[4] == '\0' || IsSpace(s[4])))
+    {
+        const char* q = s + 4;
+        while (IsSpace(*q))
+        {
+            ++q;
+        }
+        if (*q == '\0')
+        {
+            out = GridLine{GridLineKind::Span, 1};
+            return true;
+        }
+        i32 spanVal = 0;
+        if (!ParseStrictInt(q, spanVal) || spanVal <= 0)
+        {
+            return false;
+        }
+        if (spanVal > static_cast<i32>(kMaxGridTracks))
+        {
+            spanVal = static_cast<i32>(kMaxGridTracks);
+        }
+        out = GridLine{GridLineKind::Span, spanVal};
+        return true;
+    }
+    i32 lineVal = 0;
+    if (!ParseStrictInt(s, lineVal) || lineVal == 0)
+    {
+        return false;
+    }
+    out = GridLine{GridLineKind::Line, lineVal};
+    return true;
+}
+
 } // namespace duetos::web

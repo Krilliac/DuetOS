@@ -779,4 +779,331 @@ Status ContractFinishTeardown(ContractState* state)
     return Status::Ok;
 }
 
+const char* ChipProfileName(ChipProfile profile)
+{
+    switch (profile)
+    {
+    case ChipProfile::Mt7921:
+        return "mt7921";
+    case ChipProfile::Mt7922:
+        return "mt7922";
+    case ChipProfile::Mt7925:
+        return "mt7925";
+    default:
+        return "unknown";
+    }
+}
+
+Status GetChipProfileSpec(ChipProfile profile, ChipProfileSpec* out_spec)
+{
+    if (out_spec != nullptr)
+        *out_spec = {};
+    if (out_spec == nullptr)
+        return Status::InvalidArgument;
+
+    switch (profile)
+    {
+    case ChipProfile::Mt7921:
+        *out_spec = {
+            ChipProfile::Mt7921,
+            "mt7921",
+            kPciVendorId,
+            kPciDeviceId,
+            kPciDeviceIdMt7921Alt,
+            2u,
+            32u,
+            kMinimumBarBytes,
+            kRomPatchFirmwarePath,
+            kWifiRamFirmwarePath,
+            false,
+        };
+        return Status::Ok;
+    case ChipProfile::Mt7922:
+        *out_spec = {
+            ChipProfile::Mt7922,
+            "mt7922",
+            kPciVendorId,
+            kPciDeviceIdMt7922,
+            kPciDeviceIdMt7922Alt,
+            2u,
+            32u,
+            kMinimumBarBytes,
+            kMt7922RomPatchFirmwarePath,
+            kMt7922WifiRamFirmwarePath,
+            false,
+        };
+        return Status::Ok;
+    case ChipProfile::Mt7925:
+        *out_spec = {
+            ChipProfile::Mt7925,
+            "mt7925",
+            kPciVendorId,
+            kPciDeviceIdMt7925,
+            kPciDeviceIdMt7925Alt,
+            3u,
+            36u,
+            kMinimumBarBytesMt7925,
+            kMt7925RomPatchFirmwarePath,
+            kMt7925WifiRamFirmwarePath,
+            false,
+        };
+        return Status::Ok;
+    default:
+        return Status::InvalidArgument;
+    }
+}
+
+Status ValidateIdentityForProfile(ChipProfile profile, const PciIdentity& identity)
+{
+    ChipProfileSpec spec = {};
+    const Status spec_status = GetChipProfileSpec(profile, &spec);
+    if (spec_status != Status::Ok)
+        return spec_status;
+
+    if (!identity.subsystem_known)
+        return Status::WrongPciIdentity;
+
+    bool id_ok = false;
+    if (identity.vendor_id == spec.vendor_id &&
+        (identity.device_id == spec.primary_device_id || identity.device_id == spec.alternate_device_id))
+    {
+        id_ok = true;
+    }
+    else if (profile == ChipProfile::Mt7922 && identity.vendor_id == kPciVendorIdIttim &&
+             identity.device_id == kPciDeviceIdMt7922)
+    {
+        id_ok = true;
+    }
+
+    if (!id_ok)
+        return Status::WrongPciIdentity;
+    if (identity.base_class != kPciBaseClass || identity.subclass != kPciSubclass ||
+        identity.programming_interface != kPciProgrammingInterface)
+    {
+        return Status::WrongPciClass;
+    }
+    if (identity.revision_id != kRevisionId)
+        return Status::WrongPciRevision;
+    return Status::Ok;
+}
+
+Status ValidateBarForProfile(ChipProfile profile, const BarResource& bar)
+{
+    ChipProfileSpec spec = {};
+    const Status spec_status = GetChipProfileSpec(profile, &spec);
+    if (spec_status != Status::Ok)
+        return spec_status;
+
+    const u64 min_bar = spec.minimum_bar_bytes;
+    if (!bar.present || !bar.memory_space || !bar.is_64_bit || !bar.mapped_uncached || bar.index != kRequiredBarIndex ||
+        bar.physical_base == 0)
+    {
+        return Status::WrongBar;
+    }
+    if (bar.extent_bytes < min_bar || bar.mapped_bytes < min_bar)
+        return Status::BarTooSmall;
+    if (bar.mapped_bytes > bar.extent_bytes || (bar.physical_base & (min_bar - 1u)) != 0)
+        return Status::WrongBar;
+    if (AddOverflows(bar.physical_base, bar.extent_bytes - 1u))
+        return Status::AddressOverflow;
+    if ((bar.extent_bytes & (bar.extent_bytes - 1u)) != 0 || (bar.physical_base & (bar.extent_bytes - 1u)) != 0)
+        return Status::WrongBar;
+    return Status::Ok;
+}
+
+Status ValidateRingLayoutForProfile(ChipProfile profile, const RingLayout& layout, u64* ring_bytes)
+{
+    if (ring_bytes != nullptr)
+        *ring_bytes = 0;
+    if (ring_bytes == nullptr)
+        return Status::InvalidArgument;
+
+    ChipProfileSpec spec = {};
+    const Status spec_status = GetChipProfileSpec(profile, &spec);
+    if (spec_status != Status::Ok)
+        return spec_status;
+
+    const u64 expected_count = ExpectedRingCount(layout.kind);
+    if (expected_count == 0)
+        return Status::RingKindInvalid;
+    if (layout.descriptor_count != 0 && layout.descriptor_bytes > kU64Maximum / layout.descriptor_count)
+        return Status::RingByteCountOverflow;
+
+    const u64 bytes = layout.descriptor_count * layout.descriptor_bytes;
+    if (layout.descriptor_bytes != kDmaDescriptorBytes)
+        return Status::RingDescriptorInvalid;
+    if (layout.descriptor_count != expected_count)
+        return Status::RingCountInvalid;
+
+    const u64 dma_limit = (spec.dma_address_bits >= 36u) ? kWfdmaV3AddressSpaceBytes : kU32AddressSpaceBytes;
+    if (layout.descriptor_dma_base == 0 || (layout.descriptor_dma_base & (kDmaDescriptorBytes - 1u)) != 0 ||
+        AddOverflows(layout.descriptor_dma_base, bytes) || layout.descriptor_dma_base + bytes > dma_limit)
+    {
+        return Status::RingDmaAddressInvalid;
+    }
+
+    *ring_bytes = bytes;
+    return Status::Ok;
+}
+
+Status ExtractFirmwareRegions(FirmwareKind kind, const u8* bytes, u64 byte_count, FirmwareRegionDescriptor* out_regions,
+                              u32 max_regions, u32* out_count)
+{
+    if (out_count != nullptr)
+        *out_count = 0;
+    if (out_regions == nullptr || out_count == nullptr)
+        return Status::InvalidArgument;
+
+    FirmwareSummary summary = {};
+    const Status valid = ValidateFirmwareContainer(kind, bytes, byte_count, &summary);
+    if (valid != Status::Ok)
+        return valid;
+    if (summary.region_count > max_regions)
+        return Status::FirmwareRegionCountInvalid;
+
+    constexpr u32 kDlModeNeedRsp = 0x80000000u;
+    constexpr u32 kDlModeEncrypt = 0x00000001u;
+
+    if (kind == FirmwareKind::RomPatch)
+    {
+        for (u32 i = 0; i < summary.region_count; ++i)
+        {
+            const u8* region = bytes + kPatchHeaderBytes + static_cast<u64>(i) * kPatchRegionBytes;
+            const u32 offset = ReadBe32(region + 4);
+            const u32 stored_size = ReadBe32(region + 8);
+            const u32 address = ReadBe32(region + 12);
+            const u32 length = ReadBe32(region + 16);
+            const u32 security = ReadBe32(region + 20);
+            const bool encrypted = (security != 0xFFFFFFFFu) && (static_cast<u8>(security >> 24) != 0);
+
+            FirmwareRegionDescriptor desc = {};
+            desc.file_offset = offset;
+            desc.stored_bytes = stored_size;
+            desc.payload_bytes = length;
+            desc.target_address = address;
+            desc.data_mode = kDlModeNeedRsp | (encrypted ? kDlModeEncrypt : 0u);
+            desc.feature_flags = 0;
+            desc.downloadable = true;
+            desc.override_start_address = false;
+            desc.encrypted = encrypted;
+            out_regions[i] = desc;
+        }
+    }
+    else
+    {
+        u32 payload_offset = 0;
+        for (u32 i = 0; i < summary.region_count; ++i)
+        {
+            const u8* region = bytes + summary.table_offset + static_cast<u64>(i) * kRamRegionBytes;
+            const u32 address = ReadLe32(region + 16);
+            const u32 length = ReadLe32(region + 20);
+            const u8 features = region[24];
+            const bool non_download = (features & kRamFeatureNonDownload) != 0;
+            const bool encrypted = (features & kRamFeatureEncryptedMask) != 0;
+
+            FirmwareRegionDescriptor desc = {};
+            desc.file_offset = payload_offset;
+            desc.stored_bytes = length;
+            desc.payload_bytes = length;
+            desc.target_address = address;
+            desc.data_mode = kDlModeNeedRsp | (encrypted ? kDlModeEncrypt : 0u);
+            desc.feature_flags = features;
+            desc.downloadable = !non_download;
+            desc.override_start_address = (features & kRamFeatureOverrideAddress) != 0;
+            desc.encrypted = encrypted;
+            out_regions[i] = desc;
+            payload_offset += length;
+        }
+    }
+
+    *out_count = summary.region_count;
+    return Status::Ok;
+}
+
+Status ContractAcceptIdentityForProfile(ContractState* state, ChipProfile profile, const PciIdentity& identity)
+{
+    if (state == nullptr)
+        return Status::InvalidArgument;
+    if (state->phase != ContractPhase::Cold)
+        return LatchFailure(state, Status::InvalidStateTransition);
+    const Status status = ValidateIdentityForProfile(profile, identity);
+    if (status != Status::Ok)
+        return LatchFailure(state, status);
+    if (state->generation == 0)
+        state->generation = 1;
+    state->phase = ContractPhase::IdentityAccepted;
+    state->last_status = Status::Ok;
+    return Status::Ok;
+}
+
+Status ContractAcceptBarForProfile(ContractState* state, ChipProfile profile, const BarResource& bar)
+{
+    if (state == nullptr)
+        return Status::InvalidArgument;
+    if (state->phase != ContractPhase::IdentityAccepted || state->generation == 0)
+        return LatchFailure(state, Status::InvalidStateTransition);
+    const Status status = ValidateBarForProfile(profile, bar);
+    if (status != Status::Ok)
+        return LatchFailure(state, status);
+    state->phase = ContractPhase::BarAccepted;
+    state->last_status = Status::Ok;
+    return Status::Ok;
+}
+
+Status ContractAcceptRingSetForProfile(ContractState* state, ChipProfile profile, const RingLayout* rings,
+                                       u64 ring_count)
+{
+    if (state == nullptr)
+        return Status::InvalidArgument;
+    if (state->phase != ContractPhase::FirmwareAccepted || state->generation == 0)
+        return LatchFailure(state, Status::InvalidStateTransition);
+    if (rings == nullptr || ring_count != static_cast<u64>(RingKind::Count))
+        return LatchFailure(state, Status::RingSetIncomplete);
+
+    constexpr u32 kRingCount = static_cast<u32>(RingKind::Count);
+    u64 dma_starts[kRingCount] = {};
+    u64 dma_ends[kRingCount] = {};
+    u32 accepted_count = 0;
+    u32 seen = 0;
+    for (u64 i = 0; i < ring_count; ++i)
+    {
+        const u32 kind = static_cast<u32>(rings[i].kind);
+        if (kind >= kRingCount || (seen & (1u << kind)) != 0)
+            return LatchFailure(state, Status::RingSetIncomplete);
+
+        u64 ring_bytes = 0;
+        const Status status = ValidateRingLayoutForProfile(profile, rings[i], &ring_bytes);
+        if (status != Status::Ok)
+            return LatchFailure(state, status);
+
+        const u64 dma_start = rings[i].descriptor_dma_base;
+        const u64 dma_end = dma_start + ring_bytes;
+        for (u32 prior = 0; prior < accepted_count; ++prior)
+        {
+            if (dma_start < dma_ends[prior] && dma_starts[prior] < dma_end)
+                return LatchFailure(state, Status::RingDmaAddressInvalid);
+        }
+        dma_starts[accepted_count] = dma_start;
+        dma_ends[accepted_count] = dma_end;
+        ++accepted_count;
+        seen |= 1u << kind;
+    }
+
+    const u32 complete = (1u << kRingCount) - 1u;
+    if (seen != complete)
+        return LatchFailure(state, Status::RingSetIncomplete);
+
+    state->phase = ContractPhase::ReadyForHardwareBringUp;
+    state->last_status = Status::Ok;
+    return Status::Ok;
+}
+
+bool ProfileLiveMmioAuthorized(ChipProfile profile)
+{
+    // [HW-GATED] All live-silicon BAR0 MMIO writes remain strictly disabled
+    // across MT7921 / MT7922 / MT7925 until hardware bring-up is verified.
+    (void)profile;
+    return false;
+}
+
 } // namespace duetos::drivers::net::mt7921

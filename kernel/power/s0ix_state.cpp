@@ -4,6 +4,7 @@
 #include "core/panic.h"
 
 #if !defined(DUETOS_HOST_TEST)
+#include "acpi/acpi_power.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "log/klog.h"
@@ -206,11 +207,26 @@ S0ixIdleWakeResult KernelDeepIdleHook(const MwaitPlan& plan, u32 armed_wake_mask
     const u64 t1 = time::MonotonicNs();
     out.elapsed_ns = (t1 >= t0) ? (t1 - t0) : 0ULL;
     out.pc10_delta_ns = (plan.supported && plan.target_cstate >= kMwaitCstateC10) ? out.elapsed_ns : 0ULL;
-    // Pick the highest-priority armed wake source to exit the idle wait once
-    // an interrupt wakes the CPU from MWAIT/HLT.
-    out.wake_sources = S0ixSanitizeWakeMask(armed_wake_mask);
+    // Drain any EC `_Qxx` wake cause first so lid/hotkey/AC/battery/thermal
+    // wake sources are attributed accurately; otherwise attribute the wake to
+    // the armed RTC/timer interrupt that brought the CPU out of MWAIT/HLT.
+    const u32 ec_wake = acpi::AcpiPowerDrainEcWakeSources(16u, &out.ec_query_code);
+    if (ec_wake != kS0ixWakeNone)
+    {
+        out.wake_sources = ec_wake;
+    }
+    else
+    {
+        out.wake_sources =
+            ((armed_wake_mask & kS0ixWakeRtc) != 0u) ? kS0ixWakeRtc : S0ixSanitizeWakeMask(armed_wake_mask);
+    }
     out.hardware_error = false;
     return out;
+}
+
+u32 KernelPollWakeCauseHook(u8* out_ec_query_code, void*)
+{
+    return acpi::AcpiPowerDrainEcWakeSources(16u, out_ec_query_code);
 }
 
 #else
@@ -230,12 +246,22 @@ S0ixIdleWakeResult KernelDeepIdleHook(const MwaitPlan& plan, u32 armed_wake_mask
     return out;
 }
 
+u32 KernelPollWakeCauseHook(u8* out_ec_query_code, void*)
+{
+    if (out_ec_query_code != nullptr)
+    {
+        *out_ec_query_code = 0u;
+    }
+    return kS0ixWakeNone;
+}
+
 #endif
 
 const S0ixPlatformHooks g_default_kernel_hooks{
     &KernelLps0DsmHook,
     &KernelDeepIdleHook,
     nullptr,
+    &KernelPollWakeCauseHook,
 };
 
 struct SelfTestHarness

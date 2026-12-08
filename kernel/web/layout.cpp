@@ -59,10 +59,11 @@ namespace layout_detail
 {
 
 // Is child `c` a block-level box that breaks its parent's inline flow?
-// Block / inline-block / flex / inline-flex / grid / inline-grid / table
-// displays, floated boxes, out-of-flow positioned boxes, and bare <img> count
-// as block-level for box generation; text nodes and normal-flow inline
-// elements do not. display:none and unstyled elements contribute no box.
+// Block / inline-block (non-img) / flex / inline-flex / grid / inline-grid /
+// table displays, floated boxes, and out-of-flow positioned boxes count as
+// block-level for box generation; text nodes, normal-flow inline elements, and
+// normal-flow inline/inline-block `<img>` replaced elements participate in the
+// inline formatting context. display:none and unstyled elements contribute no box.
 bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c)
 {
     if (c->kind != NodeKind::Element)
@@ -78,12 +79,13 @@ bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c)
     {
         return true;
     }
-    if (cs->display == Display::Block || cs->display == Display::InlineBlock || IsFlexDisplay(cs->display) ||
-        IsGridDisplay(cs->display) || IsTableDisplay(cs->display))
+    if (c->tag != nullptr && duetos::core::StrEqual(c->tag, "img"))
     {
-        return true;
+        return cs->display == Display::Block || IsFlexDisplay(cs->display) || IsGridDisplay(cs->display) ||
+               IsTableDisplay(cs->display);
     }
-    return c->tag != nullptr && duetos::core::StrEqual(c->tag, "img");
+    return cs->display == Display::Block || cs->display == Display::InlineBlock || IsFlexDisplay(cs->display) ||
+           IsGridDisplay(cs->display) || IsTableDisplay(cs->display);
 }
 
 namespace
@@ -257,20 +259,22 @@ i32 FirstChildTopMargin(const LayoutCtx& ctx, const Node* node, i32 cbWidth)
     return 0;
 }
 
-// Emit an <img> ImageBox sized by width/height style (default placeholder
-// otherwise). Returns the box height consumed. `linkHref` (when non-null)
-// tags the box so an <a href><img></a> is hit-testable as a link.
-i32 LayoutImage(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, i32 x, i32 cbWidth, i32 y,
+// Emit a block-level <img> ImageBox sized by CSS width/height, HTML
+// width/height attributes, or aspect-ratio/placeholder fallback. Returns the
+// box height consumed. `linkHref` (when non-null) tags the box so an
+// <a href><img></a> is hit-testable as a link.
+i32 LayoutImage(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, i32 x, i32 cbWidth, i32 cbHeight, i32 y,
                 const char* linkHref)
 {
-    const i32 w = ResolveLength(s.width, cbWidth, kDefaultImgW);
-    const i32 h = ResolveLength(s.height, 0, kDefaultImgH);
+    i32 w = 0;
+    i32 h = 0;
+    ResolveImageDimensions(node, s, cbWidth, cbHeight, w, h);
     DisplayItem it;
     it.cmd = DisplayCmd::ImageBox;
     it.rect.x = x;
     it.rect.y = y;
-    it.rect.w = (w > 0) ? w : kDefaultImgW;
-    it.rect.h = (h > 0) ? h : kDefaultImgH;
+    it.rect.w = w;
+    it.rect.h = h;
     const char* src = node->GetAttr("src");
     if (src != nullptr)
     {
@@ -994,10 +998,13 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
     {
         const i32 mTop = EdgePx(s.margin.top, cbWidth);
         const i32 mBot = EdgePx(s.margin.bottom, cbWidth);
-        const i32 imgW = ResolveLength(s.width, cbWidth, kDefaultImgW);
+        i32 imgW = 0;
+        i32 imgH = 0;
+        ResolveImageDimensions(node, s, cbWidth, cbHeight, imgW, imgH);
+        (void)imgH;
         i32 mLeft = 0;
         i32 mRight = 0;
-        ResolveBlockHorizMargins(s, cbWidth, (imgW > 0 ? imgW : kDefaultImgW), mLeft, mRight);
+        ResolveBlockHorizMargins(s, cbWidth, imgW, mLeft, mRight);
         // Collapse the carried bottom margin of the previous sibling with
         // this box's top margin; advance the top edge by the collapsed gap.
         const i32 topGap = CollapseMargins(*carryMargin, mTop);
@@ -1009,13 +1016,13 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
         {
             ctx.currentElemZ = s.zIndex;
         }
-        const i32 h = LayoutImage(ctx, node, s, SatAdd(cbX, mLeft), cbWidth, imgY, selfHref);
+        const i32 h = LayoutImage(ctx, node, s, SatAdd(cbX, mLeft), cbWidth, cbHeight, imgY, selfHref);
         if (imgPositioned)
         {
             i32 dx = 0;
             i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, SatAdd(cbX, mLeft), imgY, (imgW > 0 ? imgW : kDefaultImgW), h, cbX,
-                                          cbY, cbWidth, cbHeight, dx, dy);
+            ComputeRelativeOrStickyOffset(ctx, s, SatAdd(cbX, mLeft), imgY, imgW, h, cbX, cbY, cbWidth, cbHeight, dx,
+                                          dy);
             ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
             if (s.hasZIndex)
             {
@@ -1500,9 +1507,11 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
     i32 measuredH = 0;
     if (node->tag != nullptr && duetos::core::StrEqual(node->tag, "img"))
     {
-        const i32 imgH = (forcedContentH >= 0)
-                             ? ClampNonNegPx(forcedContentH)
-                             : ClampNonNegPx(ResolveLength(s.height, (cbHeight >= 0 ? cbHeight : 0), kDefaultImgH));
+        i32 natW = 0;
+        i32 natH = 0;
+        ResolveImageDimensions(node, s, cbWidth, cbHeight, natW, natH);
+        (void)natW;
+        const i32 imgH = (forcedContentH >= 0) ? ClampNonNegPx(forcedContentH) : natH;
         DisplayItem it;
         it.cmd = DisplayCmd::ImageBox;
         it.rect = Rect{contentX, contentTop, contentW, imgH};
@@ -1820,6 +1829,8 @@ struct GridItemInfo
     i32 order = 0;
     u32 row = 0;
     u32 col = 0;
+    u32 rowSpan = 1;
+    u32 colSpan = 1;
     i32 mTop = 0;
     i32 mRight = 0;
     i32 mBot = 0;
@@ -1845,7 +1856,127 @@ struct GridItemInfo
     bool autoMR = false;
     bool autoMT = false;
     bool autoMB = false;
+    bool hasExplicitRow = false;
+    bool hasExplicitCol = false;
 };
+
+i32 ResolveGridLineIndex(i32 lineNum, u32 explicitTracks)
+{
+    const i32 explicitLines = static_cast<i32>(explicitTracks > 0u ? explicitTracks : 1u) + 1;
+    i32 zeroBased = (lineNum > 0) ? (lineNum - 1) : (explicitLines + lineNum);
+    if (zeroBased < 0)
+    {
+        zeroBased = 0;
+    }
+    if (zeroBased > static_cast<i32>(kMaxGridTracks))
+    {
+        zeroBased = static_cast<i32>(kMaxGridTracks);
+    }
+    return zeroBased;
+}
+
+void ResolveGridAxisPlacement(GridLine start, GridLine end, u32 explicitTracks, u32& posOut, u32& spanOut,
+                              bool& definiteOut)
+{
+    posOut = 0;
+    spanOut = 1;
+    definiteOut = false;
+
+    const bool sLine = (start.kind == GridLineKind::Line);
+    const bool eLine = (end.kind == GridLineKind::Line);
+    const bool sSpan = (start.kind == GridLineKind::Span);
+    const bool eSpan = (end.kind == GridLineKind::Span);
+
+    if (sLine && eLine)
+    {
+        i32 a = ResolveGridLineIndex(start.value, explicitTracks);
+        i32 b = ResolveGridLineIndex(end.value, explicitTracks);
+        if (a > b)
+        {
+            const i32 tmp = a;
+            a = b;
+            b = tmp;
+        }
+        i32 sp = (b > a) ? (b - a) : 1;
+        if (a >= static_cast<i32>(kMaxGridTracks))
+        {
+            a = static_cast<i32>(kMaxGridTracks) - 1;
+        }
+        if (a + sp > static_cast<i32>(kMaxGridTracks))
+        {
+            sp = static_cast<i32>(kMaxGridTracks) - a;
+        }
+        posOut = static_cast<u32>(a);
+        spanOut = static_cast<u32>(sp > 0 ? sp : 1);
+        definiteOut = true;
+        return;
+    }
+    if (sLine)
+    {
+        i32 a = ResolveGridLineIndex(start.value, explicitTracks);
+        if (a >= static_cast<i32>(kMaxGridTracks))
+        {
+            a = static_cast<i32>(kMaxGridTracks) - 1;
+        }
+        i32 sp = (eSpan && end.value > 0) ? end.value : 1;
+        if (a + sp > static_cast<i32>(kMaxGridTracks))
+        {
+            sp = static_cast<i32>(kMaxGridTracks) - a;
+        }
+        posOut = static_cast<u32>(a);
+        spanOut = static_cast<u32>(sp > 0 ? sp : 1);
+        definiteOut = true;
+        return;
+    }
+    if (eLine)
+    {
+        i32 b = ResolveGridLineIndex(end.value, explicitTracks);
+        i32 sp = (sSpan && start.value > 0) ? start.value : 1;
+        if (sp > static_cast<i32>(kMaxGridTracks))
+        {
+            sp = static_cast<i32>(kMaxGridTracks);
+        }
+        i32 a = b - sp;
+        if (a < 0)
+        {
+            a = 0;
+            if (b > 0 && b < sp)
+            {
+                sp = b;
+            }
+        }
+        if (a >= static_cast<i32>(kMaxGridTracks))
+        {
+            a = static_cast<i32>(kMaxGridTracks) - 1;
+        }
+        if (a + sp > static_cast<i32>(kMaxGridTracks))
+        {
+            sp = static_cast<i32>(kMaxGridTracks) - a;
+        }
+        posOut = static_cast<u32>(a);
+        spanOut = static_cast<u32>(sp > 0 ? sp : 1);
+        definiteOut = true;
+        return;
+    }
+    i32 sp = 1;
+    if (sSpan)
+    {
+        sp = start.value;
+    }
+    else if (eSpan)
+    {
+        sp = end.value;
+    }
+    if (sp < 1)
+    {
+        sp = 1;
+    }
+    if (sp > static_cast<i32>(kMaxGridTracks))
+    {
+        sp = static_cast<i32>(kMaxGridTracks);
+    }
+    spanOut = static_cast<u32>(sp);
+}
 
 i64 GridAlignContentExtraBefore(AlignContent ac, i64 freeCross, u32 r, u32 rowCount)
 {
@@ -2178,21 +2309,234 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         items[j] = keyItem;
     }
 
-    // Row-major auto-placement across [0..numCols).
-    u32 neededRows = (itemCount + numCols - 1u) / numCols;
-    u32 numRows = (explicitRows > neededRows) ? explicitRows : neededRows;
-    if (numRows > kMaxGridTracks)
+    // Resolve explicit `grid-column-start/end` & `grid-row-start/end` lines
+    // and spans, expanding implicit columns if needed (capped at kMaxGridTracks).
+    const u32 explicitCols = numCols;
+    for (u32 i = 0; i < itemCount; ++i)
     {
-        numRows = kMaxGridTracks;
+        GridItemInfo& it = items[i];
+        if (!it.isAnonText && it.style != nullptr)
+        {
+            ResolveGridAxisPlacement(it.style->gridColumnStart, it.style->gridColumnEnd, explicitCols, it.col,
+                                     it.colSpan, it.hasExplicitCol);
+            ResolveGridAxisPlacement(it.style->gridRowStart, it.style->gridRowEnd, explicitRows, it.row, it.rowSpan,
+                                     it.hasExplicitRow);
+            if (it.hasExplicitCol && it.col + it.colSpan > numCols)
+            {
+                numCols = it.col + it.colSpan;
+            }
+            else if (!it.hasExplicitCol && it.colSpan > numCols)
+            {
+                numCols = it.colSpan;
+            }
+        }
+    }
+    if (numCols > kMaxGridTracks)
+    {
+        numCols = kMaxGridTracks;
+    }
+    for (u32 c = explicitCols; c < numCols; ++c)
+    {
+        colTracks[c] = GridTrack{GridTrackKind::Auto, 0};
     }
     for (u32 i = 0; i < itemCount; ++i)
     {
-        items[i].row = i / numCols;
-        items[i].col = i % numCols;
-        if (items[i].row >= numRows)
+        GridItemInfo& it = items[i];
+        if (it.col >= numCols)
         {
-            items[i].row = numRows - 1u;
+            it.col = numCols - 1u;
         }
+        if (it.colSpan == 0)
+        {
+            it.colSpan = 1;
+        }
+        if (it.hasExplicitCol && it.col + it.colSpan > numCols)
+        {
+            it.colSpan = numCols - it.col;
+        }
+        else if (!it.hasExplicitCol && it.colSpan > numCols)
+        {
+            it.colSpan = numCols;
+        }
+        if (it.row >= kMaxGridTracks)
+        {
+            it.row = kMaxGridTracks - 1u;
+        }
+        if (it.rowSpan == 0)
+        {
+            it.rowSpan = 1;
+        }
+        if (it.row + it.rowSpan > kMaxGridTracks)
+        {
+            it.rowSpan = kMaxGridTracks - it.row;
+        }
+    }
+
+    // Bounded CSS Grid §8.5 placement via arena-allocated occupancy grid
+    // (at most kMaxGridTracks * kMaxGridTracks == 4096 bytes).
+    u8* occupied = ArenaArray<u8>(ctx.arena, kMaxGridTracks * numCols);
+    auto isGridRectFree = [&](u32 r, u32 c, u32 rSpan, u32 cSpan) -> bool
+    {
+        if (occupied == nullptr)
+        {
+            return true;
+        }
+        if (r + rSpan > kMaxGridTracks || c + cSpan > numCols)
+        {
+            return false;
+        }
+        for (u32 dr = 0; dr < rSpan; ++dr)
+        {
+            for (u32 dc = 0; dc < cSpan; ++dc)
+            {
+                if (occupied[(r + dr) * numCols + (c + dc)] != 0u)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto markGridRect = [&](u32 r, u32 c, u32 rSpan, u32 cSpan)
+    {
+        if (occupied == nullptr)
+        {
+            return;
+        }
+        for (u32 dr = 0; dr < rSpan && (r + dr) < kMaxGridTracks; ++dr)
+        {
+            for (u32 dc = 0; dc < cSpan && (c + dc) < numCols; ++dc)
+            {
+                occupied[(r + dr) * numCols + (c + dc)] = 1u;
+            }
+        }
+    };
+
+    u32 numRows = explicitRows;
+    // Pass 1: items with both definite row and definite column.
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        GridItemInfo& it = items[i];
+        if (it.hasExplicitRow && it.hasExplicitCol)
+        {
+            markGridRect(it.row, it.col, it.rowSpan, it.colSpan);
+            if (it.row + it.rowSpan > numRows)
+            {
+                numRows = it.row + it.rowSpan;
+            }
+        }
+    }
+    // Pass 2: items locked to an explicit row with auto column.
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        GridItemInfo& it = items[i];
+        if (it.hasExplicitRow && !it.hasExplicitCol)
+        {
+            u32 chosenCol = 0;
+            bool found = false;
+            const u32 maxStartCol = (numCols >= it.colSpan) ? (numCols - it.colSpan) : 0u;
+            for (u32 c = 0; c <= maxStartCol; ++c)
+            {
+                if (isGridRectFree(it.row, c, it.rowSpan, it.colSpan))
+                {
+                    chosenCol = c;
+                    found = true;
+                    break;
+                }
+            }
+            it.col = found ? chosenCol : 0u;
+            markGridRect(it.row, it.col, it.rowSpan, it.colSpan);
+            if (it.row + it.rowSpan > numRows)
+            {
+                numRows = it.row + it.rowSpan;
+            }
+        }
+    }
+    // Pass 3: items with auto row (explicit column OR fully auto), in
+    // order-modified document order using sparse row-major cursor packing.
+    u32 curGridR = 0;
+    u32 curGridC = 0;
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        GridItemInfo& it = items[i];
+        if (it.hasExplicitRow)
+        {
+            continue;
+        }
+        const u32 maxStartRow = (kMaxGridTracks >= it.rowSpan) ? (kMaxGridTracks - it.rowSpan) : 0u;
+        if (it.hasExplicitCol)
+        {
+            if (it.col < curGridC && curGridR < maxStartRow)
+            {
+                ++curGridR;
+            }
+            u32 chosenRow = maxStartRow;
+            for (u32 r = curGridR; r <= maxStartRow; ++r)
+            {
+                if (isGridRectFree(r, it.col, it.rowSpan, it.colSpan))
+                {
+                    chosenRow = r;
+                    break;
+                }
+            }
+            it.row = chosenRow;
+            curGridR = chosenRow;
+            curGridC = it.col + it.colSpan;
+            if (curGridC >= numCols)
+            {
+                curGridC = 0;
+                if (curGridR < maxStartRow)
+                {
+                    ++curGridR;
+                }
+            }
+        }
+        else
+        {
+            const u32 maxStartCol = (numCols >= it.colSpan) ? (numCols - it.colSpan) : 0u;
+            u32 foundR = maxStartRow;
+            u32 foundC = 0;
+            bool placed = false;
+            for (u32 r = curGridR; r <= maxStartRow && !placed; ++r)
+            {
+                const u32 startC = (r == curGridR) ? curGridC : 0u;
+                for (u32 c = startC; c <= maxStartCol; ++c)
+                {
+                    if (isGridRectFree(r, c, it.rowSpan, it.colSpan))
+                    {
+                        foundR = r;
+                        foundC = c;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            it.row = foundR;
+            it.col = foundC;
+            curGridR = foundR;
+            curGridC = foundC + it.colSpan;
+            if (curGridC >= numCols)
+            {
+                curGridC = 0;
+                if (curGridR < maxStartRow)
+                {
+                    ++curGridR;
+                }
+            }
+        }
+        markGridRect(it.row, it.col, it.rowSpan, it.colSpan);
+        if (it.row + it.rowSpan > numRows)
+        {
+            numRows = it.row + it.rowSpan;
+        }
+    }
+    if (numRows == 0)
+    {
+        numRows = 1;
+    }
+    if (numRows > kMaxGridTracks)
+    {
+        numRows = kMaxGridTracks;
     }
 
     const i32 colGap = (s.columnGap.kind == LengthKind::Px)
@@ -2246,7 +2590,23 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         }
     }
 
-    // Column track sizing: fixed px, %, auto (intrinsic), then fr distribution.
+    // Column track sizing: fixed px, %, auto (intrinsic, single-col then span
+    // expansion), then fr distribution.
+    auto isIntrinsicColTrack = [&](u32 c) -> bool
+    {
+        const GridTrackKind k = colTracks[c].kind;
+        return k == GridTrackKind::Auto || (!definiteW && (k == GridTrackKind::Fr || k == GridTrackKind::Percent));
+    };
+    auto measureGridItemOuterW = [&](const GridItemInfo& it) -> i32
+    {
+        const i32 itemChrome =
+            SatAdd(SatAdd(it.mLeft, it.mRight), SatAdd(SatAdd(it.pLeft, it.pRight), SatAdd(it.bLeft, it.bRight)));
+        const i32 intrinsic =
+            it.isAnonText ? ctx.metrics.AdvanceFor(static_cast<u32>(duetos::core::StrLen(it.node->text)), s.fontSize)
+                          : MeasureNodeIntrinsicWidth(ctx, it.node, *it.style, autoBlockW);
+        return SatAdd(intrinsic, itemChrome);
+    };
+
     u64 totalColFr = 0;
     i64 fixedColSum = 0;
     for (u32 c = 0; c < numCols; ++c)
@@ -2263,23 +2623,16 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             colW[c] = ClampNonNegPx(ResolvePercentPx(tr.value, containerW));
             fixedColSum += static_cast<i64>(colW[c]);
         }
-        else if (tr.kind == GridTrackKind::Auto || (!definiteW && tr.kind == GridTrackKind::Fr))
+        else if (isIntrinsicColTrack(c))
         {
             i32 maxAuto = 0;
             for (u32 i = 0; i < itemCount; ++i)
             {
-                if (items[i].col != c)
+                if (items[i].col != c || items[i].colSpan != 1u)
                 {
                     continue;
                 }
-                const GridItemInfo& it = items[i];
-                const i32 itemChrome = SatAdd(SatAdd(it.mLeft, it.mRight),
-                                              SatAdd(SatAdd(it.pLeft, it.pRight), SatAdd(it.bLeft, it.bRight)));
-                const i32 intrinsic =
-                    it.isAnonText
-                        ? ctx.metrics.AdvanceFor(static_cast<u32>(duetos::core::StrLen(it.node->text)), s.fontSize)
-                        : MeasureNodeIntrinsicWidth(ctx, it.node, *it.style, autoBlockW);
-                const i32 outer = SatAdd(intrinsic, itemChrome);
+                const i32 outer = measureGridItemOuterW(items[i]);
                 if (outer > maxAuto)
                 {
                     maxAuto = outer;
@@ -2298,6 +2651,51 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         }
     }
 
+    // Expand spanned intrinsic/auto columns if a multi-column item needs more width.
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        const GridItemInfo& it = items[i];
+        if (it.colSpan <= 1u)
+        {
+            continue;
+        }
+        u32 autoSpanCols = 0;
+        i64 curSpanW = static_cast<i64>(colGap) * static_cast<i64>(it.colSpan - 1u);
+        for (u32 k = 0; k < it.colSpan && (it.col + k) < numCols; ++k)
+        {
+            const u32 c = it.col + k;
+            curSpanW += static_cast<i64>(colW[c]);
+            if (isIntrinsicColTrack(c))
+            {
+                ++autoSpanCols;
+            }
+        }
+        if (autoSpanCols == 0)
+        {
+            continue;
+        }
+        const i32 needW = measureGridItemOuterW(it);
+        if (static_cast<i64>(needW) > curSpanW)
+        {
+            const i64 extra = static_cast<i64>(needW) - curSpanW;
+            u32 autoIdx = 0;
+            for (u32 k = 0; k < it.colSpan && (it.col + k) < numCols; ++k)
+            {
+                const u32 c = it.col + k;
+                if (!isIntrinsicColTrack(c))
+                {
+                    continue;
+                }
+                const i64 share = (extra * static_cast<i64>(autoIdx + 1u)) / static_cast<i64>(autoSpanCols) -
+                                  (extra * static_cast<i64>(autoIdx)) / static_cast<i64>(autoSpanCols);
+                const i32 addPx = ClampNonNegPx(share);
+                colW[c] = SatAdd(colW[c], addPx);
+                fixedColSum += static_cast<i64>(addPx);
+                ++autoIdx;
+            }
+        }
+    }
+
     const i64 totalColGap = (numCols > 1) ? static_cast<i64>(colGap) * static_cast<i64>(numCols - 1u) : 0;
     if (!definiteW)
     {
@@ -2309,6 +2707,8 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         if (remW > 0)
         {
             const u64 freeU = static_cast<u64>(ClampNonNegPx(remW));
+            const u64 frDenom =
+                (totalColFr < static_cast<u64>(kFlexFactorScale)) ? static_cast<u64>(kFlexFactorScale) : totalColFr;
             u64 accumNum = 0;
             for (u32 c = 0; c < numCols; ++c)
             {
@@ -2318,8 +2718,8 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 }
                 const u64 weight = static_cast<u64>(ClampNonNegPx(colTracks[c].value));
                 const u64 prod = freeU * weight + accumNum;
-                const u64 share = prod / totalColFr;
-                accumNum = prod % totalColFr;
+                const u64 share = prod / frDenom;
+                accumNum = prod % frDenom;
                 colW[c] = ClampNonNegPx(static_cast<i64>(share));
             }
         }
@@ -2332,12 +2732,26 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         curX = SatAdd(curX, SatAdd(colW[c], colGap));
     }
 
-    // Emit grid items at provisional (0, 0) with resolved column widths so auto
-    // row heights can be measured accurately.
+    auto spanColWidth = [&](const GridItemInfo& it) -> i32
+    {
+        i32 w = 0;
+        for (u32 k = 0; k < it.colSpan && (it.col + k) < numCols; ++k)
+        {
+            w = SatAdd(w, colW[it.col + k]);
+            if (k + 1u < it.colSpan && (it.col + k + 1u) < numCols)
+            {
+                w = SatAdd(w, colGap);
+            }
+        }
+        return w;
+    };
+
+    // Emit grid items at provisional (0, 0) with resolved (possibly spanned)
+    // column widths so auto row heights can be measured accurately.
     for (u32 i = 0; i < itemCount; ++i)
     {
         GridItemInfo& it = items[i];
-        const i32 cellW = colW[it.col];
+        const i32 cellW = spanColWidth(it);
         const i32 itemHChrome =
             SatAdd(SatAdd(it.mLeft, it.mRight), SatAdd(SatAdd(it.pLeft, it.pRight), SatAdd(it.bLeft, it.bRight)));
         const i32 itemVChrome =
@@ -2370,9 +2784,28 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                      : ClampNonNegPx(ResolvePercentPx(cs.height.value, containerH));
                 forcedH = rawH;
             }
-            else if (it.row < explicitRows && rowTracks[it.row].kind == GridTrackKind::Px && !it.autoMT && !it.autoMB)
+            else if (!it.autoMT && !it.autoMB)
             {
-                forcedH = ClampNonNegPx(SatSub(ClampNonNegPx(rowTracks[it.row].value), itemVChrome));
+                bool allPxRows = true;
+                i32 pxSum = 0;
+                for (u32 k = 0; k < it.rowSpan; ++k)
+                {
+                    const u32 rr = it.row + k;
+                    if (rr >= explicitRows || rowTracks[rr].kind != GridTrackKind::Px)
+                    {
+                        allPxRows = false;
+                        break;
+                    }
+                    pxSum = SatAdd(pxSum, ClampNonNegPx(rowTracks[rr].value));
+                    if (k + 1u < it.rowSpan)
+                    {
+                        pxSum = SatAdd(pxSum, rowGap);
+                    }
+                }
+                if (allPxRows)
+                {
+                    forcedH = ClampNonNegPx(SatSub(pxSum, itemVChrome));
+                }
             }
         }
 
@@ -2422,7 +2855,18 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         it.emitted = true;
     }
 
-    // Row track sizing: explicit px, %, auto (max measured item height), then fr.
+    // Row track sizing: explicit px, %, auto (max measured item height, single
+    // row then multi-row span expansion), then fr.
+    auto isIntrinsicRowTrack = [&](u32 r) -> bool
+    {
+        if (r >= explicitRows)
+        {
+            return true;
+        }
+        const GridTrackKind k = rowTracks[r].kind;
+        return k == GridTrackKind::Auto || (!definiteH && (k == GridTrackKind::Fr || k == GridTrackKind::Percent));
+    };
+
     u64 totalRowFr = 0;
     i64 fixedRowSum = 0;
     for (u32 r = 0; r < numRows; ++r)
@@ -2448,13 +2892,54 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             i32 maxH = 0;
             for (u32 i = 0; i < itemCount; ++i)
             {
-                if (items[i].row == r && items[i].measuredOuterH > maxH)
+                if (items[i].row == r && items[i].rowSpan == 1u && items[i].measuredOuterH > maxH)
                 {
                     maxH = items[i].measuredOuterH;
                 }
             }
             rowH[r] = maxH;
             fixedRowSum += static_cast<i64>(rowH[r]);
+        }
+    }
+
+    // Expand spanned auto/implicit rows if a `rowSpan > 1` item needs more height.
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        const GridItemInfo& it = items[i];
+        if (it.rowSpan <= 1u)
+        {
+            continue;
+        }
+        u32 autoSpanRows = 0;
+        i64 curSpanH = static_cast<i64>(rowGap) * static_cast<i64>(it.rowSpan - 1u);
+        for (u32 k = 0; k < it.rowSpan && (it.row + k) < numRows; ++k)
+        {
+            const u32 rr = it.row + k;
+            curSpanH += static_cast<i64>(rowH[rr]);
+            if (isIntrinsicRowTrack(rr))
+            {
+                ++autoSpanRows;
+            }
+        }
+        if (autoSpanRows == 0 || static_cast<i64>(it.measuredOuterH) <= curSpanH)
+        {
+            continue;
+        }
+        const i64 extra = static_cast<i64>(it.measuredOuterH) - curSpanH;
+        u32 autoIdx = 0;
+        for (u32 k = 0; k < it.rowSpan && (it.row + k) < numRows; ++k)
+        {
+            const u32 rr = it.row + k;
+            if (!isIntrinsicRowTrack(rr))
+            {
+                continue;
+            }
+            const i64 share = (extra * static_cast<i64>(autoIdx + 1u)) / static_cast<i64>(autoSpanRows) -
+                              (extra * static_cast<i64>(autoIdx)) / static_cast<i64>(autoSpanRows);
+            const i32 addPx = ClampNonNegPx(share);
+            rowH[rr] = SatAdd(rowH[rr], addPx);
+            fixedRowSum += static_cast<i64>(addPx);
+            ++autoIdx;
         }
     }
 
@@ -2465,6 +2950,8 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         if (remH > 0)
         {
             const u64 freeU = static_cast<u64>(ClampNonNegPx(remH));
+            const u64 frDenom =
+                (totalRowFr < static_cast<u64>(kFlexFactorScale)) ? static_cast<u64>(kFlexFactorScale) : totalRowFr;
             u64 accumNum = 0;
             for (u32 r = 0; r < numRows; ++r)
             {
@@ -2474,8 +2961,8 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 }
                 const u64 weight = static_cast<u64>(ClampNonNegPx(rowTracks[r].value));
                 const u64 prod = freeU * weight + accumNum;
-                const u64 share = prod / totalRowFr;
-                accumNum = prod % totalRowFr;
+                const u64 share = prod / frDenom;
+                accumNum = prod % frDenom;
                 rowH[r] = ClampNonNegPx(static_cast<i64>(share));
             }
         }
@@ -2534,9 +3021,23 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         curY = SatAdd(curY, SatAdd(rowH[r], rowGap));
     }
 
-    // Stretch auto-height items to their row height (unless vertical `margin:
-    // auto` absorbs free space) and translate every item to its final cell
-    // origin (honoring horizontal and vertical `margin: auto`).
+    auto spanRowHeight = [&](const GridItemInfo& it) -> i32
+    {
+        i32 h = 0;
+        for (u32 k = 0; k < it.rowSpan && (it.row + k) < numRows; ++k)
+        {
+            h = SatAdd(h, rowH[it.row + k]);
+            if (k + 1u < it.rowSpan && (it.row + k + 1u) < numRows)
+            {
+                h = SatAdd(h, rowGap);
+            }
+        }
+        return h;
+    };
+
+    // Stretch auto-height items to their (possibly spanned) row height (unless
+    // vertical `margin: auto` absorbs free space) and translate every item to
+    // its final cell origin (honoring horizontal and vertical `margin: auto`).
     for (u32 i = 0; i < itemCount; ++i)
     {
         const GridItemInfo& it = items[i];
@@ -2544,9 +3045,13 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             continue;
         }
+        const i32 cellW = spanColWidth(it);
+        const i32 cellH = spanRowHeight(it);
         if (!it.isAnonText && !it.definiteH && !it.autoMT && !it.autoMB)
         {
-            const i32 targetBordH = ClampNonNegPx(SatSub(rowH[it.row], SatAdd(it.mTop, it.mBot)));
+            const i32 oldPadH =
+                ClampNonNegPx(SatSub(it.measuredOuterH, SatAdd(SatAdd(it.mTop, it.mBot), SatAdd(it.bTop, it.bBot))));
+            const i32 targetBordH = ClampNonNegPx(SatSub(cellH, SatAdd(it.mTop, it.mBot)));
             const i32 targetPadH = ClampNonNegPx(SatSub(targetBordH, SatAdd(it.bTop, it.bBot)));
             if (it.bgSlot != kNoDisplaySlot && it.bgSlot < ctx.out->count &&
                 ctx.out->items[it.bgSlot].rect.h < targetPadH)
@@ -2558,11 +3063,33 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             {
                 ctx.out->items[it.borderSlot].rect.h = targetBordH;
             }
+            if (targetPadH > oldPadH && it.style != nullptr &&
+                (IsClippingOverflow(it.style->overflowX) || IsClippingOverflow(it.style->overflowY)))
+            {
+                u32 childStart = it.startItem;
+                if (it.bgSlot != kNoDisplaySlot && it.bgSlot + 1u > childStart)
+                {
+                    childStart = it.bgSlot + 1u;
+                }
+                if (it.borderSlot != kNoDisplaySlot && it.borderSlot + 1u > childStart)
+                {
+                    childStart = it.borderSlot + 1u;
+                }
+                const u32 lim = (it.endItem <= ctx.out->count) ? it.endItem : ctx.out->count;
+                for (u32 d = childStart; d < lim; ++d)
+                {
+                    DisplayItem& di = ctx.out->items[d];
+                    if (di.hasClip && di.clipRect.x == it.bLeft && di.clipRect.y == it.bTop && di.clipRect.h == oldPadH)
+                    {
+                        di.clipRect.h = targetPadH;
+                    }
+                }
+            }
         }
         i32 autoOffX = 0;
         if (it.autoML || it.autoMR)
         {
-            const i32 remX = SatSub(colW[it.col], it.measuredOuterW);
+            const i32 remX = SatSub(cellW, it.measuredOuterW);
             if (remX > 0)
             {
                 if (it.autoML && it.autoMR)
@@ -2578,7 +3105,7 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         i32 autoOffY = 0;
         if (it.autoMT || it.autoMB)
         {
-            const i32 remY = SatSub(rowH[it.row], it.measuredOuterH);
+            const i32 remY = SatSub(cellH, it.measuredOuterH);
             if (remY > 0)
             {
                 if (it.autoMT && it.autoMB)

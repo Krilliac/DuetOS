@@ -630,7 +630,46 @@ DUETOS_CRB_FDE_NOINLINE bool SelfTestFdeSecurityRefusals()
     }
     hdr.volume_uuid[0] = static_cast<u8>(hdr.volume_uuid[0] ^ 0x80u);
 
-    // 4. Evil-maid PCR tamper -> PermissionDenied + scrubbed out_fdek.
+    // 4. Evil-maid PCR tamper across PCR 0/4/7/8 -> PermissionDenied + scrubbed out_fdek.
+    {
+        static CrbPcrBank bank_4pcr;
+        static FdeVolumeKeyHeader hdr_4pcr;
+        bank_4pcr.Reset();
+        const u8 p0[4] = {'f', 'w', '0', '0'};
+        const u8 p4[4] = {'i', 'm', 'g', '4'};
+        const u8 p7[4] = {'s', 'b', '0', '7'};
+        const u8 p8[4] = {'c', 'm', 'd', '8'};
+        if (!bank_4pcr.ExtendData(0u, p0, 4u) || !bank_4pcr.ExtendData(4u, p4, 4u) ||
+            !bank_4pcr.ExtendData(7u, p7, 4u) || !bank_4pcr.ExtendData(8u, p8, 4u))
+        {
+            return false;
+        }
+        if (!FdeProvisionRootKey(bank_4pcr, kFdeRecommendedPcrMask, master_key, salt, root_fdek, 5ULL, uuid, &hdr_4pcr))
+        {
+            return false;
+        }
+        FdePcrPolicyGateResult diag{};
+        if (!FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, &diag) ||
+            !diag.policy_matched)
+        {
+            FdeScrubHeader(&hdr_4pcr);
+            return false;
+        }
+        if (!bank_4pcr.ExtendData(8u, p8, 4u))
+        {
+            FdeScrubHeader(&hdr_4pcr);
+            return false;
+        }
+        const Result<void> gate_bad =
+            FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, &diag);
+        if (gate_bad.has_value() || gate_bad.error() != ErrorCode::PermissionDenied || diag.policy_matched)
+        {
+            FdeScrubHeader(&hdr_4pcr);
+            return false;
+        }
+        FdeScrubHeader(&hdr_4pcr);
+    }
+
     if (!bank.ExtendData(0u, m0, 4u))
     {
         return false;
@@ -1013,14 +1052,104 @@ Result<void> FdeProvisionRootKey(const CrbPcrBank& bank, u32 pcr_mask, const u8 
     return {};
 }
 
-Result<void> FdeEvaluateAndUnlock(const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops, const CrbPcrBank& bank,
-                                  const u8 tpm_master_key[kDigestBytes], const FdeVolumeKeyHeader& hdr, u64 min_epoch,
-                                  u32 required_pcr_mask, u8 out_fdek[kFdeRootKeyBytes], u32 caller_policy_flags,
-                                  u32 poll_limit)
+Result<void> FdeExtractSealedPolicyDigest(const FdeVolumeKeyHeader& hdr, u8 out_policy_digest[kDigestBytes])
+{
+    if (out_policy_digest == nullptr)
+    {
+        return Err{ErrorCode::InvalidArgument};
+    }
+    crypto::VolatileZero(out_policy_digest, kDigestBytes);
+    if (!ValidateFdeHeaderFields(hdr))
+    {
+        return Err{ErrorCode::Corrupt};
+    }
+
+    CrbSealedEnvelope env{};
+    crypto::ScopeWipe wipe_env{&env, sizeof(env)};
+    RESULT_TRY(DecodeSealedEnvelope(hdr.sealed_vmk_wire, hdr.sealed_vmk_len, &env));
+    if (env.pcr_mask != hdr.pcr_mask || env.secret_len != kFdeVmkBytes)
+    {
+        return Err{ErrorCode::Corrupt};
+    }
+    CopyBytes(out_policy_digest, env.policy_digest, kDigestBytes);
+    return {};
+}
+
+Result<void> FdeVerifyPcrPolicyGate(const CrbPcrBank& bank, const FdeVolumeKeyHeader& hdr, u32 required_pcr_mask,
+                                    const u8* pinned_policy_digest, FdePcrPolicyGateResult* out_diag)
+{
+    if (out_diag != nullptr)
+    {
+        crypto::VolatileZero(out_diag, sizeof(*out_diag));
+    }
+    if (PopcountPcrMask(required_pcr_mask) == 0u)
+    {
+        return Err{ErrorCode::InvalidArgument};
+    }
+    if (!ValidateFdeHeaderFields(hdr))
+    {
+        return Err{ErrorCode::Corrupt};
+    }
+
+    const u32 missing = required_pcr_mask & ~hdr.pcr_mask;
+    if (out_diag != nullptr)
+    {
+        out_diag->evaluated_pcr_mask = hdr.pcr_mask;
+        out_diag->missing_required_pcrs = missing;
+    }
+    if (missing != 0u)
+    {
+        return Err{ErrorCode::PermissionDenied};
+    }
+
+    CrbSealedEnvelope env{};
+    crypto::ScopeWipe wipe_env{&env, sizeof(env)};
+    RESULT_TRY(DecodeSealedEnvelope(hdr.sealed_vmk_wire, hdr.sealed_vmk_len, &env));
+    if (env.pcr_mask != hdr.pcr_mask || env.secret_len != kFdeVmkBytes)
+    {
+        return Err{ErrorCode::Corrupt};
+    }
+
+    u8 actual_policy[kDigestBytes] = {};
+    crypto::ScopeWipe wipe_actual{actual_policy, sizeof(actual_policy)};
+    RESULT_TRY(bank.ComputePolicyDigest(hdr.pcr_mask, actual_policy));
+
+    if (out_diag != nullptr)
+    {
+        CopyBytes(out_diag->expected_policy_digest, env.policy_digest, kDigestBytes);
+        CopyBytes(out_diag->actual_policy_digest, actual_policy, kDigestBytes);
+    }
+
+    if (!crypto::ConstTimeEqual(actual_policy, env.policy_digest, kDigestBytes))
+    {
+        return Err{ErrorCode::PermissionDenied};
+    }
+    if (pinned_policy_digest != nullptr && !crypto::ConstTimeEqual(actual_policy, pinned_policy_digest, kDigestBytes))
+    {
+        return Err{ErrorCode::PermissionDenied};
+    }
+
+    if (out_diag != nullptr)
+    {
+        out_diag->policy_matched = true;
+    }
+    return {};
+}
+
+Result<void> FdeEvaluateAndUnlockWithPinnedPolicy(const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops,
+                                                  const CrbPcrBank& bank, const u8 tpm_master_key[kDigestBytes],
+                                                  const FdeVolumeKeyHeader& hdr, u64 min_epoch, u32 required_pcr_mask,
+                                                  const u8* pinned_policy_digest, u8 out_fdek[kFdeRootKeyBytes],
+                                                  FdePcrPolicyGateResult* out_diag, u32 caller_policy_flags,
+                                                  u32 poll_limit)
 {
     if (out_fdek != nullptr)
     {
         FdeScrubKey(out_fdek);
+    }
+    if (out_diag != nullptr)
+    {
+        crypto::VolatileZero(out_diag, sizeof(*out_diag));
     }
     if (tpm_master_key == nullptr || out_fdek == nullptr || poll_limit == 0u ||
         PopcountPcrMask(required_pcr_mask) == 0u || (caller_policy_flags & ~kFdePolicyValidMask) != 0u)
@@ -1058,11 +1187,9 @@ Result<void> FdeEvaluateAndUnlock(const CrbAcpiProbeResult& probe_res, const Crb
         return Err{ErrorCode::PermissionDenied};
     }
 
-    // 3. Enforce required PCR mask coverage.
-    if ((hdr.pcr_mask & required_pcr_mask) != required_pcr_mask)
-    {
-        return Err{ErrorCode::PermissionDenied};
-    }
+    // 3. Enforce required PCR mask coverage AND PCR-policy digest gate BEFORE
+    //    attempting any hardware command or key unseal.
+    RESULT_TRY(FdeVerifyPcrPolicyGate(bank, hdr, required_pcr_mask, pinned_policy_digest, out_diag));
 
     const u32 effective_policy = hdr.policy_flags | caller_policy_flags;
 
@@ -1120,6 +1247,15 @@ Result<void> FdeEvaluateAndUnlock(const CrbAcpiProbeResult& probe_res, const Crb
 
     CopyBytes(out_fdek, unwrapped, kFdeRootKeyBytes);
     return {};
+}
+
+Result<void> FdeEvaluateAndUnlock(const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops, const CrbPcrBank& bank,
+                                  const u8 tpm_master_key[kDigestBytes], const FdeVolumeKeyHeader& hdr, u64 min_epoch,
+                                  u32 required_pcr_mask, u8 out_fdek[kFdeRootKeyBytes], u32 caller_policy_flags,
+                                  u32 poll_limit)
+{
+    return FdeEvaluateAndUnlockWithPinnedPolicy(probe_res, ops, bank, tpm_master_key, hdr, min_epoch, required_pcr_mask,
+                                                nullptr, out_fdek, nullptr, caller_policy_flags, poll_limit);
 }
 
 void FdeScrubKey(u8 key[kFdeRootKeyBytes])

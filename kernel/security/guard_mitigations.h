@@ -1138,4 +1138,674 @@ inline constexpr MitigationParseStats ParseMitigationPolicyTable(const char* tex
     return stats;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 25: Deep Per-Image Exploit Guard Policy Table, CFG Target Bitmap,
+// Stack-Pivot Detector, ROP / Shadow-Stack Check Hook & Live Audit Counters.
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kExploitGuardSha256Bytes = 32u;
+inline constexpr u32 kExploitGuardMaxPolicies = 64u;
+inline constexpr u32 kExploitGuardMaxCfgBitmapBytes = 512u; // 4096 targets @ 16B granularity
+inline constexpr u32 kExploitGuardMaxCfgGranularityShift = 12u;
+
+enum ExploitGuardViolation : u32
+{
+    kEgViolationNone = 0u,
+    kEgViolationDynamicCode = 1u << 0,
+    kEgViolationCfgInvalidTarget = 1u << 1,
+    kEgViolationUnsignedDll = 1u << 2,
+    kEgViolationStackPivot = 1u << 3,
+    kEgViolationShadowStackMismatch = 1u << 4,
+    kEgViolationBaseMitigation = 1u << 5,
+    kEgViolationMissingMetadata = 1u << 6,
+};
+
+struct ExploitGuardPolicy
+{
+    bool strict_wx_no_dynamic_code = false;
+    bool cfg_bitmap_enforce = false;
+    bool block_unsigned_dll = false;
+    bool stack_pivot_enforce = false;
+    bool rop_shadow_stack_enforce = false;
+    bool fail_closed = true;
+    ImageMitigationPolicy static_policy{};
+
+    [[nodiscard]] constexpr bool AnyEnforced() const noexcept
+    {
+        return strict_wx_no_dynamic_code || cfg_bitmap_enforce || block_unsigned_dll || stack_pivot_enforce ||
+               rop_shadow_stack_enforce || static_policy.AnyRequired();
+    }
+
+    [[nodiscard]] constexpr u32 ToBitmask() const noexcept
+    {
+        u32 m = 0u;
+        if (strict_wx_no_dynamic_code)
+            m |= kEgViolationDynamicCode;
+        if (cfg_bitmap_enforce)
+            m |= kEgViolationCfgInvalidTarget;
+        if (block_unsigned_dll)
+            m |= kEgViolationUnsignedDll;
+        if (stack_pivot_enforce)
+            m |= kEgViolationStackPivot;
+        if (rop_shadow_stack_enforce)
+            m |= kEgViolationShadowStackMismatch;
+        if (static_policy.AnyRequired())
+            m |= kEgViolationBaseMitigation;
+        return m;
+    }
+
+    [[nodiscard]] static constexpr ExploitGuardPolicy Permissive() noexcept
+    {
+        ExploitGuardPolicy p{};
+        p.fail_closed = true;
+        return p;
+    }
+
+    [[nodiscard]] static constexpr ExploitGuardPolicy Hardened() noexcept
+    {
+        ExploitGuardPolicy p{};
+        p.strict_wx_no_dynamic_code = true;
+        p.cfg_bitmap_enforce = true;
+        p.stack_pivot_enforce = true;
+        p.fail_closed = true;
+        p.static_policy = ImageMitigationPolicy::Baseline();
+        return p;
+    }
+
+    [[nodiscard]] static constexpr ExploitGuardPolicy Strict() noexcept
+    {
+        ExploitGuardPolicy p{};
+        p.strict_wx_no_dynamic_code = true;
+        p.cfg_bitmap_enforce = true;
+        p.block_unsigned_dll = true;
+        p.stack_pivot_enforce = true;
+        p.rop_shadow_stack_enforce = true;
+        p.fail_closed = true;
+        p.static_policy = ImageMitigationPolicy::Strict();
+        return p;
+    }
+
+    [[nodiscard]] constexpr bool operator==(const ExploitGuardPolicy& rhs) const noexcept
+    {
+        return strict_wx_no_dynamic_code == rhs.strict_wx_no_dynamic_code &&
+               cfg_bitmap_enforce == rhs.cfg_bitmap_enforce && block_unsigned_dll == rhs.block_unsigned_dll &&
+               stack_pivot_enforce == rhs.stack_pivot_enforce &&
+               rop_shadow_stack_enforce == rhs.rop_shadow_stack_enforce && fail_closed == rhs.fail_closed &&
+               static_policy == rhs.static_policy;
+    }
+
+    [[nodiscard]] constexpr bool operator!=(const ExploitGuardPolicy& rhs) const noexcept { return !(*this == rhs); }
+};
+
+namespace detail
+{
+
+[[nodiscard]] inline bool Sha256EqualCt(const u8 a[kExploitGuardSha256Bytes],
+                                        const u8 b[kExploitGuardSha256Bytes]) noexcept
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    u8 diff = 0u;
+    for (u32 i = 0u; i < kExploitGuardSha256Bytes; ++i)
+    {
+        diff = static_cast<u8>(diff | static_cast<u8>(a[i] ^ b[i]));
+    }
+    volatile u8 barrier = diff;
+    return barrier == 0u;
+}
+
+} // namespace detail
+
+/// Normalize an image path/name into a lowercase basename with path separators
+/// stripped and whitespace trimmed. Fails closed on empty, overlong, control-
+/// character, or `"."` / `".."` traversal names.
+[[nodiscard]] inline constexpr bool NormalizeImageBasename(const char* path, char out[kMaxImagePolicyNameLen]) noexcept
+{
+    if (out != nullptr)
+    {
+        for (u32 i = 0u; i < kMaxImagePolicyNameLen; ++i)
+            out[i] = '\0';
+    }
+    if (path == nullptr || out == nullptr || path[0] == '\0')
+        return false;
+
+    const char* base = detail::BasenameOf(path);
+    if (base == nullptr || base[0] == '\0')
+        return false;
+
+    u32 len = 0u;
+    while (base[len] != '\0')
+        ++len;
+
+    u32 start = 0u;
+    while (start < len && detail::IsSpaceOrTab(base[start]))
+        ++start;
+    u32 end = len;
+    while (end > start && detail::IsSpaceOrTab(base[end - 1u]))
+        --end;
+
+    const u32 trimmed = end - start;
+    if (trimmed == 0u || trimmed >= kMaxImagePolicyNameLen)
+        return false;
+
+    if ((trimmed == 1u && base[start] == '.') || (trimmed == 2u && base[start] == '.' && base[start + 1u] == '.'))
+        return false;
+
+    for (u32 i = 0u; i < trimmed; ++i)
+    {
+        const char c = base[start + i];
+        const u8 uc = static_cast<u8>(c);
+        if (uc < 0x21u || uc == 0x7Fu || c == '/' || c == '\\')
+            return false;
+        out[i] = detail::AsciiLower(c);
+    }
+    out[trimmed] = '\0';
+    return true;
+}
+
+/// Bounded CFG (Control Flow Guard) indirect-call target bitmap for one image.
+struct CfgTargetBitmap
+{
+    u64 image_base = 0ULL;
+    u64 image_size = 0ULL;
+    u32 granularity_shift = 4u; // 16-byte default slot granularity
+    u32 bit_count = 0u;
+    bool initialized = false;
+    u8 bits[kExploitGuardMaxCfgBitmapBytes] = {};
+
+    constexpr void Reset() noexcept
+    {
+        image_base = 0ULL;
+        image_size = 0ULL;
+        granularity_shift = 4u;
+        bit_count = 0u;
+        initialized = false;
+        for (u32 i = 0u; i < kExploitGuardMaxCfgBitmapBytes; ++i)
+            bits[i] = 0u;
+    }
+
+    constexpr bool Init(u64 base, u64 size, u32 gran_shift = 4u) noexcept
+    {
+        Reset();
+        if (base == 0ULL || size == 0ULL || gran_shift > kExploitGuardMaxCfgGranularityShift)
+            return false;
+        if (base > (~0ULL - size))
+            return false;
+
+        const u64 gran = 1ULL << gran_shift;
+        const u64 max_bits = static_cast<u64>(kExploitGuardMaxCfgBitmapBytes) * 8ULL;
+        const u64 slots = (size - 1ULL) / gran + 1ULL;
+        if (slots == 0ULL || slots > max_bits)
+            return false;
+
+        image_base = base;
+        image_size = size;
+        granularity_shift = gran_shift;
+        bit_count = static_cast<u32>(slots);
+        initialized = true;
+        return true;
+    }
+
+    constexpr bool MarkValidTarget(u64 target_va) noexcept
+    {
+        if (!initialized || target_va < image_base)
+            return false;
+        const u64 rel = target_va - image_base;
+        if (rel >= image_size)
+            return false;
+        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
+        if ((rel & align_mask) != 0ULL)
+            return false;
+        const u32 slot = static_cast<u32>(rel >> granularity_shift);
+        if (slot >= bit_count)
+            return false;
+        bits[slot >> 3u] = static_cast<u8>(bits[slot >> 3u] | static_cast<u8>(1u << (slot & 7u)));
+        return true;
+    }
+
+    constexpr bool ClearValidTarget(u64 target_va) noexcept
+    {
+        if (!initialized || target_va < image_base)
+            return false;
+        const u64 rel = target_va - image_base;
+        if (rel >= image_size)
+            return false;
+        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
+        if ((rel & align_mask) != 0ULL)
+            return false;
+        const u32 slot = static_cast<u32>(rel >> granularity_shift);
+        if (slot >= bit_count)
+            return false;
+        bits[slot >> 3u] = static_cast<u8>(bits[slot >> 3u] & static_cast<u8>(~(1u << (slot & 7u))));
+        return true;
+    }
+
+    [[nodiscard]] constexpr bool IsValidTarget(u64 target_va) const noexcept
+    {
+        if (!initialized || target_va < image_base)
+            return false;
+        const u64 rel = target_va - image_base;
+        if (rel >= image_size)
+            return false;
+        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
+        if ((rel & align_mask) != 0ULL)
+            return false;
+        const u32 slot = static_cast<u32>(rel >> granularity_shift);
+        if (slot >= bit_count)
+            return false;
+        return (bits[slot >> 3u] & static_cast<u8>(1u << (slot & 7u))) != 0u;
+    }
+};
+
+/// Active thread stack window for stack-pivot detection.
+struct ThreadStackBounds
+{
+    u64 stack_limit = 0ULL; // lowest mapped address of stack (inclusive)
+    u64 stack_base = 0ULL;  // top of stack (exclusive; stack_limit < stack_base)
+    u64 guard_size = 0ULL;  // unmapped/guard pages at [stack_limit, stack_limit + guard_size)
+    bool require_16b_alignment = false;
+};
+
+/// ROP / CET shadow-stack verification state snapshot.
+struct ShadowStackCheckState
+{
+    u64 expected_return_va = 0ULL;
+    u64 actual_return_va = 0ULL;
+    u64 ssp = 0ULL;
+    u64 ssp_limit = 0ULL;
+    u64 ssp_base = 0ULL;
+    bool cet_active = false;
+};
+
+/// Optional platform/architecture ROP / shadow-stack verifier hook.
+using RopShadowStackHook = bool (*)(const ShadowStackCheckState& state, void* ctx) noexcept;
+
+struct ExploitGuardAuditCounters
+{
+    u64 image_policy_checks = 0ULL;
+    u64 image_policy_denies = 0ULL;
+    u64 dynamic_code_blocks = 0ULL;
+    u64 unsigned_dll_blocks = 0ULL;
+    u64 cfg_checks = 0ULL;
+    u64 cfg_blocks = 0ULL;
+    u64 stack_pivot_checks = 0ULL;
+    u64 stack_pivot_blocks = 0ULL;
+    u64 rop_shadow_checks = 0ULL;
+    u64 rop_shadow_blocks = 0ULL;
+};
+
+struct ExploitGuardQueryResult
+{
+    bool allowed = false;
+    u32 violation_mask = kEgViolationNone;
+    ExploitGuardPolicy applied_policy{};
+};
+
+struct ExploitGuardImageQuery
+{
+    const char* image_name = nullptr;
+    const u8* image_sha256 = nullptr;
+    bool is_dll = false;
+    bool is_signed = false;
+    bool requests_wx_or_dynamic_code = false;
+    bool static_mitigations_ok = true;
+};
+
+struct ExploitGuardPolicyEntry
+{
+    bool active = false;
+    bool has_sha256 = false;
+    u8 sha256[kExploitGuardSha256Bytes] = {};
+    char normalized_basename[kMaxImagePolicyNameLen] = {};
+    ExploitGuardPolicy policy{};
+};
+
+/// Fixed-capacity per-image Exploit Guard policy engine keyed by SHA-256
+/// digest (highest precedence, tamper-proof against rename) and/or normalized
+/// basename, with live audit counters and fail-closed enforcement queries.
+struct ExploitGuardTable
+{
+    ExploitGuardPolicyEntry entries[kExploitGuardMaxPolicies] = {};
+    u32 count = 0u;
+    ExploitGuardPolicy default_policy{};
+    ExploitGuardAuditCounters counters{};
+    RopShadowStackHook rop_hook = nullptr;
+    void* rop_hook_ctx = nullptr;
+
+    constexpr void Clear() noexcept
+    {
+        for (u32 i = 0u; i < kExploitGuardMaxPolicies; ++i)
+            entries[i] = ExploitGuardPolicyEntry{};
+        count = 0u;
+        default_policy = ExploitGuardPolicy::Permissive();
+        counters = ExploitGuardAuditCounters{};
+        rop_hook = nullptr;
+        rop_hook_ctx = nullptr;
+    }
+
+    constexpr void SetDefaultPolicy(const ExploitGuardPolicy& policy) noexcept { default_policy = policy; }
+
+    [[nodiscard]] constexpr ExploitGuardPolicy DefaultPolicy() const noexcept { return default_policy; }
+
+    [[nodiscard]] constexpr u32 Count() const noexcept { return count; }
+
+    [[nodiscard]] constexpr ExploitGuardAuditCounters AuditCounters() const noexcept { return counters; }
+
+    constexpr void ResetAuditCounters() noexcept { counters = ExploitGuardAuditCounters{}; }
+
+    constexpr void RegisterRopShadowStackHook(RopShadowStackHook hook, void* ctx = nullptr) noexcept
+    {
+        rop_hook = hook;
+        rop_hook_ctx = ctx;
+    }
+
+    /// Upsert a policy keyed by image SHA-256 digest and/or normalized basename.
+    /// At least one key (`image_sha256` or valid `image_name`) must be supplied.
+    /// Special `image_name == "*"` with `image_sha256 == nullptr` updates default policy.
+    bool SetPolicy(const char* image_name, const u8* image_sha256, const ExploitGuardPolicy& policy) noexcept
+    {
+        if (image_sha256 == nullptr && image_name != nullptr && image_name[0] == '*' && image_name[1] == '\0')
+        {
+            default_policy = policy;
+            return true;
+        }
+
+        char norm[kMaxImagePolicyNameLen] = {};
+        const bool have_name = (image_name != nullptr && image_name[0] != '\0');
+        if (have_name && !NormalizeImageBasename(image_name, norm))
+            return false;
+
+        const bool have_hash = (image_sha256 != nullptr);
+        if (!have_name && !have_hash)
+            return false;
+
+        // Update existing entry if matching by SHA-256 (preferred) or basename.
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (!entries[i].active)
+                continue;
+            if (have_hash && entries[i].has_sha256 && detail::Sha256EqualCt(entries[i].sha256, image_sha256))
+            {
+                entries[i].policy = policy;
+                if (have_name)
+                {
+                    for (u32 k = 0u; k < kMaxImagePolicyNameLen; ++k)
+                        entries[i].normalized_basename[k] = norm[k];
+                }
+                return true;
+            }
+            if (!have_hash && !entries[i].has_sha256 && have_name &&
+                detail::StrEqCi(entries[i].normalized_basename, norm))
+            {
+                entries[i].policy = policy;
+                return true;
+            }
+        }
+
+        if (count >= kExploitGuardMaxPolicies)
+            return false;
+
+        ExploitGuardPolicyEntry& slot = entries[count];
+        slot = ExploitGuardPolicyEntry{};
+        slot.active = true;
+        slot.has_sha256 = have_hash;
+        if (have_hash)
+        {
+            for (u32 k = 0u; k < kExploitGuardSha256Bytes; ++k)
+                slot.sha256[k] = image_sha256[k];
+        }
+        if (have_name)
+        {
+            for (u32 k = 0u; k < kMaxImagePolicyNameLen; ++k)
+                slot.normalized_basename[k] = norm[k];
+        }
+        slot.policy = policy;
+        ++count;
+        return true;
+    }
+
+    bool RemovePolicyBySha256(const u8 image_sha256[kExploitGuardSha256Bytes]) noexcept
+    {
+        if (image_sha256 == nullptr)
+            return false;
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (entries[i].active && entries[i].has_sha256 && detail::Sha256EqualCt(entries[i].sha256, image_sha256))
+            {
+                for (u32 j = i; j + 1u < count; ++j)
+                    entries[j] = entries[j + 1u];
+                --count;
+                entries[count] = ExploitGuardPolicyEntry{};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool RemovePolicyByBasename(const char* image_name) noexcept
+    {
+        char norm[kMaxImagePolicyNameLen] = {};
+        if (!NormalizeImageBasename(image_name, norm))
+            return false;
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (entries[i].active && entries[i].normalized_basename[0] != '\0' &&
+                detail::StrEqCi(entries[i].normalized_basename, norm))
+            {
+                for (u32 j = i; j + 1u < count; ++j)
+                    entries[j] = entries[j + 1u];
+                --count;
+                entries[count] = ExploitGuardPolicyEntry{};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Resolve effective policy: exact SHA-256 match takes precedence over
+    /// normalized basename match, which falls back to `default_policy`.
+    [[nodiscard]] ExploitGuardPolicy ResolvePolicy(const char* image_name,
+                                                   const u8* image_sha256 = nullptr) const noexcept
+    {
+        if (image_sha256 != nullptr)
+        {
+            for (u32 i = 0u; i < count; ++i)
+            {
+                if (entries[i].active && entries[i].has_sha256 &&
+                    detail::Sha256EqualCt(entries[i].sha256, image_sha256))
+                {
+                    return entries[i].policy;
+                }
+            }
+        }
+
+        char norm[kMaxImagePolicyNameLen] = {};
+        if (image_name != nullptr && NormalizeImageBasename(image_name, norm))
+        {
+            for (u32 i = 0u; i < count; ++i)
+            {
+                if (entries[i].active && entries[i].normalized_basename[0] != '\0' &&
+                    detail::StrEqCi(entries[i].normalized_basename, norm))
+                {
+                    return entries[i].policy;
+                }
+            }
+        }
+
+        return default_policy;
+    }
+
+    /// Fail-closed per-image policy evaluation (strict W^X / dynamic-code
+    /// forbid, unsigned-DLL block, and static mitigation status).
+    [[nodiscard]] ExploitGuardQueryResult CheckImagePolicy(const ExploitGuardImageQuery& query) noexcept
+    {
+        ++counters.image_policy_checks;
+        const ExploitGuardPolicy policy = ResolvePolicy(query.image_name, query.image_sha256);
+
+        ExploitGuardQueryResult res{};
+        res.applied_policy = policy;
+        u32 mask = kEgViolationNone;
+
+        if (policy.strict_wx_no_dynamic_code && query.requests_wx_or_dynamic_code)
+        {
+            mask |= kEgViolationDynamicCode;
+            ++counters.dynamic_code_blocks;
+        }
+        if (policy.block_unsigned_dll && query.is_dll && !query.is_signed)
+        {
+            mask |= kEgViolationUnsignedDll;
+            ++counters.unsigned_dll_blocks;
+        }
+        if (policy.static_policy.AnyRequired() && !query.static_mitigations_ok)
+        {
+            mask |= kEgViolationBaseMitigation;
+        }
+
+        res.violation_mask = mask;
+        res.allowed = (mask == kEgViolationNone);
+        if (!res.allowed)
+        {
+            ++counters.image_policy_denies;
+        }
+        return res;
+    }
+
+    /// Fail-closed CFG indirect-call target validation against `bitmap`.
+    [[nodiscard]] ExploitGuardQueryResult ValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
+                                                                     const CfgTargetBitmap* bitmap,
+                                                                     u64 target_va) noexcept
+    {
+        ++counters.cfg_checks;
+        const ExploitGuardPolicy policy = ResolvePolicy(image_name, image_sha256);
+
+        ExploitGuardQueryResult res{};
+        res.applied_policy = policy;
+        if (!policy.cfg_bitmap_enforce)
+        {
+            res.allowed = true;
+            return res;
+        }
+
+        if (bitmap == nullptr || !bitmap->initialized)
+        {
+            if (policy.fail_closed)
+            {
+                res.violation_mask = kEgViolationCfgInvalidTarget | kEgViolationMissingMetadata;
+                res.allowed = false;
+                ++counters.cfg_blocks;
+                return res;
+            }
+            res.allowed = true;
+            return res;
+        }
+
+        if (!bitmap->IsValidTarget(target_va))
+        {
+            res.violation_mask = kEgViolationCfgInvalidTarget;
+            res.allowed = false;
+            ++counters.cfg_blocks;
+            return res;
+        }
+
+        res.allowed = true;
+        return res;
+    }
+
+    /// Fail-closed stack-pivot detector against thread stack bounds + optional
+    /// ROP / CET shadow-stack integrity verification hook.
+    [[nodiscard]] ExploitGuardQueryResult CheckStackPivot(const char* image_name, const u8* image_sha256,
+                                                          u64 current_rsp, const ThreadStackBounds& bounds,
+                                                          const ShadowStackCheckState* shadow_state = nullptr) noexcept
+    {
+        ++counters.stack_pivot_checks;
+        const ExploitGuardPolicy policy = ResolvePolicy(image_name, image_sha256);
+
+        ExploitGuardQueryResult res{};
+        res.applied_policy = policy;
+        u32 mask = kEgViolationNone;
+
+        if (policy.stack_pivot_enforce)
+        {
+            const bool valid_bounds = (bounds.stack_limit != 0ULL) && (bounds.stack_limit < bounds.stack_base) &&
+                                      (bounds.guard_size < (bounds.stack_base - bounds.stack_limit));
+            if (!valid_bounds)
+            {
+                if (policy.fail_closed)
+                {
+                    mask |= kEgViolationStackPivot | kEgViolationMissingMetadata;
+                    ++counters.stack_pivot_blocks;
+                }
+            }
+            else
+            {
+                const u64 safe_low = bounds.stack_limit + bounds.guard_size;
+                const bool in_bounds = (current_rsp >= safe_low) && (current_rsp < bounds.stack_base);
+                const bool aligned_ok = !bounds.require_16b_alignment || ((current_rsp & 0xFULL) == 0ULL);
+                if (!in_bounds || !aligned_ok)
+                {
+                    mask |= kEgViolationStackPivot;
+                    ++counters.stack_pivot_blocks;
+                }
+            }
+        }
+
+        if (policy.rop_shadow_stack_enforce)
+        {
+            ++counters.rop_shadow_checks;
+            if (shadow_state == nullptr)
+            {
+                if (policy.fail_closed)
+                {
+                    mask |= kEgViolationShadowStackMismatch | kEgViolationMissingMetadata;
+                    ++counters.rop_shadow_blocks;
+                }
+            }
+            else
+            {
+                const bool ssp_bounds_ok =
+                    (shadow_state->ssp_limit != 0ULL) && (shadow_state->ssp_limit < shadow_state->ssp_base) &&
+                    (shadow_state->ssp >= shadow_state->ssp_limit) && (shadow_state->ssp < shadow_state->ssp_base) &&
+                    ((shadow_state->ssp & 0x7ULL) == 0ULL);
+                const bool ret_ok = (shadow_state->expected_return_va != 0ULL) &&
+                                    (shadow_state->expected_return_va == shadow_state->actual_return_va);
+                const bool cet_ok = shadow_state->cet_active || !policy.fail_closed;
+                const bool hook_ok = (rop_hook == nullptr) ? true : rop_hook(*shadow_state, rop_hook_ctx);
+                if (!ssp_bounds_ok || !ret_ok || !cet_ok || !hook_ok)
+                {
+                    mask |= kEgViolationShadowStackMismatch;
+                    ++counters.rop_shadow_blocks;
+                }
+            }
+        }
+
+        res.violation_mask = mask;
+        res.allowed = (mask == kEgViolationNone);
+        return res;
+    }
+};
+
+/// Freestanding table-scoped enforcement helpers (shared between kernel
+/// `guard.cpp` wrappers and hosted unit tests).
+[[nodiscard]] inline ExploitGuardQueryResult GuardCheckImagePolicy(ExploitGuardTable& table,
+                                                                   const ExploitGuardImageQuery& query) noexcept
+{
+    return table.CheckImagePolicy(query);
+}
+
+[[nodiscard]] inline ExploitGuardQueryResult GuardValidateIndirectCallTarget(ExploitGuardTable& table,
+                                                                             const char* image_name,
+                                                                             const u8* image_sha256,
+                                                                             const CfgTargetBitmap* bitmap,
+                                                                             u64 target_va) noexcept
+{
+    return table.ValidateIndirectCallTarget(image_name, image_sha256, bitmap, target_va);
+}
+
+[[nodiscard]] inline ExploitGuardQueryResult GuardCheckStackPivot(
+    ExploitGuardTable& table, const char* image_name, const u8* image_sha256, u64 current_rsp,
+    const ThreadStackBounds& bounds, const ShadowStackCheckState* shadow_state = nullptr) noexcept
+{
+    return table.CheckStackPivot(image_name, image_sha256, current_rsp, bounds, shadow_state);
+}
+
 } // namespace duetos::security

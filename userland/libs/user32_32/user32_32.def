@@ -167,3 +167,5 @@ EXPORTS
     LoadBitmapA
     LoadBitmapW
     wsprintfA
+    GetUpdateRect
+    GetCursor

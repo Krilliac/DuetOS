@@ -26,6 +26,15 @@ static_assert(kWdTest.dw[2] == 0x00800000u, "write_data addr lo");
 static_assert(kWdTest.dw[3] == 0x00000000u, "write_data addr hi");
 static_assert(kWdTest.dw[4] == 0xCAFEF00Du, "write_data value");
 
+constexpr WriteDataPacket kPm4WdTest = EncodePm4WriteData(0x800000ull, 0xCAFEF00Du);
+static_assert(kPm4WdTest.dw[0] == kWdTest.dw[0] && kPm4WdTest.dw[4] == kWdTest.dw[4], "EncodePm4WriteData parity");
+static_assert(AmdIpGfxGenFromAsicGen(AmdAsicGen::Gfx9) == AmdIpGfxGen::Gfx9, "AsicGen -> IpGfxGen GFX9");
+static_assert(AmdIpGfxGenFromAsicGen(AmdAsicGen::Gfx10_3) == AmdIpGfxGen::Gfx10_3, "AsicGen -> IpGfxGen GFX10.3");
+static_assert(AmdIpGfxGenFromAsicGen(AmdAsicGen::Gfx12) == AmdIpGfxGen::Gfx12, "AsicGen -> IpGfxGen GFX12");
+static_assert(AmdSdmaVersionForAsic(AmdAsicGen::Gfx10_3) == AmdSdmaVersion::V5, "GFX10.3 uses SDMA v5");
+static_assert(AmdSdmaVersionForAsic(AmdAsicGen::Gfx11) == AmdSdmaVersion::V6, "GFX11 uses SDMA v6");
+static_assert(AmdSdmaVersionForAsic(AmdAsicGen::Gfx12) == AmdSdmaVersion::V6, "GFX12 uses SDMA v6");
+
 // Wave 24 PM4 Type-3 compile-time proofs.
 static_assert(EncodePm4Nop() == 0xFFFF1000u, "PM4 single-dword NOP");
 static_assert(EncodePm4NopHeader(1u) == 0xFFFF1000u, "PM4 NOP header (1 dw)");

@@ -139,6 +139,7 @@ const AcpiPowerRouteCallbacks g_default_kernel_power_callbacks{
     nullptr,
     nullptr,
     nullptr,
+    nullptr,
 };
 
 void AcpiPowerEcEventTrampoline(const EcQueryEvent& ev, void*)
@@ -377,6 +378,59 @@ bool AcpiPowerUninstallEcRouting()
 AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats()
 {
     return g_power_routing_stats;
+}
+
+u32 AcpiPowerDrainEcWakeSources(u32 max_events, u8* out_last_query_code)
+{
+    u32 combined_mask = kAcpiPowerWakeNone;
+    u8 last_code = 0u;
+
+    auto consume_latched = [&]()
+    {
+        EcQueryEvent ev{};
+        if (AcpiEcConsumePendingWakeEvent(&ev))
+        {
+            const u32 mask = AcpiEcEventToWakeSourceMask(ev.kind);
+            if (mask != kAcpiPowerWakeNone)
+            {
+                combined_mask |= mask;
+                last_code = ev.query_code;
+            }
+        }
+    };
+
+    // First harvest any wake event already latched by an earlier EC drain.
+    consume_latched();
+
+    const u32 cap = (max_events == 0u) ? 1u : max_events;
+    if (AcpiEcPresent())
+    {
+        for (u32 i = 0u; i < cap; ++i)
+        {
+            if (!AcpiEcDispatchPendingQuery())
+            {
+                break;
+            }
+            consume_latched();
+        }
+    }
+
+    // Drain any queued/injected events in the EC router (one-by-one so every
+    // wake trigger in a burst contributes to `combined_mask`).
+    for (u32 i = 0u; i < cap; ++i)
+    {
+        if (AcpiEcDrainEventQueue(1u) == 0u)
+        {
+            break;
+        }
+        consume_latched();
+    }
+
+    if (out_last_query_code != nullptr)
+    {
+        *out_last_query_code = last_code;
+    }
+    return combined_mask;
 }
 
 #if defined(DUETOS_HOST_TEST)

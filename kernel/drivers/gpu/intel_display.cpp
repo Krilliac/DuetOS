@@ -51,6 +51,14 @@ static_assert(!ComputeIntelDpLinkMN(594000u, 8u, DpLinkRate::Rbr, 1u).valid, "4K
 static_assert(ComputeIntelHdmiTmdsClock(594000u, 8u).scrambling_required, "4K60 HDMI requires scrambling");
 static_assert(VerifyHdmiAviInfoFrameChecksum(EncodeHdmiAviInfoFrame(HdmiAviInfoFrameConfig{})),
               "HDMI AVI InfoFrame checksum valid");
+static_assert(PlanIntelDpLinkForTiming(EdidDtd{148500u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, 0u, 0u, false, true,
+                                               true, 3u, 60000u})
+                  .valid,
+              "DP link planner resolves 1080p60");
+static_assert(PlanIntelHdmiAviConfigForTiming(EdidDtd{148500u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, 0u, 0u, false,
+                                                      true, true, 3u, 60000u})
+                      .vic == 16u,
+              "HDMI AVI planner selects VIC 16 for 1080p60");
 
 namespace
 {

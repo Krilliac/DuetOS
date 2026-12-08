@@ -15,6 +15,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
@@ -362,6 +363,8 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     {
         if (p == nullptr || p->as == nullptr)
             return kEINVAL;
+        if (LinuxIsRangeSealed(p->pid, addr, len))
+            return kEPERM;
         core::ScopedProcessRuntimeAccess runtime_access(p);
         if (!runtime_access)
             return kESRCH;
@@ -693,6 +696,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if (is_fixed_noreplace && RangeHasAnyPresentPte(p->as, base, aligned))
         return kEEXIST;
+    if (is_fixed && !is_fixed_noreplace && LinuxIsRangeSealed(p->pid, base, aligned))
+        return kEPERM;
 
     const u64 jit_pages = wants_jit ? (aligned / mm::kPageSize) : 0ULL;
     if (wants_jit)

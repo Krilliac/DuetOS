@@ -39,6 +39,7 @@ enum class RaidLevel : u8
     Linear = 0,
     Raid0 = 1,
     Raid1 = 2,
+    Raid5 = 3,
 };
 
 enum class RaidMemberHealth : u8
@@ -147,7 +148,7 @@ inline constexpr bool RaidValidSectorSize(u32 sector_size)
 
 inline constexpr bool RaidValidLevelRaw(u8 raw)
 {
-    return raw <= static_cast<u8>(RaidLevel::Raid1);
+    return raw <= static_cast<u8>(RaidLevel::Raid5);
 }
 
 inline constexpr bool RaidSuperblockValidate(const DuetRaidSuperblock& sb)
@@ -175,6 +176,10 @@ inline constexpr bool RaidSuperblockValidate(const DuetRaidSuperblock& sb)
     {
         return false;
     }
+    if (sb.level == RaidLevel::Raid5 && sb.member_count < 3u)
+    {
+        return false;
+    }
     if (sb.member_index >= sb.member_count)
     {
         return false;
@@ -183,7 +188,7 @@ inline constexpr bool RaidSuperblockValidate(const DuetRaidSuperblock& sb)
     {
         return false;
     }
-    if (sb.level == RaidLevel::Raid0 && sb.chunk_sectors == 0u)
+    if ((sb.level == RaidLevel::Raid0 || sb.level == RaidLevel::Raid5) && sb.chunk_sectors == 0u)
     {
         return false;
     }
@@ -421,6 +426,26 @@ inline bool RaidComputeArraySectors(RaidLevel level, const u64* member_sectors, 
         *out_array_sectors = min_member;
         return true;
     }
+    case RaidLevel::Raid5:
+    {
+        if (member_count < 3u || chunk_sectors == 0u)
+        {
+            return false;
+        }
+        const u64 stripes_per_member = min_member / static_cast<u64>(chunk_sectors);
+        if (stripes_per_member == 0u)
+        {
+            return false;
+        }
+        const u64 usable_per_member = stripes_per_member * static_cast<u64>(chunk_sectors);
+        const u64 data_members = static_cast<u64>(member_count - 1u);
+        if (usable_per_member > (~0ULL / data_members))
+        {
+            return false;
+        }
+        *out_array_sectors = usable_per_member * data_members;
+        return true;
+    }
     }
     return false;
 }
@@ -642,6 +667,281 @@ inline bool RaidSelectHealthySource(const RaidMemberHealth* health, u32 member_c
 }
 
 // ---------------------------------------------------------------------------
+// Wave 25: RAID-1 & RAID-5 Degraded-Read & Stripe-Parity Verification Helpers
+// ---------------------------------------------------------------------------
+
+struct Raid1DegradedReadResult
+{
+    bool ok;
+    bool degraded;
+    u32 selected_member;
+    u32 healthy_count;
+    u32 faulted_count;
+};
+
+/// Plan a RAID-1 read across `health[0..member_count-1]`, selecting the first
+/// `Online` leg starting at `preferred_member % member_count` and reporting
+/// whether the array is operating in degraded mode (at least one leg not Online).
+/// Fails closed (returns false, `out->ok = false`) when zero Online legs remain.
+inline bool Raid1PlanDegradedRead(const RaidMemberHealth* health, u32 member_count, u32 preferred_member,
+                                  Raid1DegradedReadResult* out)
+{
+    if (out != nullptr)
+    {
+        *out = Raid1DegradedReadResult{};
+    }
+    if (health == nullptr || out == nullptr || member_count < 2u || member_count > kRaidMaxMembers)
+    {
+        return false;
+    }
+
+    u32 healthy = 0u;
+    u32 faulted = 0u;
+    for (u32 m = 0u; m < member_count; ++m)
+    {
+        if (health[m] == RaidMemberHealth::Online)
+        {
+            ++healthy;
+        }
+        else
+        {
+            ++faulted;
+        }
+    }
+    out->healthy_count = healthy;
+    out->faulted_count = faulted;
+    out->degraded = (faulted > 0u);
+    if (healthy == 0u)
+    {
+        return false;
+    }
+
+    const u32 start = preferred_member % member_count;
+    for (u32 i = 0u; i < member_count; ++i)
+    {
+        const u32 m = (start + i) % member_count;
+        if (health[m] == RaidMemberHealth::Online)
+        {
+            out->selected_member = m;
+            out->ok = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Verify byte-for-byte mirror consistency across all `Online` RAID-1 legs.
+/// Returns true iff at least 2 Online legs exist (or 1 Online leg in degraded
+/// mode with valid pointer) and every Online leg matches the first Online leg
+/// byte-for-byte. On mismatch, records the first diverging byte offset and
+/// member index when output pointers are provided.
+inline bool Raid1VerifyMirrorConsistency(const u8* const* member_blocks, const RaidMemberHealth* health,
+                                         u32 member_count, usize block_bytes, usize* out_first_mismatch_byte = nullptr,
+                                         u32* out_mismatch_member = nullptr)
+{
+    if (out_first_mismatch_byte != nullptr)
+    {
+        *out_first_mismatch_byte = 0u;
+    }
+    if (out_mismatch_member != nullptr)
+    {
+        *out_mismatch_member = kRaidInvalidArray;
+    }
+    if (member_blocks == nullptr || health == nullptr || member_count < 2u || member_count > kRaidMaxMembers ||
+        block_bytes == 0u)
+    {
+        return false;
+    }
+
+    u32 ref_idx = kRaidInvalidArray;
+    for (u32 m = 0u; m < member_count; ++m)
+    {
+        if (health[m] != RaidMemberHealth::Online)
+        {
+            continue;
+        }
+        if (member_blocks[m] == nullptr)
+        {
+            return false;
+        }
+        if (ref_idx == kRaidInvalidArray)
+        {
+            ref_idx = m;
+            continue;
+        }
+        const u8* ref = member_blocks[ref_idx];
+        const u8* cur = member_blocks[m];
+        for (usize i = 0u; i < block_bytes; ++i)
+        {
+            if (cur[i] != ref[i])
+            {
+                if (out_first_mismatch_byte != nullptr)
+                {
+                    *out_first_mismatch_byte = i;
+                }
+                if (out_mismatch_member != nullptr)
+                {
+                    *out_mismatch_member = m;
+                }
+                return false;
+            }
+        }
+    }
+    return ref_idx != kRaidInvalidArray;
+}
+
+struct Raid5StripeLocation
+{
+    u64 stripe_row;
+    u32 data_member;
+    u32 parity_member;
+    u64 member_lba;
+    u32 chunk_offset;
+};
+
+/// Map a logical RAID-5 array sector (`array_lba`) under standard left-symmetric
+/// rotating parity (`parity_member = (N - 1) - (stripe_row % N)`).
+inline bool Raid5LocateSector(u32 member_count, u32 chunk_sectors, u64 array_lba, Raid5StripeLocation* out)
+{
+    if (out != nullptr)
+    {
+        *out = Raid5StripeLocation{};
+    }
+    if (out == nullptr || member_count < 3u || member_count > kRaidMaxMembers || chunk_sectors == 0u)
+    {
+        return false;
+    }
+
+    const u64 chunk64 = static_cast<u64>(chunk_sectors);
+    const u64 data_disks = static_cast<u64>(member_count - 1u);
+    const u64 chunk_idx = array_lba / chunk64;
+    const u32 off_in_chunk = static_cast<u32>(array_lba % chunk64);
+    const u64 stripe_row = chunk_idx / data_disks;
+    const u32 data_slot = static_cast<u32>(chunk_idx % data_disks);
+    const u32 parity_member = (member_count - 1u) - static_cast<u32>(stripe_row % static_cast<u64>(member_count));
+    const u32 data_member = (parity_member + 1u + data_slot) % member_count;
+
+    if (stripe_row > ((~0ULL - static_cast<u64>(off_in_chunk)) / chunk64))
+    {
+        return false;
+    }
+
+    out->stripe_row = stripe_row;
+    out->data_member = data_member;
+    out->parity_member = parity_member;
+    out->member_lba = stripe_row * chunk64 + static_cast<u64>(off_in_chunk);
+    out->chunk_offset = off_in_chunk;
+    return true;
+}
+
+/// Compute XOR parity across `data_count` (>= 2) data blocks of `block_bytes`
+/// into `out_parity`.
+inline bool Raid5ComputeParity(const u8* const* data_blocks, u32 data_count, usize block_bytes, u8* out_parity)
+{
+    if (data_blocks == nullptr || out_parity == nullptr || data_count < 2u || data_count >= kRaidMaxMembers ||
+        block_bytes == 0u)
+    {
+        return false;
+    }
+    for (u32 d = 0u; d < data_count; ++d)
+    {
+        if (data_blocks[d] == nullptr)
+        {
+            return false;
+        }
+    }
+    for (usize i = 0u; i < block_bytes; ++i)
+    {
+        u8 acc = 0u;
+        for (u32 d = 0u; d < data_count; ++d)
+        {
+            acc = static_cast<u8>(acc ^ data_blocks[d][i]);
+        }
+        out_parity[i] = acc;
+    }
+    return true;
+}
+
+/// Verify RAID-5 stripe parity across all `member_count` (>= 3) stripe blocks
+/// (data blocks + parity block): XOR of every byte across all members MUST be 0.
+/// On mismatch, writes the first corrupt byte offset to `out_first_mismatch_byte`.
+inline bool Raid5VerifyStripeParity(const u8* const* all_blocks, u32 member_count, usize block_bytes,
+                                    usize* out_first_mismatch_byte = nullptr)
+{
+    if (out_first_mismatch_byte != nullptr)
+    {
+        *out_first_mismatch_byte = 0u;
+    }
+    if (all_blocks == nullptr || member_count < 3u || member_count > kRaidMaxMembers || block_bytes == 0u)
+    {
+        return false;
+    }
+    for (u32 m = 0u; m < member_count; ++m)
+    {
+        if (all_blocks[m] == nullptr)
+        {
+            return false;
+        }
+    }
+    for (usize i = 0u; i < block_bytes; ++i)
+    {
+        u8 acc = 0u;
+        for (u32 m = 0u; m < member_count; ++m)
+        {
+            acc = static_cast<u8>(acc ^ all_blocks[m][i]);
+        }
+        if (acc != 0u)
+        {
+            if (out_first_mismatch_byte != nullptr)
+            {
+                *out_first_mismatch_byte = i;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Reconstruct a single faulted/missing RAID-5 stripe member (`missing_member`)
+/// by XORing the remaining `member_count - 1` `Online` members.
+/// Fails closed if more than one member is non-Online (double-fault) or any
+/// surviving block pointer is null.
+inline bool Raid5ReconstructDegradedBlock(const u8* const* member_blocks, const RaidMemberHealth* health,
+                                          u32 member_count, u32 missing_member, usize block_bytes,
+                                          u8* out_reconstructed)
+{
+    if (member_blocks == nullptr || health == nullptr || out_reconstructed == nullptr || member_count < 3u ||
+        member_count > kRaidMaxMembers || missing_member >= member_count || block_bytes == 0u)
+    {
+        return false;
+    }
+    for (u32 m = 0u; m < member_count; ++m)
+    {
+        if (m == missing_member)
+        {
+            continue;
+        }
+        if (health[m] != RaidMemberHealth::Online || member_blocks[m] == nullptr)
+        {
+            return false;
+        }
+    }
+    for (usize i = 0u; i < block_bytes; ++i)
+    {
+        u8 acc = 0u;
+        for (u32 m = 0u; m < member_count; ++m)
+        {
+            if (m != missing_member)
+            {
+                acc = static_cast<u8>(acc ^ member_blocks[m][i]);
+            }
+        }
+        out_reconstructed[i] = acc;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Kernel Runtime Block Device Mapper (`raid.cpp`)
 // ---------------------------------------------------------------------------
 
@@ -700,6 +1000,11 @@ bool RaidSetMemberHealth(u32 array_id, u32 member_idx, RaidMemberHealth health);
 /// a healthy `Online` mirror peer, then transition `member_idx` back to
 /// `Online`, bump metadata `generation`, and persist updated superblocks.
 bool RaidRebuildMember(u32 array_id, u32 member_idx);
+
+/// Verify mirror consistency (RAID-1) or stripe XOR parity (RAID-5) across
+/// `[lba, lba + count)` on active array `array_id`. Returns true iff every
+/// verified sector matches across healthy members.
+bool RaidVerifyArrayParity(u32 array_id, u64 lba, u32 count);
 
 /// Boot self-test: provisions 2 RAM-backed block children, verifies RAID-0
 /// cross-stripe read/write, RAID-1 dual-write + faulted-leg failover + online

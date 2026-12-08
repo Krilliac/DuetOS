@@ -322,6 +322,32 @@ void MeasureInlineSubtree(LayoutCtx& ctx, const Node* node, const ComputedStyle&
                 continue;
             }
             const ComputedStyle& childStyle = (cs != nullptr) ? *cs : inherited;
+            if (c->tag != nullptr && duetos::core::StrEqual(c->tag, "img"))
+            {
+                i32 imgW = 0;
+                i32 imgH = 0;
+                ResolveImageDimensions(c, childStyle, 0, -1, imgW, imgH);
+                (void)imgH;
+                const i32 mL = EdgePx(childStyle.margin.left, 0);
+                const i32 mR = EdgePx(childStyle.margin.right, 0);
+                const i32 pL = PaddingPx(childStyle.padding.left, 0);
+                const i32 pR = PaddingPx(childStyle.padding.right, 0);
+                const ResolvedBorders rb = ResolveBorders(childStyle);
+                const i32 imgOuterW =
+                    ClampNonNegPx(SatAdd(imgW, SatAdd(SatAdd(mL, mR), SatAdd(SatAdd(pL, pR), rb.Horizontal()))));
+                if (st.pendingSpace)
+                {
+                    st.curLineW = SatAdd(st.curLineW, st.pendingSpaceW);
+                    st.pendingSpace = false;
+                }
+                st.curLineW = SatAdd(st.curLineW, imgOuterW);
+                if (st.curLineW > st.maxLineW)
+                {
+                    st.maxLineW = st.curLineW;
+                }
+                st.hasContentOnLine = true;
+                continue;
+            }
             MeasureInlineSubtree(ctx, c, childStyle, st, depth + 1);
         }
     }
@@ -391,7 +417,11 @@ i32 MeasureIntrinsicContentWidth(LayoutCtx& ctx, const Node* node, const Compute
     }
     if (node->tag != nullptr && duetos::core::StrEqual(node->tag, "img"))
     {
-        return ClampMinMaxPx(kDefaultImgW, minW, maxW);
+        i32 imgW = 0;
+        i32 imgH = 0;
+        ResolveImageDimensions(node, cs, refW, -1, imgW, imgH);
+        (void)imgH;
+        return ClampMinMaxPx(imgW, minW, maxW);
     }
 
     if (IsFlexDisplay(cs.display))
@@ -1428,7 +1458,12 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             }
             else if (isImg)
             {
-                it.flexBaseContent = kDefaultImgW;
+                i32 imgW = 0;
+                i32 imgH = 0;
+                ResolveImageDimensions(c, *cs, (definiteW ? containerW : availWForWrap), (definiteH ? containerH : -1),
+                                       imgW, imgH);
+                (void)imgH;
+                it.flexBaseContent = imgW;
             }
             else
             {
@@ -1458,7 +1493,12 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             }
             else if (isImg)
             {
-                initCrossW = ClampMinMaxPx(kDefaultImgW, itemMinW, itemMaxW);
+                i32 imgW = 0;
+                i32 imgH = 0;
+                ResolveImageDimensions(c, *cs, (definiteW ? containerW : availWForWrap), (definiteH ? containerH : -1),
+                                       imgW, imgH);
+                (void)imgH;
+                initCrossW = ClampMinMaxPx(imgW, itemMinW, itemMaxW);
             }
             else
             {
@@ -1487,7 +1527,12 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             }
             else if (isImg)
             {
-                it.flexBaseContent = kDefaultImgH;
+                i32 imgW = 0;
+                i32 imgH = 0;
+                ResolveImageDimensions(c, *cs, (definiteW ? containerW : availWForWrap), (definiteH ? containerH : -1),
+                                       imgW, imgH);
+                (void)imgW;
+                it.flexBaseContent = imgH;
             }
             else
             {

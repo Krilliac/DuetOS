@@ -592,7 +592,7 @@ i64 LinuxSignalDeliver(core::Process* target, u32 signum);
 // real Linux; v0 treats them as non-fatal queues only.
 bool LinuxSignalIsFatalDefault(u32 signum);
 i64 DoRtSigprocmask(u64 how, u64 user_set, u64 user_oldset, u64 sigsetsize);
-i64 DoSigaltstack(u64 ss, u64 old_ss);
+i64 DoSigaltstack(u64 ss, u64 old_ss, u64 current_rsp = 0);
 i64 DoRtSigreturn(arch::TrapFrame* frame);
 i64 DoRtSigpending(u64 user_set, u64 sigsetsize);
 i64 DoRtSigsuspend(u64 user_mask, u64 sigsetsize);

@@ -73,6 +73,7 @@ inline constexpr u32 kReMaxParseDepth = 64;     // max nested group depth during
 inline constexpr u32 kReMaxBacktrack = 512;     // explicit backtrack frames
 inline constexpr u32 kReMaxAssertDepth = 32;    // explicit lookaround assertion stack depth
 inline constexpr u32 kReMaxGroups = 16;         // capturing groups (incl. group 0)
+inline constexpr u32 kReMaxLoopSlots = 4;       // nested zero-width quantifier guard slots
 // ReExec scans caller-owned input in place with O(1) arena memory (~70 KiB
 // regardless of input length) and bounds work via stepBudget, so inputs well
 // above 1 MiB (up to 16 MiB) are scanned safely without truncation or OOM.
@@ -233,6 +234,11 @@ enum class ReOp : u8
     AssertNotWordB, // assert \B
     AssertStart,    // begin lookaround: x = resumePc after AssertEnd, y = kReAssert* flags
     AssertEnd,      // sub-pattern inside lookaround matched
+    LoopMark,       // save cur.sp into loopSp[arg.n] and reset capture slots [arg.x, arg.y)
+    LoopCheck,      // fail if cur.sp == loopSp[arg.n] (zero-width * guard)
+    LoopClear,      // reset loopSp[arg.n] = kReNoCap before + loop
+    LoopStep,       // fail if cur.sp == loopSp[arg.n], else store cur.sp (+ iteration 2+ guard)
+    ClearCaps,      // reset capture slots [arg.x, arg.y) to kReNoCap
 };
 
 // One compiled instruction. A small tagged record; trivially copyable
@@ -307,6 +313,7 @@ inline constexpr u32 kReNoCap = 0xFFFFFFFFu;
 struct ReMatch
 {
     bool matched;
+    bool budgetExhausted;       // true when step/backtrack safety budget terminated search
     u32 start;                  // overall match start (group 0)
     u32 end;                    // overall match end (group 0)
     u32 caps[2 * kReMaxGroups]; // capture starts/ends

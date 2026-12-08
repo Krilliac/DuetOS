@@ -123,7 +123,7 @@ bool ValidateExternalBuffer(u32 w, u32 h, DepthFormat fmt, const ExternalDepthBu
         // Reject both-null and ambiguous both-non-null descriptors.
         return false;
     }
-    if (fmt == DepthFormat::D24Unorm && !has_32)
+    if ((fmt == DepthFormat::D24Unorm || fmt == DepthFormat::D24S8) && !has_32)
     {
         return false;
     }
@@ -171,6 +171,31 @@ bool ValidateExternalBuffer(u32 w, u32 h, DepthFormat fmt, const ExternalDepthBu
         return false;
     }
 
+    if (ext.stencil_data != nullptr)
+    {
+        const u32 s_stride = (ext.stencil_stride_px == 0u) ? w : ext.stencil_stride_px;
+        if (s_stride < w)
+        {
+            return false;
+        }
+        u64 s_last_row = 0u;
+        u64 s_req = 0u;
+        u64 s_full = 0u;
+        if (!CheckedMulU64(static_cast<u64>(h - 1u), static_cast<u64>(s_stride), &s_last_row) ||
+            !CheckedAddU64(s_last_row, static_cast<u64>(w), &s_req) || s_req > static_cast<u64>(ext.stencil_count) ||
+            s_req > kMaxSurfaceSpanBytes || !CheckedMulU64(static_cast<u64>(h), static_cast<u64>(s_stride), &s_full) ||
+            s_full > kMaxSurfaceSpanBytes)
+        {
+            return false;
+        }
+        const uptr s_base = reinterpret_cast<uptr>(ext.stencil_data);
+        u64 s_end = 0u;
+        if (!CheckedAddU64(static_cast<u64>(s_base), s_req, &s_end))
+        {
+            return false;
+        }
+    }
+
     *out_stride = eff_stride;
     return true;
 }
@@ -179,6 +204,61 @@ inline u32 ClampDepth(u32 z_val, DepthFormat fmt) noexcept
 {
     const u32 max_z = MaxDepthValue(fmt);
     return (z_val > max_z) ? max_z : z_val;
+}
+
+inline bool SlotHasStencilPlane(const DepthTargetSlot& slot) noexcept
+{
+    if (!slot.external_backed)
+    {
+        return true;
+    }
+    return slot.external.stencil_data != nullptr ||
+           (slot.format == DepthFormat::D24S8 && slot.external.data_32 != nullptr);
+}
+
+u8 ReadSlotStencil(const VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 x, u32 y) noexcept
+{
+    if (!slot.external_backed)
+    {
+        const usize idx = static_cast<usize>(y) * static_cast<usize>(slot.stride_px) + static_cast<usize>(x);
+        return static_cast<u8>((pool.inline_storage[static_cast<usize>(slot.inline_offset) + idx] >> 24u) & 0xFFu);
+    }
+    if (slot.external.stencil_data != nullptr)
+    {
+        const u32 s_stride = (slot.external.stencil_stride_px == 0u) ? slot.width : slot.external.stencil_stride_px;
+        const usize s_idx = static_cast<usize>(y) * static_cast<usize>(s_stride) + static_cast<usize>(x);
+        return slot.external.stencil_data[s_idx];
+    }
+    if (slot.format == DepthFormat::D24S8 && slot.external.data_32 != nullptr)
+    {
+        const usize idx = static_cast<usize>(y) * static_cast<usize>(slot.stride_px) + static_cast<usize>(x);
+        return static_cast<u8>((slot.external.data_32[idx] >> 24u) & 0xFFu);
+    }
+    return 0u;
+}
+
+void WriteSlotStencil(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 x, u32 y, u8 stencil_val) noexcept
+{
+    if (!slot.external_backed)
+    {
+        const usize idx = static_cast<usize>(y) * static_cast<usize>(slot.stride_px) + static_cast<usize>(x);
+        u32& cell = pool.inline_storage[static_cast<usize>(slot.inline_offset) + idx];
+        cell = (cell & 0x00FFFFFFu) | (static_cast<u32>(stencil_val) << 24u);
+        return;
+    }
+    if (slot.external.stencil_data != nullptr)
+    {
+        const u32 s_stride = (slot.external.stencil_stride_px == 0u) ? slot.width : slot.external.stencil_stride_px;
+        const usize s_idx = static_cast<usize>(y) * static_cast<usize>(s_stride) + static_cast<usize>(x);
+        slot.external.stencil_data[s_idx] = stencil_val;
+        return;
+    }
+    if (slot.format == DepthFormat::D24S8 && slot.external.data_32 != nullptr)
+    {
+        const usize idx = static_cast<usize>(y) * static_cast<usize>(slot.stride_px) + static_cast<usize>(x);
+        slot.external.data_32[idx] =
+            (slot.external.data_32[idx] & 0x00FFFFFFu) | (static_cast<u32>(stencil_val) << 24u);
+    }
 }
 
 u32 ReadSlotPixel(const VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 x, u32 y) noexcept
@@ -204,16 +284,21 @@ void WriteSlotPixel(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 x,
         {
             slot.external.data_16[idx] = static_cast<u16>(clamped_z & kDepth16Max);
         }
+        else if (slot.format == DepthFormat::D24S8)
+        {
+            slot.external.data_32[idx] = (slot.external.data_32[idx] & 0xFF000000u) | (clamped_z & kDepth24Max);
+        }
         else
         {
             slot.external.data_32[idx] = clamped_z;
         }
         return;
     }
-    pool.inline_storage[static_cast<usize>(slot.inline_offset) + idx] = clamped_z;
+    u32& cell = pool.inline_storage[static_cast<usize>(slot.inline_offset) + idx];
+    cell = (cell & 0xFF000000u) | clamped_z;
 }
 
-void FillSlot(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 clear_z) noexcept
+void FillSlot(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 clear_z, bool preserve_stencil) noexcept
 {
     const u32 clamped = ClampDepth(clear_z, slot.format);
     for (u32 y = 0u; y < slot.height; ++y)
@@ -230,6 +315,14 @@ void FillSlot(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 clear_z)
                     row[x] = val16;
                 }
             }
+            else if (slot.format == DepthFormat::D24S8 && preserve_stencil)
+            {
+                u32* row = slot.external.data_32 + row_base;
+                for (u32 x = 0u; x < slot.width; ++x)
+                {
+                    row[x] = (row[x] & 0xFF000000u) | clamped;
+                }
+            }
             else
             {
                 u32* row = slot.external.data_32 + row_base;
@@ -242,9 +335,62 @@ void FillSlot(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u32 clear_z)
         else
         {
             u32* row = pool.inline_storage + static_cast<usize>(slot.inline_offset) + row_base;
+            if (preserve_stencil)
+            {
+                for (u32 x = 0u; x < slot.width; ++x)
+                {
+                    row[x] = (row[x] & 0xFF000000u) | clamped;
+                }
+            }
+            else
+            {
+                for (u32 x = 0u; x < slot.width; ++x)
+                {
+                    row[x] = clamped;
+                }
+            }
+        }
+    }
+}
+
+void FillSlotStencil(VkDepthTargetPool& pool, const DepthTargetSlot& slot, u8 clear_s) noexcept
+{
+    if (!slot.external_backed)
+    {
+        const u32 s_hi = static_cast<u32>(clear_s) << 24u;
+        for (u32 y = 0u; y < slot.height; ++y)
+        {
+            u32* row = pool.inline_storage + static_cast<usize>(slot.inline_offset) +
+                       static_cast<usize>(y) * static_cast<usize>(slot.stride_px);
             for (u32 x = 0u; x < slot.width; ++x)
             {
-                row[x] = clamped;
+                row[x] = (row[x] & 0x00FFFFFFu) | s_hi;
+            }
+        }
+        return;
+    }
+    if (slot.external.stencil_data != nullptr)
+    {
+        const u32 s_stride = (slot.external.stencil_stride_px == 0u) ? slot.width : slot.external.stencil_stride_px;
+        for (u32 y = 0u; y < slot.height; ++y)
+        {
+            u8* row = slot.external.stencil_data + static_cast<usize>(y) * static_cast<usize>(s_stride);
+            for (u32 x = 0u; x < slot.width; ++x)
+            {
+                row[x] = clear_s;
+            }
+        }
+        return;
+    }
+    if (slot.format == DepthFormat::D24S8 && slot.external.data_32 != nullptr)
+    {
+        const u32 s_hi = static_cast<u32>(clear_s) << 24u;
+        for (u32 y = 0u; y < slot.height; ++y)
+        {
+            u32* row = slot.external.data_32 + static_cast<usize>(y) * static_cast<usize>(slot.stride_px);
+            for (u32 x = 0u; x < slot.width; ++x)
+            {
+                row[x] = (row[x] & 0x00FFFFFFu) | s_hi;
             }
         }
     }
@@ -364,7 +510,11 @@ bool VkDepthTargetPool::BindTargetDepth(u64 framebuffer_handle, u32 width, u32 h
     }
 
     slots[target_slot] = next;
-    FillSlot(*this, slots[target_slot], MaxDepthValue(format));
+    FillSlot(*this, slots[target_slot], MaxDepthValue(format), /*preserve_stencil=*/false);
+    if (SlotHasStencilPlane(slots[target_slot]))
+    {
+        FillSlotStencil(*this, slots[target_slot], 0u);
+    }
     return true;
 }
 
@@ -386,7 +536,37 @@ bool VkDepthTargetPool::ClearDepth(u64 framebuffer_handle, u32 clear_z) noexcept
     {
         return false;
     }
-    FillSlot(*this, slots[idx], clear_z);
+    FillSlot(*this, slots[idx], clear_z, /*preserve_stencil=*/true);
+    return true;
+}
+
+bool VkDepthTargetPool::ClearStencil(u64 framebuffer_handle, u8 clear_s) noexcept
+{
+    u32 idx = 0u;
+    if (!FindSlotIndex(*this, framebuffer_handle, &idx))
+    {
+        return false;
+    }
+    if (!SlotHasStencilPlane(slots[idx]))
+    {
+        return false;
+    }
+    FillSlotStencil(*this, slots[idx], clear_s);
+    return true;
+}
+
+bool VkDepthTargetPool::ClearDepthStencil(u64 framebuffer_handle, u32 clear_z, u8 clear_s) noexcept
+{
+    u32 idx = 0u;
+    if (!FindSlotIndex(*this, framebuffer_handle, &idx))
+    {
+        return false;
+    }
+    FillSlot(*this, slots[idx], clear_z, /*preserve_stencil=*/false);
+    if (SlotHasStencilPlane(slots[idx]))
+    {
+        FillSlotStencil(*this, slots[idx], clear_s);
+    }
     return true;
 }
 
@@ -420,6 +600,79 @@ bool VkDepthTargetPool::TestAndWriteDepth(u64 framebuffer_handle, u32 x, u32 y, 
     return true;
 }
 
+bool VkDepthTargetPool::TestAndWriteDepthStencil(u64 framebuffer_handle, u32 x, u32 y, u32 z_val,
+                                                 bool depth_test_enable, u32 depth_compare_op, bool depth_write_enable,
+                                                 bool stencil_test_enable, const StencilOpState& stencil_state) noexcept
+{
+    if (depth_test_enable && depth_compare_op > 7u)
+    {
+        return false;
+    }
+    if (stencil_test_enable && (static_cast<u32>(stencil_state.compare_op) > 7u ||
+                                !IsValidStencilOp(static_cast<u32>(stencil_state.fail_op)) ||
+                                !IsValidStencilOp(static_cast<u32>(stencil_state.pass_op)) ||
+                                !IsValidStencilOp(static_cast<u32>(stencil_state.depth_fail_op))))
+    {
+        return false;
+    }
+    u32 idx = 0u;
+    if (!FindSlotIndex(*this, framebuffer_handle, &idx))
+    {
+        return false;
+    }
+    const DepthTargetSlot& slot = slots[idx];
+    if (x >= slot.width || y >= slot.height)
+    {
+        return false;
+    }
+
+    const bool has_stencil = stencil_test_enable && SlotHasStencilPlane(slot);
+    u8 stored_s = 0u;
+    if (stencil_test_enable)
+    {
+        if (!has_stencil)
+        {
+            return false;
+        }
+        stored_s = ReadSlotStencil(*this, slot, x, y);
+        if (!EvaluateStencilCompare(stored_s, stencil_state))
+        {
+            const u8 next_s =
+                UpdateStencilByte(stored_s, stencil_state.fail_op, stencil_state.reference, stencil_state.write_mask);
+            WriteSlotStencil(*this, slot, x, y, next_s);
+            return false;
+        }
+    }
+
+    if (depth_test_enable)
+    {
+        const u32 incoming = ClampDepth(z_val, slot.format);
+        const u32 stored_z = ReadSlotPixel(*this, slot, x, y);
+        if (!EvaluateDepthCompare(incoming, stored_z, depth_compare_op))
+        {
+            if (has_stencil)
+            {
+                const u8 next_s = UpdateStencilByte(stored_s, stencil_state.depth_fail_op, stencil_state.reference,
+                                                    stencil_state.write_mask);
+                WriteSlotStencil(*this, slot, x, y, next_s);
+            }
+            return false;
+        }
+        if (depth_write_enable)
+        {
+            WriteSlotPixel(*this, slot, x, y, incoming);
+        }
+    }
+
+    if (has_stencil)
+    {
+        const u8 next_s =
+            UpdateStencilByte(stored_s, stencil_state.pass_op, stencil_state.reference, stencil_state.write_mask);
+        WriteSlotStencil(*this, slot, x, y, next_s);
+    }
+    return true;
+}
+
 bool VkDepthTargetPool::ReadDepth(u64 framebuffer_handle, u32 x, u32 y, u32* out_z) const noexcept
 {
     if (out_z == nullptr)
@@ -437,6 +690,26 @@ bool VkDepthTargetPool::ReadDepth(u64 framebuffer_handle, u32 x, u32 y, u32* out
         return false;
     }
     *out_z = ReadSlotPixel(*this, slot, x, y);
+    return true;
+}
+
+bool VkDepthTargetPool::ReadStencil(u64 framebuffer_handle, u32 x, u32 y, u8* out_s) const noexcept
+{
+    if (out_s == nullptr)
+    {
+        return false;
+    }
+    u32 idx = 0u;
+    if (!FindSlotIndex(*this, framebuffer_handle, &idx))
+    {
+        return false;
+    }
+    const DepthTargetSlot& slot = slots[idx];
+    if (x >= slot.width || y >= slot.height || !SlotHasStencilPlane(slot))
+    {
+        return false;
+    }
+    *out_s = ReadSlotStencil(*this, slot, x, y);
     return true;
 }
 
@@ -498,6 +771,7 @@ bool PackArgbPixel(PixelFormat fmt, u32 argb, u8* dst) noexcept
         dst[3] = a;
         return true;
     case PixelFormat::RGBA8:
+    case PixelFormat::RGBA8_SRGB:
         dst[0] = r;
         dst[1] = g;
         dst[2] = b;
@@ -538,6 +812,22 @@ bool PackArgbPixel(PixelFormat fmt, u32 argb, u8* dst) noexcept
         dst[1] = static_cast<u8>((packed >> 8u) & 0xFFu);
         return true;
     }
+    case PixelFormat::RGBA16F:
+    {
+        const u16 hr = U8UnormToFloat16(r);
+        const u16 hg = U8UnormToFloat16(g);
+        const u16 hb = U8UnormToFloat16(b);
+        const u16 ha = U8UnormToFloat16(a);
+        dst[0] = static_cast<u8>(hr & 0xFFu);
+        dst[1] = static_cast<u8>((hr >> 8u) & 0xFFu);
+        dst[2] = static_cast<u8>(hg & 0xFFu);
+        dst[3] = static_cast<u8>((hg >> 8u) & 0xFFu);
+        dst[4] = static_cast<u8>(hb & 0xFFu);
+        dst[5] = static_cast<u8>((hb >> 8u) & 0xFFu);
+        dst[6] = static_cast<u8>(ha & 0xFFu);
+        dst[7] = static_cast<u8>((ha >> 8u) & 0xFFu);
+        return true;
+    }
     default:
         return false;
     }
@@ -556,6 +846,7 @@ u32 UnpackPixelToArgb(PixelFormat fmt, const u8* src) noexcept
         return (static_cast<u32>(src[3]) << 24u) | (static_cast<u32>(src[2]) << 16u) |
                (static_cast<u32>(src[1]) << 8u) | static_cast<u32>(src[0]);
     case PixelFormat::RGBA8:
+    case PixelFormat::RGBA8_SRGB:
         return (static_cast<u32>(src[3]) << 24u) | (static_cast<u32>(src[0]) << 16u) |
                (static_cast<u32>(src[1]) << 8u) | static_cast<u32>(src[2]);
     case PixelFormat::R8:
@@ -584,6 +875,18 @@ u32 UnpackPixelToArgb(PixelFormat fmt, const u8* src) noexcept
         const u32 g8 = (g6 << 2u) | (g6 >> 4u);
         const u32 b8 = (b5 << 3u) | (b5 >> 2u);
         return 0xFF000000u | (r8 << 16u) | (g8 << 8u) | b8;
+    }
+    case PixelFormat::RGBA16F:
+    {
+        const u16 hr = static_cast<u16>(static_cast<u32>(src[0]) | (static_cast<u32>(src[1]) << 8u));
+        const u16 hg = static_cast<u16>(static_cast<u32>(src[2]) | (static_cast<u32>(src[3]) << 8u));
+        const u16 hb = static_cast<u16>(static_cast<u32>(src[4]) | (static_cast<u32>(src[5]) << 8u));
+        const u16 ha = static_cast<u16>(static_cast<u32>(src[6]) | (static_cast<u32>(src[7]) << 8u));
+        const u32 r8 = static_cast<u32>(Float16ToU8Unorm(hr));
+        const u32 g8 = static_cast<u32>(Float16ToU8Unorm(hg));
+        const u32 b8 = static_cast<u32>(Float16ToU8Unorm(hb));
+        const u32 a8 = static_cast<u32>(Float16ToU8Unorm(ha));
+        return (a8 << 24u) | (r8 << 16u) | (g8 << 8u) | b8;
     }
     default:
         return 0xFF000000u;

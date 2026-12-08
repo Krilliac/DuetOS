@@ -247,6 +247,65 @@ void CommitPendingStream(UsbAudioDescriptorInfo* out, const PendingAsState& st, 
         *dst = cand;
 }
 
+void SeedDeviceClockRanges(UsbAudioDevice* dev, const UsbAudioFormatDesc& fmt)
+{
+    if (dev == nullptr)
+        return;
+    ZeroBytes(&dev->clock_ranges, sizeof(dev->clock_ranges));
+    if (!fmt.valid)
+        return;
+    if (fmt.continuous_rates && fmt.min_sample_rate_hz > 0u && fmt.max_sample_rate_hz >= fmt.min_sample_rate_hz)
+    {
+        dev->clock_ranges.valid = true;
+        dev->clock_ranges.total_sub_ranges = 1u;
+        dev->clock_ranges.stored_count = 1u;
+        dev->clock_ranges.ranges[0].min_hz = fmt.min_sample_rate_hz;
+        dev->clock_ranges.ranges[0].max_hz = fmt.max_sample_rate_hz;
+        dev->clock_ranges.ranges[0].res_hz = 1u;
+        return;
+    }
+    u8 stored = 0u;
+    for (u8 i = 0u; i < fmt.discrete_rate_count && i < kUsbAudioMaxDiscreteRates && stored < kUsbAudioMaxClockSubRanges;
+         ++i)
+    {
+        if (fmt.discrete_rates_hz[i] == 0u)
+            continue;
+        dev->clock_ranges.ranges[stored].min_hz = fmt.discrete_rates_hz[i];
+        dev->clock_ranges.ranges[stored].max_hz = fmt.discrete_rates_hz[i];
+        dev->clock_ranges.ranges[stored].res_hz = 0u;
+        ++stored;
+    }
+    dev->clock_ranges.stored_count = stored;
+    dev->clock_ranges.total_sub_ranges = stored;
+    dev->clock_ranges.valid = (stored > 0u);
+}
+
+void SyncDeviceIsochPacer(UsbAudioDevice* dev)
+{
+    if (dev == nullptr || !dev->attached)
+        return;
+    const UsbAudioFormatDesc& active_fmt = dev->info.playback.valid ? dev->info.playback : dev->info.capture;
+    const UsbAudioIsochSpeed speed = (dev->info.version == UsbAudioVersion::Uac2) ? UsbAudioIsochSpeed::HighSpeed8000Hz
+                                                                                  : UsbAudioIsochSpeed::FullSpeed1000Hz;
+    u8 bps = active_fmt.subslot_bytes;
+    if (bps < 2u || bps > 4u)
+        bps = 2u;
+    const u8 ch = (dev->channels == 0u || dev->channels > 8u) ? 2u : dev->channels;
+    const u32 rate = (dev->sample_rate_hz >= 8000u && dev->sample_rate_hz <= 768000u) ? dev->sample_rate_hz : 48000u;
+    (void)UsbAudioIsochPacerInit(&dev->isoch_pacer, speed, rate, ch, bps, active_fmt.ep_max_packet);
+}
+
+u8 ResolveDeviceClockSourceId(const UsbAudioDevice* dev)
+{
+    if (dev == nullptr)
+        return 0u;
+    if (dev->info.playback.valid && dev->info.playback.clock_source_id != 0u)
+        return dev->info.playback.clock_source_id;
+    if (dev->info.capture.valid && dev->info.capture.clock_source_id != 0u)
+        return dev->info.capture.clock_source_id;
+    return dev->info.clock_source_id;
+}
+
 } // namespace
 
 bool UsbAudioParseConfigDescriptor(const u8* buf, u32 len, UsbAudioDescriptorInfo* out)
@@ -752,6 +811,10 @@ void UsbAudioDeviceReset(UsbAudioDevice* dev)
         return;
     ZeroBytes(dev, sizeof(*dev));
     dev->volume_pct = 100u;
+    dev->volume_min_q8_8 = kUac2DefaultVolMinQ8_8;
+    dev->volume_max_q8_8 = kUac2DefaultVolMaxQ8_8;
+    dev->volume_res_q8_8 = kUac2DefaultVolResQ8_8;
+    dev->volume_q8_8 = kUac2DefaultVolMaxQ8_8;
 }
 
 bool UsbAudioDeviceAttach(UsbAudioDevice* dev, u8 slot_id, const UsbAudioDescriptorInfo& info)
@@ -773,6 +836,10 @@ bool UsbAudioDeviceAttach(UsbAudioDevice* dev, u8 slot_id, const UsbAudioDescrip
     dev->sample_rate_hz = UsbAudioSelectBestRate(active_fmt, 48000u);
     dev->channels = active_fmt.channels;
     dev->bit_resolution = active_fmt.bit_resolution;
+    dev->volume_q8_8 =
+        UsbAudioPercentToVolumeQ8_8(dev->volume_pct, dev->volume_min_q8_8, dev->volume_max_q8_8, dev->volume_res_q8_8);
+    SeedDeviceClockRanges(dev, active_fmt);
+    SyncDeviceIsochPacer(dev);
     return true;
 }
 
@@ -853,6 +920,14 @@ bool UsbAudioSetVolume(UsbAudioDevice* dev, u8 volume_pct)
     if (dev == nullptr || !dev->attached)
         return false;
     dev->volume_pct = (volume_pct > 100u) ? 100u : volume_pct;
+    dev->volume_q8_8 =
+        UsbAudioPercentToVolumeQ8_8(dev->volume_pct, dev->volume_min_q8_8, dev->volume_max_q8_8, dev->volume_res_q8_8);
+    UsbAudioControlRequest req{};
+    if (UsbAudioBuildSetVolumeRequest(dev, dev->volume_pct, &req, 0u, &dev->volume_q8_8))
+    {
+        dev->last_volume_req = req;
+        ++dev->control_requests_staged;
+    }
     return true;
 }
 
@@ -868,6 +943,12 @@ bool UsbAudioSetMute(UsbAudioDevice* dev, bool muted)
     if (dev == nullptr || !dev->attached)
         return false;
     dev->muted = muted;
+    UsbAudioControlRequest req{};
+    if (UsbAudioBuildSetMuteRequest(dev, muted, &req, 0u))
+    {
+        dev->last_mute_req = req;
+        ++dev->control_requests_staged;
+    }
     return true;
 }
 
@@ -1012,6 +1093,232 @@ void UsbAudioPrimaryClearRing()
     dev->write_idx = 0u;
     dev->buffered_frames = 0u;
     ZeroBytes(dev->pcm_ring, sizeof(dev->pcm_ring));
+}
+
+bool UsbAudioBuildSetVolumeRequest(const UsbAudioDevice* dev, u8 volume_pct, UsbAudioControlRequest* out_req,
+                                   u8 channel, i16* out_vol_q8_8)
+{
+    if (out_req == nullptr)
+        return false;
+    ZeroBytes(out_req, sizeof(*out_req));
+    if (dev == nullptr || !dev->attached || dev->info.version != UsbAudioVersion::Uac2)
+        return false;
+    if (!dev->info.feature_unit.present || !dev->info.feature_unit.has_volume || dev->info.feature_unit.unit_id == 0u)
+        return false;
+
+    const i16 vol_q8_8 =
+        UsbAudioPercentToVolumeQ8_8(volume_pct, dev->volume_min_q8_8, dev->volume_max_q8_8, dev->volume_res_q8_8);
+    u8 payload[2] = {};
+    if (!UsbAudioBuildFeatureVolumeSetCur(dev->info.feature_unit.control_iface, dev->info.feature_unit.unit_id, channel,
+                                          vol_q8_8, dev->volume_min_q8_8, dev->volume_max_q8_8, dev->volume_res_q8_8,
+                                          &out_req->setup, payload))
+    {
+        return false;
+    }
+    out_req->valid = true;
+    out_req->payload_len = 2u;
+    out_req->payload[0] = payload[0];
+    out_req->payload[1] = payload[1];
+    if (out_vol_q8_8 != nullptr)
+        *out_vol_q8_8 = vol_q8_8;
+    return true;
+}
+
+bool UsbAudioBuildSetMuteRequest(const UsbAudioDevice* dev, bool muted, UsbAudioControlRequest* out_req, u8 channel)
+{
+    if (out_req == nullptr)
+        return false;
+    ZeroBytes(out_req, sizeof(*out_req));
+    if (dev == nullptr || !dev->attached || dev->info.version != UsbAudioVersion::Uac2)
+        return false;
+    if (!dev->info.feature_unit.present || !dev->info.feature_unit.has_mute || dev->info.feature_unit.unit_id == 0u)
+        return false;
+
+    u8 payload[1] = {};
+    if (!UsbAudioBuildFeatureMuteSetCur(dev->info.feature_unit.control_iface, dev->info.feature_unit.unit_id, channel,
+                                        muted, &out_req->setup, payload))
+    {
+        return false;
+    }
+    out_req->valid = true;
+    out_req->payload_len = 1u;
+    out_req->payload[0] = payload[0];
+    return true;
+}
+
+bool UsbAudioBuildSetSampleRateRequest(const UsbAudioDevice* dev, u32 sample_rate_hz, UsbAudioControlRequest* out_req)
+{
+    if (out_req == nullptr)
+        return false;
+    ZeroBytes(out_req, sizeof(*out_req));
+    if (dev == nullptr || !dev->attached || dev->info.version != UsbAudioVersion::Uac2 || sample_rate_hz == 0u)
+        return false;
+    const u8 clk_id = ResolveDeviceClockSourceId(dev);
+    if (clk_id == 0u)
+        return false;
+
+    u8 payload[4] = {};
+    if (!UsbAudioBuildClockFreqSetCur(dev->info.control_iface, clk_id, sample_rate_hz, &out_req->setup, payload))
+        return false;
+    out_req->valid = true;
+    out_req->payload_len = 4u;
+    out_req->payload[0] = payload[0];
+    out_req->payload[1] = payload[1];
+    out_req->payload[2] = payload[2];
+    out_req->payload[3] = payload[3];
+    return true;
+}
+
+bool UsbAudioApplyClockFreqRange(UsbAudioDevice* dev, const u8* range_buf, u32 len)
+{
+    if (dev == nullptr || !dev->attached)
+        return false;
+    UsbAudioClockRangeList parsed{};
+    if (!UsbAudioParseClockFreqRange(range_buf, len, &parsed))
+        return false;
+    dev->clock_ranges = parsed;
+    return true;
+}
+
+bool UsbAudioApplyVolumeRange(UsbAudioDevice* dev, const u8* range_buf, u32 len)
+{
+    if (dev == nullptr || !dev->attached)
+        return false;
+    i16 min_q8_8 = 0;
+    i16 max_q8_8 = 0;
+    u16 res_q8_8 = 0u;
+    if (!UsbAudioParseFeatureVolumeRange(range_buf, len, &min_q8_8, &max_q8_8, &res_q8_8))
+        return false;
+    dev->volume_min_q8_8 = min_q8_8;
+    dev->volume_max_q8_8 = max_q8_8;
+    dev->volume_res_q8_8 = res_q8_8;
+    dev->volume_q8_8 =
+        UsbAudioPercentToVolumeQ8_8(dev->volume_pct, dev->volume_min_q8_8, dev->volume_max_q8_8, dev->volume_res_q8_8);
+    return true;
+}
+
+bool UsbAudioSetSampleRate(UsbAudioDevice* dev, u32 requested_rate_hz, u32* out_applied_rate_hz)
+{
+    if (out_applied_rate_hz != nullptr)
+        *out_applied_rate_hz = 0u;
+    if (dev == nullptr || !dev->attached || requested_rate_hz == 0u)
+        return false;
+
+    u32 chosen_hz = 0u;
+    if (dev->clock_ranges.valid)
+    {
+        chosen_hz = UsbAudioClockRangeSelectClosest(dev->clock_ranges, requested_rate_hz);
+    }
+    if (chosen_hz == 0u)
+    {
+        const UsbAudioFormatDesc& active_fmt = dev->info.playback.valid ? dev->info.playback : dev->info.capture;
+        chosen_hz = UsbAudioSelectBestRate(active_fmt, requested_rate_hz);
+    }
+    if (chosen_hz == 0u)
+        return false;
+
+    dev->sample_rate_hz = chosen_hz;
+    UsbAudioControlRequest req{};
+    if (UsbAudioBuildSetSampleRateRequest(dev, chosen_hz, &req))
+    {
+        dev->last_rate_req = req;
+        ++dev->control_requests_staged;
+    }
+    SyncDeviceIsochPacer(dev);
+
+    if (out_applied_rate_hz != nullptr)
+        *out_applied_rate_hz = chosen_hz;
+    return true;
+}
+
+bool UsbAudioPlanIsochPacket(UsbAudioDevice* dev, UsbAudioIsochPacketPlan* out_plan)
+{
+    if (dev == nullptr || !dev->attached || out_plan == nullptr)
+        return false;
+    if (!dev->isoch_pacer.initialized)
+        SyncDeviceIsochPacer(dev);
+    return UsbAudioIsochPlanPacket(&dev->isoch_pacer, dev->buffered_frames, kUsbAudioRingFrames, out_plan);
+}
+
+bool UsbAudioApplyIsochFeedback(UsbAudioDevice* dev, const u8* fb_bytes, u32 fb_len)
+{
+    if (dev == nullptr || !dev->attached)
+        return false;
+    if (!dev->isoch_pacer.initialized)
+        SyncDeviceIsochPacer(dev);
+    return UsbAudioIsochApplyFeedback(&dev->isoch_pacer, fb_bytes, fb_len);
+}
+
+bool UsbAudioPrimarySetSampleRate(u32 requested_rate_hz, u32* out_applied_rate_hz)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+    {
+        if (out_applied_rate_hz != nullptr)
+            *out_applied_rate_hz = 0u;
+        return false;
+    }
+    return UsbAudioSetSampleRate(dev, requested_rate_hz, out_applied_rate_hz);
+}
+
+bool UsbAudioPrimaryApplyClockFreqRange(const u8* range_buf, u32 len)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    return UsbAudioApplyClockFreqRange(dev, range_buf, len);
+}
+
+bool UsbAudioPrimaryApplyVolumeRange(const u8* range_buf, u32 len)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    return UsbAudioApplyVolumeRange(dev, range_buf, len);
+}
+
+bool UsbAudioPrimaryPlanIsochPacket(UsbAudioIsochPacketPlan* out_plan)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    return UsbAudioPlanIsochPacket(dev, out_plan);
+}
+
+bool UsbAudioPrimaryApplyIsochFeedback(const u8* fb_bytes, u32 fb_len)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    return UsbAudioApplyIsochFeedback(dev, fb_bytes, fb_len);
+}
+
+bool UsbAudioPrimaryGetLastControlRequests(UsbAudioControlRequest* out_vol, UsbAudioControlRequest* out_mute,
+                                           UsbAudioControlRequest* out_rate)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    if (out_vol != nullptr)
+        *out_vol = dev->last_volume_req;
+    if (out_mute != nullptr)
+        *out_mute = dev->last_mute_req;
+    if (out_rate != nullptr)
+        *out_rate = dev->last_rate_req;
+    return true;
+}
+
+void UsbAudioResetAll()
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    for (u32 i = 0u; i < kUsbAudioMaxDevices; ++i)
+        UsbAudioDeviceReset(&g_usb_audio_devices[i]);
 }
 
 void UsbAudioSelfTest()

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/usb/uas.h"
 #include "util/types.h"
 
 /*
@@ -383,6 +384,80 @@ bool MscParseDiscInformation(const u8* buf, u32 len, DiscInformation* out);
 /// Map a profile code to a short tag suitable for serial logging.
 /// Returns "cd-rom" / "dvd-rom" / "bd-rom" / "none" / "?".
 const char* MscProfileTag(u16 profile);
+
+// ---------------------------------------------------------------------------
+// Wave 25: Automatic UAS-vs-BBB Protocol Selector & UAS Command Session Wiring
+// ---------------------------------------------------------------------------
+
+enum class MscUsbSpeed : u8
+{
+    Unknown = 0,
+    LowSpeed = 1,
+    FullSpeed = 2,
+    HighSpeed = 3,
+    SuperSpeed = 4,
+    SuperSpeedPlus = 5,
+};
+
+enum class MscTransportProtocol : u8
+{
+    None = 0,
+    Bbb = 1, // USB MSC Bulk-Only Transport (protocol 0x50)
+    Uas = 2, // USB Attached SCSI (protocol 0x62)
+};
+
+struct BbbPipeMap
+{
+    bool valid;
+    u8 config_value;
+    u8 interface_num;
+    u8 alt_setting;
+    u8 bulk_in_ep;
+    u16 bulk_in_mps;
+    u8 bulk_out_ep;
+    u16 bulk_out_mps;
+};
+
+struct MscProtocolSelection
+{
+    MscTransportProtocol protocol;
+    uas::UasPipeMap uas_pipes;
+    BbbPipeMap bbb_pipes;
+    u16 negotiated_streams; // 0 for BBB; 1..kUasQueueMaxSlots for UAS
+    bool fell_back_to_bbb;  // true when UAS was unavailable/rejected and BBB was chosen
+};
+
+/// Parse a USB Configuration Descriptor for a valid MSC/SCSI Bulk-Only (BBB,
+/// protocol 0x50) interface with Bulk IN + Bulk OUT endpoints.
+bool MscParseBbbConfig(const u8* cfg_buf, usize cfg_len, BbbPipeMap* out);
+
+/// Automatically select between UAS (protocol 0x62) and Bulk-Only BBB (0x50):
+/// chooses UAS when `allow_uas` is true, USB speed is High-Speed / SuperSpeed /
+/// SuperSpeedPlus, and a valid 4-pipe UAS interface exists; otherwise falls
+/// back cleanly to BBB when a valid BBB interface is present.
+bool MscSelectTransportProtocol(const u8* cfg_buf, usize cfg_len, MscUsbSpeed speed, MscProtocolSelection* out,
+                                bool allow_uas = true, u16 host_max_streams = static_cast<u16>(uas::kUasQueueMaxSlots));
+
+/// Initialize a `UasTransportQueue` from a UAS `MscProtocolSelection`.
+/// Returns false if `sel.protocol != MscTransportProtocol::Uas`.
+bool MscUasSessionInit(uas::UasTransportQueue* queue, const MscProtocolSelection& sel);
+
+/// Enqueue a SCSI INQUIRY Command IU into `queue` and encode wire bytes.
+bool MscUasBuildInquiry(uas::UasTransportQueue* queue, u8 lun, u8 alloc_len, u8* out_wire, usize out_cap,
+                        usize* out_wire_len, u16* out_tag);
+
+/// Enqueue a SCSI READ CAPACITY(16) Command IU into `queue` and encode wire bytes.
+bool MscUasBuildReadCapacity16(uas::UasTransportQueue* queue, u8 lun, u32 alloc_len, u8* out_wire, usize out_cap,
+                               usize* out_wire_len, u16* out_tag);
+
+/// Enqueue a SCSI READ(16) Command IU into `queue` and encode wire bytes.
+bool MscUasBuildRead16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size, u8* out_wire,
+                       usize out_cap, usize* out_wire_len, u16* out_tag);
+
+/// Enqueue a SCSI WRITE(16) Command IU into `queue` and encode wire bytes.
+/// Strictly refuses (returns false, zero tag allocated) when `no_disk_write` is true.
+bool MscUasBuildWrite16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size,
+                        bool no_disk_write, u8* out_wire, usize out_cap, usize* out_wire_len, u16* out_tag);
 
 /// Boot-time sanity test. Builds each CBW, verifies the on-wire
 /// bytes match SPC/SBC canonical layouts, then feeds a canned CSW

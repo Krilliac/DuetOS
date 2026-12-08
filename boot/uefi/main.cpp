@@ -753,17 +753,25 @@ struct UefiS3ProbeInfo
 {
     bool fadt_found;
     bool facs_found;
+    bool facs_in_nvs;
     bool facs_supports_64bit;
+    bool facs_stale_vec32;
+    bool facs_stale_xvec64;
     bool fadt_s0ix_capable;
     bool fadt_hw_reduced;
     bool wake_page_found;
+    bool conv_wake_page_found;
+    bool pref_0x9000_reclaimable;
     UINT8 facs_version;
+    UINT32 facs_length;
     UINT32 facs_flags;
     UINT32 facs_hw_sig;
     UINT32 wake_page_mem_type;
+    UINT32 sub1m_conv_wake_pages;
     UINT64 fadt_phys;
     UINT64 facs_phys;
     UINT64 wake_page_phys;
+    UINT64 conv_wake_page_phys;
 };
 
 UINT32 ReadLe32(const UINT8* p)
@@ -881,9 +889,10 @@ const char* WakeMemTypeLabel(UINT32 efi_type, bool found)
     switch (efi_type)
     {
     case EfiConventionalMemory:
+        return "conv";
     case EfiBootServicesCode:
     case EfiBootServicesData:
-        return "avail";
+        return "bs-reclaim";
     case EfiACPIMemoryNVS:
         return "nvs";
     case EfiReservedMemoryType:
@@ -893,19 +902,64 @@ const char* WakeMemTypeLabel(UINT32 efi_type, bool found)
     }
 }
 
-bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* out_type)
+bool IsRangeAcpiNvsOrReserved(const MemoryMapBuffer& mm, UINT64 base, UINT64 len)
 {
+    if (len == 0ULL || len > (~0ULL - base))
+    {
+        return false;
+    }
+    const UINT64 target_end = base + len;
+    UINT64 covered_until = base;
+
+    for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    {
+        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+        if ((d->Type != EfiACPIMemoryNVS && d->Type != EfiReservedMemoryType) || d->NumberOfPages == 0ULL)
+        {
+            continue;
+        }
+        const UINT64 d_start = d->PhysicalStart;
+        const UINT64 d_bytes = d->NumberOfPages * kPageSize;
+        if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
+        {
+            continue;
+        }
+        const UINT64 d_end = d_start + d_bytes;
+        if (d_start <= covered_until && d_end > covered_until)
+        {
+            covered_until = d_end;
+            if (covered_until >= target_end)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UefiS3ProbeInfo* out_info)
+{
+    if (out_info == nullptr)
+    {
+        return false;
+    }
     bool pref_found = false;
     UINT32 pref_type = 0u;
     UINT32 pref_prio = 0u;
 
-    bool avail_found = false;
-    UINT64 best_avail = 0ULL;
-    UINT32 best_avail_type = 0u;
+    bool conv_found = false;
+    UINT64 best_conv = 0ULL;
+    bool conv_pref_hit = false;
+
+    bool bs_found = false;
+    UINT64 best_bs = 0ULL;
+    UINT32 best_bs_type = 0u;
 
     bool nvs_found = false;
     UINT64 best_nvs = 0ULL;
     UINT32 best_nvs_type = 0u;
+
+    UINT32 total_conv_pages = 0u;
 
     for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
     {
@@ -915,7 +969,11 @@ bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* ou
             continue;
         }
         UINT32 prio = 0u;
-        if (d->Type == EfiConventionalMemory || d->Type == EfiBootServicesCode || d->Type == EfiBootServicesData)
+        if (d->Type == EfiConventionalMemory)
+        {
+            prio = 3u;
+        }
+        else if (d->Type == EfiBootServicesCode || d->Type == EfiBootServicesData)
         {
             prio = 2u;
         }
@@ -944,19 +1002,38 @@ bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* ou
             continue;
         }
 
-        if (lo <= kUefiWakePreferredPage && (kUefiWakePreferredPage + kPageSize) <= hi && prio > pref_prio)
+        const bool covers_pref = (lo <= kUefiWakePreferredPage && (kUefiWakePreferredPage + kPageSize) <= hi);
+        if (covers_pref && prio > pref_prio)
         {
             pref_found = true;
             pref_type = d->Type;
             pref_prio = prio;
         }
-        if (prio == 2u)
+
+        if (prio == 3u)
         {
-            if (!avail_found || lo < best_avail)
+            const UINT32 span_pages = static_cast<UINT32>((hi - lo) / kPageSize);
+            if (span_pages <= (0xFFFFFFFFu - total_conv_pages))
             {
-                avail_found = true;
-                best_avail = lo;
-                best_avail_type = d->Type;
+                total_conv_pages += span_pages;
+            }
+            if (covers_pref)
+            {
+                conv_pref_hit = true;
+            }
+            if (!conv_found || lo < best_conv)
+            {
+                conv_found = true;
+                best_conv = lo;
+            }
+        }
+        else if (prio == 2u)
+        {
+            if (!bs_found || lo < best_bs)
+            {
+                bs_found = true;
+                best_bs = lo;
+                best_bs_type = d->Type;
             }
         }
         else
@@ -970,22 +1047,33 @@ bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* ou
         }
     }
 
+    out_info->sub1m_conv_wake_pages = total_conv_pages;
+    out_info->conv_wake_page_found = conv_found;
+    out_info->conv_wake_page_phys = conv_pref_hit ? kUefiWakePreferredPage : (conv_found ? best_conv : 0ULL);
+    out_info->pref_0x9000_reclaimable = (pref_found && pref_prio >= 2u);
+
     if (pref_found)
     {
-        *out_page = kUefiWakePreferredPage;
-        *out_type = pref_type;
+        out_info->wake_page_phys = kUefiWakePreferredPage;
+        out_info->wake_page_mem_type = pref_type;
         return true;
     }
-    if (avail_found)
+    if (conv_found)
     {
-        *out_page = best_avail;
-        *out_type = best_avail_type;
+        out_info->wake_page_phys = best_conv;
+        out_info->wake_page_mem_type = EfiConventionalMemory;
+        return true;
+    }
+    if (bs_found)
+    {
+        out_info->wake_page_phys = best_bs;
+        out_info->wake_page_mem_type = best_bs_type;
         return true;
     }
     if (nvs_found)
     {
-        *out_page = best_nvs;
-        *out_type = best_nvs_type;
+        out_info->wake_page_phys = best_nvs;
+        out_info->wake_page_mem_type = best_nvs_type;
         return true;
     }
     return false;
@@ -994,7 +1082,7 @@ bool ProbeLowMemWakePage(const MemoryMapBuffer& mm, UINT64* out_page, UINT32* ou
 UefiS3ProbeInfo ProbeUefiS3Readiness(const AcpiRsdpInfo& acpi, const MemoryMapBuffer& mm)
 {
     UefiS3ProbeInfo info{};
-    info.wake_page_found = ProbeLowMemWakePage(mm, &info.wake_page_phys, &info.wake_page_mem_type);
+    info.wake_page_found = ProbeLowMemWakePage(mm, &info);
 
     UINT64 fadt_phys = 0ULL;
     UINT32 fadt_len = 0u;
@@ -1022,6 +1110,7 @@ UefiS3ProbeInfo ProbeUefiS3Readiness(const AcpiRsdpInfo& acpi, const MemoryMapBu
         return info;
     }
 
+    // Strictly read-only inspection of FACS: zero writes in the bootloader.
     const auto* facs = reinterpret_cast<const UINT8*>(facs_phys);
     if (facs[0] != static_cast<UINT8>('F') || facs[1] != static_cast<UINT8>('A') ||
         facs[2] != static_cast<UINT8>('C') || facs[3] != static_cast<UINT8>('S'))
@@ -1036,8 +1125,12 @@ UefiS3ProbeInfo ProbeUefiS3Readiness(const AcpiRsdpInfo& acpi, const MemoryMapBu
 
     info.facs_found = true;
     info.facs_phys = facs_phys;
+    info.facs_length = facs_len;
+    info.facs_in_nvs = IsRangeAcpiNvsOrReserved(mm, facs_phys, facs_len);
     info.facs_hw_sig = ReadLe32(facs + 8u);
+    info.facs_stale_vec32 = (ReadLe32(facs + 12u) != 0u);
     info.facs_flags = ReadLe32(facs + 20u);
+    info.facs_stale_xvec64 = (ReadLe64(facs + 24u) != 0ULL);
     info.facs_version = facs[32u];
     info.facs_supports_64bit = (info.facs_version >= 1u) && ((info.facs_flags & (1u << 1u)) != 0u);
     return info;
@@ -1049,18 +1142,32 @@ void LogUefiS3Readiness(const UefiS3ProbeInfo& s3)
     Com1Write(s3.facs_found ? "yes" : "no");
     Com1Write(" ver=");
     Com1WriteHex(s3.facs_version);
+    Com1Write(" len=");
+    Com1WriteHex(s3.facs_length);
+    Com1Write(" nvs=");
+    Com1Write(s3.facs_in_nvs ? "yes" : "no");
     Com1Write(" hw_sig=");
     Com1WriteHex(s3.facs_hw_sig);
     Com1Write(" wake64=");
     Com1Write(s3.facs_supports_64bit ? "yes" : "no");
     Com1Write(" s0ix=");
     Com1Write(s3.fadt_s0ix_capable ? "yes" : "no");
+    Com1Write(" hw_red=");
+    Com1Write(s3.fadt_hw_reduced ? "yes" : "no");
+    Com1Write(" stale_vec=");
+    Com1Write((s3.facs_stale_vec32 || s3.facs_stale_xvec64) ? "yes" : "no");
     Com1Write(" wake_page=");
     Com1WriteHex(s3.wake_page_found ? s3.wake_page_phys : 0ULL);
     Com1Write(" type=");
     Com1Write(WakeMemTypeLabel(s3.wake_page_mem_type, s3.wake_page_found));
+    Com1Write(" conv_page=");
+    Com1WriteHex(s3.conv_wake_page_found ? s3.conv_wake_page_phys : 0ULL);
+    Com1Write(" conv_pages=");
+    Com1WriteHex(s3.sub1m_conv_wake_pages);
+    Com1Write(" pref9k=");
+    Com1Write(s3.pref_0x9000_reclaimable ? "yes" : "no");
     Com1Write(" ready=");
-    if (s3.facs_found && s3.wake_page_found)
+    if (s3.facs_found && !s3.fadt_hw_reduced && s3.wake_page_found)
     {
         Com1Write("yes\r\n");
     }

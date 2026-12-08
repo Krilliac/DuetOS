@@ -490,6 +490,14 @@ bool AllocComposite(ExecContext& ec, u32 id, u32 type_id, u32* out_offset, u32* 
     const u32 n = ComponentCount(ec.prog, type_id);
     if (n == 0)
         return false;
+    // Reuse the existing SSA composite slot when a loop re-executes the same
+    // defining instruction, preventing per-iteration heap exhaustion.
+    if (ec.composite_offset[id] != 0u && ec.type_of[id] == type_id && ec.prog->id_kinds[id] != IdKind::Param)
+    {
+        *out_offset = ec.composite_offset[id] - 1u;
+        *out_count = n;
+        return true;
+    }
     const u32 bytes = n * 4u;
     if (bytes > ec.heap_cap || ec.heap_used > ec.heap_cap - bytes)
         return false;
@@ -896,6 +904,16 @@ ResolvedPtr ResolvePointer(ExecContext& ec, u32 ptr_id)
     case StorageClass::Workgroup:
         ro_base = p->workgroup.bytes;
         rw_base = p->workgroup.bytes;
+        if (res.var_plus1 != 0)
+        {
+            const VariableRecord& v = p->variables[res.var_plus1 - 1u];
+            if (v.storage_offset > kMaxStorageBytes || v.byte_size > kMaxStorageBytes - v.storage_offset)
+                return res;
+            const u32 var_end = v.storage_offset + v.byte_size;
+            if (byte_offset < v.storage_offset || byte_offset >= var_end)
+                return res;
+            limit = var_end;
+        }
         break;
     case StorageClass::Uniform:
     case StorageClass::StorageBuffer:
@@ -1133,12 +1151,17 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
         }
         case TypeKind::Array:
         {
-            if (ct->component_count > 0 && idx >= ct->component_count)
+            if (!ct->is_runtime_array && idx >= ct->component_count)
             {
                 store_invalid();
                 return;
             }
             const u64 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
+            if (elem_stride == 0u || static_cast<u64>(idx) > kInvalidPtrOffset / elem_stride)
+            {
+                store_invalid();
+                return;
+            }
             offset64 += static_cast<u64>(idx) * elem_stride;
             cur_type_id = ct->component_id;
             break;
@@ -2036,7 +2059,7 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpAtomicLoad:
         {
             // Operands: (T, R, pointer, scope, semantics).
-            if (rid != 0 && wc >= 4)
+            if (rid != 0 && wc >= 6u)
             {
                 MemoryBarrierFence();
                 const ResolvedPtr rp = ResolvePointer(ec, w[3]);
@@ -2048,7 +2071,7 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpAtomicStore:
         {
             // Operands: (pointer, scope, semantics, value).
-            if (wc >= 5)
+            if (wc >= 5u)
             {
                 const ResolvedPtr rp = ResolvePointer(ec, w[1]);
                 if (rp.write_ptr != nullptr && rp.avail_bytes >= 4u)
@@ -2060,14 +2083,19 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         case kOpAtomicCompareExchange:
         {
             // Operands: (T, R, pointer, scope, equal_sem, unequal_sem, value, comparator).
-            if (rid != 0 && wc >= 9)
+            if (rid != 0 && wc >= 9u)
             {
                 const ResolvedPtr rp = ResolvePointer(ec, w[3]);
-                const u32 old_bits = (rp.read_ptr != nullptr && rp.avail_bytes >= 4u) ? ReadLeU32(rp.read_ptr) : 0u;
+                if (rp.read_ptr == nullptr || rp.write_ptr == nullptr || rp.avail_bytes < 4u)
+                {
+                    SetScalar(ec, rid, tid, 0u);
+                    break;
+                }
+                const u32 old_bits = ReadLeU32(rp.read_ptr);
                 SetScalar(ec, rid, tid, old_bits);
                 const u32 val_bits = GetScalarBits(ec, w[7]);
                 const u32 cmp_bits = GetScalarBits(ec, w[8]);
-                if (old_bits == cmp_bits && rp.write_ptr != nullptr && rp.avail_bytes >= 4u)
+                if (old_bits == cmp_bits)
                     WriteLeU32(rp.write_ptr, val_bits);
                 MemoryBarrierFence();
             }
@@ -2089,14 +2117,20 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
             // RMW atomics return the OLD value from the real memory cell
             // and write back the updated value.
             // Operands: (T, R, pointer, scope, semantics, [value]).
-            if (rid != 0 && wc >= 4)
+            const u32 min_wc = (op == kOpAtomicIIncrement || op == kOpAtomicIDecrement) ? 6u : 7u;
+            if (rid != 0 && wc >= min_wc)
             {
                 const ResolvedPtr rp = ResolvePointer(ec, w[3]);
-                const u32 old_bits = (rp.read_ptr != nullptr && rp.avail_bytes >= 4u) ? ReadLeU32(rp.read_ptr) : 0u;
+                if (rp.read_ptr == nullptr || rp.write_ptr == nullptr || rp.avail_bytes < 4u)
+                {
+                    SetScalar(ec, rid, tid, 0u);
+                    break;
+                }
+                const u32 old_bits = ReadLeU32(rp.read_ptr);
                 SetScalar(ec, rid, tid, old_bits);
                 u32 new_bits = old_bits;
                 const i32 ai = static_cast<i32>(old_bits);
-                const u32 val_bits = (wc >= 7) ? GetScalarBits(ec, w[6]) : 0u;
+                const u32 val_bits = (wc >= 7u) ? GetScalarBits(ec, w[6]) : 0u;
                 const i32 bi = static_cast<i32>(val_bits);
                 switch (op)
                 {
@@ -2139,8 +2173,7 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                 default:
                     break;
                 }
-                if (rp.write_ptr != nullptr && rp.avail_bytes >= 4u)
-                    WriteLeU32(rp.write_ptr, new_bits);
+                WriteLeU32(rp.write_ptr, new_bits);
                 MemoryBarrierFence();
             }
             break;
@@ -2522,15 +2555,18 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
     }
 
     u32 completed = 0;
+    bool any_failed = false;
     for (u32 i = 0; i < inv_count; ++i)
     {
+        if (ctxs[i].failed)
+            any_failed = true;
         if (ctxs[i].returned && !ctxs[i].failed)
             ++completed;
     }
     ::duetos::mm::KFree(ctxs);
 
     ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
-    return completed > 0;
+    return (completed == inv_count) && !any_failed;
 }
 
 bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInputs inputs[4],

@@ -89,6 +89,56 @@ constexpr bool IsTargetInExecWindow(u64 target_va, u64 win_base, u64 win_size) n
     return (target_va >= win_base) && ((target_va - win_base) < win_size);
 }
 
+constexpr bool IsRel32InRange(u64 patch_site_va, u64 target_va) noexcept
+{
+    if (patch_site_va > (~0ULL - kKcfiTrampolineJmpBytes))
+    {
+        return false;
+    }
+    const u64 next_rip = patch_site_va + kKcfiTrampolineJmpBytes;
+    if (target_va >= next_rip)
+    {
+        return (target_va - next_rip) <= 0x7FFFFFFFULL;
+    }
+    return (next_rip - target_va) <= 0x80000000ULL;
+}
+
+KcfiTrampolineVerdict RecordTrampolineRejection(KcfiTrampolineRejectionStats& st,
+                                                KcfiTrampolineVerdict verdict) noexcept
+{
+    ++st.rejected;
+    switch (verdict)
+    {
+    case KcfiTrampolineVerdict::NonCanonicalTarget:
+        ++st.non_canonical_rejections;
+        break;
+    case KcfiTrampolineVerdict::OutsideKernelText:
+        ++st.outside_text_rejections;
+        break;
+    case KcfiTrampolineVerdict::UnregisteredTarget:
+        ++st.unregistered_rejections;
+        break;
+    case KcfiTrampolineVerdict::NotExecutable:
+        ++st.not_executable_rejections;
+        break;
+    case KcfiTrampolineVerdict::TypeHashMismatch:
+        ++st.type_mismatch_rejections;
+        break;
+    case KcfiTrampolineVerdict::PrologueHashMismatch:
+        ++st.prologue_hash_rejections;
+        break;
+    case KcfiTrampolineVerdict::InvalidRel32Displacement:
+        ++st.rel32_range_rejections;
+        break;
+    case KcfiTrampolineVerdict::PrologueUnreadable:
+        ++st.unreadable_prologue_rejections;
+        break;
+    case KcfiTrampolineVerdict::Valid:
+        break;
+    }
+    return verdict;
+}
+
 void RecordKcfiViolation(KcfiRegistry& reg, u64 target_va, u64 caller_va, u32 expected_hash, u32 actual_hash,
                          u32 module_id, KcfiVerdict raw_verdict, bool blocked) noexcept
 {
@@ -217,6 +267,32 @@ const char* KcfiVerdictName(KcfiVerdict verdict) noexcept
     return "Unknown";
 }
 
+const char* KcfiTrampolineVerdictName(KcfiTrampolineVerdict verdict) noexcept
+{
+    switch (verdict)
+    {
+    case KcfiTrampolineVerdict::Valid:
+        return "Valid";
+    case KcfiTrampolineVerdict::NonCanonicalTarget:
+        return "NonCanonicalTarget";
+    case KcfiTrampolineVerdict::OutsideKernelText:
+        return "OutsideKernelText";
+    case KcfiTrampolineVerdict::UnregisteredTarget:
+        return "UnregisteredTarget";
+    case KcfiTrampolineVerdict::NotExecutable:
+        return "NotExecutable";
+    case KcfiTrampolineVerdict::TypeHashMismatch:
+        return "TypeHashMismatch";
+    case KcfiTrampolineVerdict::PrologueHashMismatch:
+        return "PrologueHashMismatch";
+    case KcfiTrampolineVerdict::InvalidRel32Displacement:
+        return "InvalidRel32Displacement";
+    case KcfiTrampolineVerdict::PrologueUnreadable:
+        return "PrologueUnreadable";
+    }
+    return "Unknown";
+}
+
 const char* KasanAccessResultName(KasanAccessResult result) noexcept
 {
     switch (result)
@@ -252,6 +328,8 @@ void KcfiRegistry::Reset(KcfiMode initial_mode) noexcept
         violations[i] = KcfiViolationRecord{};
     }
     stats = KcfiStats{};
+    trampoline_stats = KcfiTrampolineRejectionStats{};
+    kernel_text_bounds = KcfiKernelTextBounds{};
     exec_window_base = 0ULL;
     exec_window_size = 0ULL;
     violation_head = 0u;
@@ -297,6 +375,37 @@ bool KcfiRegistry::SetExecutableWindow(u64 base_va, u64 size_bytes) noexcept
     exec_window_base = base_va;
     exec_window_size = size_bytes;
     return true;
+}
+
+bool KcfiRegistry::SetKernelTextBounds(u64 text_start, u64 text_end) noexcept
+{
+    if (text_start == 0ULL && text_end == 0ULL)
+    {
+        kernel_text_bounds.text_start = 0ULL;
+        kernel_text_bounds.text_end = 0ULL;
+        return true;
+    }
+    if (text_end <= text_start || (text_end - text_start) < static_cast<u64>(kKcfiPrologueHashBytes))
+    {
+        return false;
+    }
+    const u64 last_byte = text_end - 1ULL;
+    if (!KcfiIsCanonicalVa(text_start) || !KcfiIsCanonicalVa(last_byte))
+    {
+        return false;
+    }
+    if ((text_start >> 47u) != (last_byte >> 47u))
+    {
+        return false;
+    }
+    kernel_text_bounds.text_start = text_start;
+    kernel_text_bounds.text_end = text_end;
+    return true;
+}
+
+KcfiKernelTextBounds KcfiRegistry::KernelTextBounds() const noexcept
+{
+    return kernel_text_bounds;
 }
 
 bool KcfiRegistry::RegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable) noexcept
@@ -439,7 +548,7 @@ KcfiVerdict KcfiRegistry::CheckCall(u64 target_va, u32 expected_type_hash, u64 c
             {
                 raw = KcfiVerdict::NotExecutable;
             }
-            else if (expected_type_hash == 0u || entry->type_hash != expected_type_hash)
+            else if (expected_type_hash == 0u || !KcfiConstTimeTypeHashEqual(expected_type_hash, entry->type_hash))
             {
                 raw = KcfiVerdict::TypeHashMismatch;
             }
@@ -462,9 +571,71 @@ KcfiVerdict KcfiRegistry::CheckCall(u64 target_va, u32 expected_type_hash, u64 c
     return blocked ? raw : KcfiVerdict::Allowed;
 }
 
+KcfiTrampolineVerdict KcfiRegistry::VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
+                                                              const u8* target_prologue_4bytes) noexcept
+{
+    ++trampoline_stats.total_checks;
+
+    if (patch_site_va == 0ULL || target_va == 0ULL || !KcfiIsCanonicalVa(patch_site_va) ||
+        !KcfiIsCanonicalVa(target_va))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::NonCanonicalTarget);
+    }
+
+    // Verified executable kernel `.text` bounds must be configured and must cover
+    // both the 4-byte KCFI prologue at `[target_va - 4, target_va)` and `target_va`.
+    if (kernel_text_bounds.text_end <= kernel_text_bounds.text_start ||
+        (kernel_text_bounds.text_end - kernel_text_bounds.text_start) < static_cast<u64>(kKcfiPrologueHashBytes))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideKernelText);
+    }
+    if (target_va < kernel_text_bounds.text_start + static_cast<u64>(kKcfiPrologueHashBytes) ||
+        target_va >= kernel_text_bounds.text_end)
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideKernelText);
+    }
+
+    if (!IsRel32InRange(patch_site_va, target_va))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::InvalidRel32Displacement);
+    }
+
+    const KcfiTargetEntry* entry = LookupTarget(target_va);
+    if (entry == nullptr)
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::UnregisteredTarget);
+    }
+    if (!entry->executable || !IsTargetInExecWindow(target_va, exec_window_base, exec_window_size))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::NotExecutable);
+    }
+    if (expected_type_hash == 0u || !KcfiConstTimeTypeHashEqual(expected_type_hash, entry->type_hash))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::TypeHashMismatch);
+    }
+    if (target_prologue_4bytes == nullptr)
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::PrologueUnreadable);
+    }
+
+    const u32 prologue_hash = KcfiDecodePrologueHash(target_prologue_4bytes);
+    if (!KcfiConstTimeTypeHashEqual(expected_type_hash, prologue_hash))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::PrologueHashMismatch);
+    }
+
+    ++trampoline_stats.accepted;
+    return KcfiTrampolineVerdict::Valid;
+}
+
 KcfiStats KcfiRegistry::Stats() const noexcept
 {
     return stats;
+}
+
+KcfiTrampolineRejectionStats KcfiRegistry::TrampolineStats() const noexcept
+{
+    return trampoline_stats;
 }
 
 u32 KcfiRegistry::CopyViolations(KcfiViolationRecord* out, u32 max_count) const noexcept
@@ -524,6 +695,18 @@ bool KcfiSetExecutableWindow(u64 base_va, u64 size_bytes) noexcept
     return g_kcfi_registry.SetExecutableWindow(base_va, size_bytes);
 }
 
+bool KcfiSetKernelTextBounds(u64 text_start, u64 text_end) noexcept
+{
+    KcfiLockGuard guard(g_kcfi_lock);
+    return g_kcfi_registry.SetKernelTextBounds(text_start, text_end);
+}
+
+KcfiKernelTextBounds KcfiGetKernelTextBounds() noexcept
+{
+    KcfiLockGuard guard(g_kcfi_lock);
+    return g_kcfi_registry.KernelTextBounds();
+}
+
 bool KcfiRegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable) noexcept
 {
     KcfiLockGuard guard(g_kcfi_lock);
@@ -554,10 +737,24 @@ KcfiVerdict KcfiCheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va, 
     return g_kcfi_registry.CheckCall(target_va, expected_type_hash, caller_va, out_raw_verdict);
 }
 
+KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
+                                                    const u8* target_prologue_4bytes) noexcept
+{
+    KcfiLockGuard guard(g_kcfi_lock);
+    return g_kcfi_registry.VerifyLivepatchTrampoline(patch_site_va, target_va, expected_type_hash,
+                                                     target_prologue_4bytes);
+}
+
 KcfiStats KcfiGetStats() noexcept
 {
     KcfiLockGuard guard(g_kcfi_lock);
     return g_kcfi_registry.Stats();
+}
+
+KcfiTrampolineRejectionStats KcfiGetTrampolineStats() noexcept
+{
+    KcfiLockGuard guard(g_kcfi_lock);
+    return g_kcfi_registry.TrampolineStats();
 }
 
 u32 KcfiCopyViolations(KcfiViolationRecord* out, u32 max_count) noexcept

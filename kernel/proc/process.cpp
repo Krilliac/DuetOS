@@ -2524,6 +2524,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         LinuxFdClose(p, fd);
     }
     ::duetos::subsystems::linux::internal::PosixMqClearNotifyForProcess(p->pid);
+#if !defined(DUETOS_HOST_TEST)
+    ::duetos::subsystems::linux::internal::LinuxSignalReleaseProcess(p->pid);
+    ::duetos::subsystems::linux::internal::LinuxMsealReleaseProcess(p->pid);
+#endif
 
     // Drain the unified KObject handle table (plan A3). Calls
     // KObjectRelease on every live slot so any object whose final

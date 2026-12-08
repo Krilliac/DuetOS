@@ -8,10 +8,16 @@
 
 #include "drivers/audio/hda.h"
 
+#include "drivers/audio/hda_jack.h"
+
+#if defined(DUETOS_HOST_TEST)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+#else
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "drivers/audio/hda_jack.h"
 #include "drivers/audio/hda_jack_inventory.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
@@ -19,12 +25,319 @@
 #include "mm/paging.h"
 #include "mm/zone.h"
 #include "time/timekeeper.h"
+#endif
 
 namespace duetos::drivers::audio::hda
 {
 
 namespace
 {
+
+#if defined(DUETOS_HOST_TEST)
+inline constexpr u32 kHdaJackInventoryCap = 32u;
+
+struct HdaJackRecord
+{
+    bool live;
+    u8 codec_slot;
+    u8 pin_node;
+    HdaPinConfigDefault config;
+    bool jack_present_known;
+    bool jack_present;
+    u32 pin_caps;
+};
+
+struct HostJackInventory
+{
+    HdaJackRecord records[kHdaJackInventoryCap];
+    u32 count;
+};
+
+constinit HostJackInventory g_host_jacks = {};
+
+namespace mm
+{
+using PhysAddr = u64;
+inline constexpr u64 kPageSize = 4096ULL;
+enum class Zone : u8
+{
+    Dma32 = 0,
+};
+struct DmaBuffer
+{
+    void* virt;
+    PhysAddr phys;
+    u64 size;
+};
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(u64, Zone)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+inline void FreeDmaCoherent(const DmaBuffer&) {}
+inline void DmaSyncForDevice(const DmaBuffer&, u64, u64) {}
+inline void DmaSyncForCpu(const DmaBuffer&, u64, u64) {}
+} // namespace mm
+
+namespace arch
+{
+inline void Inb(u16) {}
+inline void SerialWrite(const char*) {}
+inline void SerialWriteHex(u64) {}
+} // namespace arch
+
+namespace pci
+{
+struct DeviceAddress
+{
+    u8 bus;
+    u8 device;
+    u8 function;
+    u8 reserved;
+};
+inline u16 PciConfigRead16(const DeviceAddress&, u8)
+{
+    return 0u;
+}
+inline void PciConfigWrite32(const DeviceAddress&, u8, u32) {}
+} // namespace pci
+
+namespace time
+{
+constinit u64 g_host_ns = 0ULL;
+inline u64 MonotonicNs()
+{
+    g_host_ns += 1000000ULL;
+    return g_host_ns;
+}
+} // namespace time
+
+#define KLOG_WARN(subsys, msg)                                                                                         \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+    } while (0)
+#define KLOG_WARN_V(subsys, msg, val)                                                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(val);                                                                                                   \
+    } while (0)
+#define KLOG_DEBUG_V(subsys, msg, val)                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(val);                                                                                                   \
+    } while (0)
+
+void JackInvReset()
+{
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+        g_host_jacks.records[i] = {};
+    g_host_jacks.count = 0u;
+}
+
+bool JackInvRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw)
+{
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (g_host_jacks.records[i].live && g_host_jacks.records[i].codec_slot == codec_slot &&
+            g_host_jacks.records[i].pin_node == pin_node)
+        {
+            g_host_jacks.records[i].config = HdaDecodePinConfigDefaultPure(config_default_raw);
+            g_host_jacks.records[i].jack_present_known = false;
+            g_host_jacks.records[i].jack_present = false;
+            g_host_jacks.records[i].pin_caps = 0u;
+            return true;
+        }
+    }
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (!g_host_jacks.records[i].live)
+        {
+            g_host_jacks.records[i] = {};
+            g_host_jacks.records[i].live = true;
+            g_host_jacks.records[i].codec_slot = codec_slot;
+            g_host_jacks.records[i].pin_node = pin_node;
+            g_host_jacks.records[i].config = HdaDecodePinConfigDefaultPure(config_default_raw);
+            ++g_host_jacks.count;
+            return true;
+        }
+    }
+    return false;
+}
+
+void JackInvStampPinCaps(u8 codec_slot, u8 pin_node, u32 pin_caps)
+{
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (g_host_jacks.records[i].live && g_host_jacks.records[i].codec_slot == codec_slot &&
+            g_host_jacks.records[i].pin_node == pin_node)
+        {
+            g_host_jacks.records[i].pin_caps = pin_caps;
+            return;
+        }
+    }
+}
+
+void JackInvStampPresence(u8 codec_slot, u8 pin_node, u32 pin_sense_response)
+{
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (g_host_jacks.records[i].live && g_host_jacks.records[i].codec_slot == codec_slot &&
+            g_host_jacks.records[i].pin_node == pin_node)
+        {
+            g_host_jacks.records[i].jack_present_known = true;
+            g_host_jacks.records[i].jack_present = HdaJackPresent(pin_sense_response);
+            return;
+        }
+    }
+}
+
+u32 JackInvCount()
+{
+    return g_host_jacks.count;
+}
+
+bool JackInvRead(u32 index, HdaJackRecord* out)
+{
+    if (out == nullptr || index >= g_host_jacks.count)
+        return false;
+    u32 seen = 0u;
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (!g_host_jacks.records[i].live)
+            continue;
+        if (seen == index)
+        {
+            *out = g_host_jacks.records[i];
+            return true;
+        }
+        ++seen;
+    }
+    return false;
+}
+
+bool JackInvFindByCodecPin(u8 codec_slot, u8 pin_node, HdaJackRecord* out)
+{
+    if (out == nullptr)
+        return false;
+    for (u32 i = 0u; i < kHdaJackInventoryCap; ++i)
+    {
+        if (g_host_jacks.records[i].live && g_host_jacks.records[i].codec_slot == codec_slot &&
+            g_host_jacks.records[i].pin_node == pin_node)
+        {
+            *out = g_host_jacks.records[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+HdaPinConfigDefault DecodePinCfg(u32 raw)
+{
+    return HdaDecodePinConfigDefaultPure(raw);
+}
+
+void LogPinCfg(u8, u8, const HdaPinConfigDefault&) {}
+
+u64 DiscoveredControllerCount()
+{
+    return 0ULL;
+}
+
+AudioControllerInfo DiscoveredController(u64)
+{
+    return AudioControllerInfo{};
+}
+
+void LogBringUpInfo(u64, u32) {}
+
+void SelfTestFail(const char*, u64) {}
+
+#else
+
+void JackInvReset()
+{
+    HdaJackInventoryReset();
+}
+
+bool JackInvRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw)
+{
+    return HdaJackInventoryRecord(codec_slot, pin_node, config_default_raw);
+}
+
+void JackInvStampPinCaps(u8 codec_slot, u8 pin_node, u32 pin_caps)
+{
+    HdaJackInventoryStampPinCaps(codec_slot, pin_node, pin_caps);
+}
+
+void JackInvStampPresence(u8 codec_slot, u8 pin_node, u32 pin_sense_response)
+{
+    HdaJackInventoryStampPresence(codec_slot, pin_node, pin_sense_response);
+}
+
+u32 JackInvCount()
+{
+    return HdaJackInventoryCount();
+}
+
+bool JackInvRead(u32 index, HdaJackRecord* out)
+{
+    return HdaJackInventoryRead(index, out);
+}
+
+bool JackInvFindByCodecPin(u8 codec_slot, u8 pin_node, HdaJackRecord* out)
+{
+    return HdaJackInventoryFindByCodecPin(codec_slot, pin_node, out);
+}
+
+HdaPinConfigDefault DecodePinCfg(u32 raw)
+{
+    return HdaDecodePinConfigDefault(raw);
+}
+
+void LogPinCfg(u8 codec, u8 pin_node, const HdaPinConfigDefault& cfg)
+{
+    HdaPinConfigDefaultLog(codec, pin_node, cfg);
+}
+
+u64 DiscoveredControllerCount()
+{
+    return AudioControllerCount();
+}
+
+AudioControllerInfo DiscoveredController(u64 index)
+{
+    return AudioController(index);
+}
+
+void LogBringUpInfo(u64 rings_phys, u32 codecs_responded)
+{
+    core::LogWith2Values(core::LogLevel::Info, "drivers/audio", "  hda bring-up", "rings_phys", rings_phys,
+                         "codecs_responded", codecs_responded);
+}
+
+void SelfTestFail(const char* msg, u64 value)
+{
+    core::PanicWithValue("drivers/audio/hda", msg, value);
+}
+
+#endif
+
+inline void CpuPause()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
+constinit HdaVerbTransportFn g_verb_transport = nullptr;
+constinit void* g_verb_transport_ctx = nullptr;
 
 // ----------------------------------------------------------------------------
 // Register offsets and bit fields. See HDA spec §3.3 (controller
@@ -97,16 +410,16 @@ constexpr u64 kHdaSdRegBdlPu = 0x1C;  // 4 bytes — BDL phys high
 constexpr u8 kHdaSdCtlSrst = 1u << 0; // Stream reset
 constexpr u8 kHdaSdCtlRun = 1u << 1;  // Stream run
 
-constexpr u32 kHdaVerbGetParameter = 0xF00;
-constexpr u32 kHdaVerbGetConnListEntry = 0xF02;
-constexpr u32 kHdaParamVendorId = 0x00;
-constexpr u32 kHdaParamRevisionId = 0x02;
-constexpr u32 kHdaParamSubordinateNodeCount = 0x04;
-constexpr u32 kHdaParamFunctionGroupType = 0x05;
-constexpr u32 kHdaParamAudioWidgetCaps = 0x09;
-constexpr u32 kHdaParamAmpCapsInput = 0x0D;
-constexpr u32 kHdaParamConnListLength = 0x0E;
-constexpr u32 kHdaParamAmpCapsOutput = 0x12;
+constexpr u32 kHdaVerbGetParameter = 0xF00u;
+constexpr u32 kHdaVerbGetConnListEntry = 0xF02u;
+constexpr u8 kHdaParamVendorId = 0x00u;
+constexpr u8 kHdaParamRevisionId = 0x02u;
+constexpr u8 kHdaParamSubordinateNodeCount = 0x04u;
+constexpr u8 kHdaParamFunctionGroupType = 0x05u;
+constexpr u8 kHdaParamAudioWidgetCaps = 0x09u;
+constexpr u8 kHdaParamAmpCapsInput = 0x0Du;
+constexpr u8 kHdaParamConnListLength = 0x0Eu;
+constexpr u8 kHdaParamAmpCapsOutput = 0x12u;
 constexpr u32 kHdaWidgetCapInAmp = 1u << 1;
 constexpr u32 kHdaWidgetCapOutAmp = 1u << 2;
 constexpr u32 kHdaWidgetCapConnList = 1u << 8;
@@ -191,89 +504,85 @@ u32 EncodeVerb16(u8 codec, u8 node, u32 verb12, u16 payload16)
 //   bits 3:0   = Number of channels - 1
 u16 EncodeFormat(const StreamFormat& fmt)
 {
-    u16 v = static_cast<u16>((fmt.channels == 0 ? 0 : (fmt.channels - 1)) & 0xF);
+    u16 v = static_cast<u16>((fmt.channels == 0u ? 0u : static_cast<u32>(fmt.channels - 1u)) & 0xFu);
 
-    u16 bps_field = 0;
+    u16 bps_field = 0u;
     switch (fmt.bits_per_sample)
     {
-    case 8:
-        bps_field = 0;
+    case 8u:
+        bps_field = 0u;
         break;
-    case 16:
-        bps_field = 1;
+    case 16u:
+        bps_field = 1u;
         break;
-    case 20:
-        bps_field = 2;
+    case 20u:
+        bps_field = 2u;
         break;
-    case 24:
-        bps_field = 3;
+    case 24u:
+        bps_field = 3u;
         break;
-    case 32:
-        bps_field = 4;
+    case 32u:
+        bps_field = 4u;
         break;
     default:
-        bps_field = 1;
+        bps_field = 1u;
         break;
     }
-    v = static_cast<u16>(v | (bps_field << 4));
+    v = static_cast<u16>(v | (bps_field << 4u));
 
     // 48 kHz multiples take base=0; 44.1 kHz multiples take base=1.
-    // Divisor field encodes how the base × multiplier maps onto the
-    // requested rate. v0 only handles the canonical rates that
-    // clear ÷1 with a simple multiplier; anything else falls back to
-    // 48 kHz.
-    u16 base = 0;
-    u16 mult = 0;
-    u16 div = 0;
+    // Supports all 7 CEA-861 LPCM rates (32k..192k); anything else falls back
+    // to 48 kHz.
+    u16 base = 0u;
+    u16 mult = 0u;
+    u16 div = 0u;
     switch (fmt.sample_rate)
     {
-    case 48000:
-        base = 0;
-        mult = 0;
-        div = 0;
+    case 32000u:
+        // 48 kHz * 2 / 3 = 32 kHz
+        base = 0u;
+        mult = 1u;
+        div = 2u;
         break;
-    case 96000:
-        base = 0;
-        mult = 1;
-        div = 0;
+    case 48000u:
+        base = 0u;
+        mult = 0u;
+        div = 0u;
         break;
-    case 192000:
-        base = 0;
-        mult = 3;
-        div = 0;
+    case 96000u:
+        base = 0u;
+        mult = 1u;
+        div = 0u;
         break;
-    case 44100:
-        base = 1;
-        mult = 0;
-        div = 0;
+    case 192000u:
+        base = 0u;
+        mult = 3u;
+        div = 0u;
         break;
-    case 88200:
-        base = 1;
-        mult = 1;
-        div = 0;
+    case 44100u:
+        base = 1u;
+        mult = 0u;
+        div = 0u;
+        break;
+    case 88200u:
+        base = 1u;
+        mult = 1u;
+        div = 0u;
+        break;
+    case 176400u:
+        base = 1u;
+        mult = 3u;
+        div = 0u;
         break;
     default:
-        base = 0;
-        mult = 0;
-        div = 0;
+        base = 0u;
+        mult = 0u;
+        div = 0u;
         break;
     }
-    v = static_cast<u16>(v | (base << 14) | (mult << 11) | (div << 8));
+    v = static_cast<u16>(v | (base << 14u) | (mult << 11u) | (div << 8u));
     return v;
 }
-
-constexpr u32 kHdaMaxHdmiPins = 16u;
-
-struct HdaHdmiPinRecord
-{
-    bool live;
-    u8 codec_slot;
-    u8 pin_node;
-    u8 dac_node;
-    bool presence_detect;
-    bool eld_valid;
-    HdaDefaultDevice device;
-};
 
 // One global HDA bring-up state — only one HDA controller is
 // expected on consumer hardware. Multi-controller systems would
@@ -297,7 +606,7 @@ struct HdaState
     u32 codec_amp_widget_count[15];
     u32 codec_conn_total[15];
     u32 codec_conn_widgets_read[15];
-    HdaHdmiPinRecord hdmi_pins[kHdaMaxHdmiPins];
+    HdaHdmiEndpointInfo hdmi_pins[kHdaMaxHdmiPins];
     u32 hdmi_pin_count;
     bool brought_up;
     u8 input_stream_count;  // ISS field of GCAP
@@ -312,6 +621,16 @@ struct HdaState
 };
 constinit HdaState g = {};
 
+void ClearHdmiPinEldCache(HdaHdmiEndpointInfo* rec)
+{
+    if (rec == nullptr)
+        return;
+    rec->eld = {};
+    rec->eld_parsed = false;
+    rec->max_lpcm_channels = 0u;
+    rec->best_lpcm_rate_hz = 0u;
+}
+
 void RecordHdmiPinSense(u8 codec_slot, u8 pin_node, HdaDefaultDevice dev, u32 raw_sense)
 {
     const HdaPinSenseStatus ps = HdaDecodePinSense(raw_sense, /*is_digital_pin=*/true);
@@ -322,16 +641,20 @@ void RecordHdmiPinSense(u8 codec_slot, u8 pin_node, HdaDefaultDevice dev, u32 ra
             g.hdmi_pins[i].presence_detect = ps.presence_detect;
             g.hdmi_pins[i].eld_valid = ps.eld_valid;
             g.hdmi_pins[i].device = dev;
+            if (!ps.presence_detect || !ps.eld_valid)
+                ClearHdmiPinEldCache(&g.hdmi_pins[i]);
             return;
         }
     }
     if (g.hdmi_pin_count >= kHdaMaxHdmiPins)
         return;
-    HdaHdmiPinRecord& rec = g.hdmi_pins[g.hdmi_pin_count++];
+    HdaHdmiEndpointInfo& rec = g.hdmi_pins[g.hdmi_pin_count++];
+    rec = {};
     rec.live = true;
     rec.codec_slot = codec_slot;
     rec.pin_node = pin_node;
     rec.dac_node = 0u;
+    rec.unsol_tag = static_cast<u8>(pin_node & kHdaUnsolTagMask);
     rec.presence_detect = ps.presence_detect;
     rec.eld_valid = ps.eld_valid;
     rec.device = dev;
@@ -433,7 +756,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb)
             return 0;
         }
         arch::Inb(0x80);
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 }
 
@@ -446,6 +769,13 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb)
 // Interface. Mirrors Linux's CORB→single_cmd fallback.
 u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
 {
+    if (g_verb_transport != nullptr)
+    {
+        bool timed_out = false;
+        const u32 resp = g_verb_transport(g_verb_transport_ctx, verb, &timed_out);
+        g.last_verb_timed_out = timed_out;
+        return resp;
+    }
     if (!g.live)
     {
         g.last_verb_timed_out = true;
@@ -459,8 +789,8 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
     auto* corb = static_cast<volatile u32*>(g.dma.virt) + (kHdaCorbOffset / sizeof(u32));
     auto* rirb = reinterpret_cast<volatile u64*>(static_cast<u8*>(g.dma.virt) + kHdaRirbOffset);
 
-    const u16 rirb_wp_before = Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu;
-    g.corb_wp = static_cast<u16>((g.corb_wp + 1) % kHdaCorbEntries);
+    const u16 rirb_wp_before = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
+    g.corb_wp = static_cast<u16>((static_cast<u32>(g.corb_wp) + 1u) % kHdaCorbEntries);
     corb[g.corb_wp] = verb;
     mm::DmaSyncForDevice(g.dma, kHdaCorbOffset, kHdaCorbBytes);
     Mmio16Write(ctrl, kHdaRegCorbwp, g.corb_wp);
@@ -468,7 +798,7 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
     const u64 deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
     for (;;)
     {
-        const u16 rirb_wp_now = Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu;
+        const u16 rirb_wp_now = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
         if (rirb_wp_now != rirb_wp_before)
         {
             mm::DmaSyncForCpu(g.dma, kHdaRirbOffset, kHdaRirbBytes);
@@ -487,7 +817,7 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
             return IciDispatch(ctrl, verb);
         }
         arch::Inb(0x80); // ~1 µs IO-port delay so QEMU advances time
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 }
 
@@ -625,7 +955,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
                     // (verb 0xF1C, see hda_jack.h) and stamp the
                     // inventory.
                     const u32 cfg_raw = IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetConfigDefault, 0);
-                    HdaPinConfigDefault decoded = HdaDecodePinConfigDefault(cfg_raw);
+                    HdaPinConfigDefault decoded = DecodePinCfg(cfg_raw);
 
                     // Safely skip unconnected pins on GPU HDMI/DP digital audio
                     // codecs without polling sense/amp verbs that can stall on
@@ -635,11 +965,12 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
                         break;
                     }
 
-                    HdaJackInventoryRecord(slot, widget_node, cfg_raw);
+                    JackInvRecord(slot, widget_node, cfg_raw);
 
-                    const u32 pin_caps = IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetParameter, kHdaParamPinCaps);
+                    const u32 pin_caps =
+                        IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetParameter, static_cast<u8>(kHdaParamPinCaps));
                     if (!g.last_verb_timed_out && pin_caps != 0u)
-                        HdaJackInventoryStampPinCaps(slot, widget_node, pin_caps);
+                        JackInvStampPinCaps(slot, widget_node, pin_caps);
 
                     // Initial presence read. For presence-detect-capable pins,
                     // a zero response without timeout genuinely means unplugged
@@ -647,12 +978,12 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
                     const u32 sense = IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetPinSense, 0);
                     if (!g.last_verb_timed_out && (sense != 0u || (pin_caps & kHdaPinCapPresenceDetect) != 0u))
                     {
-                        HdaJackInventoryStampPresence(slot, widget_node, sense);
+                        JackInvStampPresence(slot, widget_node, sense);
                         if (quirk.is_hdmi_dp_codec || decoded.default_device == HdaDefaultDevice::DigitalOtherOut)
                             RecordHdmiPinSense(slot, widget_node, decoded.default_device, sense);
                     }
 
-                    HdaPinConfigDefaultLog(slot, widget_node, decoded);
+                    LogPinCfg(slot, widget_node, decoded);
                 }
                 break;
             default:
@@ -696,8 +1027,13 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     g.codec_first_dac_node[slot] = first_dac_node;
     for (u32 h_idx = 0u; h_idx < g.hdmi_pin_count && h_idx < kHdaMaxHdmiPins; ++h_idx)
     {
-        if (g.hdmi_pins[h_idx].live && g.hdmi_pins[h_idx].codec_slot == slot && g.hdmi_pins[h_idx].dac_node == 0u)
-            g.hdmi_pins[h_idx].dac_node = first_dac_node;
+        if (g.hdmi_pins[h_idx].live && g.hdmi_pins[h_idx].codec_slot == slot)
+        {
+            if (g.hdmi_pins[h_idx].dac_node == 0u)
+                g.hdmi_pins[h_idx].dac_node = first_dac_node;
+            if (g.hdmi_pins[h_idx].presence_detect && g.hdmi_pins[h_idx].eld_valid)
+                (void)HdaRefreshHdmiPinEld(h_idx);
+        }
     }
     g.codec_adc_count[slot] = adc;
     g.codec_first_adc_node[slot] = first_adc_node;
@@ -735,14 +1071,14 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     // motherboard analog HDA controller in PCI order. Prefer the onboard
     // analog PCH/FCH controller when present among discovered controllers.
     AudioControllerInfo target = a;
-    const u64 discovered = AudioControllerCount();
+    const u64 discovered = DiscoveredControllerCount();
     if (discovered > 1ULL && discovered <= kMaxAudioControllers)
     {
         AudioControllerInfo list[kMaxAudioControllers] = {};
         bool caller_in_list = false;
         for (u64 i = 0ULL; i < discovered; ++i)
         {
-            list[i] = AudioController(i);
+            list[i] = DiscoveredController(i);
             if (SameControllerBdf(list[i], a))
                 caller_in_list = true;
         }
@@ -785,7 +1121,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     {
         if ((Mmio32(target, kHdaRegGctl) & kHdaGctlCrst) != 0)
             break;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 
     // HDA spec §4.3 requires >= 521 us after CRST=1 for codecs to assert SDI
@@ -801,7 +1137,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
             if (statests != 0u)
                 break;
             arch::Inb(0x80);
-            asm volatile("pause" ::: "memory");
+            CpuPause();
         }
     }
     Mmio16Write(target, kHdaRegStatests, statests);
@@ -811,7 +1147,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
         return ::duetos::core::Err{r.error()};
     g.dma = r.value();
     g.live = true;
-    HdaJackInventoryReset();
+    JackInvReset();
 
     // Read GCAP so the StreamArm() helper knows ISS / OSS bounds.
     const u16 gcap = Mmio16(target, kHdaRegGcap);
@@ -831,7 +1167,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     {
         if ((Mmio16(target, kHdaRegCorbrp) & kHdaCorbrpRst) != 0)
             break;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
     Mmio16Write(target, kHdaRegCorbrp, 0);
     Mmio16Write(target, kHdaRegCorbwp, 0);
@@ -888,14 +1224,13 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
         arch::SerialWrite("\n");
         WalkCodec(target, static_cast<u8>(slot));
     }
-    core::LogWith2Values(core::LogLevel::Info, "drivers/audio", "  hda bring-up", "rings_phys", g.dma.phys,
-                         "codecs_responded", found);
+    LogBringUpInfo(g.dma.phys, found);
     arch::SerialWrite("[hda]   stream descriptors: iss=");
     arch::SerialWriteHex(g.input_stream_count);
     arch::SerialWrite(" oss=");
     arch::SerialWriteHex(g.output_stream_count);
     arch::SerialWrite(" total=");
-    arch::SerialWriteHex(g.input_stream_count + g.output_stream_count);
+    arch::SerialWriteHex(static_cast<u64>(g.input_stream_count) + static_cast<u64>(g.output_stream_count));
     arch::SerialWrite("\n");
 
     g.brought_up = true;
@@ -948,7 +1283,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     if (sd_idx == 0xFF)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
 
-    const u64 sd_off = kHdaSdBase + sd_idx * kHdaSdStride;
+    const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
 
     // SRST + clear: bring the SD out of any leftover state.
     Mmio8Write(ctrl, sd_off + kHdaSdRegCtl, kHdaSdCtlSrst);
@@ -956,14 +1291,14 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     {
         if ((Mmio8(ctrl, sd_off + kHdaSdRegCtl) & kHdaSdCtlSrst) != 0)
             break;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
     Mmio8Write(ctrl, sd_off + kHdaSdRegCtl, 0);
     for (u32 spin = 0; spin < 1024; ++spin)
     {
         if ((Mmio8(ctrl, sd_off + kHdaSdRegCtl) & kHdaSdCtlSrst) == 0)
             break;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 
     // Program BDL pointer + cyclic buffer length + last valid
@@ -1043,7 +1378,7 @@ void Teardown()
                     stopped = true;
                     break;
                 }
-                asm volatile("pause" ::: "memory");
+                CpuPause();
             }
             if (!stopped)
                 streams_halted = false;
@@ -1070,7 +1405,7 @@ void Teardown()
             corb_rirb_halted = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 
     // Clear PCI Bus Master Enable so the HDA controller cannot issue DMA writes
@@ -1087,7 +1422,7 @@ void Teardown()
     {
         if ((Mmio32(a, kHdaRegGctl) & kHdaGctlCrst) == 0)
             break;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 
     if (!HdaTeardownQuiesced(streams_halted, corb_rirb_halted, bus_master_disabled))
@@ -1177,7 +1512,7 @@ u32 ArmedStreamCount()
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     if ((g.armed_mask & (1ULL << sd_idx)) == 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
-    const u64 sd_off = kHdaSdBase + sd_idx * kHdaSdStride;
+    const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
     u8 ctl = Mmio8(ctrl, sd_off + kHdaSdRegCtl);
     if (run)
         ctl |= kHdaSdCtlRun;
@@ -1208,7 +1543,7 @@ u32 ArmedStreamCount()
             stopped = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
     if (!stopped)
     {
@@ -1270,7 +1605,7 @@ u32 StreamPosition(const AudioControllerInfo& a, u8 sd_idx)
 
 u32 IssueVerbAndPoll16(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb12, u16 payload16)
 {
-    if (!g.live)
+    if (!g.live && g_verb_transport == nullptr)
         return 0;
     return IssueVerbRawAndPoll(a, EncodeVerb16(codec, node, verb12, payload16));
 }
@@ -1280,7 +1615,7 @@ u32 IssueVerbAndPoll16(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb
     if (!g.brought_up)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
-    const u32 jack_count = HdaJackInventoryCount();
+    const u32 jack_count = JackInvCount();
     KLOG_DEBUG_V("drivers/audio/hda", "FindFirstOutputPath: jack_count", jack_count);
     HdaPinCandidate candidates[kHdaJackInventoryCap] = {};
     u32 cand_count = 0u;
@@ -1288,7 +1623,7 @@ u32 IssueVerbAndPoll16(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb
     for (u32 idx = 0u; idx < jack_count && cand_count < kHdaJackInventoryCap; ++idx)
     {
         HdaJackRecord rec{};
-        if (!HdaJackInventoryRead(idx, &rec))
+        if (!JackInvRead(idx, &rec))
             continue;
         if (rec.codec_slot >= 15u)
             continue;
@@ -1429,7 +1764,7 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
     if (out_len != nullptr)
         *out_len = 0u;
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr || !g.live)
+    if (g_verb_transport == nullptr && (ctrl.mmio_virt == nullptr || !g.live))
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (codec >= 15u || pin_node == 0u || out_buf == nullptr || max_len < kHdaEldMinTotalBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -1462,7 +1797,7 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
                                                       const u8* frame, u32 len)
 {
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr || !g.live)
+    if (g_verb_transport == nullptr && (ctrl.mmio_virt == nullptr || !g.live))
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (codec >= 15u || pin_node == 0u || !HdaVerifyAudioInfoFrameChecksum(frame, len))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -1477,65 +1812,21 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
     return {};
 }
 
-::duetos::core::Result<HdmiOutputPath> FindFirstHdmiOutputPath()
+namespace
 {
-    if (!g.brought_up)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
-    const u32 jack_count = HdaJackInventoryCount();
-    HdaPinCandidate candidates[kHdaJackInventoryCap] = {};
-    u32 cand_count = 0u;
-
-    for (u32 idx = 0u; idx < jack_count && cand_count < kHdaJackInventoryCap; ++idx)
-    {
-        HdaJackRecord rec{};
-        if (!HdaJackInventoryRead(idx, &rec))
-            continue;
-        if (rec.codec_slot >= 15u)
-            continue;
-        if (g.codec_dac_count[rec.codec_slot] == 0u || g.codec_first_dac_node[rec.codec_slot] == 0u)
-            continue;
-
-        HdaPinCandidate& c = candidates[cand_count++];
-        c.codec_slot = rec.codec_slot;
-        c.pin_node = rec.pin_node;
-        c.converter_node = g.codec_first_dac_node[rec.codec_slot];
-        c.codec_vendor_id = g.codec_vendor[rec.codec_slot];
-        c.config = rec.config;
-        c.jack_present_known = rec.jack_present_known;
-        c.jack_present = rec.jack_present;
-        c.eld_valid = LookupHdmiPinEldValid(rec.codec_slot, rec.pin_node);
-    }
-
-    const i32 chosen = HdaSelectHdmiOutputCandidate(candidates, cand_count);
-    if (chosen < 0)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
-
-    const HdaPinCandidate& best = candidates[static_cast<u32>(chosen)];
-    HdmiOutputPath path{};
-    path.codec = best.codec_slot;
-    path.dac_node = best.converter_node;
-    path.pin_node = best.pin_node;
-    path.eld_valid = best.eld_valid;
-    path.target = best.config.default_device;
-    return path;
-}
-
-::duetos::core::Result<void> ConfigureHdmiOutputPath(const AudioControllerInfo& a, u8 codec, u8 dac_node, u8 pin_node,
-                                                     u8 stream_tag, u16 format, HdaChannelLayout layout,
-                                                     bool keep_alive)
+::duetos::core::Result<void> ConfigureHdmiPathInternal(const AudioControllerInfo& a, u8 codec, u8 dac_node, u8 pin_node,
+                                                       u8 stream_tag, u16 format, u8 channels, HdaChannelLayout layout,
+                                                       bool keep_alive, u8 unsol_tag)
 {
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr || !g.live)
+    if (g_verb_transport == nullptr && (ctrl.mmio_virt == nullptr || !g.live))
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
-    if (codec >= 15u || dac_node == 0u || pin_node == 0u || stream_tag == 0u || stream_tag >= 16u)
+    if (codec >= 15u || dac_node == 0u || pin_node == 0u || stream_tag == 0u || stream_tag >= 16u || channels == 0u ||
+        channels > 8u)
+    {
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-
-    u8 channels = 2u;
-    if (layout == HdaChannelLayout::Surround5_1)
-        channels = 6u;
-    else if (layout == HdaChannelLayout::Surround7_1)
-        channels = 8u;
+    }
 
     if (g.codec_afg_node[codec] != 0u)
         (void)CodecSetPowerState(ctrl, codec, g.codec_afg_node[codec], kHdaPowerStateD0);
@@ -1575,8 +1866,313 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
     (void)CodecSetAmpGainMute(ctrl, codec, pin_node, pin_unmute);
     (void)CodecSetPinWidgetControl(ctrl, codec, pin_node, kHdaPinCtlOutEnable);
     (void)CodecSetConverterStream(ctrl, codec, dac_node, stream_tag, /*channel=*/0u);
-    (void)CodecSetUnsolEnable(ctrl, codec, pin_node, /*enable=*/true, static_cast<u8>(pin_node & kHdaUnsolTagMask));
+    (void)CodecSetUnsolEnable(ctrl, codec, pin_node, /*enable=*/true, static_cast<u8>(unsol_tag & kHdaUnsolTagMask));
     return {};
+}
+
+} // namespace
+
+void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx)
+{
+    g_verb_transport = fn;
+    g_verb_transport_ctx = ctx;
+}
+
+u32 HdaHdmiPinCount()
+{
+    return g.hdmi_pin_count;
+}
+
+bool HdaGetHdmiPinInfo(u32 hdmi_idx, HdaHdmiEndpointInfo* out)
+{
+    if (out == nullptr || hdmi_idx >= g.hdmi_pin_count || hdmi_idx >= kHdaMaxHdmiPins || !g.hdmi_pins[hdmi_idx].live)
+        return false;
+    *out = g.hdmi_pins[hdmi_idx];
+    return true;
+}
+
+i32 HdaFindActiveHdmiPinIndex()
+{
+    i32 best_idx = -1;
+    u32 best_score = 0u;
+    for (u32 i = 0u; i < g.hdmi_pin_count && i < kHdaMaxHdmiPins; ++i)
+    {
+        const HdaHdmiEndpointInfo& rec = g.hdmi_pins[i];
+        if (!rec.live || !rec.presence_detect || !rec.eld_valid)
+            continue;
+        u32 score = 100u;
+        if (rec.eld_parsed && rec.eld.valid)
+        {
+            score += 100u;
+            if (rec.max_lpcm_channels >= 2u)
+                score += static_cast<u32>(rec.max_lpcm_channels);
+        }
+        if (rec.device == HdaDefaultDevice::DigitalOtherOut)
+            score += 20u;
+        if (score > best_score)
+        {
+            best_score = score;
+            best_idx = static_cast<i32>(i);
+        }
+    }
+    return best_idx;
+}
+
+bool HdaHasActiveHdmiOutput()
+{
+    return HdaFindActiveHdmiPinIndex() >= 0;
+}
+
+i32 HdaRegisterHdmiPin(u8 codec_slot, u8 pin_node, u8 dac_node, HdaDefaultDevice device, u8 unsol_tag)
+{
+    if (codec_slot >= 15u || pin_node == 0u)
+        return -1;
+    const u8 resolved_tag = static_cast<u8>((unsol_tag != 0u ? unsol_tag : pin_node) & kHdaUnsolTagMask);
+    for (u32 i = 0u; i < g.hdmi_pin_count && i < kHdaMaxHdmiPins; ++i)
+    {
+        if (g.hdmi_pins[i].live && g.hdmi_pins[i].codec_slot == codec_slot && g.hdmi_pins[i].pin_node == pin_node)
+        {
+            if (dac_node != 0u)
+                g.hdmi_pins[i].dac_node = dac_node;
+            g.hdmi_pins[i].device = device;
+            g.hdmi_pins[i].unsol_tag = resolved_tag;
+            return static_cast<i32>(i);
+        }
+    }
+    if (g.hdmi_pin_count >= kHdaMaxHdmiPins)
+        return -1;
+    const u32 idx = g.hdmi_pin_count++;
+    HdaHdmiEndpointInfo& rec = g.hdmi_pins[idx];
+    rec = {};
+    rec.live = true;
+    rec.codec_slot = codec_slot;
+    rec.pin_node = pin_node;
+    rec.dac_node = dac_node;
+    rec.unsol_tag = resolved_tag;
+    rec.device = device;
+    return static_cast<i32>(idx);
+}
+
+void HdaResetHdmiState()
+{
+    for (u32 i = 0u; i < kHdaMaxHdmiPins; ++i)
+        g.hdmi_pins[i] = {};
+    g.hdmi_pin_count = 0u;
+}
+
+::duetos::core::Result<void> HdaRefreshHdmiPinEld(u32 hdmi_idx)
+{
+    if (hdmi_idx >= g.hdmi_pin_count || hdmi_idx >= kHdaMaxHdmiPins || !g.hdmi_pins[hdmi_idx].live)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!g.live && g_verb_transport == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    HdaHdmiEndpointInfo& rec = g.hdmi_pins[hdmi_idx];
+    const u32 raw_sense = CodecGetPinSense(g.controller, rec.codec_slot, rec.pin_node);
+    if (g.last_verb_timed_out)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    const HdaPinSenseStatus ps = HdaDecodePinSense(raw_sense, /*is_digital_pin=*/true);
+    rec.presence_detect = ps.presence_detect;
+    rec.eld_valid = ps.eld_valid;
+    JackInvStampPresence(rec.codec_slot, rec.pin_node, raw_sense);
+
+    if (!ps.presence_detect || !ps.eld_valid)
+    {
+        ClearHdmiPinEldCache(&rec);
+        return {};
+    }
+
+    u8 raw_eld[256] = {};
+    u32 eld_len = 0u;
+    auto read_r =
+        CodecReadEld(g.controller, rec.codec_slot, rec.pin_node, raw_eld, static_cast<u32>(sizeof(raw_eld)), &eld_len);
+    if (!read_r.has_value())
+    {
+        ClearHdmiPinEldCache(&rec);
+        return ::duetos::core::Err{read_r.error()};
+    }
+
+    HdaEldInfo parsed{};
+    if (!HdaParseEld(raw_eld, eld_len, &parsed))
+    {
+        ClearHdmiPinEldCache(&rec);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+
+    rec.eld = parsed;
+    rec.eld_parsed = true;
+    rec.max_lpcm_channels = HdaEldMaxLpcmChannels(parsed);
+    rec.best_lpcm_rate_hz = HdaEldBestLpcmRate(parsed, 48000u);
+    return {};
+}
+
+bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex)
+{
+    const HdaUnsolResponse unsol = HdaDecodeRirbUnsol(resp, resp_ex);
+    if (!unsol.is_unsolicited)
+        return false;
+
+    u32 matched_idx = kHdaMaxHdmiPins;
+    for (u32 i = 0u; i < g.hdmi_pin_count && i < kHdaMaxHdmiPins; ++i)
+    {
+        const HdaHdmiEndpointInfo& rec = g.hdmi_pins[i];
+        if (!rec.live || rec.codec_slot != unsol.codec_addr)
+            continue;
+        const u8 pin_tag = static_cast<u8>(rec.pin_node & kHdaUnsolTagMask);
+        if (rec.unsol_tag == unsol.tag || pin_tag == unsol.tag)
+        {
+            matched_idx = i;
+            break;
+        }
+    }
+    if (matched_idx >= kHdaMaxHdmiPins)
+        return false;
+
+    if (!g.live && g_verb_transport == nullptr)
+    {
+        HdaHdmiEndpointInfo& rec = g.hdmi_pins[matched_idx];
+        rec.presence_detect = unsol.pd_flag;
+        rec.eld_valid = unsol.eldv_flag;
+        if (!rec.presence_detect || !rec.eld_valid)
+            ClearHdmiPinEldCache(&rec);
+        return true;
+    }
+
+    auto r = HdaRefreshHdmiPinEld(matched_idx);
+    return r.has_value();
+}
+
+::duetos::core::Result<void> HdaConfigureHdmiOutput(u32 hdmi_idx, u32 sample_rate_hz, u8 channels, u8 bits_per_sample,
+                                                    u8 stream_tag)
+{
+    if (hdmi_idx >= g.hdmi_pin_count || hdmi_idx >= kHdaMaxHdmiPins || !g.hdmi_pins[hdmi_idx].live)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    HdaHdmiEndpointInfo& rec = g.hdmi_pins[hdmi_idx];
+    if (rec.codec_slot >= 15u || rec.dac_node == 0u || rec.pin_node == 0u || stream_tag == 0u || stream_tag >= 16u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    if (!g.live && g_verb_transport == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    if (!rec.presence_detect || !rec.eld_valid || !rec.eld_parsed || !rec.eld.valid)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    if (!HdaEldSupportsLpcm(rec.eld, sample_rate_hz, channels, bits_per_sample))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    StreamFormat fmt{};
+    fmt.channels = channels;
+    fmt.bits_per_sample = bits_per_sample;
+    fmt.sample_rate = sample_rate_hz;
+    const u16 format_word = EncodeFormat(fmt);
+
+    HdaChannelLayout layout = HdaChannelLayout::Stereo2_0;
+    if (channels >= 7u)
+        layout = HdaChannelLayout::Surround7_1;
+    else if (channels >= 5u)
+        layout = HdaChannelLayout::Surround5_1;
+
+    auto r = ConfigureHdmiPathInternal(g.controller, rec.codec_slot, rec.dac_node, rec.pin_node, stream_tag,
+                                       format_word, channels, layout, /*keep_alive=*/true, rec.unsol_tag);
+    if (!r.has_value())
+        return r;
+
+    rec.configured_rate_hz = sample_rate_hz;
+    rec.configured_channels = channels;
+    rec.configured_bits_per_sample = bits_per_sample;
+    rec.configured_stream_tag = stream_tag;
+    return {};
+}
+
+#if defined(DUETOS_HOST_TEST)
+void HdaHostTestReset()
+{
+    g = {};
+    g_verb_transport = nullptr;
+    g_verb_transport_ctx = nullptr;
+    JackInvReset();
+}
+
+void HdaHostTestSeedCodecAndJack(u8 codec_slot, u32 vendor_id, u8 first_dac_node, u8 pin_node, u32 config_default_raw,
+                                 bool presence_known, bool present, u32 pin_caps)
+{
+    if (codec_slot >= 15u || pin_node == 0u)
+        return;
+    g.live = true;
+    g.brought_up = true;
+    g.codec_vendor[codec_slot] = vendor_id;
+    g.codec_is_hdmi[codec_slot] = HdaIsGpuHdmiCodec(vendor_id);
+    if (first_dac_node != 0u)
+    {
+        if (g.codec_dac_count[codec_slot] == 0u)
+            g.codec_first_dac_node[codec_slot] = first_dac_node;
+        ++g.codec_dac_count[codec_slot];
+    }
+    (void)JackInvRecord(codec_slot, pin_node, config_default_raw);
+    if (pin_caps != 0u)
+        JackInvStampPinCaps(codec_slot, pin_node, pin_caps);
+    if (presence_known)
+        JackInvStampPresence(codec_slot, pin_node, present ? kHdaPinSensePresentBit : 0u);
+}
+#endif
+
+::duetos::core::Result<HdmiOutputPath> FindFirstHdmiOutputPath()
+{
+    if (!g.brought_up)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    const u32 jack_count = JackInvCount();
+    HdaPinCandidate candidates[kHdaJackInventoryCap] = {};
+    u32 cand_count = 0u;
+
+    for (u32 idx = 0u; idx < jack_count && cand_count < kHdaJackInventoryCap; ++idx)
+    {
+        HdaJackRecord rec{};
+        if (!JackInvRead(idx, &rec))
+            continue;
+        if (rec.codec_slot >= 15u)
+            continue;
+        if (g.codec_dac_count[rec.codec_slot] == 0u || g.codec_first_dac_node[rec.codec_slot] == 0u)
+            continue;
+
+        HdaPinCandidate& c = candidates[cand_count++];
+        c.codec_slot = rec.codec_slot;
+        c.pin_node = rec.pin_node;
+        c.converter_node = g.codec_first_dac_node[rec.codec_slot];
+        c.codec_vendor_id = g.codec_vendor[rec.codec_slot];
+        c.config = rec.config;
+        c.jack_present_known = rec.jack_present_known;
+        c.jack_present = rec.jack_present;
+        c.eld_valid = LookupHdmiPinEldValid(rec.codec_slot, rec.pin_node);
+    }
+
+    const i32 chosen = HdaSelectHdmiOutputCandidate(candidates, cand_count);
+    if (chosen < 0)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+
+    const HdaPinCandidate& best = candidates[static_cast<u32>(chosen)];
+    HdmiOutputPath path{};
+    path.codec = best.codec_slot;
+    path.dac_node = best.converter_node;
+    path.pin_node = best.pin_node;
+    path.eld_valid = best.eld_valid;
+    path.target = best.config.default_device;
+    return path;
+}
+
+::duetos::core::Result<void> ConfigureHdmiOutputPath(const AudioControllerInfo& a, u8 codec, u8 dac_node, u8 pin_node,
+                                                     u8 stream_tag, u16 format, HdaChannelLayout layout,
+                                                     bool keep_alive)
+{
+    u8 channels = 2u;
+    if (layout == HdaChannelLayout::Surround5_1)
+        channels = 6u;
+    else if (layout == HdaChannelLayout::Surround7_1)
+        channels = 8u;
+    return ConfigureHdmiPathInternal(a, codec, dac_node, pin_node, stream_tag, format, channels, layout, keep_alive,
+                                     static_cast<u8>(pin_node & kHdaUnsolTagMask));
 }
 
 void RefreshJackSense(const AudioControllerInfo& a)
@@ -1584,13 +2180,13 @@ void RefreshJackSense(const AudioControllerInfo& a)
     if (!g.brought_up)
         return;
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr)
+    if (ctrl.mmio_virt == nullptr && g_verb_transport == nullptr)
         return;
-    const u32 jack_count = HdaJackInventoryCount();
+    const u32 jack_count = JackInvCount();
     for (u32 idx = 0u; idx < jack_count; ++idx)
     {
         HdaJackRecord rec{};
-        if (!HdaJackInventoryRead(idx, &rec))
+        if (!JackInvRead(idx, &rec))
             continue;
         if (rec.codec_slot >= 15u || g.codec_is_hdmi[rec.codec_slot])
             continue;
@@ -1598,7 +2194,7 @@ void RefreshJackSense(const AudioControllerInfo& a)
             continue;
         const u32 sense = CodecGetPinSense(ctrl, rec.codec_slot, rec.pin_node);
         if (!g.last_verb_timed_out && (sense != 0u || (rec.pin_caps & kHdaPinCapPresenceDetect) != 0u))
-            HdaJackInventoryStampPresence(rec.codec_slot, rec.pin_node, sense);
+            JackInvStampPresence(rec.codec_slot, rec.pin_node, sense);
     }
 }
 
@@ -1606,7 +2202,7 @@ void RefreshJackSense(const AudioControllerInfo& a)
                                                  u8 stream_tag, u16 format)
 {
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr || !g.live)
+    if (g_verb_transport == nullptr && (ctrl.mmio_virt == nullptr || !g.live))
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     // Reject obviously-bogus inputs early — codec must be in the
     // 4-bit STATESTS slot range, nodes must be non-zero (node 0 is
@@ -1618,7 +2214,7 @@ void RefreshJackSense(const AudioControllerInfo& a)
     const u32 codec_vendor = g.codec_vendor[codec];
     const HdaCodecQuirkEntry quirk = HdaLookupCodecQuirk(codec_vendor);
     HdaJackRecord pin_rec{};
-    const bool have_pin = HdaJackInventoryFindByCodecPin(codec, pin_node, &pin_rec);
+    const bool have_pin = JackInvFindByCodecPin(codec, pin_node, &pin_rec);
     const HdaDefaultDevice pin_dev = have_pin ? pin_rec.config.default_device : HdaDefaultDevice::Speaker;
     const u32 pin_caps = have_pin ? pin_rec.pin_caps : 0u;
 
@@ -1684,14 +2280,14 @@ void RefreshJackSense(const AudioControllerInfo& a)
     if (!g.brought_up)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
-    const u32 jack_count = HdaJackInventoryCount();
+    const u32 jack_count = JackInvCount();
     HdaPinCandidate candidates[kHdaJackInventoryCap] = {};
     u32 cand_count = 0u;
 
     for (u32 idx = 0u; idx < jack_count && cand_count < kHdaJackInventoryCap; ++idx)
     {
         HdaJackRecord rec{};
-        if (!HdaJackInventoryRead(idx, &rec))
+        if (!JackInvRead(idx, &rec))
             continue;
         if (rec.codec_slot >= 15u)
             continue;
@@ -1725,7 +2321,7 @@ void RefreshJackSense(const AudioControllerInfo& a)
                                                 u8 stream_tag, u16 format)
 {
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    if (ctrl.mmio_virt == nullptr || !g.live)
+    if (g_verb_transport == nullptr && (ctrl.mmio_virt == nullptr || !g.live))
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (codec >= 15 || adc_node == 0 || pin_node == 0 || stream_tag == 0 || stream_tag >= 16)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -1733,7 +2329,7 @@ void RefreshJackSense(const AudioControllerInfo& a)
     const u32 codec_vendor = g.codec_vendor[codec];
     const HdaCodecQuirkEntry quirk = HdaLookupCodecQuirk(codec_vendor);
     HdaJackRecord pin_rec{};
-    const bool have_pin = HdaJackInventoryFindByCodecPin(codec, pin_node, &pin_rec);
+    const bool have_pin = JackInvFindByCodecPin(codec, pin_node, &pin_rec);
     const HdaDefaultDevice pin_dev = have_pin ? pin_rec.config.default_device : HdaDefaultDevice::MicIn;
     const u32 pin_caps = have_pin ? pin_rec.pin_caps : 0u;
 
@@ -1784,7 +2380,7 @@ void VerbEncodingSelfTest()
     const u32 v_12 = EncodeVerb(/*codec=*/0, /*node=*/0, /*verb12=*/0xF00, /*data8=*/0x04);
     if (v_12 != 0x000F0004u)
     {
-        core::PanicWithValue("drivers/audio/hda", "verb encoding 12+8 mismatch", v_12);
+        SelfTestFail("verb encoding 12+8 mismatch", v_12);
     }
 
     // 4-bit-verb / 16-bit-data: SET_CONVERTER_FORMAT on codec 1,
@@ -1797,7 +2393,7 @@ void VerbEncodingSelfTest()
     const u32 v_16 = EncodeVerb16(/*codec=*/1, /*node=*/5, /*verb12=*/0x200, /*payload16=*/0x4011);
     if (v_16 != 0x10524011u)
     {
-        core::PanicWithValue("drivers/audio/hda", "verb encoding 4+16 mismatch", v_16);
+        SelfTestFail("verb encoding 4+16 mismatch", v_16);
     }
 
     // SET_AMP_GAIN_MUTE on codec 0, node 0x10, payload 0xB040
@@ -1805,7 +2401,7 @@ void VerbEncodingSelfTest()
     const u32 v_amp = EncodeVerb16(0, 0x10, 0x300, 0xB040);
     if (v_amp != 0x0103B040u)
     {
-        core::PanicWithValue("drivers/audio/hda", "verb encoding amp-gain mismatch", v_amp);
+        SelfTestFail("verb encoding amp-gain mismatch", v_amp);
     }
 
     // Boundary: 12-bit form's `data8` upper bits cleared. If a
@@ -1815,7 +2411,7 @@ void VerbEncodingSelfTest()
     const u32 v_clamp = EncodeVerb(0xF, 0xFF, 0xFFF, 0xFF);
     if (v_clamp != 0xFFFFFFFFu)
     {
-        core::PanicWithValue("drivers/audio/hda", "verb encoding all-ones mismatch", v_clamp);
+        SelfTestFail("verb encoding all-ones mismatch", v_clamp);
     }
 
     arch::SerialWrite("[hda] verb-encoding self-test OK\n");

@@ -229,6 +229,8 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
     auto& rec = g_swapchain_data[slot];
     u16* detached_depths[kMaxSwapchainImages]{};
     u32 detached_count = 0;
+    u8* detached_stencils[kMaxSwapchainImages]{};
+    u32 detached_stencil_count = 0;
     for (u32 i = 0; i < rec.image_count; ++i)
     {
         if (HandleInRange(rec.images[i], kImageBase))
@@ -237,6 +239,9 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
             u16* d = DepthSurfaceDetachLocked(rec.images[i]);
             if (d != nullptr && detached_count < kMaxSwapchainImages)
                 detached_depths[detached_count++] = d;
+            u8* st = StencilSurfaceDetachLocked(rec.images[i]);
+            if (st != nullptr && detached_stencil_count < kMaxSwapchainImages)
+                detached_stencils[detached_stencil_count++] = st;
             g_image_data[islot] = ImageRecord{};
             (void)PoolFree(g_image_pool, islot);
         }
@@ -246,6 +251,8 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
     sync::SpinLockRelease(g_vk_lock, flags);
     for (u32 i = 0; i < detached_count; ++i)
         mm::KFree(detached_depths[i]);
+    for (u32 i = 0; i < detached_stencil_count; ++i)
+        mm::KFree(detached_stencils[i]);
 }
 
 VkResult VkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR sc, u32* count, VkImage* images)

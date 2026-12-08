@@ -392,6 +392,42 @@ u64 GucEncodeLrcDesc64(u16 device_id, const GucLrcDescriptor& desc)
     return word;
 }
 
+bool GucBuildLrcTemplate(u16 device_id, u32 context_id, GucEngineClass engine_class, u8 engine_instance,
+                         bool privileged, GucLrcDescriptor* out_lrc, u64* out_desc64)
+{
+    if (out_lrc == nullptr)
+        return false;
+    *out_lrc = GucLrcDescriptor{};
+    if (out_desc64 != nullptr)
+        *out_desc64 = 0ull;
+
+    const u32 req_bytes = GucLrcRequiredBytes(device_id, engine_class);
+    if (req_bytes == 0u || context_id >= kGucMaxContextId)
+        return false;
+
+    const u64 slot = static_cast<u64>(context_id & 0x3FFu);
+    GucLrcDescriptor desc{};
+    desc.lrca_ggtt = kGucDefaultLrcaBaseGgtt + slot * static_cast<u64>(kGucLrcSlotStrideBytes);
+    desc.ring_buffer_ggtt = kGucDefaultRingBaseGgtt + slot * static_cast<u64>(kGucDefaultLrcRingBytes);
+    desc.lrc_size_bytes = req_bytes;
+    desc.ring_size_bytes = kGucDefaultLrcRingBytes;
+    desc.context_id = context_id;
+    desc.engine_class = engine_class;
+    desc.engine_instance = engine_instance;
+    desc.privileged = privileged;
+
+    if (!GucLrcValidate(device_id, desc))
+        return false;
+    const u64 encoded = GucEncodeLrcDesc64(device_id, desc);
+    if (encoded == 0ull)
+        return false;
+
+    *out_lrc = desc;
+    if (out_desc64 != nullptr)
+        *out_desc64 = encoded;
+    return true;
+}
+
 GucCtbStatus GucBuildRegisterCtb(const GucRegisterCtbArgs& args, u16 fence, GucCtbHeader* out_hdr,
                                  u32 out_payload[kGucRegisterCtbPayloadDwords])
 {

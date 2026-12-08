@@ -37,6 +37,17 @@ constinit bool g_initialized = false;
 constinit AmdViPagingState g_paging{};
 constinit bool g_paging_initialized = false;
 
+constinit AmdViIntrRemapTable g_live_amd_ir_tables[kAmdViMaxLiveIrTables]{};
+constinit u32 g_live_amd_ir_table_count = 0u;
+constinit bool g_amd_ir_active = false;
+
+#if defined(DUETOS_HOST_TEST)
+constexpr u64 kHostAmdIrtBaseFakePhys = 0x0000000048000000ULL;
+amdvi::AmdViDte* g_host_dte_table = nullptr;
+u32 g_host_dte_entries = 0u;
+alignas(4096) AmdViIrte16B g_host_amd_irt_storage[kAmdViMaxLiveIrTables][kAmdViDefaultIrteEntries]{};
+#endif
+
 #if !defined(DUETOS_HOST_TEST)
 constinit AmdViDeviceDomain g_domains[kAmdViMaxIsolatedDomains]{};
 constinit sync::SpinLock g_domain_lock{};
@@ -2362,6 +2373,215 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
     return true;
 }
 
+::duetos::core::Result<void> AmdViEnableIntrRemapForDeviceWithOps(AmdViIommuInfo& info, amdvi::AmdViDte* dte_table,
+                                                                  u32 dte_entries, u16 device_id, void* irt_virt,
+                                                                  u64 irt_phys, u32 num_entries, bool use_16b_ga,
+                                                                  bool require_x2apic, AmdViIntrRemapTable* out_table,
+                                                                  bool wait_hw_ready)
+{
+    using namespace amdvi;
+
+    // 1. Strictly fail closed with ZERO DTE or command-ring writes if IR unsupported.
+    if (!AmdViInterruptRemapReady(info, require_x2apic, use_16b_ga))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (dte_table == nullptr || static_cast<u32>(device_id) >= dte_entries || irt_virt == nullptr ||
+        out_table == nullptr || info.register_mmio == nullptr || info.cmd_buf_virt == nullptr)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    // 2. Initialize the per-device IRT manager (4B legacy or 16B GA/x2APIC).
+    ::duetos::core::Result<void> init_r =
+        use_16b_ga ? out_table->Init16B(static_cast<AmdViIrte16B*>(irt_virt), irt_phys, num_entries, device_id)
+                   : out_table->Init4B(static_cast<u32*>(irt_virt), irt_phys, num_entries, device_id);
+    if (!init_r.has_value())
+        return init_r;
+
+    // 3. Program DTE Qword 2 (IV / IntTabLen / IntTableRootPtr / IntCtl=Remap),
+    //    preserving DMA translation fields in Qwords 0/1.
+    const AmdViDte saved_dte = dte_table[device_id];
+    auto dte_r = out_table->ProgramDte(&dte_table[device_id], /*enable_remap=*/true, /*ignore_unmapped=*/false);
+    if (!dte_r.has_value())
+    {
+        out_table->Reset();
+        return dte_r;
+    }
+
+    // 4. Flush cached DTE + Interrupt Remapping Table via Command Buffer
+    //    (INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE + COMPLETION_WAIT).
+    if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(device_id)))
+    {
+        dte_table[device_id] = saved_dte;
+        out_table->Reset();
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+
+    auto inv_r = AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready);
+    if (!inv_r.has_value())
+    {
+        dte_table[device_id] = saved_dte;
+        out_table->Reset();
+        return inv_r;
+    }
+
+    return {};
+}
+
+::duetos::core::Result<void> AmdViEnableIntrRemapForDevice(u16 device_id, u32 num_entries, bool wait_hw_ready)
+{
+    using namespace amdvi;
+
+    if (!AmdViAvailable())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+    if (num_entries == 0u || num_entries > kAmdViDefaultIrteEntries || (num_entries & (num_entries - 1u)) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    // Fail closed with ZERO mutations if any discovered unit is not IR-ready.
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!AmdViInterruptRemapReady(g_iommus[i], /*require_x2apic=*/false, /*require_16b_ga=*/false))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        if (!g_iommus[i].enabled || g_iommus[i].register_mmio == nullptr || g_iommus[i].cmd_buf_virt == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+
+    // Idempotent if this device already has a live IRT.
+    for (u32 i = 0u; i < g_live_amd_ir_table_count; ++i)
+    {
+        if (g_live_amd_ir_tables[i].Initialized() && g_live_amd_ir_tables[i].DeviceId() == device_id)
+            return {};
+    }
+    if (g_live_amd_ir_table_count >= kAmdViMaxLiveIrTables)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_paging_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    auto* dte_table = static_cast<AmdViDte*>(mm::PhysToVirt(g_paging.dev_table_phys));
+    const u32 dte_entries = g_paging.dev_table_entries;
+#else
+    AmdViDte* dte_table = g_host_dte_table;
+    const u32 dte_entries = g_host_dte_entries;
+#endif
+    if (dte_table == nullptr || static_cast<u32>(device_id) >= dte_entries)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 slot = g_live_amd_ir_table_count;
+    const bool use_16b_ga = g_iommus[0].ga_sup && ((g_iommus[0].control_raw & kCtrlGaEn) != 0ULL);
+
+#if !defined(DUETOS_HOST_TEST)
+    auto irt_frame = mm::AllocateFrame();
+    if (!irt_frame)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    const u64 irt_phys = irt_frame.value();
+    ZeroFrameBytes(irt_phys, kPageBytes);
+    void* irt_virt = mm::PhysToVirt(irt_phys);
+#else
+    for (u32 k = 0u; k < kAmdViDefaultIrteEntries; ++k)
+        g_host_amd_irt_storage[slot][k] = AmdViIrte16B{};
+    const u64 irt_phys = kHostAmdIrtBaseFakePhys + static_cast<u64>(slot) * kPageBytes;
+    void* irt_virt = g_host_amd_irt_storage[slot];
+#endif
+
+    const AmdViDte saved_dte = dte_table[device_id];
+    auto en_r = AmdViEnableIntrRemapForDeviceWithOps(g_iommus[0], dte_table, dte_entries, device_id, irt_virt, irt_phys,
+                                                     num_entries, use_16b_ga, /*require_x2apic=*/false,
+                                                     &g_live_amd_ir_tables[slot], wait_hw_ready);
+    if (!en_r.has_value())
+    {
+#if !defined(DUETOS_HOST_TEST)
+        mm::FreeFrame(irt_phys);
+#endif
+        return en_r;
+    }
+
+    for (u32 i = 1u; i < g_iommu_count; ++i)
+    {
+        ::duetos::core::ErrorCode fail_err = ::duetos::core::ErrorCode::Ok;
+        if (!AmdViEnqueueCommand(g_iommus[i], MakeCmdInvalidateDevtabEntry(device_id)))
+        {
+            fail_err = ::duetos::core::ErrorCode::BadState;
+        }
+        else
+        {
+            auto extra_r = AmdViInvalidateInterruptTable(g_iommus[i], device_id, wait_hw_ready);
+            if (!extra_r.has_value())
+                fail_err = extra_r.error();
+        }
+        if (fail_err != ::duetos::core::ErrorCode::Ok)
+        {
+            dte_table[device_id] = saved_dte;
+            g_live_amd_ir_tables[slot].Reset();
+            // Flush every previously updated unit's DTE/IRT caches before
+            // releasing `irt_phys`; if any rollback invalidation fails,
+            // quarantine the frame rather than risking hardware UAF.
+            bool all_flushed = true;
+            for (u32 prev = 0u; prev < i; ++prev)
+            {
+                const bool dev_ok = AmdViEnqueueCommand(g_iommus[prev], MakeCmdInvalidateDevtabEntry(device_id));
+                const bool irt_ok =
+                    dev_ok && AmdViInvalidateInterruptTable(g_iommus[prev], device_id, wait_hw_ready).has_value();
+                if (!irt_ok)
+                    all_flushed = false;
+            }
+#if !defined(DUETOS_HOST_TEST)
+            if (all_flushed)
+                mm::FreeFrame(irt_phys);
+#else
+            (void)all_flushed;
+#endif
+            return ::duetos::core::Err{fail_err};
+        }
+    }
+
+    ++g_live_amd_ir_table_count;
+    g_amd_ir_active = true;
+
+#if !defined(DUETOS_HOST_TEST)
+    (void)IommuAttachAmdViIntrRemapTable(&g_live_amd_ir_tables[slot]);
+    arch::SerialWrite("[amdvi] intremap enabled devid=");
+    SerialWriteHex64(device_id);
+    arch::SerialWrite(" irt=");
+    SerialWriteHex64(irt_phys);
+    arch::SerialWrite(" entries=");
+    SerialWriteDec(num_entries);
+    arch::SerialWrite("\n");
+#endif
+    return {};
+}
+
+::duetos::core::Result<void> AmdViEnableIntrRemapAtBoot(bool wait_hw_ready)
+{
+    if (!AmdViAvailable())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!AmdViInterruptRemapReady(g_iommus[i], /*require_x2apic=*/false, /*require_16b_ga=*/false))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+
+    return AmdViEnableIntrRemapForDevice(g_iommus[0].device_id, kAmdViDefaultIrteEntries, wait_hw_ready);
+}
+
+bool AmdViIntrRemapActive()
+{
+    return g_amd_ir_active;
+}
+
+u32 AmdViLiveIntrRemapTableCount()
+{
+    return g_live_amd_ir_table_count;
+}
+
+AmdViIntrRemapTable* AmdViLiveIntrRemapTableAt(u32 index)
+{
+    if (index >= g_live_amd_ir_table_count || !g_live_amd_ir_tables[index].Initialized())
+        return nullptr;
+    return &g_live_amd_ir_tables[index];
+}
+
 bool AmdViMatchSpecialDeviceId(const IvrsSpecialDevice* devices, u32 count, IvrsSpecialDeviceVariety variety, u8 handle,
                                u16* out_source_devid)
 {
@@ -2571,6 +2791,16 @@ void AmdViResetForHostTest()
     g_initialized = false;
     g_paging = AmdViPagingState{};
     g_paging_initialized = false;
+    for (u32 i = 0u; i < kAmdViMaxLiveIrTables; ++i)
+    {
+        g_live_amd_ir_tables[i].Reset();
+        for (u32 k = 0u; k < kAmdViDefaultIrteEntries; ++k)
+            g_host_amd_irt_storage[i][k] = AmdViIrte16B{};
+    }
+    g_live_amd_ir_table_count = 0u;
+    g_amd_ir_active = false;
+    g_host_dte_table = nullptr;
+    g_host_dte_entries = 0u;
     std::atomic_ref<u64>(g_events_drained_total).store(0ULL, std::memory_order_relaxed);
     std::atomic_ref<u64>(g_event_overflows_total).store(0ULL, std::memory_order_relaxed);
     StoreLastEvent(amdvi::AmdViEvent{});
@@ -2583,6 +2813,12 @@ bool AmdViRegisterFakeIommuForHostTest(const AmdViIommuInfo& info)
     g_initialized = true;
     g_iommus[g_iommu_count++] = info;
     return true;
+}
+
+void AmdViAttachHostDteTableForHostTest(amdvi::AmdViDte* dte_table, u32 dte_entries)
+{
+    g_host_dte_table = dte_table;
+    g_host_dte_entries = dte_entries;
 }
 #endif
 

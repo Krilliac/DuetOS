@@ -324,10 +324,15 @@ void TestUnifiedVtdDeviceDomainsLifecycle()
     EXPECT_FALSE(VtdWalkWithOps(pool.PhysOnlyOps(), st, 1u, 4u, 0u, 0x000A0000ULL, false).has_value());
     EXPECT_EQ(IommuDestroyDeviceDomain(dom_id).error(), core::ErrorCode::NotFound);
 
-    // Re-create domain on another device -> reuses freed domain_id slot (2).
+    // Re-create domain on another device -> reclaims the freed table slot while
+    // issuing a distinct monotonic unified domain_id (FL-10 ABA prevention), so
+    // a stale destroy against `dom_id` cannot harm the newly created domain.
     u16 reused_dom_id = 0u;
     ASSERT_TRUE(IommuCreateDeviceDomain(0u, 1u, 5u, 0u, &reused_dom_id).has_value());
-    EXPECT_EQ(reused_dom_id, dom_id);
+    EXPECT_NE(reused_dom_id, dom_id);
+    EXPECT_NE(reused_dom_id, kIommuPassthroughDomainId);
+    EXPECT_EQ(IommuDestroyDeviceDomain(dom_id).error(), core::ErrorCode::NotFound);
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(reused_dom_id, &dinfo));
     EXPECT_FALSE(VtdWalkWithOps(pool.PhysOnlyOps(), st, 1u, 5u, 0u, 0x00500000ULL, false).has_value());
 
     // Destroy with RestoreDefault -> device (1:5.0) returns to shared identity Domain 1.
@@ -423,10 +428,13 @@ void TestUnifiedAmdViDeviceDomainsLifecycle()
     EXPECT_FALSE(DecodeDte(dte_tab[0x0010u]).valid);
     EXPECT_FALSE(AmdViWalkWithOps(pool.PhysOnlyOps(), dte_tab.data(), 128u, 0x0010u, 0x000C0000ULL, false).has_value());
 
-    // Reuse slot for devid 0x0020 (0:4.0) and destroy with RestoreDefault -> shared Domain 1 restored.
+    // Reuse freed slot for devid 0x0020 (0:4.0) with a monotonic unified domain_id
+    // (FL-10 ABA prevention) and destroy with RestoreDefault -> shared Domain 1 restored.
     u16 dom2 = 0u;
     ASSERT_TRUE(IommuCreateDeviceDomain(0u, 0u, 4u, 0u, &dom2).has_value());
-    EXPECT_EQ(dom2, dom_id);
+    EXPECT_NE(dom2, dom_id);
+    EXPECT_NE(dom2, kIommuPassthroughDomainId);
+    EXPECT_EQ(IommuDestroyDeviceDomain(dom_id).error(), core::ErrorCode::NotFound);
     EXPECT_TRUE(AmdViWalkWithOps(pool.PhysOnlyOps(), dte_tab.data(), 128u, 0x0020u, 0x000D5000ULL, true).has_value());
     ASSERT_TRUE(IommuDestroyDeviceDomain(dom2, IommuDetachMode::RestoreDefault).has_value());
     const AmdViDteConfig restored = DecodeDte(dte_tab[0x0020u]);

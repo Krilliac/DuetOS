@@ -195,6 +195,27 @@ constexpr EcQueryEventKind AcpiEcClassifyDefaultQueryCode(u8 query_code)
     return EcQueryEventKind::Unknown;
 }
 
+/// True iff an EC `_Qxx` event class represents a platform wake-capable event
+/// (lid, AC adapter, battery threshold, thermal trip, or hotkey). Display-only
+/// brightness keys and unknown queries do not assert an S0ix wake cause.
+constexpr bool AcpiEcEventIsWakeTrigger(EcQueryEventKind kind)
+{
+    switch (kind)
+    {
+    case EcQueryEventKind::LidStateChange:
+    case EcQueryEventKind::AcAdapterChange:
+    case EcQueryEventKind::BatteryThreshold:
+    case EcQueryEventKind::ThermalTrip:
+    case EcQueryEventKind::Hotkey:
+        return true;
+    case EcQueryEventKind::BrightnessUp:
+    case EcQueryEventKind::BrightnessDown:
+    case EcQueryEventKind::Unknown:
+        break;
+    }
+    return false;
+}
+
 inline constexpr u32 kEcQueryQueueCapacity = 32u;
 inline constexpr u32 kEcQueryMaxHandlers = 16u;
 inline constexpr u32 kEcQueryMaxBindings = 32u;
@@ -236,6 +257,10 @@ struct EcQueryRouterStats
     u64 reentrant_blocked = 0ULL;
     u32 pending_depth = 0u;
     bool storm_active = false;
+    u64 wake_events_routed = 0ULL;
+    u8 last_dispatched_code = 0u;
+    u8 last_wake_code = 0u;
+    EcQueryEventKind last_wake_kind = EcQueryEventKind::Unknown;
 };
 
 using EcQueryHandlerFn = void (*)(const EcQueryEvent& ev, void* ctx);
@@ -269,6 +294,8 @@ class EcQueryEventRouter
         m_storm_active = false;
         m_storm_cooldown_until_ns = 0ULL;
         m_dispatching = false;
+        m_has_pending_wake = false;
+        m_last_wake_event = EcQueryEvent{};
         m_stats = EcQueryRouterStats{};
     }
 
@@ -449,6 +476,15 @@ class EcQueryEventRouter
             --m_count;
             ++handled;
             ++m_stats.dispatched;
+            m_stats.last_dispatched_code = ev.query_code;
+            if (AcpiEcEventIsWakeTrigger(ev.kind))
+            {
+                m_last_wake_event = ev;
+                m_has_pending_wake = true;
+                ++m_stats.wake_events_routed;
+                m_stats.last_wake_code = ev.query_code;
+                m_stats.last_wake_kind = ev.kind;
+            }
 
             // Snapshot handler count so registration changes during dispatch
             // stay bounded within the active array.
@@ -482,6 +518,37 @@ class EcQueryEventRouter
     bool IsStormActive() const { return m_storm_active; }
 
     bool IsDispatching() const { return m_dispatching; }
+
+    bool HasPendingWakeEvent() const { return m_has_pending_wake; }
+
+    bool ConsumePendingWakeEvent(EcQueryEvent* out)
+    {
+        if (!m_has_pending_wake)
+        {
+            return false;
+        }
+        if (out != nullptr)
+        {
+            *out = m_last_wake_event;
+        }
+        m_has_pending_wake = false;
+        return true;
+    }
+
+    bool PeekLastWakeEvent(EcQueryEvent* out) const
+    {
+        if (m_last_wake_event.query_code == 0u)
+        {
+            return false;
+        }
+        if (out != nullptr)
+        {
+            *out = m_last_wake_event;
+        }
+        return true;
+    }
+
+    void ClearPendingWakeEvent() { m_has_pending_wake = false; }
 
   private:
     struct HandlerSlot
@@ -532,6 +599,8 @@ class EcQueryEventRouter
     bool m_storm_active = false;
     u64 m_storm_cooldown_until_ns = 0ULL;
     bool m_dispatching = false;
+    bool m_has_pending_wake = false;
+    EcQueryEvent m_last_wake_event{};
     EcQueryRouterStats m_stats{};
 };
 
@@ -546,6 +615,9 @@ void AcpiEcSetStormPolicy(const EcStormPolicy& policy);
 EcQueryEnqueueStatus AcpiEcInjectQueryEvent(u8 query_code, u64 timestamp_ns, bool aml_evaluated = false);
 u32 AcpiEcDrainEventQueue(u32 max_events = 16u);
 EcQueryRouterStats AcpiEcEventStats();
+bool AcpiEcConsumePendingWakeEvent(EcQueryEvent* out);
+bool AcpiEcPeekLastWakeEvent(EcQueryEvent* out);
+void AcpiEcClearPendingWakeEvent();
 
 #if defined(DUETOS_HOST_TEST)
 void AcpiEcResetForHostTest();

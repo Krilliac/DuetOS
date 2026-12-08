@@ -38,6 +38,7 @@ namespace duetos::drivers::net
 
 inline constexpr u32 kMt76FwMinBytes = 8u * 1024;
 inline constexpr u32 kMt76FwMaxBytes = 2u * 1024 * 1024;
+inline constexpr u32 kMt76FwScatterChunkMaxBytes = 4096u;
 
 enum class Mt76FwFlavour : u8
 {
@@ -67,5 +68,33 @@ const char* Mt76FwFlavourName(Mt76FwFlavour f);
 /// nullptr for `Unknown`. Names follow the `linux-firmware`
 /// distribution under `mediatek/`.
 const char* Mt76FirmwareBasenameForFamily(Mt76Family family);
+
+/// Canonical ROM patch basename for MT7921 / MT7922 / MT7925 families.
+/// Returns nullptr for families without a separate Connac2/3 ROM patch image.
+const char* Mt76RomPatchBasenameForFamily(Mt76Family family);
+
+/// Read-only verification summary for a ROM patch + Wi-Fi RAM staging pair.
+struct Mt76FirmwareStagingVerification
+{
+    bool valid;
+    Mt76Family family;
+    u32 rom_patch_regions;
+    u32 rom_patch_payload_bytes;
+    u32 wifi_ram_regions;
+    u32 wifi_ram_download_regions;
+    u32 wifi_ram_payload_bytes;
+    u32 start_override_address;
+    u32 total_scatter_chunks;
+    u32 rom_patch_fletcher32;
+    u32 wifi_ram_fletcher32;
+};
+
+/// Read-only verification of a ROM patch + Wi-Fi RAM pair for MT7921/MT7922/
+/// MT7925. Validates container bounds, non-overlap, unencrypted staging policy,
+/// and computes the bounded 4 KiB scatter-download chunk count without touching
+/// any device MMIO or DMA registers.
+::duetos::core::Result<void> Mt76FirmwareVerifyStagingPair(Mt76Family family, const u8* rom_patch, u32 rom_patch_size,
+                                                           const u8* wifi_ram, u32 wifi_ram_size,
+                                                           Mt76FirmwareStagingVerification* out_result);
 
 } // namespace duetos::drivers::net

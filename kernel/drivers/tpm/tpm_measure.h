@@ -83,15 +83,14 @@ enum class BootIntegrity : u8
 /// persistent store lands, it becomes an additional baseline source
 /// rather than a redesign.
 ///
-/// GAP: pinning the baseline on the command line only works where
-/// editing the boot configuration leaves the boot IMAGE byte-identical,
-/// because PCR 4 measures that image - revisit when a writable
-/// persistent store lets the baseline live outside the measured set.
-/// Under `tools/qemu/run.sh`, `DUETOS_EXTRA_CMDLINE` rebuilds the ISO
-/// with the config embedded in the EFI image, so PCR 4 moves with the
-/// baseline and no pinned boot there can report Match. A conventional
-/// install, whose boot config is a file the loader reads rather than
-/// part of the loader binary, does not have that problem.
+/// GAP (closed in Wave 25 via `TpmVerifySealedBaseline`): pinning a raw
+/// baseline on the command line only works where editing the boot
+/// configuration leaves the boot IMAGE byte-identical, because PCR 4
+/// measures that image, and shares storage with the measured cmdline.
+/// Use `TpmSealGoldenBaseline` / `TpmVerifySealedBaseline` with
+/// `TpmReplayEventLogToPcr` to bind golden manifests to hardware/immutable
+/// PCR policy digests and TPM-sealed key material isolated from untrusted
+/// mutable disk storage.
 ///
 /// Safe to call with a nullptr cmdline and safe with no TPM.
 void TpmMeasureBoot(const char* cmdline);
@@ -107,8 +106,134 @@ bool TpmBootDigest(u8 out[32]);
 /// Human-readable form of `TpmBootIntegrity`, for the shell.
 const char* BootIntegrityName(BootIntegrity state);
 
-/// Exercise the composite-digest folding and the baseline comparison
-/// against synthetic PCR values. Pure logic; runs with no TPM.
+// ---------------------------------------------------------------------------
+// Baseline-isolation closure: SHA-256 PCR event-log replay & PCR-bound
+// HMAC-SHA256 sealed golden manifest verification.
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kTpmMeasurePcrCount = 24u;
+inline constexpr u32 kTpmMeasureDigestBytes = 32u;
+inline constexpr u32 kTpmEventLogMaxEntries = 256u;
+inline constexpr u32 kTpmEventLogMagic = 0x4454454Cu; // "DTEL"
+inline constexpr u16 kTpmEventLogVersion = 1u;
+inline constexpr u32 kTpmEventLogHeaderWireBytes = 12u; // magic(4) + version(2) + reserved(2) + expected_count(4)
+inline constexpr u32 kTpmEventLogEntryWireBytes = 44u;  // pcr_index(4) + event_type(4) + digest(32) + event_size(4)
+
+inline constexpr u32 kTpmBaselineMagic = 0x4454424Du; // "DTBM"
+inline constexpr u16 kTpmBaselineVersion = 1u;
+inline constexpr u32 kTpmBaselineSaltBytes = 16u;
+
+inline constexpr u16 kTpmBaselineFlagNone = 0u;
+inline constexpr u16 kTpmBaselineFlagRequireEventLog = 1u << 0u;
+inline constexpr u16 kTpmBaselineFlagImmutablePcrBound = 1u << 1u;
+inline constexpr u16 kTpmBaselineFlagValidMask = kTpmBaselineFlagRequireEventLog | kTpmBaselineFlagImmutablePcrBound;
+
+/// One TCG SHA-256 measurement log entry to replay into `pcr_index`.
+struct TpmEventLogEntry
+{
+    u32 pcr_index;
+    u32 event_type;
+    u8 digest[kTpmMeasureDigestBytes];
+    u32 event_size;
+};
+
+/// Replayed 24-PCR SHA-256 bank snapshot.
+struct TpmPcrBankSnapshot
+{
+    u8 values[kTpmMeasurePcrCount][kTpmMeasureDigestBytes];
+    u32 extended_mask;
+    u32 replayed_events;
+};
+
+enum class TpmReplayStatus : u8
+{
+    Ok = 0,
+    InvalidArgument = 1,
+    TruncatedLog = 2,
+    InvalidPcrIndex = 3,
+    EventLimitExceeded = 4,
+    PcrDivergence = 5,
+    MalformedLog = 6,
+};
+
+/// Human-readable form of `TpmReplayStatus`.
+const char* TpmReplayStatusName(TpmReplayStatus status);
+
+/// Freestanding SHA-256 PCR extend-chain replay verifier:
+///   PCR_new = SHA256(PCR_old || entry.digest) starting from all-zero PCRs.
+/// Fails closed on null outputs, truncated/mismatched entry counts
+/// (`entry_count != expected_entry_count` or `expected_entry_count == 0`),
+/// out-of-range PCR indices (`>= 24`), or any single-bit divergence against
+/// `hardware_pcrs` on the checked `verify_pcr_mask` (defaults to all extended
+/// PCRs when `verify_pcr_mask == 0`).
+TpmReplayStatus TpmReplayEventLogToPcr(const TpmEventLogEntry* entries, u32 entry_count, u32 expected_entry_count,
+                                       TpmPcrBankSnapshot* out_bank,
+                                       const u8 (*hardware_pcrs)[kTpmMeasureDigestBytes] = nullptr,
+                                       u32 verify_pcr_mask = 0u);
+
+/// Parse and replay a big-endian wire-serialized event log (`DTEL` header +
+/// fixed 44-byte SHA-256 entries), failing closed on truncated or trailing bytes.
+TpmReplayStatus TpmReplaySerializedEventLogToPcr(const u8* buf, u32 len, TpmPcrBankSnapshot* out_bank,
+                                                 const u8 (*hardware_pcrs)[kTpmMeasureDigestBytes] = nullptr,
+                                                 u32 verify_pcr_mask = 0u);
+
+/// PCR-bound, HMAC-SHA256 authenticated golden measured-boot manifest.
+/// Isolates baseline verification from untrusted mutable disk/cmdline storage
+/// by binding the manifest MAC key to `(sealed_key, salt, TPM2_PolicyPCR digest)`
+/// derived from hardware/immutable PCR values.
+struct TpmSealedBaselineManifest
+{
+    u32 magic;
+    u16 version;
+    u16 flags;
+    u32 pcr_mask;
+    u32 event_count;
+    u64 policy_epoch;
+    u8 salt[kTpmBaselineSaltBytes];
+    u8 expected_composite_digest[kTpmMeasureDigestBytes];
+    u8 pcr_policy_digest[kTpmMeasureDigestBytes];
+    u8 hmac_tag[kTpmMeasureDigestBytes];
+};
+
+enum class TpmBaselineVerifyStatus : u8
+{
+    Verified = 0,
+    InvalidArgument = 1,
+    MalformedManifest = 2,
+    RollbackRejected = 3,
+    PcrMaskMismatch = 4,
+    PcrDigestDivergence = 5,
+    PolicyDigestDivergence = 6,
+    HmacTamper = 7,
+    EventLogDivergence = 8,
+};
+
+/// Human-readable form of `TpmBaselineVerifyStatus`.
+const char* TpmBaselineVerifyStatusName(TpmBaselineVerifyStatus status);
+
+/// Construct a PCR-bound, HMAC-SHA256 authenticated golden baseline manifest
+/// over `hardware_pcrs` selected by `pcr_mask` using `sealed_key[32]` and
+/// `salt[16]`. Scrubs all derived key material before returning.
+bool TpmSealGoldenBaseline(const u8 hardware_pcrs[kTpmMeasurePcrCount][kTpmMeasureDigestBytes], u32 pcr_mask,
+                           u64 policy_epoch, const u8 sealed_key[kTpmMeasureDigestBytes],
+                           const u8 salt[kTpmBaselineSaltBytes], u32 event_count, u16 flags,
+                           TpmSealedBaselineManifest* out_manifest);
+
+/// Verify `manifest` against live `hardware_pcrs` and `sealed_key[32]`, enforcing
+/// `manifest.policy_epoch >= min_epoch`, required `required_pcr_mask` coverage,
+/// exact composite PCR digest and `TPM2_PolicyPCR` digest agreement, constant-time
+/// HMAC-SHA256 authentication bound to the live PCR policy digest, and (when
+/// required by `manifest.flags` or supplied) full event-log replay agreement.
+/// Fails closed on any single-bit tamper, PCR divergence, rollback, or truncated log.
+TpmBaselineVerifyStatus TpmVerifySealedBaseline(const TpmSealedBaselineManifest& manifest,
+                                                const u8 hardware_pcrs[kTpmMeasurePcrCount][kTpmMeasureDigestBytes],
+                                                const u8 sealed_key[kTpmMeasureDigestBytes], u64 min_epoch,
+                                                u32 required_pcr_mask, const TpmEventLogEntry* event_log = nullptr,
+                                                u32 event_log_count = 0u);
+
+/// Exercise the composite-digest folding, event-log PCR replay, sealed golden
+/// baseline verification, and baseline comparison against synthetic PCR values.
+/// Pure logic; runs with no TPM.
 void TpmMeasureSelfTest();
 
 } // namespace duetos::drivers::tpm

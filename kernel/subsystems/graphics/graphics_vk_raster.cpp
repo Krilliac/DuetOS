@@ -166,6 +166,43 @@ inline void TargetBlendPixel(const RasterTarget& t, u32 x, u32 y, u32 argb)
     PackPixelArgbToFormat(t.format, 0xFF000000u | (r << 16) | (g << 8) | b, t.base + off);
 }
 
+// Configurable color-blend write path. When `st.blend_enable` or
+// `st.color_blend.enable` is active on an off-screen render target, blends
+// using the full Vulkan VkBlendOp / VkBlendFactor state in pure integer math;
+// otherwise preserves the legacy opaque / src-over fast path.
+inline void TargetWriteColor(const RasterTarget& t, const RasterState& st, u32 x, u32 y, u32 argb)
+{
+    if (!t.scanout && (st.blend_enable || st.color_blend.enable))
+    {
+        if (t.base == nullptr || x >= t.w || y >= t.h)
+            return;
+        vk_depth::ColorBlendState eff = st.color_blend;
+        eff.enable = true;
+        const u32 dst = TargetReadPixel(t, x, y);
+        const u32 blended = vk_depth::BlendArgbPixel(argb, dst, eff);
+        const u64 off = (static_cast<u64>(y) * t.w + x) * t.bytes_per_texel;
+        PackPixelArgbToFormat(t.format, blended, t.base + off);
+        return;
+    }
+    if (!t.scanout && st.color_blend.color_write_mask != 0x0Fu)
+    {
+        if (t.base == nullptr || x >= t.w || y >= t.h)
+            return;
+        vk_depth::ColorBlendState mask_only = st.color_blend;
+        mask_only.enable = false;
+        const u32 dst = TargetReadPixel(t, x, y);
+        const u32 masked = vk_depth::BlendArgbPixel(argb, dst, mask_only);
+        const u64 off = (static_cast<u64>(y) * t.w + x) * t.bytes_per_texel;
+        PackPixelArgbToFormat(t.format, masked, t.base + off);
+        return;
+    }
+    const u32 a = (argb >> 24) & 0xFFu;
+    if (a == 0xFFu)
+        TargetPutPixel(t, x, y, argb & 0x00FFFFFFu);
+    else if (a > 0u)
+        TargetBlendPixel(t, x, y, argb);
+}
+
 // Damage is a compositor concept — only scanout targets track it.
 inline void TargetAddDamage(const RasterTarget& t, u32 x, u32 y, u32 w, u32 h)
 {
@@ -329,12 +366,7 @@ void RasterizePoint(const VertexV0& v, const RasterState& st, const RasterTarget
         if (px < sx0 || py < sy0 || px >= sx1 || py >= sy1)
             return;
     }
-    const u32 a = (v.argb >> 24) & 0xFFu;
-    const u32 rgb = v.argb & 0x00FFFFFFu;
-    if (a == 0xFFu)
-        TargetPutPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), rgb);
-    else if (a > 0)
-        TargetBlendPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), v.argb);
+    TargetWriteColor(tgt, st, static_cast<u32>(px), static_cast<u32>(py), v.argb);
     TargetAddDamage(tgt, static_cast<u32>(px), static_cast<u32>(py), 1, 1);
 }
 
@@ -376,16 +408,11 @@ void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st
     const i32 step_y = (y0 < y1) ? 1 : -1;
     i32 err = dx - dy;
     const i32 max_steps = dx + dy + 4; // safety bound — bounded by surface extent in the worst case
-    const u32 a = (v0.argb >> 24) & 0xFFu;
-    const u32 rgb = v0.argb & 0x00FFFFFFu;
     for (i32 step = 0; step < max_steps; ++step)
     {
         if (x0 >= sx0 && y0 >= sy0 && x0 < sx1 && y0 < sy1)
         {
-            if (a == 0xFFu)
-                TargetPutPixel(tgt, static_cast<u32>(x0), static_cast<u32>(y0), rgb);
-            else if (a > 0)
-                TargetBlendPixel(tgt, static_cast<u32>(x0), static_cast<u32>(y0), v0.argb);
+            TargetWriteColor(tgt, st, static_cast<u32>(x0), static_cast<u32>(y0), v0.argb);
         }
         if (x0 == x1 && y0 == y1)
             break;
@@ -480,17 +507,18 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     const u32 v2_b = v2.argb & 0xFFu;
     const u32 v2_a = (v2.argb >> 24) & 0xFFu;
 
-    // Depth test setup. Honoured whenever the vertex format carries Z
-    // (v1) AND depth-test is enabled AND a keyed depth surface can be
-    // allocated for this render target (scanout or off-screen VkImage).
+    // Depth & stencil test setup. Depth is honoured whenever the vertex format
+    // carries Z (v1) AND depth-test is enabled; stencil is honoured whenever
+    // `st.stencil_test` is enabled. Both use per-render-target keyed surfaces
+    // (scanout or off-screen VkImage).
     const bool depth_active = st.depth_test && st.vertex_format == 1;
     const VkImage depth_key = tgt.scanout ? kScanoutDepthKey : st.rt_image;
     const i32 surf_w = SurfaceW(tgt, st);
     const i32 surf_h = SurfaceH(tgt, st);
+    const u64 owner_pid = CurrentOwnerPid();
     const DepthSurfaceLease depth_lease =
         (depth_active && surf_w > 0 && surf_h > 0)
-            ? DepthSurfaceAcquireForTarget(depth_key, CurrentOwnerPid(), static_cast<u32>(surf_w),
-                                           static_cast<u32>(surf_h))
+            ? DepthSurfaceAcquireForTarget(depth_key, owner_pid, static_cast<u32>(surf_w), static_cast<u32>(surf_h))
             : DepthSurfaceLease{};
     DepthSurface* dsurf = depth_lease.Get();
     const bool depth_enabled = (dsurf != nullptr && dsurf->data != nullptr);
@@ -499,6 +527,22 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     const u32 v2_z = depth_enabled ? EncodeDepthU16(v2.z_raw) : 0;
     const u32 depth_op = (st.depth_compare == 0u && !depth_enabled) ? kCompareAlways : st.depth_compare;
     const bool depth_write = st.depth_write;
+
+    const bool is_front_face = (ccw == (st.front_face == kFrontFaceCounterClockwise));
+    const vk_depth::StencilOpState& stencil_st = is_front_face ? st.stencil_front : st.stencil_back;
+    if (st.stencil_test && (static_cast<u32>(stencil_st.compare_op) > 7u ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.fail_op)) ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.pass_op)) ||
+                            !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.depth_fail_op))))
+        return;
+    const StencilSurfaceLease stencil_lease =
+        (st.stencil_test && surf_w > 0 && surf_h > 0)
+            ? StencilSurfaceAcquireForTarget(depth_key, owner_pid, static_cast<u32>(surf_w), static_cast<u32>(surf_h))
+            : StencilSurfaceLease{};
+    StencilSurface* ssurf = stencil_lease.Get();
+    const bool stencil_enabled = st.stencil_test && (ssurf != nullptr && ssurf->data != nullptr);
+    if (st.stencil_test && !stencil_enabled)
+        return;
 
     // Flat-shade fast path: all three vertex colours identical.
     // Skip the barycentric divide in the inner loop.
@@ -521,14 +565,31 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
             const u64 w0 = static_cast<u64>(ccw ? e0 : -e0);
             const u64 w1 = static_cast<u64>(ccw ? e1 : -e1);
             const u64 w2 = static_cast<u64>(ccw ? e2 : -e2);
+            const u32 upx = static_cast<u32>(px);
+            const u32 upy = static_cast<u32>(py);
+
+            // Stencil test (runs before depth test per Vulkan spec).
+            u8 stored_s = 0u;
+            u64 sidx = 0u;
+            if (stencil_enabled)
+            {
+                if (upx >= ssurf->w || upy >= ssurf->h)
+                    continue;
+                sidx = static_cast<u64>(upy) * ssurf->w + upx;
+                stored_s = ssurf->data[sidx];
+                if (!vk_depth::EvaluateStencilCompare(stored_s, stencil_st))
+                {
+                    ssurf->data[sidx] = vk_depth::UpdateStencilByte(stored_s, stencil_st.fail_op, stencil_st.reference,
+                                                                    stencil_st.write_mask);
+                    continue;
+                }
+            }
+
             // Depth test (when active): interpolate Z, compare,
-            // optionally write back. The depth surface is sized
-            // to the framebuffer so the bbox clip above
-            // guarantees the index is in range.
+            // optionally write back. On depth failure, apply stencil
+            // `depth_fail_op` if stencil testing is enabled.
             if (depth_enabled)
             {
-                const u32 upx = static_cast<u32>(px);
-                const u32 upy = static_cast<u32>(py);
                 if (upx < dsurf->w && upy < dsurf->h)
                 {
                     const u64 z_acc = w0 * v0_z + w1 * v1_z + w2 * v2_z + (area_abs / 2u);
@@ -536,27 +597,35 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
                     const u64 idx = static_cast<u64>(upy) * dsurf->w + upx;
                     const u32 dst_z = dsurf->data[idx];
                     if (!DepthCompareOp(z_pix, dst_z, depth_op))
+                    {
+                        if (stencil_enabled)
+                        {
+                            ssurf->data[sidx] = vk_depth::UpdateStencilByte(
+                                stored_s, stencil_st.depth_fail_op, stencil_st.reference, stencil_st.write_mask);
+                        }
                         continue;
+                    }
                     if (depth_write)
                         dsurf->data[idx] = static_cast<u16>(z_pix);
                 }
             }
+
+            if (stencil_enabled)
+            {
+                ssurf->data[sidx] = vk_depth::UpdateStencilByte(stored_s, stencil_st.pass_op, stencil_st.reference,
+                                                                stencil_st.write_mask);
+            }
+
             if (flat)
             {
-                if (((flat_argb >> 24) & 0xFFu) == 0xFFu)
-                    TargetPutPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), flat_argb & 0x00FFFFFFu);
-                else
-                    TargetBlendPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), flat_argb);
+                TargetWriteColor(tgt, st, upx, upy, flat_argb);
                 continue;
             }
             const u32 r = LerpChannel(v0_r, v1_r, v2_r, w0, w1, w2, area_abs);
             const u32 g = LerpChannel(v0_g, v1_g, v2_g, w0, w1, w2, area_abs);
             const u32 b = LerpChannel(v0_b, v1_b, v2_b, w0, w1, w2, area_abs);
             const u32 a = LerpChannel(v0_a, v1_a, v2_a, w0, w1, w2, area_abs);
-            if (a == 0xFFu)
-                TargetPutPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), (r << 16) | (g << 8) | b);
-            else if (a > 0)
-                TargetBlendPixel(tgt, static_cast<u32>(px), static_cast<u32>(py), (a << 24) | (r << 16) | (g << 8) | b);
+            TargetWriteColor(tgt, st, upx, upy, (a << 24) | (r << 16) | (g << 8) | b);
         }
     }
     TargetAddDamage(tgt, static_cast<u32>(bb.min_x), static_cast<u32>(bb.min_y),

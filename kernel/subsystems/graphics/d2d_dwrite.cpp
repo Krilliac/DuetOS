@@ -15,8 +15,8 @@ namespace
 #define D2D_NOINLINE __attribute__((noinline))
 #endif
 
-inline constexpr u32 kMaxBezierDepth = 8u;
-inline constexpr u32 kBezierStackCap = 16u;
+inline constexpr u32 kMaxBezierDepth = 10u;
+inline constexpr u32 kBezierStackCap = 24u;
 inline constexpr u32 kMaxScanlineHits = 128u;
 
 struct QuadNode
@@ -98,7 +98,8 @@ bool BeginSubpath(D2dPolyline& out, D2dPoint start_pt) noexcept
     return AppendPoint(out, start_pt);
 }
 
-bool FlattenQuadratic(D2dPoint p0, D2dPoint p1, D2dPoint p2, Fx16_16 tol, D2dPolyline& out) noexcept
+bool FlattenQuadratic(D2dPoint p0, D2dPoint p1, D2dPoint p2, Fx16_16 tol, D2dPolyline& out,
+                      D2dFlattenStats* stats) noexcept
 {
     QuadNode stack[kBezierStackCap];
     u32 sp = 0u;
@@ -108,6 +109,10 @@ bool FlattenQuadratic(D2dPoint p0, D2dPoint p1, D2dPoint p2, Fx16_16 tol, D2dPol
     while (sp > 0u)
     {
         const QuadNode n = stack[--sp];
+        if (stats != nullptr && n.depth > stats->max_depth_reached)
+        {
+            stats->max_depth_reached = n.depth;
+        }
         const i64 err_x = Abs64(static_cast<i64>(n.p0.x) - 2LL * static_cast<i64>(n.p1.x) + static_cast<i64>(n.p2.x));
         const i64 err_y = Abs64(static_cast<i64>(n.p0.y) - 2LL * static_cast<i64>(n.p1.y) + static_cast<i64>(n.p2.y));
         const i64 err = (err_x > err_y) ? err_x : err_y;
@@ -121,6 +126,10 @@ bool FlattenQuadratic(D2dPoint p0, D2dPoint p1, D2dPoint p2, Fx16_16 tol, D2dPol
             continue;
         }
 
+        if (stats != nullptr)
+        {
+            ++stats->quad_subdivisions;
+        }
         const D2dPoint q0 = MidPoint(n.p0, n.p1);
         const D2dPoint q1 = MidPoint(n.p1, n.p2);
         const D2dPoint mid = MidPoint(q0, q1);
@@ -133,7 +142,8 @@ bool FlattenQuadratic(D2dPoint p0, D2dPoint p1, D2dPoint p2, Fx16_16 tol, D2dPol
     return true;
 }
 
-bool FlattenCubic(D2dPoint p0, D2dPoint p1, D2dPoint p2, D2dPoint p3, Fx16_16 tol, D2dPolyline& out) noexcept
+bool FlattenCubic(D2dPoint p0, D2dPoint p1, D2dPoint p2, D2dPoint p3, Fx16_16 tol, D2dPolyline& out,
+                  D2dFlattenStats* stats) noexcept
 {
     CubicNode stack[kBezierStackCap];
     u32 sp = 0u;
@@ -143,6 +153,10 @@ bool FlattenCubic(D2dPoint p0, D2dPoint p1, D2dPoint p2, D2dPoint p3, Fx16_16 to
     while (sp > 0u)
     {
         const CubicNode n = stack[--sp];
+        if (stats != nullptr && n.depth > stats->max_depth_reached)
+        {
+            stats->max_depth_reached = n.depth;
+        }
         const i64 d1x =
             Abs64(3LL * static_cast<i64>(n.p1.x) - 2LL * static_cast<i64>(n.p0.x) - static_cast<i64>(n.p3.x));
         const i64 d1y =
@@ -171,6 +185,10 @@ bool FlattenCubic(D2dPoint p0, D2dPoint p1, D2dPoint p2, D2dPoint p3, Fx16_16 to
             continue;
         }
 
+        if (stats != nullptr)
+        {
+            ++stats->cubic_subdivisions;
+        }
         const D2dPoint p01 = MidPoint(n.p0, n.p1);
         const D2dPoint p12 = MidPoint(n.p1, n.p2);
         const D2dPoint p23 = MidPoint(n.p2, n.p3);
@@ -184,6 +202,35 @@ bool FlattenCubic(D2dPoint p0, D2dPoint p1, D2dPoint p2, D2dPoint p3, Fx16_16 to
         stack[sp++] = CubicNode{n.p0, p01, p012, mid, next_depth};
     }
     return true;
+}
+
+constexpr u32 LerpArgbFx(u32 color0, u32 color1, Fx16_16 t) noexcept
+{
+    if (t <= kFxZero)
+    {
+        return color0;
+    }
+    if (t >= kFxOne)
+    {
+        return color1;
+    }
+    const i64 t16 = static_cast<i64>(t);
+    const i64 inv_t = static_cast<i64>(kFxOne) - t16;
+
+    const u8 a0 = ArgbAlpha(color0);
+    const u8 r0 = ArgbRed(color0);
+    const u8 g0 = ArgbGreen(color0);
+    const u8 b0 = ArgbBlue(color0);
+    const u8 a1 = ArgbAlpha(color1);
+    const u8 r1 = ArgbRed(color1);
+    const u8 g1 = ArgbGreen(color1);
+    const u8 b1 = ArgbBlue(color1);
+
+    const u8 a = static_cast<u8>((static_cast<i64>(a0) * inv_t + static_cast<i64>(a1) * t16 + kFxHalf) / kFxOne);
+    const u8 r = static_cast<u8>((static_cast<i64>(r0) * inv_t + static_cast<i64>(r1) * t16 + kFxHalf) / kFxOne);
+    const u8 g = static_cast<u8>((static_cast<i64>(g0) * inv_t + static_cast<i64>(g1) * t16 + kFxHalf) / kFxOne);
+    const u8 b = static_cast<u8>((static_cast<i64>(b0) * inv_t + static_cast<i64>(b1) * t16 + kFxHalf) / kFxOne);
+    return MakeArgb(a, r, g, b);
 }
 
 void SortEdgeHits(EdgeHit* hits, u32 count) noexcept
@@ -579,15 +626,124 @@ void D2dRenderTarget::BlendPixel(i32 x, i32 y, u32 argb, u8 coverage) noexcept
     ++pixels_blended;
 }
 
+bool D2dPushClipRect(D2dRenderTarget& rt, D2dRect rect) noexcept
+{
+    return rt.PushClip(rect);
+}
+
+bool D2dPushClipRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h) noexcept
+{
+    if (w <= kFxZero || h <= kFxZero)
+    {
+        return rt.PushClip(D2dRect{0, 0, 0, 0});
+    }
+    const i32 left = FxCeilToInt(FxSub(x, kFxHalf));
+    const i32 top = FxCeilToInt(FxSub(y, kFxHalf));
+    const i32 right = FxCeilToInt(FxSub(FxAdd(x, w), kFxHalf));
+    const i32 bottom = FxCeilToInt(FxSub(FxAdd(y, h), kFxHalf));
+    return rt.PushClip(D2dRect{left, top, right, bottom});
+}
+
+bool D2dPopClipRect(D2dRenderTarget& rt) noexcept
+{
+    return rt.PopClip();
+}
+
+u32 D2dGetClipDepth(const D2dRenderTarget& rt) noexcept
+{
+    return rt.clip.depth;
+}
+
 // ---------------------------------------------------------------------------
-// D2dBrush Sampling
+// D2dBrush Sampling (Solid, Linear Gradient, Radial Gradient — Pure 16.16)
 // ---------------------------------------------------------------------------
+
+u32 D2dSampleRadialGradient(const D2dRadialGradientBrush& brush, Fx16_16 px, Fx16_16 py) noexcept
+{
+    if (brush.radius_x <= kFxZero || brush.radius_y <= kFxZero)
+    {
+        return brush.outer_color;
+    }
+
+    const i64 dx = static_cast<i64>(px) - static_cast<i64>(brush.center.x);
+    const i64 dy = static_cast<i64>(py) - static_cast<i64>(brush.center.y);
+    const i64 rx = static_cast<i64>(brush.radius_x);
+    const i64 ry = static_cast<i64>(brush.radius_y);
+
+    // Outside the outer ellipse bounding box -> definitely t >= 1.0 (clamped).
+    if (Abs64(dx) >= rx || Abs64(dy) >= ry)
+    {
+        return brush.outer_color;
+    }
+
+    const Fx16_16 px_n = FxFromRatio(dx, rx);
+    const Fx16_16 py_n = FxFromRatio(dy, ry);
+
+    // Concentric fast path (zero focal offset).
+    if (brush.origin_offset.x == kFxZero && brush.origin_offset.y == kFxZero)
+    {
+        const Fx16_16 t = FxHypot(px_n, py_n);
+        return LerpArgbFx(brush.inner_color, brush.outer_color, t);
+    }
+
+    if (FxHypot(px_n, py_n) >= kFxOne)
+    {
+        return brush.outer_color;
+    }
+
+    // Normalized focal offset inside unit circle, clamped to |F| <= 0.99.
+    Fx16_16 fx_n = FxFromRatio(static_cast<i64>(brush.origin_offset.x), rx);
+    Fx16_16 fy_n = FxFromRatio(static_cast<i64>(brush.origin_offset.y), ry);
+    constexpr Fx16_16 kMaxFocal = 64880; // ~0.99 * 65536
+    const Fx16_16 flen = FxHypot(fx_n, fy_n);
+    if (flen > kMaxFocal)
+    {
+        fx_n = FxClamp64((static_cast<i64>(fx_n) * static_cast<i64>(kMaxFocal)) / static_cast<i64>(flen));
+        fy_n = FxClamp64((static_cast<i64>(fy_n) * static_cast<i64>(kMaxFocal)) / static_cast<i64>(flen));
+    }
+
+    const i64 ddx = static_cast<i64>(px_n) - static_cast<i64>(fx_n);
+    const i64 ddy = static_cast<i64>(py_n) - static_cast<i64>(fy_n);
+    if (ddx == 0 && ddy == 0)
+    {
+        return brush.inner_color;
+    }
+
+    // Scale normalized unit-disk coords to Q12 (1.0 = 4096) so b^2 + a*d^2 < 2^53 (zero u64 overflow).
+    constexpr i64 kQ12One = 4096LL;
+    constexpr i64 kQ12OneSq = kQ12One * kQ12One;
+    const i64 fx12 = static_cast<i64>(fx_n) / 16LL;
+    const i64 fy12 = static_cast<i64>(fy_n) / 16LL;
+    const i64 dx12 = ddx / 16LL;
+    const i64 dy12 = ddy / 16LL;
+
+    const i64 f_sq = fx12 * fx12 + fy12 * fy12;
+    const i64 a = kQ12OneSq - f_sq;
+    if (a <= 0)
+    {
+        return brush.outer_color;
+    }
+    const i64 b = fx12 * dx12 + fy12 * dy12;
+    const i64 d_sq = dx12 * dx12 + dy12 * dy12;
+    const u64 disc = static_cast<u64>(b * b) + static_cast<u64>(a) * static_cast<u64>(d_sq);
+    const u32 root = ISqrt64(disc);
+    const i64 num = b + static_cast<i64>(root);
+    const Fx16_16 t = (num <= 0) ? kFxZero : FxFromRatio(num, a);
+    return LerpArgbFx(brush.inner_color, brush.outer_color, t);
+}
 
 u32 D2dSampleBrush(const D2dBrush& brush, Fx16_16 px, Fx16_16 py) noexcept
 {
     if (brush.kind == D2dBrushKind::Solid)
     {
         return brush.color0;
+    }
+    if (brush.kind == D2dBrushKind::RadialGradient)
+    {
+        const D2dRadialGradientBrush rg{
+            brush.start, brush.focal, brush.end.x, brush.end.y, brush.color0, brush.color1,
+        };
+        return D2dSampleRadialGradient(rg, px, py);
     }
 
     i64 vx = static_cast<i64>(brush.end.x) - static_cast<i64>(brush.start.x);
@@ -625,23 +781,8 @@ u32 D2dSampleBrush(const D2dBrush& brush, Fx16_16 px, Fx16_16 py) noexcept
         return brush.color1;
     }
 
-    const i64 t16 = (dot * static_cast<i64>(kFxOne) + (len_sq / 2)) / len_sq;
-    const i64 inv_t = static_cast<i64>(kFxOne) - t16;
-
-    const u8 a0 = ArgbAlpha(brush.color0);
-    const u8 r0 = ArgbRed(brush.color0);
-    const u8 g0 = ArgbGreen(brush.color0);
-    const u8 b0 = ArgbBlue(brush.color0);
-    const u8 a1 = ArgbAlpha(brush.color1);
-    const u8 r1 = ArgbRed(brush.color1);
-    const u8 g1 = ArgbGreen(brush.color1);
-    const u8 b1 = ArgbBlue(brush.color1);
-
-    const u8 a = static_cast<u8>((static_cast<i64>(a0) * inv_t + static_cast<i64>(a1) * t16 + kFxHalf) / kFxOne);
-    const u8 r = static_cast<u8>((static_cast<i64>(r0) * inv_t + static_cast<i64>(r1) * t16 + kFxHalf) / kFxOne);
-    const u8 g = static_cast<u8>((static_cast<i64>(g0) * inv_t + static_cast<i64>(g1) * t16 + kFxHalf) / kFxOne);
-    const u8 b = static_cast<u8>((static_cast<i64>(b0) * inv_t + static_cast<i64>(b1) * t16 + kFxHalf) / kFxOne);
-    return MakeArgb(a, r, g, b);
+    const Fx16_16 t16 = FxClamp64((dot * static_cast<i64>(kFxOne) + (len_sq / 2)) / len_sq);
+    return LerpArgbFx(brush.color0, brush.color1, t16);
 }
 
 // ---------------------------------------------------------------------------
@@ -721,10 +862,27 @@ bool D2dPathBuilder::AddRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h) noexcep
     return MoveTo(x, y) && LineTo(x2, y) && LineTo(x2, y2) && LineTo(x, y2) && Close();
 }
 
-bool D2dPathBuilder::Flatten(D2dPolyline& out, Fx16_16 flatness_tol) const noexcept
+bool D2dPathBuilder::Flatten(D2dPolyline& out, Fx16_16 flatness_tol, D2dFlattenStats* out_stats) const noexcept
 {
     out.Reset();
-    const Fx16_16 tol = (flatness_tol <= 0) ? (kFxOne / 16) : flatness_tol;
+    Fx16_16 tol = (flatness_tol <= kFxZero) ? (kFxOne / 16) : flatness_tol;
+    constexpr Fx16_16 kMinTol = kFxOne / 64;
+    constexpr Fx16_16 kMaxTol = FxFromInt(64);
+    if (tol < kMinTol)
+    {
+        tol = kMinTol;
+    }
+    else if (tol > kMaxTol)
+    {
+        tol = kMaxTol;
+    }
+    if (out_stats != nullptr)
+    {
+        out_stats->quad_subdivisions = 0u;
+        out_stats->cubic_subdivisions = 0u;
+        out_stats->max_depth_reached = 0u;
+        out_stats->effective_tolerance = tol;
+    }
 
     bool has_cur = false;
     bool subpath_open = false;
@@ -791,7 +949,7 @@ bool D2dPathBuilder::Flatten(D2dPolyline& out, Fx16_16 flatness_tol) const noexc
                 sp_start = cur;
                 subpath_open = true;
             }
-            if (!FlattenQuadratic(cur, c.p1, c.p2, tol, out))
+            if (!FlattenQuadratic(cur, c.p1, c.p2, tol, out, out_stats))
             {
                 return false;
             }
@@ -812,7 +970,7 @@ bool D2dPathBuilder::Flatten(D2dPolyline& out, Fx16_16 flatness_tol) const noexc
                 sp_start = cur;
                 subpath_open = true;
             }
-            if (!FlattenCubic(cur, c.p1, c.p2, c.p3, tol, out))
+            if (!FlattenCubic(cur, c.p1, c.p2, c.p3, tol, out, out_stats))
             {
                 return false;
             }
@@ -1508,8 +1666,32 @@ void DWriteInitProportionalMetrics(DWriteFontMetrics& out, Fx16_16 em_size) noex
 }
 
 // ---------------------------------------------------------------------------
-// DirectWrite Text Layout, Word Wrap & Hit-Testing
+// DirectWrite Text Layout, Word Wrap, Tab Stops, Trimming & Hit-Testing
 // ---------------------------------------------------------------------------
+
+void DWriteTextLayout::SetTabStopWidth(Fx16_16 width) noexcept
+{
+    tab_stop_width = (width > kFxZero) ? width : kFxZero;
+}
+
+void DWriteTextLayout::SetTrimming(DWriteTrimmingGranularity granularity, bool enable_word_wrap) noexcept
+{
+    trimming_granularity = granularity;
+    disable_word_wrap = !enable_word_wrap;
+}
+
+Fx16_16 DWriteTextLayout::NextTabStopAdvance(Fx16_16 current_x) const noexcept
+{
+    const Fx16_16 stop = (tab_stop_width > kFxZero) ? tab_stop_width : metrics.GlyphAdvance(static_cast<u8>('\t'));
+    if (stop <= kFxZero)
+    {
+        return kFxZero;
+    }
+    const i64 cur = (current_x > kFxZero) ? static_cast<i64>(current_x) : 0LL;
+    const i64 next_k = (cur / static_cast<i64>(stop)) + 1LL;
+    const i64 target = next_k * static_cast<i64>(stop);
+    return FxClamp64(target - cur);
+}
 
 bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteFontMetrics& font_metrics,
                               Fx16_16 layout_max_width, Fx16_16 layout_max_height,
@@ -1523,6 +1705,7 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
     run_count = 0u;
     total_width = kFxZero;
     total_height = kFxZero;
+    trimming = DWriteTrimmingMetrics{false, 0u, 0u, 0u, kFxZero, kFxZero, kFxZero};
 
     const u32 copy_len = (utf8_text == nullptr) ? 0u : ((text_len > kMaxTextChars) ? kMaxTextChars : text_len);
     for (u32 i = 0u; i < copy_len; ++i)
@@ -1552,6 +1735,9 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
         lm.start_index = line_start;
         lm.length = line_end - line_start;
         lm.has_newline = ended_with_nl;
+        lm.has_ellipsis = false;
+        lm.ellipsis_x = kFxZero;
+        lm.ellipsis_width = kFxZero;
         lm.y_top = FxMul(lh, FxFromInt(static_cast<i32>(li)));
         lm.height = lh;
         lm.baseline = FxAdd(lm.y_top, metrics.ascent);
@@ -1579,14 +1765,22 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
         for (u32 i = line_start; i < content_end; ++i)
         {
             const u8 ch = static_cast<u8>(text[i]);
-            Fx16_16 adv = metrics.GlyphAdvance(ch);
-            if (i + 1u < content_end)
+            Fx16_16 adv = kFxZero;
+            if (ch == static_cast<u8>('\t'))
             {
-                const Fx16_16 kern = metrics.KerningAdjust(ch, static_cast<u8>(text[i + 1u]));
-                adv = FxAdd(adv, kern);
-                if (adv < kFxZero)
+                adv = NextTabStopAdvance(w_all);
+            }
+            else
+            {
+                adv = metrics.GlyphAdvance(ch);
+                if (i + 1u < content_end && text[i + 1u] != '\t')
                 {
-                    adv = kFxZero;
+                    const Fx16_16 kern = metrics.KerningAdjust(ch, static_cast<u8>(text[i + 1u]));
+                    adv = FxAdd(adv, kern);
+                    if (adv < kFxZero)
+                    {
+                        adv = kFxZero;
+                    }
                 }
             }
             glyph_advance[i] = adv;
@@ -1643,14 +1837,22 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
                 }
 
                 const bool is_ws = (ch == static_cast<u8>(' ') || ch == static_cast<u8>('\t'));
-                Fx16_16 step = metrics.GlyphAdvance(ch);
-                if (cur > line_start)
+                Fx16_16 step = kFxZero;
+                if (ch == static_cast<u8>('\t'))
                 {
-                    const Fx16_16 kern = metrics.KerningAdjust(static_cast<u8>(text[cur - 1u]), ch);
-                    step = FxAdd(step, kern);
-                    if (step < kFxZero)
+                    step = NextTabStopAdvance(cur_w);
+                }
+                else
+                {
+                    step = metrics.GlyphAdvance(ch);
+                    if (cur > line_start && text[cur - 1u] != '\t')
                     {
-                        step = kFxZero;
+                        const Fx16_16 kern = metrics.KerningAdjust(static_cast<u8>(text[cur - 1u]), ch);
+                        step = FxAdd(step, kern);
+                        if (step < kFxZero)
+                        {
+                            step = kFxZero;
+                        }
                     }
                 }
                 const Fx16_16 next_w = FxAdd(cur_w, step);
@@ -1664,7 +1866,7 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
                     continue;
                 }
 
-                if (max_width > kFxZero && next_w > max_width && cur > line_start)
+                if (!disable_word_wrap && max_width > kFxZero && next_w > max_width && cur > line_start)
                 {
                     if (has_break && last_break_pos > line_start)
                     {
@@ -1692,6 +1894,113 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
         }
     }
 
+    // Optional ellipsis (`...`) trimming pass for vertical and/or horizontal overflow.
+    if (trimming_granularity != DWriteTrimmingGranularity::None && line_count > 0u)
+    {
+        const Fx16_16 ellipsis_w = FxMul(metrics.GlyphAdvance(static_cast<u8>('.')), FxFromInt(3));
+        bool vert_overflow = false;
+        u32 dropped_chars = 0u;
+        if (max_height > kFxZero)
+        {
+            const i32 fit_lines = FxFloorToInt(FxDiv(max_height, lh));
+            const u32 max_lines_fit = (fit_lines > 0) ? static_cast<u32>(fit_lines) : 1u;
+            if (line_count > max_lines_fit)
+            {
+                vert_overflow = true;
+                for (u32 d = max_lines_fit; d < line_count; ++d)
+                {
+                    dropped_chars += lines[d].length;
+                }
+                line_count = max_lines_fit;
+            }
+        }
+
+        total_width = kFxZero;
+        for (u32 li = 0u; li < line_count; ++li)
+        {
+            DWriteLineMetrics& lm = lines[li];
+            const bool is_vert_cut = vert_overflow && (li + 1u == line_count);
+            const bool is_horiz_cut = (max_width > kFxZero && lm.width > max_width);
+            if (is_vert_cut || is_horiz_cut)
+            {
+                const Fx16_16 avail = (max_width > kFxZero) ? FxSub(max_width, ellipsis_w) : lm.width;
+                u32 keep = 0u;
+                Fx16_16 prefix_w = kFxZero;
+                while (keep < lm.visible_length)
+                {
+                    const Fx16_16 cand = FxAdd(prefix_w, glyph_advance[lm.start_index + keep]);
+                    if (max_width > kFxZero && cand > avail)
+                    {
+                        break;
+                    }
+                    prefix_w = cand;
+                    ++keep;
+                }
+
+                if (trimming_granularity == DWriteTrimmingGranularity::Word && keep < lm.visible_length && keep > 0u)
+                {
+                    const char next_ch = text[lm.start_index + keep];
+                    const char prev_ch = text[lm.start_index + keep - 1u];
+                    const bool mid_word = (next_ch != ' ' && next_ch != '\t' && prev_ch != ' ' && prev_ch != '\t');
+                    if (mid_word)
+                    {
+                        u32 wk = keep;
+                        while (wk > 0u && text[lm.start_index + wk - 1u] != ' ' &&
+                               text[lm.start_index + wk - 1u] != '\t')
+                        {
+                            --wk;
+                        }
+                        while (wk > 0u &&
+                               (text[lm.start_index + wk - 1u] == ' ' || text[lm.start_index + wk - 1u] == '\t'))
+                        {
+                            --wk;
+                        }
+                        if (wk > 0u)
+                        {
+                            keep = wk;
+                            prefix_w = kFxZero;
+                            for (u32 j = 0u; j < keep; ++j)
+                            {
+                                prefix_w = FxAdd(prefix_w, glyph_advance[lm.start_index + j]);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        while (keep > 0u &&
+                               (text[lm.start_index + keep - 1u] == ' ' || text[lm.start_index + keep - 1u] == '\t'))
+                        {
+                            --keep;
+                        }
+                        prefix_w = kFxZero;
+                        for (u32 j = 0u; j < keep; ++j)
+                        {
+                            prefix_w = FxAdd(prefix_w, glyph_advance[lm.start_index + j]);
+                        }
+                    }
+                }
+
+                const u32 omitted_here = (lm.visible_length >= keep) ? (lm.visible_length - keep) : 0u;
+                lm.visible_length = keep;
+                lm.has_ellipsis = true;
+                lm.ellipsis_x = prefix_w; // local offset; adjusted by lm.x_origin below
+                lm.ellipsis_width = ellipsis_w;
+                lm.width = FxAdd(prefix_w, ellipsis_w);
+
+                trimming.is_trimmed = true;
+                trimming.trimmed_line_index = li;
+                trimming.visible_chars_before_ellipsis = keep;
+                trimming.omitted_char_count += omitted_here + (is_vert_cut ? dropped_chars : 0u);
+                trimming.ellipsis_width = ellipsis_w;
+                trimming.trimmed_line_width = lm.width;
+            }
+            if (lm.width > total_width)
+            {
+                total_width = lm.width;
+            }
+        }
+    }
+
     total_height = FxMul(lh, FxFromInt(static_cast<i32>(line_count)));
 
     // Apply alignment and compute per-character glyph_x positions + glyph runs.
@@ -1710,6 +2019,14 @@ bool DWriteTextLayout::Layout(const char* utf8_text, u32 text_len, const DWriteF
         case DWriteTextAlignment::Trailing:
             lm.x_origin = FxSub(align_box, lm.width);
             break;
+        }
+        if (lm.has_ellipsis)
+        {
+            lm.ellipsis_x = FxAdd(lm.x_origin, lm.ellipsis_x);
+            if (trimming.is_trimmed && trimming.trimmed_line_index == li)
+            {
+                trimming.ellipsis_x = lm.ellipsis_x;
+            }
         }
 
         Fx16_16 pen_x = lm.x_origin;

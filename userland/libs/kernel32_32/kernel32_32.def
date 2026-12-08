@@ -134,6 +134,7 @@ EXPORTS
     DebugBreak
     RaiseException
     HeapSetInformation
+    HeapQueryInformation
     GetModuleHandleExA
     GetModuleHandleExW
     GetModuleFileNameW

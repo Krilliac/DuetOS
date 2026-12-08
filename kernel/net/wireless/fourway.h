@@ -77,6 +77,12 @@ struct FourWayContext
     u8 last_replay[kEapolReplayBytes];
     bool replay_seen;
 
+    // Optional expected PMKID (populated for WPA3-SAE; when valid, M1 must
+    // carry a matching PMKID KDE).
+    u8 expected_pmkid[kEapolPmkidBytes];
+    bool expected_pmkid_valid;
+    bool pmkid_verified;
+
     // Bookkeeping.
     u32 mic_failures;
     u32 unexpected_messages;
@@ -86,6 +92,14 @@ struct FourWayContext
 
 void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], const u8 ap_mac[6], bool sha256,
                  bool aes_cmac);
+
+/// Bind an expected 16-byte PMKID (e.g. derived by WPA3-SAE) to the 4-way
+/// handshake context. When set, incoming M1 must carry a matching PMKID KDE
+/// (`0xDD 0x14 00-0F-AC 0x04 PMKID[16]`).
+void FourWaySetExpectedPmkid(FourWayContext& ctx, const u8 pmkid[kEapolPmkidBytes]);
+
+/// Scrub all key material (PMK, PTK, GTK, nonces, PMKID) from `ctx`.
+void FourWayWipe(FourWayContext& ctx);
 
 /// Process an incoming EAPOL-Key frame. Drives the state machine.
 /// Returns Ok on accepted message; Corrupt on MIC fail / replay

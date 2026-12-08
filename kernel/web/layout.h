@@ -36,8 +36,10 @@
  *     inverse of the anonymous-block wrapping that wraps loose inline
  *     siblings around a block). The split fragments carry the inline
  *     element's own style.
- *   - <img> -> ImageBox sized by width/height style if present else a
- *     default placeholder; carries the src attr for the painter.
+ *   - <img> -> inline replaced-element ImageBox (or block-level when styled
+ *     `display: block`) sized by CSS `width`/`height` or HTML `width`/`height`
+ *     attributes with aspect-ratio fallback, baseline-aligned on inline lines;
+ *     carries the src attr for the painter.
  *   - Vertical margin collapsing (CSS2 §8.3.1), ADJACENT SIBLINGS: the
  *     bottom margin of an in-flow block and the top margin of the next
  *     in-flow block sibling collapse — the gap between them is the larger
@@ -77,16 +79,16 @@
  *     and `float: left|right` with inline line-shortening & `clear`.
  *   - CSS Grid (`display: grid` / `inline-grid`, `grid-template-columns`/
  *     `grid-template-rows` with `px`/`%`/`fr`/`auto`/`repeat()`, `gap`,
- *     auto-placement) and HTML Tables (`<table>`/`<thead>`/`<tbody>`/
- *     `<tfoot>`/`<tr>`/`<td>`/`<th>` with `colspan`, column sizing, row
- *     heights, borders & padding).
+ *     `grid-column-start/end`, `grid-row-start/end`, `grid-column`/`grid-row`
+ *     shorthands, spanning, explicit & auto placement) and HTML Tables
+ *     (`<table>`/`<thead>`/`<tbody>`/`<tfoot>`/`<tr>`/`<td>`/`<th>` with
+ *     `colspan`, `rowspan`, column sizing, row heights, borders & padding).
  *
  * GAP (deliberately out of scope for this slice): parent-child collapsing
  * only re-seats the parent's border box by the FIRST-LEVEL collapse (the
  * direct child's resolved top margin). Also out of scope: proportional/
  * measured fonts (monospace only); inline-block sizing nuances; vertical-
- * align; bidi/RTL; writing-modes; explicit `grid-column`/`grid-row` spans
- * and `rowspan`.
+ * align keywords beyond baseline; bidi/RTL; writing-modes.
  *
  * Memory discipline (kernel rules: no naked new/delete, no libc): the
  * DisplayList, its item array, and any scratch all come from the
@@ -166,5 +168,13 @@ DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewpor
 /// Emits `[layout-selftest] PASS (...)`; on the first failed sub-check
 /// fires KBP_PROBE_V(kBootSelftestFail, <#>) and emits a FAIL line.
 void LayoutSelfTest();
+
+namespace layout_detail
+{
+/// Resolve content `(outW, outH)` for an `<img>` replaced element from CSS
+/// `width`/`height`, HTML `width`/`height` attributes, aspect-ratio fallback,
+/// and `min/max` constraints. Defined in `layout_inline.cpp`.
+void ResolveImageDimensions(const Node* node, const ComputedStyle& s, i32 cbWidth, i32 cbHeight, i32& outW, i32& outH);
+} // namespace layout_detail
 
 } // namespace duetos::web

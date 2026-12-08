@@ -116,6 +116,24 @@ inline constexpr u32 kFdePolicyVerifyLocalQuote = 1u << 2u;
 inline constexpr u32 kFdePolicyValidMask =
     kFdePolicyAllowSoftwareFallback | kFdePolicyCheckCrbHealth | kFdePolicyVerifyLocalQuote;
 
+/// Recommended measured-boot PCR mask for FDE root-key sealing:
+///   - PCR 0: SRTM / platform firmware
+///   - PCR 4: Boot manager / kernel image
+///   - PCR 7: Secure Boot policy state
+///   - PCR 8: Bootloader / OS configuration
+inline constexpr u32 kFdeRecommendedPcrMask = (1u << 0u) | (1u << 4u) | (1u << 7u) | (1u << 8u);
+
+/// Diagnostic result of `FdeVerifyPcrPolicyGate`.
+/// Plain aggregate (no default member initializers) so it stays trivially copyable.
+struct FdePcrPolicyGateResult
+{
+    bool policy_matched;
+    u32 evaluated_pcr_mask;
+    u32 missing_required_pcrs;
+    u8 expected_policy_digest[kDigestBytes];
+    u8 actual_policy_digest[kDigestBytes];
+};
+
 /// On-disk FDE root-volume key header carrying a PCR-sealed VMK envelope and
 /// AES-256-GCM wrapped 256-bit root disk encryption key (`root_fdek`).
 /// Plain aggregate (no default member initializers) so it stays trivially copyable.
@@ -191,6 +209,32 @@ bool FdeAesGcm256Decrypt(const u8 key[crypto::kAes256KeyBytes], const u8 iv[kFde
                                                   u8 out_fdek[kFdeRootKeyBytes],
                                                   u32 caller_policy_flags = kFdePolicyNone,
                                                   u32 poll_limit = kDefaultPollLimit);
+
+/// Extract the `TPM2_PolicyPCR` digest committed inside `hdr`'s sealed VMK
+/// envelope. Fails closed with `Corrupt` on malformed header/envelope.
+::duetos::core::Result<void> FdeExtractSealedPolicyDigest(const FdeVolumeKeyHeader& hdr,
+                                                          u8 out_policy_digest[kDigestBytes]);
+
+/// Explicit PCR-policy verification gate invoked before FDE root-key unseal.
+/// Verifies:
+///   1. `hdr` covers every bit in `required_pcr_mask` (e.g., PCR 0/4/7/8).
+///   2. The embedded sealed VMK envelope structurally matches `hdr.pcr_mask`.
+///   3. The live `TPM2_PolicyPCR` digest computed over `bank` matches the
+///      sealed envelope's `policy_digest` (and `pinned_policy_digest` if
+///      non-null) in constant time.
+/// Refuses with `PermissionDenied` on any PCR divergence before any key unseal.
+::duetos::core::Result<void> FdeVerifyPcrPolicyGate(const CrbPcrBank& bank, const FdeVolumeKeyHeader& hdr,
+                                                    u32 required_pcr_mask, const u8* pinned_policy_digest = nullptr,
+                                                    FdePcrPolicyGateResult* out_diag = nullptr);
+
+/// Variant of `FdeEvaluateAndUnlock` that additionally binds key release to an
+/// externally pinned immutable/sealed `TPM2_PolicyPCR` digest (e.g. from a
+/// verified `TpmSealedBaselineManifest`) and optionally returns gate diagnostics.
+::duetos::core::Result<void> FdeEvaluateAndUnlockWithPinnedPolicy(
+    const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops, const CrbPcrBank& bank,
+    const u8 tpm_master_key[kDigestBytes], const FdeVolumeKeyHeader& hdr, u64 min_epoch, u32 required_pcr_mask,
+    const u8* pinned_policy_digest, u8 out_fdek[kFdeRootKeyBytes], FdePcrPolicyGateResult* out_diag = nullptr,
+    u32 caller_policy_flags = kFdePolicyNone, u32 poll_limit = kDefaultPollLimit);
 
 /// Volatile-zero a 32-byte FDE key buffer.
 void FdeScrubKey(u8 key[kFdeRootKeyBytes]);

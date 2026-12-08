@@ -1,4 +1,4 @@
-#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
+#if !defined(DUETOS_LOCALE_DST_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 #include "kernel32_console_vt.h" /* screen-buffer mirror VT tracker */
 #include "kernel32_internal.h"
 #include "kernel32_nls_format.h" /* nls_locale_number (LOCALE_RETURN_NUMBER) */
@@ -10,13 +10,377 @@ typedef unsigned short wchar_t16;
 
 #ifndef DUETOS_LOCALE_DST_IMPL_ONLY
 /* ------------------------------------------------------------------
- * Locale APIs — fixed en-US (LCID 0x0409). DuetOS has no real
- * locale tables yet; these return canned strings keyed off the
- * common LCType selectors that real apps query.
+ * Bounded BCP-47 <-> LCID locale table (10 locales + LOCALE_INVARIANT).
+ * Shared between kernel32.dll exports and Wave 25 host unit tests.
  * ------------------------------------------------------------------ */
 
+#define DUETOS_LCID_INVARIANT 0x007FUL
 #define DUETOS_LCID_EN_US 0x0409UL
 #define DUETOS_LANGID_EN_US 0x0409U
+#define DUETOS_LCID_USER_DEFAULT 0x0400UL
+#define DUETOS_LCID_SYSTEM_DEFAULT 0x0800UL
+#define DUETOS_LCID_CUSTOM_DEFAULT 0x0C00UL
+
+typedef struct
+{
+    unsigned long lcid;
+    const char* bcp47;
+    const char* neutral;
+    const char* hex_lang;
+    const char* iso639;
+    const char* iso3166;
+    const char* eng_lang;
+    const char* eng_country;
+    const char* abbrev_country;
+    const char* decimal_sep;
+    const char* thousand_sep;
+    unsigned short currency[3];
+    const char* date_sep;
+    const char* short_date;
+} DuetosLocaleEntry;
+
+static const DuetosLocaleEntry g_duet_locales[] = {
+    {DUETOS_LCID_INVARIANT,
+     "",
+     "",
+     "007f",
+     "iv",
+     "IV",
+     "Invariant Language",
+     "Invariant Country",
+     "IVC",
+     ".",
+     ",",
+     {0x00A4u, 0u, 0u},
+     "/",
+     "MM/dd/yyyy"},
+    {0x0409UL,
+     "en-US",
+     "en",
+     "0409",
+     "en",
+     "US",
+     "English",
+     "United States",
+     "USA",
+     ".",
+     ",",
+     {(unsigned short)'$', 0u, 0u},
+     "/",
+     "M/d/yyyy"},
+    {0x0809UL,
+     "en-GB",
+     "",
+     "0809",
+     "en",
+     "GB",
+     "English",
+     "United Kingdom",
+     "GBR",
+     ".",
+     ",",
+     {0x00A3u, 0u, 0u},
+     "/",
+     "dd/MM/yyyy"},
+    {0x0407UL,
+     "de-DE",
+     "de",
+     "0407",
+     "de",
+     "DE",
+     "German",
+     "Germany",
+     "DEU",
+     ",",
+     ".",
+     {0x20ACu, 0u, 0u},
+     ".",
+     "dd.MM.yyyy"},
+    {0x040CUL,
+     "fr-FR",
+     "fr",
+     "040C",
+     "fr",
+     "FR",
+     "French",
+     "France",
+     "FRA",
+     ",",
+     " ",
+     {0x20ACu, 0u, 0u},
+     "/",
+     "dd/MM/yyyy"},
+    {0x0C0AUL,
+     "es-ES",
+     "es",
+     "0C0A",
+     "es",
+     "ES",
+     "Spanish",
+     "Spain",
+     "ESP",
+     ",",
+     ".",
+     {0x20ACu, 0u, 0u},
+     "/",
+     "dd/MM/yyyy"},
+    {0x0410UL,
+     "it-IT",
+     "it",
+     "0410",
+     "it",
+     "IT",
+     "Italian",
+     "Italy",
+     "ITA",
+     ",",
+     ".",
+     {0x20ACu, 0u, 0u},
+     "/",
+     "dd/MM/yyyy"},
+    {0x0416UL,
+     "pt-BR",
+     "pt",
+     "0416",
+     "pt",
+     "BR",
+     "Portuguese",
+     "Brazil",
+     "BRA",
+     ",",
+     ".",
+     {(unsigned short)'R', (unsigned short)'$', 0u},
+     "/",
+     "dd/MM/yyyy"},
+    {0x0411UL,
+     "ja-JP",
+     "ja",
+     "0411",
+     "ja",
+     "JP",
+     "Japanese",
+     "Japan",
+     "JPN",
+     ".",
+     ",",
+     {0x00A5u, 0u, 0u},
+     "/",
+     "yyyy/MM/dd"},
+    {0x0804UL,
+     "zh-CN",
+     "zh",
+     "0804",
+     "zh",
+     "CN",
+     "Chinese",
+     "China",
+     "CHN",
+     ".",
+     ",",
+     {0x00A5u, 0u, 0u},
+     "/",
+     "yyyy/M/d"},
+    {0x0412UL,
+     "ko-KR",
+     "ko",
+     "0412",
+     "ko",
+     "KR",
+     "Korean",
+     "Korea",
+     "KOR",
+     ".",
+     ",",
+     {0x20A9u, 0u, 0u},
+     "-",
+     "yyyy-MM-dd"},
+};
+
+#define DUETOS_LOCALE_COUNT ((int)(sizeof(g_duet_locales) / sizeof(g_duet_locales[0])))
+
+static inline int duet_locname_eq_ci_ascii(const wchar_t16* a, const char* b)
+{
+    if (!a || !b)
+        return 0;
+    int i = 0;
+    while (b[i] != '\0')
+    {
+        unsigned short ca = a[i];
+        unsigned short cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned short)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned short)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+        ++i;
+    }
+    return a[i] == 0;
+}
+
+static inline const DuetosLocaleEntry* duet_locale_find_by_lcid(unsigned long lcid)
+{
+    if (lcid == DUETOS_LCID_USER_DEFAULT || lcid == DUETOS_LCID_SYSTEM_DEFAULT || lcid == DUETOS_LCID_CUSTOM_DEFAULT)
+        lcid = DUETOS_LCID_EN_US;
+    for (int i = 0; i < DUETOS_LOCALE_COUNT; ++i)
+    {
+        if (g_duet_locales[i].lcid == lcid)
+            return &g_duet_locales[i];
+    }
+    return (const DuetosLocaleEntry*)0;
+}
+
+static inline const DuetosLocaleEntry* duet_locale_find_by_name(const wchar_t16* name)
+{
+    if (!name)
+        return duet_locale_find_by_lcid(DUETOS_LCID_EN_US);
+    if (name[0] == 0)
+        return &g_duet_locales[0]; /* LOCALE_INVARIANT */
+    for (int i = 1; i < DUETOS_LOCALE_COUNT; ++i)
+    {
+        if (duet_locname_eq_ci_ascii(name, g_duet_locales[i].bcp47))
+            return &g_duet_locales[i];
+    }
+    for (int i = 1; i < DUETOS_LOCALE_COUNT; ++i)
+    {
+        if (g_duet_locales[i].neutral[0] != '\0' && duet_locname_eq_ci_ascii(name, g_duet_locales[i].neutral))
+            return &g_duet_locales[i];
+    }
+    return (const DuetosLocaleEntry*)0;
+}
+
+static inline BOOL duet_locale_is_valid_lcid(unsigned long lcid)
+{
+    return duet_locale_find_by_lcid(lcid) != (const DuetosLocaleEntry*)0 ? 1 : 0;
+}
+
+static inline BOOL duet_locale_is_valid_name(const wchar_t16* name)
+{
+    if (!name)
+        return 0;
+    return duet_locale_find_by_name(name) != (const DuetosLocaleEntry*)0 ? 1 : 0;
+}
+
+static inline unsigned long duet_locale_name_to_lcid(const wchar_t16* name, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    const DuetosLocaleEntry* e = duet_locale_find_by_name(name);
+    if (!e)
+    {
+        if (out_err)
+            *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+        return 0UL;
+    }
+    return e->lcid;
+}
+
+static inline int duet_lcid_to_locale_name(unsigned long lcid, wchar_t16* name, int cchName, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    const DuetosLocaleEntry* e = duet_locale_find_by_lcid(lcid);
+    if (!e)
+    {
+        if (out_err)
+            *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    int len = 0;
+    while (e->bcp47[len] != '\0')
+        ++len;
+    if (cchName == 0)
+        return len + 1;
+    if (!name || cchName < len + 1)
+    {
+        if (out_err)
+            *out_err = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+        return 0;
+    }
+    for (int i = 0; i < len; ++i)
+        name[i] = (wchar_t16)(unsigned char)e->bcp47[i];
+    name[len] = 0;
+    return len + 1;
+}
+
+static inline int duet_locale_copy_ascii_w(const char* src, wchar_t16* buf, int cchData)
+{
+    int len = 0;
+    while (src[len] != '\0')
+        ++len;
+    const int needed = len + 1;
+    if (cchData == 0)
+        return needed;
+    if (!buf || cchData < needed)
+        return 0;
+    for (int i = 0; i < len; ++i)
+        buf[i] = (wchar_t16)(unsigned char)src[i];
+    buf[len] = 0;
+    return needed;
+}
+
+static inline int duet_locale_copy_wide(const wchar_t16* src, wchar_t16* buf, int cchData)
+{
+    int len = 0;
+    while (src[len] != 0)
+        ++len;
+    const int needed = len + 1;
+    if (cchData == 0)
+        return needed;
+    if (!buf || cchData < needed)
+        return 0;
+    for (int i = 0; i < len; ++i)
+        buf[i] = src[i];
+    buf[len] = 0;
+    return needed;
+}
+
+/* Query locale-specific string selectors from `DuetosLocaleEntry`.
+ * Returns >0 (char count incl. NUL) when handled, -1 to fall through to
+ * shared en-US calendar/numeric defaults, or 0 on insufficient buffer. */
+static inline int duet_locale_query_entry_str(const DuetosLocaleEntry* e, unsigned long lctype, wchar_t16* buf,
+                                              int cchData)
+{
+    if (!e)
+        return -1;
+    switch (lctype)
+    {
+    case 0x0001UL: /* LOCALE_ILANGUAGE */
+        return duet_locale_copy_ascii_w(e->hex_lang, buf, cchData);
+    case 0x0002UL: /* LOCALE_SLANGUAGE */
+    case 0x0004UL: /* LOCALE_SNATIVELANGNAME */
+    case 0x1001UL: /* LOCALE_SENGLANGUAGE */
+        return duet_locale_copy_ascii_w(e->eng_lang, buf, cchData);
+    case 0x0006UL: /* LOCALE_SCOUNTRY */
+    case 0x1002UL: /* LOCALE_SENGCOUNTRY */
+        return duet_locale_copy_ascii_w(e->eng_country, buf, cchData);
+    case 0x0007UL: /* LOCALE_SABBREVCTRYNAME */
+        return duet_locale_copy_ascii_w(e->abbrev_country, buf, cchData);
+    case 0x000EUL: /* LOCALE_SDECIMAL */
+        return duet_locale_copy_ascii_w(e->decimal_sep, buf, cchData);
+    case 0x000FUL: /* LOCALE_STHOUSAND */
+        return duet_locale_copy_ascii_w(e->thousand_sep, buf, cchData);
+    case 0x0014UL: /* LOCALE_SCURRENCY */
+        return duet_locale_copy_wide(e->currency, buf, cchData);
+    case 0x001DUL: /* LOCALE_SDATE */
+        return duet_locale_copy_ascii_w(e->date_sep, buf, cchData);
+    case 0x001FUL: /* LOCALE_SSHORTDATE */
+        return duet_locale_copy_ascii_w(e->short_date, buf, cchData);
+    case 0x0059UL: /* LOCALE_SISO639LANGNAME */
+        return duet_locale_copy_ascii_w(e->iso639, buf, cchData);
+    case 0x005AUL: /* LOCALE_SISO3166CTRYNAME */
+        return duet_locale_copy_ascii_w(e->iso3166, buf, cchData);
+    case 0x005CUL: /* LOCALE_SNAME */
+        return duet_locale_copy_ascii_w(e->bcp47, buf, cchData);
+    default:
+        return -1;
+    }
+}
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
+static unsigned long g_thread_lcid = DUETOS_LCID_EN_US;
+static unsigned short g_thread_ui_lang = DUETOS_LANGID_EN_US;
 
 __declspec(dllexport) unsigned long GetUserDefaultLCID(void)
 {
@@ -28,7 +392,7 @@ __declspec(dllexport) unsigned long GetSystemDefaultLCID(void)
 }
 __declspec(dllexport) unsigned long GetThreadLocale(void)
 {
-    return DUETOS_LCID_EN_US;
+    return g_thread_lcid;
 }
 __declspec(dllexport) unsigned short GetUserDefaultLangID(void)
 {
@@ -40,14 +404,20 @@ __declspec(dllexport) unsigned short GetSystemDefaultLangID(void)
 }
 __declspec(dllexport) BOOL SetThreadLocale(unsigned long lcid)
 {
-    (void)lcid;
+    const DuetosLocaleEntry* e = duet_locale_find_by_lcid(lcid);
+    if (!e)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    g_thread_lcid = e->lcid;
     return 1;
 }
 
 __declspec(dllexport) BOOL IsValidLocale(unsigned long lcid, DWORD flags)
 {
     (void)flags;
-    return (lcid == DUETOS_LCID_EN_US || lcid == 0x0800 || lcid == 0x0400) ? 1 : 0;
+    return duet_locale_is_valid_lcid(lcid);
 }
 
 /* LCType constant reference (WINNLS.H):
@@ -157,7 +527,6 @@ static const wchar_t16 sAbbMonDec[] = {'D', 'e', 'c', 0};
 
 __declspec(dllexport) int GetLocaleInfoW(unsigned long lcid, unsigned long lctype, wchar_t16* buf, int cchData)
 {
-    (void)lcid;
     /* LOCALE_RETURN_NUMBER (0x20000000): return the value as a binary
      * DWORD rather than a string, and return its size in WCHAR units. */
     int return_number = (lctype & 0x20000000UL) != 0;
@@ -174,6 +543,14 @@ __declspec(dllexport) int GetLocaleInfoW(unsigned long lcid, unsigned long lctyp
         DWORD val = (DWORD)uval;
         __builtin_memcpy(buf, &val, sizeof(val));
         return 2;
+    }
+    {
+        const DuetosLocaleEntry* entry = duet_locale_find_by_lcid(lcid);
+        if (!entry)
+            entry = duet_locale_find_by_lcid(DUETOS_LCID_EN_US);
+        const int handled = duet_locale_query_entry_str(entry, lctype, buf, cchData);
+        if (handled >= 0)
+            return handled;
     }
     const wchar_t16* msg;
     switch (lctype)
@@ -552,8 +929,10 @@ __declspec(dllexport) unsigned short DeleteAtom(unsigned short atom)
 {
     return GlobalDeleteAtom(atom);
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */
 #endif /* !DUETOS_LOCALE_DST_IMPL_ONLY */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 /* GetTimeZoneInformation — return UTC-0 with no DST. */
 typedef struct
 {
@@ -1345,70 +1724,18 @@ __declspec(dllexport) int FindStringOrdinal(DWORD dwFindStringOrdinalFlags, cons
     return -1;
 }
 
-/* LCIDToLocaleName — LCID to BCP-47 name. An LCID with no installed
- * locale fails with ERROR_INVALID_PARAMETER, which is the documented
- * Win32 behaviour, so callers branch correctly. */
-// GAP: only en-US (the one installed locale) and the invariant / neutral /
-// system-default pseudo-LCIDs resolve — extend the table when a second
-// locale ships.
+/* LCIDToLocaleName — resolves any entry in DuetOS's bounded BCP-47
+ * locale table (en-US, en-GB, de-DE, fr-FR, es-ES, it-IT, pt-BR,
+ * ja-JP, zh-CN, ko-KR, plus LOCALE_INVARIANT and default pseudo-LCIDs).
+ * Unknown LCIDs fail with ERROR_INVALID_PARAMETER per Win32. */
 __declspec(dllexport) int LCIDToLocaleName(unsigned long lcid, wchar_t16* name, int cchName, DWORD dwFlags)
 {
     (void)dwFlags;
-    static const wchar_t16 k_en_us[] = {'e', 'n', '-', 'U', 'S', 0};
-    static const wchar_t16 k_invariant[] = {0};
-
-    const wchar_t16* pick;
-    int len;
-    if (lcid == 0x007F) /* LOCALE_INVARIANT */
-    {
-        pick = k_invariant;
-        len = 0;
-    }
-    else if (lcid == DUETOS_LCID_EN_US || lcid == 0x0400 /* USER_DEFAULT */
-             || lcid == 0x0800 /* SYSTEM_DEFAULT */ || lcid == 0x0C00 /* CUSTOM_DEFAULT */)
-    {
-        pick = k_en_us;
-        len = 5;
-    }
-    else
-    {
-        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
-        return 0;
-    }
-
-    /* cchName == 0 is the documented "how big a buffer do I need"
-     * probe; it returns the length including the terminator. */
-    if (cchName == 0)
-        return len + 1;
-    if (name == (wchar_t16*)0 || cchName < len + 1)
-    {
-        SetLastError(122 /* ERROR_INSUFFICIENT_BUFFER */);
-        return 0;
-    }
-    for (int i = 0; i < len; ++i)
-        name[i] = pick[i];
-    name[len] = 0;
-    return len + 1;
-}
-
-static int locname_eq_ci_ascii(const wchar_t16* a, const char* b)
-{
-    if (!a)
-        return 0;
-    int i = 0;
-    while (b[i] != '\0')
-    {
-        unsigned short ca = a[i];
-        unsigned short cb = (unsigned char)b[i];
-        if (ca >= 'A' && ca <= 'Z')
-            ca = (unsigned short)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = (unsigned short)(cb + ('a' - 'A'));
-        if (ca != cb)
-            return 0;
-        ++i;
-    }
-    return a[i] == 0;
+    DWORD err = 0u;
+    const int n = duet_lcid_to_locale_name(lcid, name, cchName, &err);
+    if (n == 0 && err != 0u)
+        SetLastError(err);
+    return n;
 }
 
 __declspec(dllexport) int GetUserDefaultLocaleName(wchar_t16* lpLocaleName, int cchLocaleName)
@@ -1418,56 +1745,40 @@ __declspec(dllexport) int GetUserDefaultLocaleName(wchar_t16* lpLocaleName, int 
 
 __declspec(dllexport) BOOL IsValidLocaleName(const wchar_t16* lpLocaleName)
 {
-    if (lpLocaleName == (const wchar_t16*)0)
-        return 0;
-    if (lpLocaleName[0] == 0 || locname_eq_ci_ascii(lpLocaleName, "en-US") || locname_eq_ci_ascii(lpLocaleName, "en"))
-        return 1;
-    return 0;
+    return duet_locale_is_valid_name(lpLocaleName);
 }
 
 __declspec(dllexport) unsigned long LocaleNameToLCID(const wchar_t16* lpName, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (lpName == (const wchar_t16*)0)
-        return DUETOS_LCID_EN_US;
-    if (lpName[0] == 0)
-        return 0x007F; /* LOCALE_INVARIANT */
-    if (locname_eq_ci_ascii(lpName, "en-US") || locname_eq_ci_ascii(lpName, "en"))
-        return DUETOS_LCID_EN_US;
-    SetLastError(87 /* ERROR_INVALID_PARAMETER */);
-    return 0;
+    DWORD err = 0u;
+    const unsigned long lcid = duet_locale_name_to_lcid(lpName, &err);
+    if (lcid == 0UL && err != 0u)
+        SetLastError(err);
+    return lcid;
 }
 
 __declspec(dllexport) int GetLocaleInfoEx(const wchar_t16* lpLocaleName, unsigned long LCType, wchar_t16* lpLCData,
                                           int cchData)
 {
-    unsigned long lcid = DUETOS_LCID_EN_US;
-    if (lpLocaleName != (const wchar_t16*)0 && lpLocaleName[0] != 0)
-    {
-        lcid = LocaleNameToLCID(lpLocaleName, 0);
-        if (lcid == 0)
-            return 0;
-    }
-    else if (lpLocaleName != (const wchar_t16*)0 && lpLocaleName[0] == 0)
-    {
-        lcid = 0x007F;
-    }
+    const unsigned long lcid = LocaleNameToLCID(lpLocaleName, 0u);
+    if (lcid == 0UL)
+        return 0;
     return GetLocaleInfoW(lcid, LCType, lpLCData, cchData);
 }
 
-/* SetThreadUILanguage — Win32 returns the LANGID actually selected,
- * which may differ from the request when the asked-for language is
- * not installed (0 means "pick the best match for the console
- * code page"). Callers that check the return value behave
- * correctly — this is the same shape Windows exhibits on a
- * single-language install. */
-// GAP: en-US is the only installed UI language, so every request resolves
-// to it and a caller that assumes its request was honoured renders en-US —
-// revisit when a second UI language ships.
+/* SetThreadUILanguage — selects any LANGID present in our bounded locale
+ * table (or returns the active thread UI language when LangId == 0 or
+ * unrecognized, per Win32 fallback semantics). */
 __declspec(dllexport) unsigned short SetThreadUILanguage(unsigned short LangId)
 {
-    (void)LangId;
-    return DUETOS_LANGID_EN_US;
+    if (LangId != 0u)
+    {
+        const DuetosLocaleEntry* e = duet_locale_find_by_lcid((unsigned long)LangId);
+        if (e && e->lcid != DUETOS_LCID_INVARIANT)
+            g_thread_ui_lang = (unsigned short)e->lcid;
+    }
+    return g_thread_ui_lang;
 }
 
 /* GetProductInfo — the Windows *edition* selector. Win32 requires
@@ -1494,3 +1805,4 @@ __declspec(dllexport) BOOL GetProductInfo(DWORD dwOSMajor, DWORD dwOSMinor, DWOR
     return 1;
 }
 #endif /* !DUETOS_LOCALE_DST_IMPL_ONLY */
+#endif /* !DUETOS_WAVE25_HOST_TEST */

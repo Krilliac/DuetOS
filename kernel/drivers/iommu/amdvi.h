@@ -47,6 +47,8 @@ inline constexpr u8 kAmdViDteIntCtlRemap = 2u;   // 10b: map via per-device IRT
 inline constexpr u8 kAmdViMaxIntTabLen = 11u;    // 2^11 = 2048 entries max per spec
 
 inline constexpr u32 kAmdViMaxManagedIrteEntries = 512u;
+inline constexpr u32 kAmdViMaxLiveIrTables = 32u;
+inline constexpr u32 kAmdViDefaultIrteEntries = 256u;
 inline constexpr u32 kAmdViMsiBaseAddr = 0xFEE00000U;
 inline constexpr u32 kAmdViMsiBaseMask = 0xFFF00000U;
 inline constexpr u32 kAmdViMsiIndexMask = 0x7FFU; // bits 10:0 index up to 2048 IRT entries
@@ -389,6 +391,40 @@ class AmdViIntrRemapTable
 [[nodiscard]] bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic = false,
                                             bool require_16b_ga = false);
 
+/// Activate per-device Interrupt Remapping on one AMD-Vi unit + caller-supplied
+/// Device Table and `AmdViIntrRemapTable` storage:
+///   1. Checks `AmdViInterruptRemapReady` (fails closed with `Unsupported` and
+///      ZERO DTE / command-ring writes when unsupported).
+///   2. Initializes `out_table`, programs `dte_table[device_id]` Qword 2
+///      (`IV`/`IntTabLen`/`IntTableRootPtr`/`IntCtl=Remap`), preserving DMA
+///      translation Qwords 0/1.
+///   3. Enqueues `INVALIDATE_DEVTAB_ENTRY` + `INVALIDATE_INTERRUPT_TABLE` +
+///      `COMPLETION_WAIT` on `info`'s Command Buffer ring.
+::duetos::core::Result<void> AmdViEnableIntrRemapForDeviceWithOps(AmdViIommuInfo& info, amdvi::AmdViDte* dte_table,
+                                                                  u32 dte_entries, u16 device_id, void* irt_virt,
+                                                                  u64 irt_phys, u32 num_entries, bool use_16b_ga,
+                                                                  bool require_x2apic, AmdViIntrRemapTable* out_table,
+                                                                  bool wait_hw_ready = true);
+
+/// Allocate/initialize a per-device `AmdViIntrRemapTable`, program its DTE
+/// (`IV`/`IntTabLen`/`IntTableRootPtr`), issue `INVALIDATE_DEVTAB_ENTRY` +
+/// `INVALIDATE_INTERRUPT_TABLE` + `COMPLETION_WAIT`, and attach it to the
+/// unified facade. Strictly fail-closed when IR is unsupported.
+::duetos::core::Result<void> AmdViEnableIntrRemapForDevice(u16 device_id, u32 num_entries = kAmdViDefaultIrteEntries,
+                                                           bool wait_hw_ready = true);
+
+/// Boot-time AMD-Vi Interrupt Remapping activation (`iommu=intremap` opt-in).
+/// Strictly fail-closed with `ErrorCode::Unsupported` when IR is unsupported.
+::duetos::core::Result<void> AmdViEnableIntrRemapAtBoot(bool wait_hw_ready = true);
+
+/// True iff live AMD-Vi Interrupt Remapping has been activated.
+bool AmdViIntrRemapActive();
+
+/// Inspect live per-device AMD-Vi Interrupt Remapping tables created by
+/// `AmdViEnableIntrRemapForDevice` / `AmdViEnableIntrRemapAtBoot`.
+u32 AmdViLiveIntrRemapTableCount();
+AmdViIntrRemapTable* AmdViLiveIntrRemapTableAt(u32 index);
+
 /// Match an IOAPIC or HPET handle against decoded IVHD SpecialDevice entries.
 [[nodiscard]] bool AmdViMatchSpecialDeviceId(const IvrsSpecialDevice* devices, u32 count,
                                              IvrsSpecialDeviceVariety variety, u8 handle, u16* out_source_devid);
@@ -399,6 +435,7 @@ void AmdViSelfTest();
 #if defined(DUETOS_HOST_TEST)
 void AmdViResetForHostTest();
 bool AmdViRegisterFakeIommuForHostTest(const AmdViIommuInfo& info);
+void AmdViAttachHostDteTableForHostTest(amdvi::AmdViDte* dte_table, u32 dte_entries);
 #endif
 
 } // namespace duetos::drivers::iommu

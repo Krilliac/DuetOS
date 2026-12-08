@@ -398,7 +398,7 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     ++ap->m4_received_ok;
     ap->state = FakeApState::GotM4_Done;
     diag::RecordOk(diag::Layer::Diag, "fakeap-handshake-done", 0, 0, 0);
-    (void)ZeroBytes; // silence unused
+    (void)&ZeroBytes; // silence unused
     return ::duetos::core::Result<void>{};
 }
 

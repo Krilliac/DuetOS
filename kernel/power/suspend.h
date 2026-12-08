@@ -193,10 +193,57 @@ bool PowerS0ixRegisterDevice(const char* name, S0ixDeviceVerdict (*quiesce)(void
 /// Register a permanent S0ix veto naming the blocking driver and reason.
 bool PowerS0ixVeto(const char* name, const char* reason);
 
+/// Request descriptor for structured S0ix Modern Standby entry.
+struct S0ixEnterRequest
+{
+    u32 idle_budget_ms = 0u;
+    u32 wake_mask = kS0ixUseConfiguredWakeMask;
+    const S0ixPlatformHooks* hooks = nullptr;
+};
+
+/// Result of mode-aware system suspend dispatch (`PowerSuspendSystem`).
+struct PowerSuspendDispatchResult
+{
+    SuspendMode mode = SuspendMode::Unsupported;
+    bool used_s0ix = false;
+    SuspendOutcome s3_outcome = SuspendOutcome::NoAcpiSleepState;
+    S0ixOutcome s0ix_outcome = S0ixOutcome::Unsupported;
+    bool succeeded = false;
+};
+
 /// Enter S0ix Modern Standby (`Active -> ScreenOff -> Lps0Entry -> DeepIdle ->
 /// Lps0Exit -> Active`) when FADT advertises `LOW_POWER_S0_IDLE_CAPABLE`.
-/// Leaves existing S3 `PowerSuspendToRam()` semantics completely untouched.
-S0ixOutcome PowerEnterS0ix(u32 wake_mask = kS0ixUseConfiguredWakeMask, const S0ixPlatformHooks* hooks = nullptr);
+/// Checks `PowerSuspendModeProbe()`, honors `PowerSuspendVeto` and
+/// `PowerSuspendRegister` `prepare` refusals (rolling back in reverse order),
+/// and runs `resume` callbacks in reverse order on exit. Leaves existing S3
+/// `PowerSuspendToRam()` semantics completely untouched.
+S0ixOutcome PowerEnterS0ix(u32 wake_mask = kS0ixUseConfiguredWakeMask, const S0ixPlatformHooks* hooks = nullptr,
+                           u32 idle_budget_ms = 0u);
+
+/// Budgeted S0ix Modern Standby entry/exit flow taking an explicit idle budget
+/// in milliseconds as its leading argument.
+S0ixOutcome PowerEnterS0ixBudgeted(u32 idle_budget_ms, u32 wake_mask = kS0ixUseConfiguredWakeMask,
+                                   const S0ixPlatformHooks* hooks = nullptr);
+
+/// Structured overload of `PowerEnterS0ix` accepting `S0ixEnterRequest`.
+S0ixOutcome PowerEnterS0ix(const S0ixEnterRequest& req);
+
+/// Mode-aware system suspend dispatcher: queries `PowerSuspendModeProbe()` and
+/// routes `SuspendMode::S3` -> `PowerSuspendToRam()` or `SuspendMode::S0ixReady`
+/// -> `PowerEnterS0ixBudgeted()`. Never weakens the S3 refusal contract by
+/// silently falling back across a refusal.
+PowerSuspendDispatchResult PowerSuspendSystem(u32 s0ix_idle_budget_ms = 0u,
+                                              u32 s0ix_wake_mask = kS0ixUseConfiguredWakeMask,
+                                              const S0ixPlatformHooks* s0ix_hooks = nullptr);
+
+/// Read-only inspection helpers for diagnostics and shell reporting.
+u32 PowerSuspendParticipantCount();
+u32 PowerSuspendVetoCount();
+const char* PowerSuspendVetoNameAt(u32 idx);
+const char* PowerSuspendVetoReasonAt(u32 idx);
+u32 PowerS0ixWakeMask();
+u32 PowerS0ixDeviceCount();
+u32 PowerS0ixVetoCount();
 
 /// Log the participant + veto lists (one line each, Info level).
 void PowerSuspendReport();

@@ -254,13 +254,11 @@ i64 DoRtSigprocmask(u64 how, u64 user_set, u64 user_oldset, u64 sigsetsize)
     return 0;
 }
 
-// Linux: sigaltstack(ss, old_ss). Stub — no signal delivery so
-// no alt-stack semantics are observable. Returns 0.
-i64 DoSigaltstack(u64 ss, u64 old_ss)
+// Linux: sigaltstack(ss, old_ss). Delegates to signal_deliver.cpp's bounded
+// per-(pid, tid) sigaltstack table (SS_ONSTACK / SS_DISABLE / SS_AUTODISARM).
+i64 DoSigaltstack(u64 ss, u64 old_ss, u64 current_rsp)
 {
-    (void)ss;
-    (void)old_ss;
-    return 0;
+    return LinuxSignalDoSigaltstack(ss, old_ss, current_rsp);
 }
 
 // Linux: rt_sigreturn. Called by the user-mode trampoline (sa_restorer)

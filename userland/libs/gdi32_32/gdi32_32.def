@@ -68,3 +68,9 @@ EXPORTS
     FillRgn
     SetViewportOrgEx
     OffsetViewportOrgEx
+    SetDCBrushColor
+    GetDCBrushColor
+    SetROP2
+    GetROP2
+    StretchDIBits
+    SetDIBitsToDevice

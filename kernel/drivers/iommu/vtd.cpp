@@ -7,7 +7,10 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/iommu/dmar.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/iommu/vtd_paging.h"
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
 #include "mm/paging.h"
 #include "sync/spinlock.h"
 #else
@@ -28,6 +31,26 @@ constexpr u8 kVtdIotlbDomainOnlyOrder = 0xFFu;
 constinit VtdIommuInfo g_iommus[kMaxIommus]{};
 constinit u32 g_iommu_count = 0;
 constinit bool g_initialized = false;
+
+struct VtdQiRingState
+{
+    u64 iq_phys = 0;
+    VtdQiDescriptor* iq_virt = nullptr;
+    u64 status_phys = 0;
+    volatile u32* status_virt = nullptr;
+};
+
+constinit VtdIntrRemapTable g_live_vtd_ir_table{};
+constinit VtdQiRingState g_vtd_qi_rings[kMaxIommus]{};
+constinit bool g_vtd_ir_active = false;
+
+#if defined(DUETOS_HOST_TEST)
+constexpr u64 kHostVtdIrtFakePhys = 0x0000000024000000ULL;
+constexpr u64 kHostVtdQiBaseFakePhys = 0x0000000024100000ULL;
+alignas(4096) VtdIrte g_host_vtd_irt_storage[kVtdDefaultIrteEntries]{};
+alignas(4096) VtdQiDescriptor g_host_vtd_qi_storage[kMaxIommus][kVtdQiRingEntries]{};
+alignas(64) u32 g_host_vtd_qi_status[kMaxIommus]{};
+#endif
 
 // Fault-IRQ telemetry (updated lock-free from VtdHandleFaultIrq).
 constinit u64 g_fault_irq_count = 0;
@@ -116,6 +139,24 @@ inline void WriteReg64(void* base, u32 offset, u64 value)
 {
     *reinterpret_cast<volatile u64*>(reinterpret_cast<u8*>(base) + offset) = value;
 }
+
+inline void MemoryFence()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+    asm volatile("mfence" ::: "memory");
+#endif
+}
+
+#if !defined(DUETOS_HOST_TEST)
+void ZeroPage4K(u64 phys)
+{
+    auto* p = static_cast<volatile u64*>(mm::PhysToVirt(phys));
+    for (u32 idx = 0u; idx < 512u; ++idx)
+        p[idx] = 0ULL;
+}
+#endif
 
 // Spin until ReadReg32(mmio, offset) & mask == expected, bounded
 // by `iter_cap`. The spec recommends ~1 ms for SRTP/TES status
@@ -751,6 +792,299 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
     return {};
+}
+
+::duetos::core::Result<void> VtdProgramIntrRemapOnMmio(const VtdIommuInfo& info, const VtdIntrRemapHwConfig& cfg,
+                                                       bool wait_hw_ready)
+{
+    using namespace vtd;
+
+    // 0. Fail closed with ZERO MMIO writes if ECAP.IR or ECAP.QI is absent,
+    //    or if x2APIC EIME is requested without ECAP.EIM.
+    if (!info.intr_remap || !info.queued_invalidation)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (cfg.enable_x2apic_eime && !info.extended_intr_mode)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr || cfg.iq_virt == nullptr || cfg.iq_phys == 0ULL || (cfg.iq_phys & 0xFFFULL) != 0ULL ||
+        cfg.iq_phys >= (1ULL << 52))
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+    if (cfg.qi_status_virt != nullptr &&
+        (cfg.qi_status_phys == 0ULL || (cfg.qi_status_phys & 0x3ULL) != 0ULL || cfg.qi_status_phys >= (1ULL << 52)))
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    auto irta_r = VtdComputeIrtaReg(cfg.irt_phys, cfg.irt_entries, cfg.enable_x2apic_eime);
+    if (!irta_r.has_value())
+        return ::duetos::core::Err{irta_r.error()};
+
+    // Track sticky GCMD bits we assert so passive fake-MMIO tests without an
+    // async hardware responder still observe preserved TE|QIE|IRE|CFI bits.
+    u32 known_sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
+
+    // 1. Program IRTA_REG and assert GCMD.SIRTP; poll GSTS.IRTPS (bounded).
+    WriteReg64(mmio, kVtdRegIrta, irta_r.value());
+    WriteReg32(mmio, kRegGcmd, known_sticky | kGcmdSirtp);
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsIrtps, kGstsIrtps))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+
+    // 2. Ensure Queued Invalidation (QI) is enabled on our 4 KiB 256-entry ring.
+    const u64 desired_iqa = (cfg.iq_phys & kVtdIqaPhysMask) | kVtdIqaQs4K;
+    const u32 gsts_qi = ReadReg32(mmio, kRegGsts);
+    const bool qi_already_on = (gsts_qi & kGstsQies) != 0u;
+    const bool qi_matches_ours =
+        qi_already_on && ((ReadReg64(mmio, kVtdRegIqa) & kVtdIqaPhysMask) == (desired_iqa & kVtdIqaPhysMask));
+
+    if (qi_already_on && !qi_matches_ours)
+    {
+        // BIOS pre-enabled QI on a foreign ring — disable QI before updating IQA_REG.
+        const u32 sticky_dis_qi = ((gsts_qi & kGcmdStickyMask) | known_sticky) & ~kGcmdQie;
+        WriteReg32(mmio, kRegGcmd, sticky_dis_qi);
+        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsQies, 0u))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+        known_sticky &= ~kGcmdQie;
+    }
+
+    if (!qi_matches_ours)
+    {
+        WriteReg64(mmio, kVtdRegIqt, 0ULL);
+        WriteReg64(mmio, kVtdRegIqa, desired_iqa);
+        const u32 sticky_qie = (ReadReg32(mmio, kRegGsts) & kGcmdStickyMask) | known_sticky;
+        WriteReg32(mmio, kRegGcmd, sticky_qie | kGcmdQie);
+        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsQies, kGstsQies))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+        known_sticky |= kGcmdQie;
+    }
+
+    // 3. Issue a global IEC invalidation (+ Invalidation Wait descriptor) via QI.
+    if ((ReadReg32(mmio, kRegFsts) & kFstsIqe) != 0u)
+    {
+        WriteReg32(mmio, kRegFsts, kFstsIqe);
+    }
+
+    u32 tail = static_cast<u32>(ReadReg64(mmio, kVtdRegIqt) & kVtdIqPtrMask) & (kVtdQiRingBytes - 1u);
+    const u32 iec_slot = tail / 16u;
+    cfg.iq_virt[iec_slot] = VtdMakeIecInvalidateDesc(/*global=*/true, 0u, 0u);
+    tail = (tail + 16u) & (kVtdQiRingBytes - 1u);
+
+    const bool use_wait_sw = (cfg.qi_status_virt != nullptr && cfg.qi_status_phys != 0ULL);
+    if (use_wait_sw)
+    {
+        *cfg.qi_status_virt = 0u;
+        const u32 wait_slot = tail / 16u;
+        cfg.iq_virt[wait_slot] = VtdMakeQiWaitDesc(cfg.qi_status_phys, kVtdQiWaitMagic, /*status_write=*/true,
+                                                   /*interrupt_flag=*/false, /*fence=*/true);
+        tail = (tail + 16u) & (kVtdQiRingBytes - 1u);
+    }
+
+    MemoryFence();
+    WriteReg64(mmio, kVtdRegIqt, static_cast<u64>(tail));
+
+    if (wait_hw_ready)
+    {
+        bool completed = false;
+        for (u32 iter = 0u; iter < 100000u; ++iter)
+        {
+            if ((ReadReg32(mmio, kRegFsts) & kFstsIqe) != 0u)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+            const u64 iqh = ReadReg64(mmio, kVtdRegIqh) & kVtdIqPtrMask;
+            const bool head_done = (iqh == static_cast<u64>(tail));
+            const bool wait_done = !use_wait_sw || (*cfg.qi_status_virt == kVtdQiWaitMagic);
+            if (head_done && wait_done)
+            {
+                completed = true;
+                break;
+            }
+        }
+        if (!completed)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
+    // 4. Assert GCMD.IRE and poll GSTS.IRES (bounded).
+    const u32 sticky_ire = (ReadReg32(mmio, kRegGsts) & kGcmdStickyMask) | known_sticky;
+    WriteReg32(mmio, kRegGcmd, sticky_ire | kGcmdIre);
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsIres, kGstsIres))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    known_sticky |= kGcmdIre;
+
+    // 5. In xAPIC IR mode (EIME=0), optionally assert GCMD.CFI so unconverted
+    //    compatibility-format interrupts remain deliverable during boot.
+    //    Note: GCMD.IRE is already active in hardware (GSTS.IRES == 1 verified
+    //    above). Real VT-d silicon reflects GCMD.CFI in GSTS.CFIS immediately,
+    //    whereas some vIOMMUs (including QEMU intel-iommu) permit compat-format
+    //    interrupts in xAPIC mode without implementing GCMD.CFI/GSTS.CFIS.
+    //    Do a short bounded poll for CFIS but never report activation failure
+    //    once GSTS.IRES == 1 is already live (which would desync software state
+    //    from active hardware IR).
+    if (cfg.allow_compat_format && !cfg.enable_x2apic_eime)
+    {
+        constexpr u32 kCfiAckPollIters = 1024u;
+        const u32 sticky_cfi = (ReadReg32(mmio, kRegGsts) & kGcmdStickyMask) | known_sticky;
+        WriteReg32(mmio, kRegGcmd, sticky_cfi | kGcmdCfi);
+        if (wait_hw_ready)
+        {
+            (void)SpinUntilReg32(mmio, kRegGsts, kGstsCfis, kGstsCfis, kCfiAckPollIters);
+        }
+    }
+
+    return {};
+}
+
+::duetos::core::Result<void> VtdEnableIntrRemapAll(bool wait_hw_ready)
+{
+    if (!VtdAvailable())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+
+#if !defined(DUETOS_HOST_TEST)
+    const u8 dmar_flags = DmarPresent() ? DmarHeaderFlags() : 0u;
+#else
+    const u8 dmar_flags = kVtdDmarFlagIntrRemap;
+#endif
+
+    // Validate IR + QI capability on EVERY discovered VT-d unit BEFORE allocating
+    // or writing any hardware register (strictly fail-closed on ECAP.IR == 0).
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!VtdInterruptRemapReady(g_iommus[i], dmar_flags, /*require_x2apic=*/false))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        if (g_iommus[i].register_mmio == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+
+    // Allocate & initialize the shared 4 KiB 256-entry Interrupt Remapping Table.
+    if (!g_live_vtd_ir_table.Initialized())
+    {
+#if !defined(DUETOS_HOST_TEST)
+        auto irt_r = mm::AllocateFrame();
+        if (!irt_r)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        const u64 irt_phys = irt_r.value();
+        ZeroPage4K(irt_phys);
+        auto* irt_virt = static_cast<VtdIrte*>(mm::PhysToVirt(irt_phys));
+        auto init_r = g_live_vtd_ir_table.Init(irt_virt, irt_phys, kVtdDefaultIrteEntries, /*x2apic_eime=*/false);
+        if (!init_r.has_value())
+        {
+            mm::FreeFrame(irt_phys);
+            return init_r;
+        }
+#else
+        auto init_r = g_live_vtd_ir_table.Init(g_host_vtd_irt_storage, kHostVtdIrtFakePhys, kVtdDefaultIrteEntries,
+                                               /*x2apic_eime=*/false);
+        if (!init_r.has_value())
+            return init_r;
+#endif
+    }
+
+    // Pre-allocate all per-unit QI ring + status frames BEFORE programming any
+    // hardware register so an OOM on unit i >= 1 cannot leave units 0..i-1 live.
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        VtdQiRingState& ring = g_vtd_qi_rings[i];
+        if (ring.iq_virt == nullptr)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            auto iq_r = mm::AllocateFrame();
+            if (!iq_r)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+            auto st_r = mm::AllocateFrame();
+            if (!st_r)
+            {
+                mm::FreeFrame(iq_r.value());
+                return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+            }
+            ZeroPage4K(iq_r.value());
+            ZeroPage4K(st_r.value());
+            ring.iq_phys = iq_r.value();
+            ring.iq_virt = static_cast<VtdQiDescriptor*>(mm::PhysToVirt(iq_r.value()));
+            ring.status_phys = st_r.value();
+            ring.status_virt = static_cast<volatile u32*>(mm::PhysToVirt(st_r.value()));
+#else
+            for (u32 slot = 0u; slot < kVtdQiRingEntries; ++slot)
+                g_host_vtd_qi_storage[i][slot] = VtdQiDescriptor{};
+            g_host_vtd_qi_status[i] = 0u;
+            ring.iq_phys = kHostVtdQiBaseFakePhys + static_cast<u64>(i) * 0x2000ULL;
+            ring.iq_virt = g_host_vtd_qi_storage[i];
+            ring.status_phys = ring.iq_phys + 0x1000ULL;
+            ring.status_virt = &g_host_vtd_qi_status[i];
+#endif
+        }
+    }
+
+    bool all_cfi_acked = true;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        VtdQiRingState& ring = g_vtd_qi_rings[i];
+        VtdIntrRemapHwConfig hw_cfg{};
+        hw_cfg.irt_phys = g_live_vtd_ir_table.TablePhys();
+        hw_cfg.irt_entries = g_live_vtd_ir_table.Capacity();
+        hw_cfg.enable_x2apic_eime = g_live_vtd_ir_table.IsX2Apic();
+        hw_cfg.allow_compat_format = true;
+        hw_cfg.iq_phys = ring.iq_phys;
+        hw_cfg.iq_virt = ring.iq_virt;
+        hw_cfg.qi_status_phys = ring.status_phys;
+        hw_cfg.qi_status_virt = ring.status_virt;
+
+        auto prog_r = VtdProgramIntrRemapOnMmio(g_iommus[i], hw_cfg, wait_hw_ready);
+        if (!prog_r.has_value())
+        {
+            // Roll back any earlier units so multi-DRHD activation is all-or-nothing.
+            for (u32 prev = 0u; prev < i; ++prev)
+            {
+                void* prev_mmio = g_iommus[prev].register_mmio;
+                if (prev_mmio != nullptr)
+                {
+                    const u32 prev_sticky = ReadReg32(prev_mmio, vtd::kRegGsts) & vtd::kGcmdStickyMask;
+                    WriteReg32(prev_mmio, vtd::kRegGcmd, prev_sticky & ~(vtd::kGcmdIre | vtd::kGcmdCfi));
+                    if (wait_hw_ready)
+                        (void)SpinUntilReg32(prev_mmio, vtd::kRegGsts, vtd::kGstsIres, 0u);
+                }
+            }
+#if !defined(DUETOS_HOST_TEST)
+            const u32 gsts = ReadReg32(g_iommus[i].register_mmio, vtd::kRegGsts);
+            const u32 fsts = ReadReg32(g_iommus[i].register_mmio, vtd::kRegFsts);
+            arch::SerialWrite("[vtd] iommu[");
+            SerialWriteDec(i);
+            arch::SerialWrite("] intremap FAILED gsts=");
+            SerialWriteHex64(gsts);
+            arch::SerialWrite(" fsts=");
+            SerialWriteHex64(fsts);
+            arch::SerialWrite("\n");
+#endif
+            return prog_r;
+        }
+        if ((ReadReg32(g_iommus[i].register_mmio, vtd::kRegGsts) & vtd::kGstsCfis) == 0u)
+            all_cfi_acked = false;
+    }
+
+    g_vtd_ir_active = true;
+#if !defined(DUETOS_HOST_TEST)
+    IommuAttachVtdIntrRemapTable(&g_live_vtd_ir_table);
+    arch::SerialWrite("[vtd] intremap enabled irta=");
+    SerialWriteHex64(g_live_vtd_ir_table.IrtaReg());
+    arch::SerialWrite(" entries=");
+    SerialWriteDec(g_live_vtd_ir_table.Capacity());
+    arch::SerialWrite(" units=");
+    SerialWriteDec(g_iommu_count);
+    arch::SerialWrite(" cfi=");
+    arch::SerialWrite(all_cfi_acked ? "acked\n" : "unacked\n");
+#else
+    (void)all_cfi_acked;
+#endif
+    return {};
+}
+
+bool VtdIntrRemapActive()
+{
+    return g_vtd_ir_active;
+}
+
+VtdIntrRemapTable* VtdLiveIntrRemapTable()
+{
+    return (g_vtd_ir_active && g_live_vtd_ir_table.Initialized()) ? &g_live_vtd_ir_table : nullptr;
 }
 
 u32 VtdEncodeRemappableMsiAddress(u16 handle, bool shv)
@@ -1392,6 +1726,17 @@ void VtdResetForHostTest()
     g_fault_irq_vector = kVtdFaultIrqVector;
     g_fault_irq_installed = false;
     g_fault_irq_armed = false;
+    g_live_vtd_ir_table.Reset();
+    for (u32 i = 0u; i < kMaxIommus; ++i)
+    {
+        g_vtd_qi_rings[i] = VtdQiRingState{};
+        g_host_vtd_qi_status[i] = 0u;
+        for (u32 j = 0u; j < kVtdQiRingEntries; ++j)
+            g_host_vtd_qi_storage[i][j] = VtdQiDescriptor{};
+    }
+    for (u32 i = 0u; i < kVtdDefaultIrteEntries; ++i)
+        g_host_vtd_irt_storage[i] = VtdIrte{};
+    g_vtd_ir_active = false;
 }
 
 bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info)

@@ -42,7 +42,8 @@
  *   - Grid & Tables: display:grid/inline-grid/table/table-row-group/
  *     table-header-group/table-footer-group/table-row/table-cell,
  *     grid-template-columns/grid-template-rows (px, %, em/rem, fr, auto,
- *     repeat(N, ...)).
+ *     repeat(N, ...)), grid-column-start/end, grid-row-start/end,
+ *     grid-column/grid-row shorthands.
  *   - Per-edge borders: border-{top,right,bottom,left}{,-width,-color,-style}.
  *   - A built-in User-Agent default stylesheet.
  *   - Cascade UA < author, specificity then source order, !important, inheritance.
@@ -223,6 +224,26 @@ struct GridTrack
 /// Upper bound on parsed grid tracks per axis (bounds repeat() expansion).
 inline constexpr u32 kMaxGridTracks = 64u;
 
+/// A CSS Grid line placement value (`grid-column-start`, `grid-column-end`,
+/// `grid-row-start`, `grid-row-end`): `auto`, a 1-based non-zero grid line
+/// index (positive from start, negative from end of explicit grid), or
+/// `span <positive-integer>`.
+enum class GridLineKind : u8
+{
+    Auto,
+    Line,
+    Span,
+};
+
+struct GridLine
+{
+    GridLineKind kind = GridLineKind::Auto;
+    i32 value = 0; // non-zero line index (Line) or positive track span count (Span)
+
+    static constexpr GridLine AutoVal() { return GridLine{GridLineKind::Auto, 0}; }
+    constexpr bool IsAuto() const { return kind == GridLineKind::Auto; }
+};
+
 /// Fixed-point scale for `flex-grow` and `flex-shrink` factors (1000 == 1.0).
 /// Keeps layout strictly integer/fixed-point (no FPU/SSE in kernel code).
 inline constexpr u32 kFlexFactorScale = 1000u;
@@ -368,6 +389,12 @@ struct ComputedStyle
     Border borderBottom{};
     Border borderLeft{};
     bool hasPerEdgeBorder = false;
+
+    // --- Wave 25 additions (all non-inherited, default-initialized) ---
+    GridLine gridColumnStart = GridLine::AutoVal();
+    GridLine gridColumnEnd = GridLine::AutoVal();
+    GridLine gridRowStart = GridLine::AutoVal();
+    GridLine gridRowEnd = GridLine::AutoVal();
 };
 
 // ---------------------------------------------------------------------
@@ -579,6 +606,10 @@ bool ParseFlexFactor(const char* s, u32& out);
 /// Writes up to `cap` tracks into `out` and sets `countOut`. Returns true iff
 /// valid.
 bool ParseGridTrackList(const char* s, GridTrack* out, u32 cap, u32& countOut);
+
+/// Parse a CSS Grid line placement value (`auto`, `<non-zero-integer>`, or
+/// `span [<positive-integer>]`) into `out`. Returns true iff valid.
+bool ParseGridLine(const char* s, GridLine& out);
 
 /// Parse a single complex CSS selector (`sel`..`sel+len`) into an
 /// arena-allocated right-anchored `SimpleSelector` chain, or nullptr if

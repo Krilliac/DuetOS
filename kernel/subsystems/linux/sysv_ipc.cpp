@@ -24,6 +24,7 @@
  * Sub-GAPs documented inline.
  */
 
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
@@ -67,8 +68,14 @@ constexpr u64 kIpcRmid = 0;
 constexpr u64 kIpcSet = 1;
 constexpr u64 kIpcStat = 2;
 constexpr u64 kIpcInfo = 3;
+constexpr u64 kIpc64 = 0x100;
 constexpr u64 kSemGetval = 12;
 constexpr u64 kSemSetval = 16;
+
+i64 CurrentUnixSeconds()
+{
+    return static_cast<i64>(NowNs() / 1'000'000'000ULL);
+}
 
 // Linux page size
 constexpr u64 kPage = 4096ull;
@@ -89,6 +96,15 @@ struct ShmSegment
     // process's segment. Keyed segments (key != 0) stay shareable by design.
     u64 owner_pid;
     u64 size_bytes;
+    u32 uid;
+    u32 gid;
+    u32 cuid;
+    u32 cgid;
+    u32 mode;
+    i32 lpid;
+    i64 atime;
+    i64 dtime;
+    i64 ctime;
     mm::PhysAddr* frames; // KMalloc'd page_count entries
 };
 
@@ -105,13 +121,19 @@ struct SemSet
     u8 _pad[2];
     i32 key;
     u32 nsems;
-    u32 _pad2;
+    u32 uid;
+    u32 gid;
+    u32 cuid;
+    u32 cgid;
+    u32 mode;
     u64 incarnation;
     u64 wait_sequence;
     // Creating process. Only the owner (or a kCapDebug holder) may
     // RMID / SETVAL the set, so a co-resident ELF cannot use a discovered
     // semid to destroy or poison another process's semaphores.
     u64 owner_pid;
+    i64 otime;
+    i64 ctime;
     Semaphore sems[kSemPerSet];
 };
 
@@ -336,13 +358,14 @@ i64 ShmValidateAttachIngress(u32 slot, u64 expected_incarnation, u64 requester_p
     return result;
 }
 
-i64 ShmAlloc(i32 key, u64 size, u64 owner_pid)
+i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, u32 mode)
 {
     if (size == 0 || size > static_cast<u64>(kShmMaxPages) * kPage)
         return -1;
     const u64 page_count = (size + kPage - 1) / kPage;
     if (page_count == 0 || page_count > kShmMaxPages)
         return -1;
+    const i64 now_sec = CurrentUnixSeconds();
 
     u32 slot = kShmPoolCap;
     sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_shm_lock);
@@ -372,6 +395,15 @@ i64 ShmAlloc(i32 key, u64 size, u64 owner_pid)
         segment.owner_pid = owner_pid;
         segment.page_count = static_cast<u32>(page_count);
         segment.size_bytes = size;
+        segment.uid = 0;
+        segment.gid = 0;
+        segment.cuid = 0;
+        segment.cgid = 0;
+        segment.mode = mode & kLinuxIpcModeMask;
+        segment.lpid = 0;
+        segment.atime = 0;
+        segment.dtime = 0;
+        segment.ctime = now_sec;
         slot = i;
         break;
     }
@@ -499,7 +531,7 @@ i64 DoShmget(u64 key, u64 size, u64 shmflg)
         if (size == 0 || size > static_cast<u64>(kShmMaxPages) * kPage)
             return kEINVAL;
 
-        const i64 id = ShmAlloc(ikey, size, process->pid);
+        const i64 id = ShmAlloc(ikey, size, process->pid, static_cast<u32>(shmflg & kLinuxIpcModeMask));
         if (id == kShmAllocBusy)
         {
             sched::SchedYield();
@@ -583,7 +615,15 @@ i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg)
     mm::PhysAddr* const frames = seg.frames;
     const u32 pages = seg.page_count;
     ++seg.refcount;
+    seg.lpid = static_cast<i32>(p->pid);
     sync::SpinLockRelease(g_shm_lock, lock_flags);
+    {
+        const i64 now_sec = CurrentUnixSeconds();
+        const sync::IrqFlags ts_flags = sync::SpinLockAcquire(g_shm_lock);
+        if (seg.in_use && seg.incarnation == decoded.generation)
+            seg.atime = now_sec;
+        sync::SpinLockRelease(g_shm_lock, ts_flags);
+    }
 
     // Check the VA range against the pinned page count. A page past
     // the user half would trip AddressSpaceMapBorrowedRange's
@@ -691,6 +731,16 @@ i64 DoShmdt(u64 shmaddr)
 
     // Only after the PTEs and ledger row are gone may the attach reference
     // release the frame vector.
+    {
+        const i64 now_sec = CurrentUnixSeconds();
+        const sync::IrqFlags ts_flags = sync::SpinLockAcquire(g_shm_lock);
+        if (seg.in_use && seg.incarnation == decoded.generation)
+        {
+            seg.dtime = now_sec;
+            seg.lpid = static_cast<i32>(p->pid);
+        }
+        sync::SpinLockRelease(g_shm_lock, ts_flags);
+    }
     const bool dropped = ShmDropReference(idx, decoded.generation);
     KASSERT(dropped, "linux/shm", "successful detach lost segment reference");
     return 0;
@@ -759,10 +809,10 @@ void LinuxShmDrainProcess(core::Process* p)
 
 i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf)
 {
-    (void)user_buf; // shmid_ds copy-out / copy-in deferred; sub-GAP
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return -22;
+    cmd &= ~kIpc64;
     if (cmd == kIpcInfo)
     {
         // Linux treats shmid as an ignored nonnegative int for IPC_INFO and
@@ -813,10 +863,52 @@ i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf)
         ShmReleaseRetiredFrames(retired);
         return 0;
     }
-    if (cmd == kIpcStat || cmd == kIpcSet)
+    if (cmd == kIpcStat)
+    {
+        if (seg.key == 0 && !is_owner)
+        {
+            sync::SpinLockRelease(g_shm_lock, lock_flags);
+            return kEACCES;
+        }
+        if (user_buf == 0)
+        {
+            sync::SpinLockRelease(g_shm_lock, lock_flags);
+            return kEFAULT;
+        }
+        const u64 nattch = (!seg.marked_destroy && seg.refcount > 0) ? (seg.refcount - 1u) : seg.refcount;
+        LinuxShmid64Ds ds{};
+        LinuxFillShmid64Ds(&ds, seg.key, seg.uid, seg.gid, seg.cuid, seg.cgid, seg.mode,
+                           static_cast<u16>(seg.incarnation & 0xFFFFu), seg.size_bytes, seg.atime, seg.dtime, seg.ctime,
+                           static_cast<i32>(seg.owner_pid), seg.lpid, nattch);
+        sync::SpinLockRelease(g_shm_lock, lock_flags);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &ds, sizeof(ds)))
+            return kEFAULT;
+        return 0;
+    }
+    if (cmd == kIpcSet)
     {
         sync::SpinLockRelease(g_shm_lock, lock_flags);
-        return 0; // accept-as-noop; struct copy is sub-GAP
+        if (user_buf == 0)
+            return kEFAULT;
+        LinuxShmid64Ds in_ds{};
+        if (!mm::CopyFromUser(&in_ds, reinterpret_cast<const void*>(user_buf), sizeof(in_ds)))
+            return kEFAULT;
+        const i64 now_sec = CurrentUnixSeconds();
+        lock_flags = sync::SpinLockAcquire(g_shm_lock);
+        if (!seg.in_use || seg.initializing || seg.marked_destroy || seg.incarnation != decoded.generation)
+        {
+            sync::SpinLockRelease(g_shm_lock, lock_flags);
+            return kEIDRM;
+        }
+        if (!((seg.owner_pid == p->pid) || has_debug))
+        {
+            sync::SpinLockRelease(g_shm_lock, lock_flags);
+            return kEPERM;
+        }
+        LinuxApplyIpcPermSet(&seg.uid, &seg.gid, &seg.mode, in_ds.shm_perm);
+        seg.ctime = now_sec;
+        sync::SpinLockRelease(g_shm_lock, lock_flags);
+        return 0;
     }
     sync::SpinLockRelease(g_shm_lock, lock_flags);
     return -22;
@@ -936,7 +1028,7 @@ i32 SemFindByKeyLocked(i32 key)
     return -1;
 }
 
-i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid)
+i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid, u32 mode, i64 now_sec)
 {
     if (nsems == 0 || nsems > kSemPerSet)
         return -1;
@@ -950,7 +1042,14 @@ i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid)
         s.marked_destroy = false;
         s.key = key;
         s.nsems = nsems;
+        s.uid = 0;
+        s.gid = 0;
+        s.cuid = 0;
+        s.cgid = 0;
+        s.mode = mode & kLinuxIpcModeMask;
         s.owner_pid = owner_pid;
+        s.otime = 0;
+        s.ctime = now_sec;
         for (u32 j = 0; j < kSemPerSet; ++j)
             s.sems[j].value = 0;
         // WaitQueue links are persistent static-slot state. At a saturated
@@ -973,6 +1072,7 @@ i64 DoSemget(u64 key, u64 nsems, u64 semflg)
     const i32 ikey = static_cast<i32>(key);
     const bool create = (semflg & kIpcCreat) != 0;
     const bool excl = (semflg & kIpcExcl) != 0;
+    const i64 now_sec = CurrentUnixSeconds();
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
     if (ikey != 0)
     {
@@ -1006,7 +1106,8 @@ i64 DoSemget(u64 key, u64 nsems, u64 semflg)
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
     }
-    const i32 idx = SemAllocLocked(ikey, static_cast<u32>(nsems), p->pid);
+    const i32 idx =
+        SemAllocLocked(ikey, static_cast<u32>(nsems), p->pid, static_cast<u32>(semflg & kLinuxIpcModeMask), now_sec);
     u32 id = 0;
     if (idx >= 0)
     {
@@ -1145,6 +1246,7 @@ i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, c
 
     while (true)
     {
+        const i64 now_sec = CurrentUnixSeconds();
         auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
         if (!s.in_use || s.marked_destroy || s.incarnation != expected_incarnation)
         {
@@ -1162,6 +1264,7 @@ i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, c
         const SemApplyResult apply = SemTryApplyLocked(s, ops, nops, &block_idx, &block_nowait);
         if (apply == SemApplyResult::Applied)
         {
+            s.otime = now_sec;
             SemPublishMutationLocked(s, ops, nops, lock_flags);
             return 0;
         }
@@ -1266,8 +1369,10 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEINVAL;
+    cmd &= ~kIpc64;
     const u32 idx = decoded.index;
     const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    const i64 now_sec = CurrentUnixSeconds();
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
     SemSet& s = g_sem_pool[idx];
     if (!s.in_use || s.incarnation != decoded.generation)
@@ -1332,15 +1437,51 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
             return kERANGE;
         }
         s.sems[semnum].value = static_cast<i32>(arg);
+        s.ctime = now_sec;
         SemWaitSequencePublishLocked(&s.wait_sequence);
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         sched::WaitQueueWakeAll(&s.sems[semnum].wq);
         return 0;
     }
-    if (cmd == kIpcStat || cmd == kIpcSet)
+    if (cmd == kIpcStat)
+    {
+        if (arg == 0)
+        {
+            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            return kEFAULT;
+        }
+        LinuxSemid64Ds ds{};
+        LinuxFillSemid64Ds(&ds, s.key, s.uid, s.gid, s.cuid, s.cgid, s.mode, static_cast<u16>(s.incarnation & 0xFFFFu),
+                           s.otime, s.ctime, s.nsems);
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(arg), &ds, sizeof(ds)))
+            return kEFAULT;
+        return 0;
+    }
+    if (cmd == kIpcSet)
     {
         sync::SpinLockRelease(g_sem_lock, lock_flags);
-        return 0; // semid_ds copy-out deferred (sub-GAP)
+        if (arg == 0)
+            return kEFAULT;
+        LinuxSemid64Ds in_ds{};
+        if (!mm::CopyFromUser(&in_ds, reinterpret_cast<const void*>(arg), sizeof(in_ds)))
+            return kEFAULT;
+        const i64 set_sec = CurrentUnixSeconds();
+        lock_flags = sync::SpinLockAcquire(g_sem_lock);
+        if (!s.in_use || s.marked_destroy || s.incarnation != decoded.generation)
+        {
+            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            return kEIDRM;
+        }
+        if (!((s.owner_pid == p->pid) || has_debug))
+        {
+            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            return kEPERM;
+        }
+        LinuxApplyIpcPermSet(&s.uid, &s.gid, &s.mode, in_ds.sem_perm);
+        s.ctime = set_sec;
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        return 0;
     }
     sync::SpinLockRelease(g_sem_lock, lock_flags);
     return kEINVAL;

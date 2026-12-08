@@ -38,6 +38,253 @@ typedef struct
     INT left, top, right, bottom;
 } RECT;
 
+/* --- Wave 25 pure helpers (shared with host unit tests) ---------- */
+
+#define GDI32_R2_BLACK 1
+#define GDI32_R2_NOTMERGEPEN 2
+#define GDI32_R2_MASKNOTPEN 3
+#define GDI32_R2_NOTCOPYPEN 4
+#define GDI32_R2_MASKPENNOT 5
+#define GDI32_R2_NOT 6
+#define GDI32_R2_XORPEN 7
+#define GDI32_R2_NOTMASKPEN 8
+#define GDI32_R2_MASKPEN 9
+#define GDI32_R2_NOTXORPEN 10
+#define GDI32_R2_NOP 11
+#define GDI32_R2_MERGENOTPEN 12
+#define GDI32_R2_COPYPEN 13
+#define GDI32_R2_MERGEPENNOT 14
+#define GDI32_R2_MERGEPEN 15
+#define GDI32_R2_WHITE 16
+
+#define GDI32_STOCK_BASE 0xD000ULL
+#define GDI32_STOCK_WHITE_BRUSH (GDI32_STOCK_BASE + 0ULL)
+#define GDI32_STOCK_LTGRAY_BRUSH (GDI32_STOCK_BASE + 1ULL)
+#define GDI32_STOCK_GRAY_BRUSH (GDI32_STOCK_BASE + 2ULL)
+#define GDI32_STOCK_DKGRAY_BRUSH (GDI32_STOCK_BASE + 3ULL)
+#define GDI32_STOCK_BLACK_BRUSH (GDI32_STOCK_BASE + 4ULL)
+#define GDI32_STOCK_NULL_BRUSH (GDI32_STOCK_BASE + 5ULL)
+#define GDI32_STOCK_DC_BRUSH (GDI32_STOCK_BASE + 18ULL)
+
+/* Evaluate any of the 16 Win32 binary ROP2 modes over 24-bit COLORREF
+ * RGB channels (pen P against destination D). */
+static inline COLORREF gdi32_rop2_apply(INT rop2, COLORREF pen, COLORREF dst)
+{
+    const COLORREF p = pen & 0x00FFFFFFu;
+    const COLORREF d = dst & 0x00FFFFFFu;
+    switch (rop2)
+    {
+    case GDI32_R2_BLACK:
+        return 0x00000000u;
+    case GDI32_R2_NOTMERGEPEN:
+        return (~(d | p)) & 0x00FFFFFFu;
+    case GDI32_R2_MASKNOTPEN:
+        return (d & ~p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTCOPYPEN:
+        return (~p) & 0x00FFFFFFu;
+    case GDI32_R2_MASKPENNOT:
+        return (p & ~d) & 0x00FFFFFFu;
+    case GDI32_R2_NOT:
+        return (~d) & 0x00FFFFFFu;
+    case GDI32_R2_XORPEN:
+        return (d ^ p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTMASKPEN:
+        return (~(d & p)) & 0x00FFFFFFu;
+    case GDI32_R2_MASKPEN:
+        return (d & p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTXORPEN:
+        return (~(d ^ p)) & 0x00FFFFFFu;
+    case GDI32_R2_NOP:
+        return d;
+    case GDI32_R2_MERGENOTPEN:
+        return (d | ~p) & 0x00FFFFFFu;
+    case GDI32_R2_COPYPEN:
+        return p;
+    case GDI32_R2_MERGEPENNOT:
+        return (p | ~d) & 0x00FFFFFFu;
+    case GDI32_R2_MERGEPEN:
+        return (d | p) & 0x00FFFFFFu;
+    case GDI32_R2_WHITE:
+        return 0x00FFFFFFu;
+    default:
+        return p;
+    }
+}
+
+/* Resolve a GetStockObject brush sentinel (WHITE_BRUSH..NULL_BRUSH,
+ * DC_BRUSH) to its Win32 RGB COLORREF and null-brush flag. Returns 1 if
+ * `handle` is a stock brush, 0 otherwise. */
+static inline int gdi32_stock_brush_info(unsigned long long handle, COLORREF dc_brush_colour, COLORREF* out_colour,
+                                         int* out_is_null)
+{
+    COLORREF c = 0u;
+    int is_null = 0;
+    switch (handle)
+    {
+    case GDI32_STOCK_WHITE_BRUSH:
+        c = 0x00FFFFFFu;
+        break;
+    case GDI32_STOCK_LTGRAY_BRUSH:
+        c = 0x00C0C0C0u;
+        break;
+    case GDI32_STOCK_GRAY_BRUSH:
+        c = 0x00808080u;
+        break;
+    case GDI32_STOCK_DKGRAY_BRUSH:
+        c = 0x00404040u;
+        break;
+    case GDI32_STOCK_BLACK_BRUSH:
+        c = 0x00000000u;
+        break;
+    case GDI32_STOCK_NULL_BRUSH:
+        c = 0x00000000u;
+        is_null = 1;
+        break;
+    case GDI32_STOCK_DC_BRUSH:
+        c = dc_brush_colour & 0x00FFFFFFu;
+        break;
+    default:
+        return 0;
+    }
+    if (out_colour)
+        *out_colour = c;
+    if (out_is_null)
+        *out_is_null = is_null;
+    return 1;
+}
+
+/* Rows pad up to a 4-byte boundary. This is the calculation that
+ * gets written as `w * bpp / 8` and then shears every 24bpp image. */
+static inline unsigned gdi32_dib_stride(int w, unsigned bpp)
+{
+    if (w <= 0 || w > 0x07FFFFF0 || (bpp != 16u && bpp != 24u && bpp != 32u))
+        return 0u;
+    return (unsigned)((((unsigned long long)(unsigned)w * (unsigned long long)bpp + 31ULL) / 32ULL) * 4ULL);
+}
+
+/* DDB scanlines are WORD-aligned (2-byte boundary). */
+static inline unsigned gdi32_ddb_stride(int w, unsigned bpp)
+{
+    if (w <= 0 || w > 0x07FFFFF0 || (bpp != 16u && bpp != 24u && bpp != 32u))
+        return 0u;
+    return (unsigned)((((unsigned long long)(unsigned)w * (unsigned long long)bpp + 15ULL) / 16ULL) * 2ULL);
+}
+
+/* Row count, independent of origin. Rejects 0 and INT32_MIN safely. */
+static inline int gdi32_dib_rows(int h)
+{
+    if (h == 0 || h == (-2147483647 - 1))
+        return 0;
+    long long v = (long long)h;
+    return (int)(v < 0 ? -v : v);
+}
+
+/* Validate and clamp a partial DIB scanline band [start_scan, start_scan + scan_lines)
+ * against total image height `abs_h`. Returns 1 on valid non-empty band, 0 otherwise. */
+static inline int gdi32_dib_band_clamp(int abs_h, UINT start_scan, UINT scan_lines, UINT* out_start, UINT* out_lines)
+{
+    if (abs_h <= 0 || scan_lines == 0u || start_scan >= (UINT)abs_h)
+        return 0;
+    const UINT avail = (UINT)abs_h - start_scan;
+    const UINT clamped = (scan_lines > avail) ? avail : scan_lines;
+    if (out_start)
+        *out_start = start_scan;
+    if (out_lines)
+        *out_lines = clamped;
+    return 1;
+}
+
+/* Map a top-down image row `sy_rel` (0..abs_h-1) into the 0-based row offset
+ * within a DIB scanline band [band_start, band_start + band_lines).
+ * Returns 1 if `sy_rel` falls inside the supplied band, 0 otherwise. */
+static inline int gdi32_dib_band_row_index(int top_down, int abs_h, int sy_rel, UINT band_start, UINT band_lines,
+                                           UINT* out_band_row)
+{
+    if (abs_h <= 0 || sy_rel < 0 || sy_rel >= abs_h || band_lines == 0u)
+        return 0;
+    const UINT full_scan = top_down ? (UINT)sy_rel : (UINT)(abs_h - 1 - sy_rel);
+    if (full_scan < band_start || full_scan - band_start >= band_lines)
+        return 0;
+    if (out_band_row)
+        *out_band_row = full_scan - band_start;
+    return 1;
+}
+
+/* Unpack a single 24bpp BGR scanline into 32bpp BGRA (`0xFFRRGGBB` little-endian
+ * DWORDs) with explicit row-byte bounds check. Returns 1 on success, 0 on error. */
+static inline int gdi32_unpack_24bpp_row_to_bgra(const unsigned char* src_row, unsigned src_row_bytes, DWORD* dst_bgra,
+                                                 int width)
+{
+    if (!src_row || !dst_bgra || width <= 0 || width > 0x07FFFFF0)
+        return 0;
+    if (src_row_bytes < (unsigned)width * 3u)
+        return 0;
+    for (int x = 0; x < width; ++x)
+    {
+        const unsigned off = (unsigned)x * 3u;
+        dst_bgra[x] =
+            ((DWORD)src_row[off]) | ((DWORD)src_row[off + 1u] << 8) | ((DWORD)src_row[off + 2u] << 16) | 0xFF000000u;
+    }
+    return 1;
+}
+
+/* Unpack a top-down WORD-aligned 24bpp DDB into a top-down 32bpp BGRA buffer.
+ * Returns number of rows unpacked, or 0 on invalid dimensions. */
+static inline int gdi32_unpack_24bpp_ddb_to_bgra(const unsigned char* src_bits, int width, int height, DWORD* dst_bgra)
+{
+    if (!src_bits || !dst_bgra || width <= 0 || height <= 0)
+        return 0;
+    const unsigned stride = gdi32_ddb_stride(width, 24u);
+    if (stride == 0u)
+        return 0;
+    for (int y = 0; y < height; ++y)
+    {
+        const unsigned char* srow = src_bits + (unsigned long long)(unsigned)y * (unsigned long long)stride;
+        DWORD* drow = dst_bgra + (unsigned long long)(unsigned)y * (unsigned long long)(unsigned)width;
+        if (!gdi32_unpack_24bpp_row_to_bgra(srow, stride, drow, width))
+            return 0;
+    }
+    return height;
+}
+
+/* Unpack a full or partial scanline band of a 24bpp DWORD-aligned DIB (bottom-up
+ * if `height_signed > 0`, top-down if `height_signed < 0`) into a top-down 32bpp
+ * BGRA buffer covering `width * abs(height_signed)` pixels.
+ * Only rows belonging to [start_scan, start_scan + scan_lines) are written;
+ * returns the number of scanlines unpacked, or 0 on bounds/format failure. */
+#ifdef DUETOS_WAVE25_HOST_TEST
+static inline int gdi32_unpack_24bpp_dib_to_bgra(const unsigned char* src_bits, unsigned long long src_bytes, int width,
+                                                 int height_signed, UINT start_scan, UINT scan_lines, DWORD* dst_bgra,
+                                                 unsigned dst_cap_pixels)
+{
+    const int abs_h = gdi32_dib_rows(height_signed);
+    const unsigned stride = gdi32_dib_stride(width, 24u);
+    UINT band_start = 0u;
+    UINT band_lines = 0u;
+    if (!src_bits || !dst_bgra || abs_h <= 0 || stride == 0u)
+        return 0;
+    if (!gdi32_dib_band_clamp(abs_h, start_scan, scan_lines, &band_start, &band_lines))
+        return 0;
+    const unsigned long long need_src = (unsigned long long)stride * (unsigned long long)band_lines;
+    const unsigned long long need_px = (unsigned long long)(unsigned)width * (unsigned long long)(unsigned)abs_h;
+    if (src_bytes < need_src || (unsigned long long)dst_cap_pixels < need_px)
+        return 0;
+    const int top_down = (height_signed < 0) ? 1 : 0;
+    for (UINT k = 0u; k < band_lines; ++k)
+    {
+        const UINT full_scan = band_start + k;
+        const UINT dst_y = top_down ? full_scan : ((UINT)abs_h - 1u - full_scan);
+        const unsigned char* srow = src_bits + (unsigned long long)k * (unsigned long long)stride;
+        DWORD* drow = dst_bgra + (unsigned long long)dst_y * (unsigned long long)(unsigned)width;
+        if (!gdi32_unpack_24bpp_row_to_bgra(srow, stride, drow, width))
+            return 0;
+    }
+    return (int)band_lines;
+}
+#endif
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
 #define SYS_GDI_FILL_RECT 65
 #define SYS_GDI_TEXT_OUT 66
 #define SYS_GDI_RECTANGLE 67
@@ -159,30 +406,15 @@ static void gdi32_dc_release_pen(HDC dc);
  *
  * The kernel stores a per-DC rop2 for memory-DC drawing
  * (SYS_GDI_SET_ROP2); this user-side shadow answers GetROP2 and
- * drives the window-DC colour transform below. Module-global like
- * g_bk_mode — same single-DC-at-a-time limitation. */
-#define GDI32_R2_BLACK 1
-#define GDI32_R2_NOT 6
-#define GDI32_R2_XORPEN 7
-#define GDI32_R2_COPYPEN 13
-#define GDI32_R2_WHITE 16
-
+ * evaluates all 16 Win32 ROP2 modes (including R2_NOT and R2_XORPEN)
+ * against the DC's tracked background colour for window-DC drawing. */
+static COLORREF g_bk_color = 0x00FFFFFFu;       /* RGB white — GDI default */
+static COLORREF g_dc_brush_color = 0x00FFFFFFu; /* DC_BRUSH default */
 static INT g_rop2 = GDI32_R2_COPYPEN;
 
-/* Window-DC drawing goes through the compositor display list, which
- * carries a colour but no raster op — so the only ROP2 modes a
- * window DC can honour are the ones expressible as a colour:
- * R2_BLACK and R2_WHITE.
- * GAP: R2_NOT / R2_XORPEN on a window DC draw with the pen colour
- * (no destination read-back path) — memory-DC drawing honours them
- * in the kernel. */
 static COLORREF gdi32_rop2_colour(COLORREF c)
 {
-    if (g_rop2 == GDI32_R2_BLACK)
-        return 0x00000000;
-    if (g_rop2 == GDI32_R2_WHITE)
-        return 0x00FFFFFF;
-    return c;
+    return gdi32_rop2_apply(g_rop2, c, g_bk_color);
 }
 
 /* --- DC management --- */
@@ -478,15 +710,6 @@ static unsigned gdi32_rd16(const unsigned char* p)
     return (unsigned)p[0] | ((unsigned)p[1] << 8);
 }
 
-/* Rows pad up to a 4-byte boundary. This is the calculation that
- * gets written as `w * bpp / 8` and then shears every 24bpp image. */
-static unsigned gdi32_dib_stride(int w, unsigned bpp)
-{
-    if (w <= 0 || (bpp != 16 && bpp != 24 && bpp != 32))
-        return 0;
-    return (unsigned)((((long long)w * (long long)bpp + 31) / 32) * 4);
-}
-
 #define GDI32_BI_RGB 0u
 #define GDI32_BI_BITFIELDS 3u
 #define GDI32_DIB_FMT_RGB565 0x10000u
@@ -561,15 +784,6 @@ static int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* ou
     if (out_flags)
         *out_flags = flags;
     return 1;
-}
-
-/* Row count, independent of origin. h == INT_MIN is filtered by the
- * caller's header check (h == 0 is the only rejected magnitude, and
- * INT_MIN survives it) so negate in 64-bit. */
-static int gdi32_dib_rows(int h)
-{
-    long long v = (long long)h;
-    return (int)(v < 0 ? -v : v);
 }
 
 /* Upload `bits` into kernel bitmap `bmp`. Returns the number of
@@ -676,14 +890,10 @@ __declspec(dllexport) HBITMAP CreateCompatibleBitmap(HDC dc, INT w, INT h)
  * them, seed it with `bits`.
  *
  * Win32 CreateBitmap takes a DDB, whose scanlines are WORD-aligned
- * and top-down, not the DWORD-aligned bottom-up DIB layout. The
- * kernel transfer speaks DIB, so a top-down height is passed (a
- * negative value) and only the depths whose WORD and DWORD alignment
- * coincide are accepted.
- * GAP: 32bpp initial bits only; a 24bpp DDB's WORD-aligned rows do
- * not match the DIB stride the kernel assumes — revisit when a PE
- * ships one. A NULL `bits` (the common "give me a scratch surface"
- * call) works at any depth because nothing is read. */
+ * and top-down, not the DWORD-aligned bottom-up DIB layout. 32bpp
+ * DDBs push directly as top-down DIBs; 24bpp WORD-aligned DDB rows
+ * are unpacked cleanly into a temporary 32bpp BGRA buffer before
+ * upload. A NULL `bits` works at any depth because nothing is read. */
 __declspec(dllexport) HBITMAP CreateBitmap(INT w, INT h, UINT planes, UINT bits_per_pel, const void* bits)
 {
     HBITMAP bmp;
@@ -692,10 +902,29 @@ __declspec(dllexport) HBITMAP CreateBitmap(INT w, INT h, UINT planes, UINT bits_
     bmp = CreateCompatibleBitmap((HDC)0, w, h);
     if (!bmp)
         return (HBITMAP)0;
-    if (bits && bits_per_pel == 32)
+    if (bits && bits_per_pel == 32u)
     {
         /* Negative height: a DDB's first scanline is its top one. */
-        (void)gdi32_push_dibits(bmp, bits, w, -h, 32, 0u);
+        (void)gdi32_push_dibits(bmp, bits, w, -h, 32u, 0u);
+    }
+    else if (bits && bits_per_pel == 24u)
+    {
+        const unsigned long long need = (unsigned long long)(unsigned)w * (unsigned long long)(unsigned)h * 4ULL;
+        if (need > 0ULL && need <= 64ULL * 1024ULL * 1024ULL)
+        {
+            long long tmp =
+                gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)need, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                               (long long)GDI_PAGE_READWRITE, 0);
+            if (tmp != 0)
+            {
+                if (gdi32_unpack_24bpp_ddb_to_bgra((const unsigned char*)bits, w, h, (DWORD*)(unsigned long long)tmp) ==
+                    h)
+                {
+                    (void)gdi32_push_dibits(bmp, (const void*)(unsigned long long)tmp, w, -h, 32u, 0u);
+                }
+                (void)gdi32_syscall3(SYS_VIRTUAL_FREE, tmp, 0, (long long)GDI_MEM_RELEASE);
+            }
+        }
     }
     return bmp;
 }
@@ -812,54 +1041,102 @@ __declspec(dllexport) HBITMAP CreateDIBitmap(HDC dc, const void* header, DWORD i
     return bmp;
 }
 
-/* SetDIBits / GetDIBits — the explicit transfer pair.
- *
- * Both return the number of scanlines moved, which is what a caller
- * checks. `start` / `scans` (a partial-band transfer) are honoured
- * only in the degenerate whole-image case.
- * GAP: no partial scanline bands — a call with start != 0 or scans
- * short of the image height is refused rather than transferring the
- * wrong rows. Revisit when a PE streams a DIB in bands. */
+/* SetDIBits / GetDIBits — explicit full-image and partial scanline-band
+ * transfer pair. Both return the number of scanlines actually moved.
+ * Partial bands (start != 0 or scans < |biHeight|) stage through a
+ * temporary full-image DIB buffer so non-band rows are preserved intact
+ * and bounds are strictly clamped to |biHeight|. */
 __declspec(dllexport) INT SetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, const void* bits, const void* bi,
                                     UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0, fmt_flags = 0u;
+    unsigned bpp = 0u, fmt_flags = 0u;
+    UINT band_start = 0u, band_lines = 0u;
 
     (void)dc;
     (void)usage;
     if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
-    if (start != 0 || scans != (UINT)gdi32_dib_rows(h))
+    const int rows = gdi32_dib_rows(h);
+    if (!gdi32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
-    /* Report what actually moved, not what was asked for. */
-    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
+    if (band_start == 0u && band_lines == (UINT)rows)
+        return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
+
+    const unsigned stride = gdi32_dib_stride(w, bpp);
+    if (!stride)
+        return 0;
+    const unsigned long long full_bytes = (unsigned long long)stride * (unsigned long long)(unsigned)rows;
+    if (full_bytes == 0ULL || full_bytes > 64ULL * 1024ULL * 1024ULL)
+        return 0;
+    long long stage_addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)full_bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    if (!stage_addr)
+        return 0;
+    unsigned char* stage = (unsigned char*)(unsigned long long)stage_addr;
+    (void)gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, stage_addr, (long long)w, (long long)h,
+                         (long long)(bpp | fmt_flags), (long long)full_bytes);
+    const unsigned long long band_off = (unsigned long long)band_start * (unsigned long long)stride;
+    const unsigned long long band_bytes = (unsigned long long)band_lines * (unsigned long long)stride;
+    const unsigned char* src = (const unsigned char*)bits;
+    for (unsigned long long i = 0ULL; i < band_bytes; ++i)
+        stage[band_off + i] = src[i];
+    const int pushed = gdi32_push_dibits(bmp, stage, w, h, bpp, fmt_flags);
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, stage_addr, 0, (long long)GDI_MEM_RELEASE);
+    return (pushed > 0) ? (INT)band_lines : 0;
 }
 
 __declspec(dllexport) INT GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, void* bits, void* bi, UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0, fmt_flags = 0u, stride;
+    unsigned bpp = 0u, fmt_flags = 0u, stride;
     unsigned long long bytes;
     long long moved;
+    UINT band_start = 0u, band_lines = 0u;
 
     (void)dc;
     (void)usage;
     if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
+    const int rows = gdi32_dib_rows(h);
     /* Win32 contract: a NULL `bits` means "just fill in the header",
      * which our caller already supplied in full. Report the height. */
     if (!bits)
-        return gdi32_dib_rows(h);
-    if (start != 0 || scans != (UINT)gdi32_dib_rows(h))
+        return rows;
+    if (!gdi32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
     stride = gdi32_dib_stride(w, bpp);
     if (!stride)
         return 0;
-    bytes = (unsigned long long)stride * (unsigned long long)gdi32_dib_rows(h);
-    moved = gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, (long long)(unsigned long long)bits,
+    bytes = (unsigned long long)stride * (unsigned long long)(unsigned)rows;
+    if (band_start == 0u && band_lines == (UINT)rows)
+    {
+        moved =
+            gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, (long long)(unsigned long long)bits,
                            (long long)w, (long long)h, (long long)(bpp | fmt_flags), (long long)bytes);
-    return (INT)moved;
+        return (INT)moved;
+    }
+    if (bytes == 0ULL || bytes > 64ULL * 1024ULL * 1024ULL)
+        return 0;
+    long long stage_addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    if (!stage_addr)
+        return 0;
+    moved = gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, stage_addr, (long long)w,
+                           (long long)h, (long long)(bpp | fmt_flags), (long long)bytes);
+    if (moved > 0)
+    {
+        const unsigned char* stage = (const unsigned char*)(unsigned long long)stage_addr;
+        const unsigned long long band_off = (unsigned long long)band_start * (unsigned long long)stride;
+        const unsigned long long band_bytes = (unsigned long long)band_lines * (unsigned long long)stride;
+        unsigned char* dst = (unsigned char*)bits;
+        for (unsigned long long i = 0ULL; i < band_bytes; ++i)
+            dst[i] = stage[band_off + i];
+    }
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, stage_addr, 0, (long long)GDI_MEM_RELEASE);
+    return (moved > 0) ? (INT)band_lines : 0;
 }
 __declspec(dllexport) HBRUSH CreateBrushIndirect(const void* lb)
 {
@@ -1039,33 +1316,42 @@ __declspec(dllexport) HGDIOBJ GetStockObject(INT idx)
 }
 /* Current-brush shadow for the user-side fill paths.
  *
- * The kernel tracks a selected brush per memory DC, but window DCs
- * have no in-kernel brush state (SelectObject hands back a sentinel
- * for them — see below), and FillPath scan-converts the interior on
- * the user side, so it needs the colour here. Module-global for the
- * same reason g_cur_x / g_cur_y are: v0 programs paint on one DC at
- * a time.
- *
- * GAP: stock brushes (GetStockObject) carry no colour in their
- * sentinel handle, so selecting one leaves the shadow unchanged and
- * a subsequent FillPath uses the last real brush — or black, the
- * same colour the outline replay already draws in, if there was
- * none. Revisit when GetStockObject returns kernel brush handles. */
+ * Records kernel-backed solid brushes, 0xB<COLORREF> fallback sentinels,
+ * and stock brushes (WHITE_BRUSH..NULL_BRUSH and DC_BRUSH) so FillPath /
+ * FillRect / FrameRect / GetObject always resolve real RGB colours. */
 static HBRUSH g_cur_brush = (HBRUSH)0;
+
+__declspec(dllexport) COLORREF SetDCBrushColor(HDC dc, COLORREF clr)
+{
+    (void)dc;
+    COLORREF prev = g_dc_brush_color;
+    g_dc_brush_color = clr & 0x00FFFFFFu;
+    return prev;
+}
+
+__declspec(dllexport) COLORREF GetDCBrushColor(HDC dc)
+{
+    (void)dc;
+    return g_dc_brush_color;
+}
 
 __declspec(dllexport) HGDIOBJ SelectObject(HDC dc, HGDIOBJ obj)
 {
     if (obj == (HGDIOBJ)0)
         return (HGDIOBJ)0;
-    /* Record solid brushes — both the kernel-backed handles in the
-     * side table and the 0xB<COLORREF> fallback sentinels — so the
-     * user-side fill paths know what colour to paint. */
+    /* Record solid brushes, 0xB<COLORREF> sentinels, and stock brushes
+     * (WHITE_BRUSH..NULL_BRUSH, DC_BRUSH) so user-side fills know the colour. */
     {
-        COLORREF brush_col = 0;
+        COLORREF brush_col = 0u;
+        int brush_null = 0;
         const unsigned long long obj_bits = (unsigned long long)obj;
-        if ((obj_bits & 0xF0000000ULL) == 0xB0000000ULL || gdi32_brush_lookup((HBRUSH)obj, &brush_col))
+        if ((obj_bits & 0xF0000000ULL) == 0xB0000000ULL || gdi32_brush_lookup((HBRUSH)obj, &brush_col) ||
+            gdi32_stock_brush_info(obj_bits, g_dc_brush_color, &brush_col, &brush_null))
+        {
             g_cur_brush = (HBRUSH)obj;
+        }
         (void)brush_col;
+        (void)brush_null;
     }
     /* Track selected pen width per DC for WidenPath. */
     {
@@ -1123,6 +1409,8 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
         return 1; /* brush sentinel */
     if (v < 0x100)
         return 1; /* stock-object sentinel range */
+    if (v >= GDI32_STOCK_BASE && v <= GDI32_STOCK_DC_BRUSH)
+        return 1; /* GetStockObject sentinel — never deleted */
     if (v == 0xD0FFEDULL)
         return 1; /* SelectObject "prev" sentinel */
     if (gdi32_region_delete(obj))
@@ -1137,40 +1425,92 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
     gdi32_pen_forget((HPEN)obj);
     return gdi32_syscall1(SYS_GDI_DELETE_OBJECT, (long long)v) ? 1 : 0;
 }
-__declspec(dllexport) INT GetObjectA(HGDIOBJ obj, INT cb, void* buf)
+static INT gdi32_get_object_common(HGDIOBJ obj, INT cb, void* buf)
 {
-    (void)obj;
-    (void)cb;
-    (void)buf;
-    return 0;
-}
-__declspec(dllexport) INT GetObjectW(HGDIOBJ obj, INT cb, void* buf)
-{
-    (void)obj;
-    (void)cb;
-    (void)buf;
+    if (!obj)
+        return 0;
+    COLORREF col = 0u;
+    int is_null = 0;
+    int is_brush = 0;
+    const unsigned long long v = (unsigned long long)obj;
+    if (gdi32_stock_brush_info(v, g_dc_brush_color, &col, &is_null))
+    {
+        is_brush = 1;
+    }
+    else if (gdi32_brush_lookup((HBRUSH)obj, &col))
+    {
+        is_brush = 1;
+    }
+    else if ((v & 0xF0000000ULL) == 0xB0000000ULL)
+    {
+        col = (COLORREF)(v & 0x00FFFFFFULL);
+        is_brush = 1;
+    }
+    if (is_brush)
+    {
+        struct
+        {
+            UINT lbStyle;
+            COLORREF lbColor;
+            unsigned long long lbHatch;
+        } lb;
+        lb.lbStyle = is_null ? 1u /* BS_NULL */ : 0u /* BS_SOLID */;
+        lb.lbColor = col;
+        lb.lbHatch = 0ULL;
+        const INT full = (INT)sizeof(lb);
+        if (!buf)
+            return full;
+        if (cb <= 0)
+            return 0;
+        const INT n = (cb < full) ? cb : full;
+        const unsigned char* src = (const unsigned char*)&lb;
+        unsigned char* dst = (unsigned char*)buf;
+        for (INT i = 0; i < n; ++i)
+            dst[i] = src[i];
+        return n;
+    }
     return 0;
 }
 
-/* Recover brush colour from the stub's tag. Returns 0 if the
- * brush is NULL or not our tagged format. */
+__declspec(dllexport) INT GetObjectA(HGDIOBJ obj, INT cb, void* buf)
+{
+    return gdi32_get_object_common(obj, cb, buf);
+}
+__declspec(dllexport) INT GetObjectW(HGDIOBJ obj, INT cb, void* buf)
+{
+    return gdi32_get_object_common(obj, cb, buf);
+}
+
+/* Recover brush colour from stock sentinels, the kernel brush side
+ * table, or 0xB<COLORREF> fallback sentinels. */
 static COLORREF gdi32_brush_colour(HBRUSH br)
 {
     unsigned long long v = (unsigned long long)br;
-    COLORREF c;
-    /* Kernel-backed brushes carry no colour in the handle, so their
-     * COLORREF comes from the side table CreateSolidBrush fills. */
+    COLORREF c = 0u;
+    int is_null = 0;
+    if (gdi32_stock_brush_info(v, g_dc_brush_color, &c, &is_null))
+        return c;
     if (gdi32_brush_lookup(br, &c))
         return c;
     if ((v & 0xF0000000ULL) != 0xB0000000ULL)
-        return 0;
+        return 0u;
     return (COLORREF)(v & 0x00FFFFFFULL);
+}
+
+static int gdi32_brush_is_null(HBRUSH br)
+{
+    int is_null = 0;
+    if (gdi32_stock_brush_info((unsigned long long)br, g_dc_brush_color, (COLORREF*)0, &is_null))
+        return is_null;
+    return 0;
 }
 
 /* Call SYS_GDI_FILL_RECT / SYS_GDI_RECTANGLE. Six args: hwnd, x,
  * y, w, h, colour. r8 / r9 via register vars. */
 static BOOL gdi32_rect_core(unsigned num, HANDLE hwnd, INT x, INT y, INT w, INT h, COLORREF colour)
 {
+    if (g_rop2 == GDI32_R2_NOP)
+        return 1;
     colour = gdi32_rop2_colour(colour);
     register long long r10_w asm("r10") = (long long)w;
     register long long r8_h asm("r8") = (long long)h;
@@ -1463,6 +1803,8 @@ __declspec(dllexport) INT FillRect(HDC dc, const void* r, HBRUSH br)
     INT h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0)
         return 1;
+    if (gdi32_brush_is_null(br))
+        return 1;
     COLORREF col = gdi32_brush_colour(br);
     /* Clip enforcement: a fill decomposes exactly — one kernel fill
      * per surviving clip piece. */
@@ -1491,6 +1833,8 @@ __declspec(dllexport) INT FrameRect(HDC dc, const void* r, HBRUSH br)
      * clipped frame draws its full outline. */
     if (!gdi32_clip_rect_visible(dc, rc->left, rc->top, rc->right, rc->bottom))
         return 1;
+    if (gdi32_brush_is_null(br))
+        return 1;
     COLORREF col = gdi32_brush_colour(br);
     return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, rc->left, rc->top, w, h, col) ? 1 : 0;
 }
@@ -1509,6 +1853,8 @@ typedef struct
 
 static BOOL gdi32_line_core(HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, COLORREF col)
 {
+    if (g_rop2 == GDI32_R2_NOP)
+        return 1;
     col = gdi32_rop2_colour(col);
     register long long r10_x1 asm("r10") = (long long)x1;
     register long long r8_y1 asm("r8") = (long long)y1;
@@ -2008,6 +2354,8 @@ __declspec(dllexport) COLORREF SetPixel(HDC dc, INT x, INT y, COLORREF col)
      * pixel is a successful no-op. */
     if (!gdi32_clip_pt_visible(dc, x, y))
         return col;
+    if (g_rop2 == GDI32_R2_NOP)
+        return g_bk_color;
     col = gdi32_rop2_colour(col);
     register long long r10_c asm("r10") = (long long)(unsigned long long)col;
     long long rv;
@@ -2048,9 +2396,8 @@ __declspec(dllexport) COLORREF GetPixel(HDC dc, INT x, INT y)
  * primitive), so it lives only in the shadow — and it is read there:
  * FillPath / StrokeAndFillPath scan-convert against it, ALTERNATE
  * selecting the even-odd rule and WINDING the nonzero rule. */
-static COLORREF g_bk_color = 0x00FFFFFF; /* RGB white — GDI default */
-static INT g_bk_mode = 2;                /* OPAQUE (2) — GDI default */
-static INT g_poly_fill_mode = 1;         /* ALTERNATE (1) — GDI default */
+static INT g_bk_mode = 2;        /* OPAQUE (2) — GDI default */
+static INT g_poly_fill_mode = 1; /* ALTERNATE (1) — GDI default */
 
 __declspec(dllexport) COLORREF SetBkColor(HDC dc, COLORREF clr)
 {
@@ -2442,9 +2789,11 @@ static BOOL gdi32_path_fill_interior(HDC dc, HANDLE hwnd, GdiPath* p)
      * GAP: not reentrant -- one thread may fill one path at a time. */
     static GdiFillEdge edges[GDI_PATH_MAX_PTS];
     GdiFillSink sink;
+    if (g_cur_brush && gdi32_brush_is_null(g_cur_brush))
+        return 1;
     sink.dc = dc;
     sink.hwnd = hwnd;
-    sink.col = g_cur_brush ? gdi32_brush_colour(g_cur_brush) : 0;
+    sink.col = g_cur_brush ? gdi32_brush_colour(g_cur_brush) : 0u;
     sink.px0 = 0;
     sink.px1 = 0;
     sink.py = 0;
@@ -4005,9 +4354,9 @@ __declspec(dllexport) BOOL SwapBuffers(HDC dc)
     return dc ? 1 : 0;
 }
 
-__declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
-                                        INT SrcWidth, INT SrcHeight, const void* lpBits, const void* lpbmi, UINT iUsage,
-                                        DWORD rop)
+static INT gdi32_stretch_dibits_band(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
+                                     INT SrcWidth, INT SrcHeight, UINT start_scan, UINT scan_lines, int use_band,
+                                     const void* lpBits, const void* lpbmi, UINT iUsage, DWORD rop)
 {
     (void)iUsage;
     (void)rop;
@@ -4021,12 +4370,43 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
         return 0;
     int top_down = (bi_h_raw < 0);
     INT bi_h = top_down ? -bi_h_raw : bi_h_raw;
+    UINT band_start = 0u;
+    UINT band_lines = (UINT)bi_h;
+    if (use_band)
+    {
+        if (!gdi32_dib_band_clamp(bi_h, start_scan, scan_lines, &band_start, &band_lines))
+            return 0;
+    }
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd)
-        return SrcHeight;
+        return use_band ? (INT)band_lines : SrcHeight;
     INT dw = DestWidth > 2048 ? 2048 : DestWidth;
     INT dh = DestHeight > 2048 ? 2048 : DestHeight;
-    unsigned long long bytes = (unsigned long long)(unsigned int)dw * (unsigned long long)(unsigned int)dh * 4ULL;
+
+    /* Find the vertical destination slice [dy_first, dy_last] covered by the
+     * supplied scanline band so partial-band SetDIBitsToDevice never clobbers
+     * rows outside [band_start, band_start + band_lines). */
+    INT dy_first = dh;
+    INT dy_last = -1;
+    for (INT dy = 0; dy < dh; ++dy)
+    {
+        INT sy_rel = ySrc + (INT)(((long long)dy * (long long)SrcHeight) / (long long)dh);
+        if (sy_rel < 0 || sy_rel >= bi_h)
+            continue;
+        UINT band_row = 0u;
+        if (gdi32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+        {
+            if (dy < dy_first)
+                dy_first = dy;
+            if (dy > dy_last)
+                dy_last = dy;
+        }
+    }
+    if (dy_last < dy_first)
+        return 0;
+
+    const INT out_h = dy_last - dy_first + 1;
+    unsigned long long bytes = (unsigned long long)(unsigned int)dw * (unsigned long long)(unsigned int)out_h * 4ULL;
     long long buf_addr =
         gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
                        (long long)GDI_PAGE_READWRITE, 0);
@@ -4034,18 +4414,19 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
         return 0;
     DWORD* dst = (DWORD*)(unsigned long long)buf_addr;
     const unsigned char* src = (const unsigned char*)lpBits;
-    unsigned long long src_stride =
-        (((unsigned long long)(unsigned int)bi_w * (unsigned long long)bpp + 31ULL) / 32ULL) * 4ULL;
-    for (INT dy = 0; dy < dh; ++dy)
+    unsigned long long src_stride = (unsigned long long)gdi32_dib_stride(bi_w, bpp);
+    for (INT dy = dy_first; dy <= dy_last; ++dy)
     {
         INT sy_rel = ySrc + (INT)(((long long)dy * (long long)SrcHeight) / (long long)dh);
         if (sy_rel < 0)
             sy_rel = 0;
         else if (sy_rel >= bi_h)
             sy_rel = bi_h - 1;
-        INT row = top_down ? sy_rel : (bi_h - 1 - sy_rel);
-        const unsigned char* srow = src + (unsigned long long)(unsigned int)row * src_stride;
-        DWORD* drow = dst + (unsigned long long)(unsigned int)dy * (unsigned long long)(unsigned int)dw;
+        UINT band_row = 0u;
+        if (!gdi32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+            continue;
+        const unsigned char* srow = src + (unsigned long long)band_row * src_stride;
+        DWORD* drow = dst + (unsigned long long)(unsigned int)(dy - dy_first) * (unsigned long long)(unsigned int)dw;
         for (INT dx = 0; dx < dw; ++dx)
         {
             INT sx = xSrc + (INT)(((long long)dx * (long long)SrcWidth) / (long long)dw);
@@ -4093,20 +4474,27 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
         }
     }
     (void)gdi32_syscall6(102 /* SYS_GDI_BITBLT */, (long long)(unsigned long long)hwnd, (long long)xDest,
-                         (long long)yDest, (long long)dw, (long long)dh, buf_addr);
+                         (long long)(yDest + dy_first), (long long)dw, (long long)out_h, buf_addr);
     (void)gdi32_syscall3(SYS_VIRTUAL_FREE, buf_addr, 0, (long long)GDI_MEM_RELEASE);
-    return SrcHeight;
+    return use_band ? out_h : SrcHeight;
+}
+
+__declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
+                                        INT SrcWidth, INT SrcHeight, const void* lpBits, const void* lpbmi, UINT iUsage,
+                                        DWORD rop)
+{
+    return gdi32_stretch_dibits_band(dc, xDest, yDest, DestWidth, DestHeight, xSrc, ySrc, SrcWidth, SrcHeight, 0u, 0u,
+                                     0, lpBits, lpbmi, iUsage, rop);
 }
 
 __declspec(dllexport) INT SetDIBitsToDevice(HDC dc, INT xDest, INT yDest, DWORD w, DWORD h, INT xSrc, INT ySrc,
                                             UINT StartScan, UINT cLines, const void* lpvBits, const void* lpbmi,
                                             UINT ColorUse)
 {
-    (void)StartScan;
-    if (cLines == 0)
+    if (cLines == 0u || w == 0u || h == 0u)
         return 0;
-    return StretchDIBits(dc, xDest, yDest, (INT)w, (INT)h, xSrc, ySrc, (INT)w, (INT)h, lpvBits, lpbmi, ColorUse,
-                         0x00CC0020u);
+    return gdi32_stretch_dibits_band(dc, xDest, yDest, (INT)w, (INT)h, xSrc, ySrc, (INT)w, (INT)h, StartScan, cLines, 1,
+                                     lpvBits, lpbmi, ColorUse, 0x00CC0020u);
 }
 
 __declspec(dllexport) HRGN CreatePolygonRgn(const void* pptl, INT cPoint, INT iMode)
@@ -4130,3 +4518,4 @@ __declspec(dllexport) HRGN CreatePolygonRgn(const void* pptl, INT cPoint, INT iM
     }
     return CreateRectRgn(min_x, min_y, max_x, max_y);
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

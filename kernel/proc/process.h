@@ -3067,4 +3067,12 @@ void PosixMqClearNotifyForFd(u64 owner_pid, u32 mqd, u32 pool_idx);
 /// Clear any remaining POSIX MQ notification registrations owned by `owner_pid`
 /// during process runtime teardown.
 void PosixMqClearNotifyForProcess(u64 owner_pid);
+
+/// Clear any sigaltstack(2) entries owned by `pid` during process runtime
+/// teardown.
+void LinuxSignalReleaseProcess(u64 pid);
+
+/// Clear any mseal(2) sealed VA range entries owned by `pid` during process
+/// runtime teardown.
+void LinuxMsealReleaseProcess(u64 pid);
 } // namespace duetos::subsystems::linux::internal

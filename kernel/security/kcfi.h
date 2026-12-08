@@ -89,6 +89,44 @@ constexpr bool KcfiIsCanonicalVa(u64 va) noexcept
     return (top == 0ULL) || (top == 0x1FFFFULL);
 }
 
+inline constexpr u32 kKcfiPrologueHashBytes = 4u;
+inline constexpr u64 kKcfiTrampolineJmpBytes = 5ULL;
+
+/// Constant-time 32-bit KCFI type-hash equality check.
+/// Uses a volatile optimization barrier so the compiler cannot emit secret-
+/// dependent short-circuit branches before the final equality check.
+inline bool KcfiConstTimeTypeHashEqual(u32 expected_hash, u32 actual_hash) noexcept
+{
+    const u32 diff = expected_hash ^ actual_hash;
+    volatile u32 barrier = diff;
+    return barrier == 0u;
+}
+
+/// Encode a 32-bit KCFI prologue hash word in little-endian x86_64 order
+/// (placed immediately at `[target_va - 4, target_va)` before function entry).
+constexpr void KcfiEncodePrologueHash(u32 type_hash, u8 out_prologue[kKcfiPrologueHashBytes]) noexcept
+{
+    if (out_prologue == nullptr)
+    {
+        return;
+    }
+    out_prologue[0] = static_cast<u8>(type_hash & 0xFFu);
+    out_prologue[1] = static_cast<u8>((type_hash >> 8u) & 0xFFu);
+    out_prologue[2] = static_cast<u8>((type_hash >> 16u) & 0xFFu);
+    out_prologue[3] = static_cast<u8>((type_hash >> 24u) & 0xFFu);
+}
+
+/// Decode a 4-byte little-endian KCFI prologue hash word.
+constexpr u32 KcfiDecodePrologueHash(const u8 prologue[kKcfiPrologueHashBytes]) noexcept
+{
+    if (prologue == nullptr)
+    {
+        return 0u;
+    }
+    return static_cast<u32>(prologue[0]) | (static_cast<u32>(prologue[1]) << 8u) |
+           (static_cast<u32>(prologue[2]) << 16u) | (static_cast<u32>(prologue[3]) << 24u);
+}
+
 enum class KcfiMode : u8
 {
     Disabled = 0,
@@ -105,8 +143,46 @@ enum class KcfiVerdict : u8
     NotExecutable = 4,
 };
 
+enum class KcfiTrampolineVerdict : u8
+{
+    Valid = 0,
+    NonCanonicalTarget = 1,
+    OutsideKernelText = 2,
+    UnregisteredTarget = 3,
+    NotExecutable = 4,
+    TypeHashMismatch = 5,
+    PrologueHashMismatch = 6,
+    InvalidRel32Displacement = 7,
+    PrologueUnreadable = 8,
+};
+
 const char* KcfiModeName(KcfiMode mode) noexcept;
 const char* KcfiVerdictName(KcfiVerdict verdict) noexcept;
+const char* KcfiTrampolineVerdictName(KcfiTrampolineVerdict verdict) noexcept;
+
+/// Verified executable kernel `.text` span `[text_start, text_end)`.
+struct KcfiKernelTextBounds
+{
+    u64 text_start;
+    u64 text_end;
+};
+
+/// Monotonic invalid-target rejection statistics for bounded livepatch
+/// trampoline verification.
+struct KcfiTrampolineRejectionStats
+{
+    u64 total_checks;
+    u64 accepted;
+    u64 rejected;
+    u64 non_canonical_rejections;
+    u64 outside_text_rejections;
+    u64 unregistered_rejections;
+    u64 not_executable_rejections;
+    u64 type_mismatch_rejections;
+    u64 prologue_hash_rejections;
+    u64 rel32_range_rejections;
+    u64 unreadable_prologue_rejections;
+};
 
 struct KcfiTargetEntry
 {
@@ -153,6 +229,8 @@ struct KcfiRegistry
     KcfiTargetEntry targets[kKcfiMaxTargets];
     KcfiViolationRecord violations[kKcfiViolationRingSize];
     KcfiStats stats;
+    KcfiTrampolineRejectionStats trampoline_stats;
+    KcfiKernelTextBounds kernel_text_bounds;
     u64 exec_window_base;
     u64 exec_window_size;
     u32 violation_head;
@@ -168,6 +246,12 @@ struct KcfiRegistry
     /// Pass `(0, 0)` to disable the global window check and rely solely on
     /// per-target `executable` bits.
     bool SetExecutableWindow(u64 base_va, u64 size_bytes) noexcept;
+
+    /// Configure verified executable kernel `.text` bounds `[text_start, text_end)`
+    /// required by `VerifyLivepatchTrampoline`. Rejects non-canonical, wrapping,
+    /// cross-half, or `< 4`-byte spans. Pass `(0, 0)` to clear.
+    bool SetKernelTextBounds(u64 text_start, u64 text_end) noexcept;
+    KcfiKernelTextBounds KernelTextBounds() const noexcept;
 
     /// Register a valid indirect-call target. Rejects zero/non-canonical VAs,
     /// zero type hashes, duplicates, and full tables.
@@ -189,7 +273,18 @@ struct KcfiRegistry
     KcfiVerdict CheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va,
                           KcfiVerdict* out_raw_verdict = nullptr) noexcept;
 
+    /// Verify a bounded livepatch trampoline from `patch_site_va` to `target_va`:
+    ///   - both VAs canonical, signed `E9 rel32` displacement in range
+    ///   - `[target_va - 4, target_va]` lies inside verified executable kernel `.text`
+    ///   - `target_va` is registered & executable (and inside `exec_window` if set)
+    ///   - constant-time match of both registered `type_hash` AND the 4-byte KCFI
+    ///     prologue hash bytes (`target_prologue_4bytes`) against `expected_type_hash`
+    /// Records every invalid-target rejection in `trampoline_stats`.
+    KcfiTrampolineVerdict VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
+                                                    const u8* target_prologue_4bytes) noexcept;
+
     KcfiStats Stats() const noexcept;
+    KcfiTrampolineRejectionStats TrampolineStats() const noexcept;
     u32 CopyViolations(KcfiViolationRecord* out, u32 max_count) const noexcept;
     bool LatestViolation(KcfiViolationRecord* out) const noexcept;
 };
@@ -202,13 +297,18 @@ void KcfiInit(KcfiMode mode = KcfiMode::Enforce) noexcept;
 void KcfiSetMode(KcfiMode mode) noexcept;
 KcfiMode KcfiGetMode() noexcept;
 bool KcfiSetExecutableWindow(u64 base_va, u64 size_bytes) noexcept;
+bool KcfiSetKernelTextBounds(u64 text_start, u64 text_end) noexcept;
+KcfiKernelTextBounds KcfiGetKernelTextBounds() noexcept;
 bool KcfiRegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable = true) noexcept;
 bool KcfiUnregisterTarget(u64 target_va) noexcept;
 u32 KcfiUnregisterModule(u32 module_id) noexcept;
 bool KcfiSetTargetExecutable(u64 target_va, bool executable) noexcept;
 KcfiVerdict KcfiCheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va,
                           KcfiVerdict* out_raw_verdict = nullptr) noexcept;
+KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
+                                                    const u8* target_prologue_4bytes) noexcept;
 KcfiStats KcfiGetStats() noexcept;
+KcfiTrampolineRejectionStats KcfiGetTrampolineStats() noexcept;
 u32 KcfiCopyViolations(KcfiViolationRecord* out, u32 max_count) noexcept;
 bool KcfiLatestViolation(KcfiViolationRecord* out) noexcept;
 

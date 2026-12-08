@@ -125,6 +125,7 @@ struct TypeRecord
     u32 param_count;         // Function param count (max kMaxFnParams).
     u32 params[8];           // Function param type ids.
     u32 byte_size;           // Pre-computed total byte size for fast allocation.
+    bool is_runtime_array;   // true iff declared via OpTypeRuntimeArray (length unbound at compile time).
 };
 
 // A single scalar value in the interpreter — either a 32-bit int
@@ -265,9 +266,12 @@ struct Program
     u32 function_count;
     u32 entry_point_count;
 
-    u32 ext_inst_glsl_id; // id of the OpExtInstImport "GLSL.std.450", 0 if absent
-    u32 id_bound;         // upper bound on SPIR-V ids in this module (1..kMaxIds)
-    bool has_derivatives; // true iff any OpDPdx/OpDPdy/OpFwidth* appears in the module
+    u32 ext_inst_glsl_id;       // id of the OpExtInstImport "GLSL.std.450", 0 if absent
+    u32 id_bound;               // upper bound on SPIR-V ids in this module (1..kMaxIds)
+    bool has_derivatives;       // true iff any OpDPdx/OpDPdy/OpFwidth* appears in the module
+    bool has_barriers;          // true iff any OpControlBarrier/OpMemoryBarrier appears in the module
+    bool has_atomics;           // true iff any OpAtomic* appears in the module
+    bool has_workgroup_storage; // true iff any StorageClass::Workgroup variable is declared
 
     // Per-storage-class backing memory.
     StorageHeap input;

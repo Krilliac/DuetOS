@@ -215,15 +215,15 @@ named export is real. Page-level limits:
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
-| `gdi32_32` | 66 | `userland/libs/gdi32_32/` |
-| `gdi32` | 125 | `userland/libs/gdi32/` |
+| `gdi32_32` | 72 | `userland/libs/gdi32_32/` |
+| `gdi32` | 127 | `userland/libs/gdi32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 242 | `userland/libs/kernel32_32/` |
+| `kernel32_32` | 243 | `userland/libs/kernel32_32/` |
 | `kernel32` | 625 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
@@ -256,7 +256,7 @@ named export is real. Page-level limits:
 | `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 389 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 165 | `userland/libs/user32_32/` |
+| `user32_32` | 167 | `userland/libs/user32_32/` |
 | `user32` | 368 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |

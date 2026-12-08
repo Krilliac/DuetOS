@@ -763,6 +763,96 @@ constexpr IntelDpLinkMN ComputeIntelDpLinkMN(u32 pixel_clock_khz, u8 bpc, DpLink
     return out;
 }
 
+namespace detail
+{
+
+struct DpLinkCandidate
+{
+    DpLinkRate rate;
+    u8 lanes;
+};
+
+constexpr u32 DpLinkRateRank(DpLinkRate rate)
+{
+    switch (rate)
+    {
+    case DpLinkRate::Rbr:
+        return 1u;
+    case DpLinkRate::Hbr:
+        return 2u;
+    case DpLinkRate::Hbr2:
+        return 3u;
+    case DpLinkRate::Hbr3:
+        return 4u;
+    }
+    return 0u;
+}
+
+} // namespace detail
+
+struct IntelDpLinkPlan
+{
+    bool valid = false;
+    DpLinkRate link_rate = DpLinkRate::Rbr;
+    u8 lane_count = 0u;
+    u8 bpc = 8u;
+    DpTrainingPattern eq_pattern = DpTrainingPattern::Tps2;
+    IntelDpLinkMN link_mn{};
+    DpLinkTrainingConfig training_cfg{};
+    DpLinkTrainingState initial_training_state{};
+};
+
+// Select the lowest-bandwidth valid DisplayPort (rate, lane_count) configuration
+// within `(max_rate, max_lanes)` that carries `timing` at `bpc` bits/channel,
+// populate its M/N ratios, and build the initial CR+EQ link-training state.
+constexpr IntelDpLinkPlan PlanIntelDpLinkForTiming(const EdidDtd& timing, u8 bpc = 8u,
+                                                   DpLinkRate max_rate = DpLinkRate::Hbr3, u8 max_lanes = 4u)
+{
+    IntelDpLinkPlan plan{};
+    if (timing.pixel_clock_khz == 0u || timing.h_active == 0u || timing.v_active == 0u)
+        return plan;
+    if (!DpLaneCountValid(max_lanes) || detail::DpLinkRateRank(max_rate) == 0u)
+        return plan;
+
+    constexpr detail::DpLinkCandidate kCandidates[] = {
+        {DpLinkRate::Rbr, 1u},  {DpLinkRate::Hbr, 1u},  {DpLinkRate::Rbr, 2u},  {DpLinkRate::Hbr, 2u},
+        {DpLinkRate::Hbr2, 1u}, {DpLinkRate::Rbr, 4u},  {DpLinkRate::Hbr3, 1u}, {DpLinkRate::Hbr, 4u},
+        {DpLinkRate::Hbr2, 2u}, {DpLinkRate::Hbr2, 4u}, {DpLinkRate::Hbr3, 2u}, {DpLinkRate::Hbr3, 4u},
+    };
+
+    const u32 max_rank = detail::DpLinkRateRank(max_rate);
+    for (u32 i = 0u; i < static_cast<u32>(sizeof(kCandidates) / sizeof(kCandidates[0])); ++i)
+    {
+        const detail::DpLinkCandidate& cand = kCandidates[i];
+        if (detail::DpLinkRateRank(cand.rate) > max_rank || cand.lanes > max_lanes)
+            continue;
+        const IntelDpLinkMN mn = ComputeIntelDpLinkMN(timing.pixel_clock_khz, bpc, cand.rate, cand.lanes);
+        if (!mn.valid)
+            continue;
+
+        DpLinkTrainingConfig cfg{};
+        cfg.max_rate = cand.rate;
+        cfg.max_lanes = cand.lanes;
+        cfg.cr_max_same_voltage_tries = 5u;
+        cfg.eq_max_tries = 5u;
+        cfg.allow_fallback = true;
+        cfg.supports_tps3 = (max_rank >= detail::DpLinkRateRank(DpLinkRate::Hbr2));
+        cfg.supports_tps4 = (max_rank >= detail::DpLinkRateRank(DpLinkRate::Hbr3));
+        cfg.enhanced_framing = true;
+
+        plan.valid = true;
+        plan.link_rate = cand.rate;
+        plan.lane_count = cand.lanes;
+        plan.bpc = bpc;
+        plan.eq_pattern = detail::DpSelectEqPattern(cfg, cand.rate);
+        plan.link_mn = mn;
+        plan.training_cfg = cfg;
+        plan.initial_training_state = DpLinkTrainingInit(cfg);
+        return plan;
+    }
+    return plan;
+}
+
 struct IntelHdmiTmdsPlan
 {
     bool valid = false;
@@ -883,6 +973,72 @@ constexpr bool VerifyHdmiAviInfoFrameChecksum(const HdmiAviInfoFrame& frame)
     for (u32 i = 0u; i < kHdmiAviPacketBytes; ++i)
         sum += frame.bytes[i];
     return (sum & 0xFFu) == 0u;
+}
+
+// Derive CTA-861-G AVI InfoFrame configuration (VIC, picture aspect ratio,
+// colorimetry, RGB full-range IT content) from a progressive timing DTD.
+constexpr HdmiAviInfoFrameConfig PlanIntelHdmiAviConfigForTiming(const EdidDtd& timing)
+{
+    HdmiAviInfoFrameConfig cfg{};
+    cfg.color_space = HdmiColorSpace::Rgb;
+    cfg.rgb_quant = HdmiRgbQuantRange::Full;
+    cfg.active_aspect = 8u; // same as picture aspect
+    cfg.scan_info = 2u;     // underscanned (IT/PC)
+    cfg.it_content = true;
+
+    const u32 w = static_cast<u32>(timing.h_active);
+    const u32 h = static_cast<u32>(timing.v_active);
+    if (w == 0u || h == 0u)
+    {
+        cfg.picture_aspect = 0u;
+        cfg.colorimetry = 0u;
+        cfg.vic = 0u;
+        return cfg;
+    }
+
+    if (w * 3u == h * 4u)
+        cfg.picture_aspect = 1u; // 4:3
+    else if (w * 9u == h * 16u)
+        cfg.picture_aspect = 2u; // 16:9
+    else
+        cfg.picture_aspect = 0u; // non-CTA aspect (e.g. 16:10, 5:4, 21:9)
+
+    cfg.colorimetry = (h >= 720u) ? 2u : 1u; // ITU-R BT.709 for HD+, SMPTE 170M for SD
+
+    u32 refresh_mhz = timing.refresh_mhz;
+    if (refresh_mhz == 0u && timing.pixel_clock_khz > 0u)
+    {
+        const u64 ht = static_cast<u64>(timing.h_active) + static_cast<u64>(timing.h_blanking);
+        const u64 vt = static_cast<u64>(timing.v_active) + static_cast<u64>(timing.v_blanking);
+        if (ht > 0ull && vt > 0ull)
+            refresh_mhz = static_cast<u32>((static_cast<u64>(timing.pixel_clock_khz) * 1000000ull) / (ht * vt));
+    }
+
+    const bool is_60hz = (refresh_mhz >= 58500u && refresh_mhz <= 61500u);
+    const bool is_50hz = (refresh_mhz >= 48500u && refresh_mhz <= 51500u);
+    const bool is_30hz = (refresh_mhz >= 29000u && refresh_mhz <= 31000u);
+
+    cfg.vic = 0u;
+    if (!timing.interlaced)
+    {
+        if (w == 640u && h == 480u && is_60hz)
+            cfg.vic = 1u;
+        else if (w == 1280u && h == 720u && is_60hz)
+            cfg.vic = 4u;
+        else if (w == 1280u && h == 720u && is_50hz)
+            cfg.vic = 19u;
+        else if (w == 1920u && h == 1080u && is_60hz)
+            cfg.vic = 16u;
+        else if (w == 1920u && h == 1080u && is_50hz)
+            cfg.vic = 31u;
+        else if (w == 1920u && h == 1080u && is_30hz)
+            cfg.vic = 34u;
+        else if (w == 3840u && h == 2160u && is_30hz)
+            cfg.vic = 95u;
+        else if (w == 3840u && h == 2160u && is_60hz)
+            cfg.vic = 97u;
+    }
+    return cfg;
 }
 
 struct IntelPipeTimingRegs

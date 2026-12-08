@@ -23,6 +23,10 @@
  *   - `iommu=off`          : disable IOMMU translation at boot.
  *   - `iommu=passthrough`  : enable IOMMU in identity-passthrough mode.
  *   - `iommu=strict`       : enable IOMMU in strict DMA isolation mode.
+ *   - `iommu=intremap`     : opt into live hardware Interrupt Remapping
+ *                            activation (VT-d IRTA/SIRTP/IRE or AMD-Vi
+ *                            per-device IRT/DTE) when IOMMU translation is
+ *                            active; orthogonal to `iommu=off|passthrough|strict`.
  *
  * Precedence:
  *   - Exact whitespace-delimited, case-sensitive token matching (no
@@ -53,6 +57,7 @@ struct BootSafetyPolicy
     bool hw_probe = false;
     BootIommuMode iommu_mode = BootIommuMode::Default;
     bool iommu_explicit = false;
+    bool iommu_intremap = false;
 };
 
 namespace detail
@@ -160,6 +165,10 @@ constexpr BootSafetyPolicy BootSafetyPolicyParse(const char* cmdline)
             policy.iommu_mode = BootIommuMode::Strict;
             policy.iommu_explicit = true;
         }
+        else if (detail::SafetySpanEquals(tok_start, tok_end, "iommu=intremap"))
+        {
+            policy.iommu_intremap = true;
+        }
     }
 
     // Apply hw-safe=1 conservative IOMMU default only if the operator did not
@@ -222,6 +231,12 @@ inline bool BootIsHwProbe()
 inline BootIommuMode BootIommuPolicy()
 {
     return detail::g_boot_safety_policy.iommu_mode;
+}
+
+/// True iff `iommu=intremap` was explicitly requested on the boot command line.
+inline bool BootIommuIntremapRequested()
+{
+    return detail::g_boot_safety_policy.iommu_intremap;
 }
 
 } // namespace duetos::core

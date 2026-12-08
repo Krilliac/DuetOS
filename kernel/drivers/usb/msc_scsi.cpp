@@ -56,6 +56,10 @@ void WriteBeU64(u8* dst, u64 v)
     dst[7] = static_cast<u8>(v & 0xFFu);
 }
 
+u16 ReadLeU16(const u8* p)
+{
+    return static_cast<u16>(static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8u));
+}
 u32 ReadLeU32(const u8* p)
 {
     return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
@@ -830,6 +834,263 @@ const char* MscProfileTag(u16 profile)
     default:
         return "?";
     }
+}
+
+bool MscParseBbbConfig(const u8* cfg_buf, usize cfg_len, BbbPipeMap* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ByteZero(out, sizeof(*out));
+    if (cfg_buf == nullptr || cfg_len < 9u)
+    {
+        return false;
+    }
+
+    const u8 desc_len = cfg_buf[0];
+    if (desc_len < 9u || cfg_buf[1] != uas::kDescTypeConfig)
+    {
+        return false;
+    }
+    const u16 w_total = ReadLeU16(cfg_buf + 2u);
+    if (static_cast<usize>(w_total) < static_cast<usize>(desc_len) || static_cast<usize>(w_total) > cfg_len)
+    {
+        return false;
+    }
+
+    const usize total = static_cast<usize>(w_total);
+    usize off = static_cast<usize>(desc_len);
+    bool in_bbb_iface = false;
+    BbbPipeMap cur{};
+
+    auto commit_if_complete = [&]() -> bool
+    {
+        if (in_bbb_iface && cur.bulk_in_ep != 0u && cur.bulk_in_mps != 0u && cur.bulk_out_ep != 0u &&
+            cur.bulk_out_mps != 0u)
+        {
+            *out = cur;
+            out->valid = true;
+            return true;
+        }
+        return false;
+    };
+
+    while (off < total)
+    {
+        if (off + 2u > total)
+        {
+            ByteZero(out, sizeof(*out));
+            return false;
+        }
+        const u8 b_len = cfg_buf[off];
+        const u8 b_type = cfg_buf[off + 1u];
+        if (b_len < 2u || off + static_cast<usize>(b_len) > total)
+        {
+            ByteZero(out, sizeof(*out));
+            return false;
+        }
+        const u8* d = cfg_buf + off;
+
+        if (b_type == uas::kDescTypeInterface)
+        {
+            if (b_len < 9u)
+            {
+                ByteZero(out, sizeof(*out));
+                return false;
+            }
+            if (commit_if_complete())
+            {
+                return true;
+            }
+            if (d[5] == uas::kUsbClassMsc && d[6] == uas::kUsbSubClassScsi && d[7] == uas::kUsbProtoBbb)
+            {
+                ByteZero(&cur, sizeof(cur));
+                cur.config_value = cfg_buf[5];
+                cur.interface_num = d[2];
+                cur.alt_setting = d[3];
+                in_bbb_iface = true;
+            }
+            else
+            {
+                in_bbb_iface = false;
+            }
+        }
+        else if (b_type == uas::kDescTypeEndpoint)
+        {
+            if (b_len < 7u)
+            {
+                ByteZero(out, sizeof(*out));
+                return false;
+            }
+            if (in_bbb_iface && (d[3] & 0x03u) == 0x02u)
+            {
+                const u8 ep_addr = d[2];
+                const u16 mps = ReadLeU16(d + 4u);
+                if ((ep_addr & 0x80u) != 0u)
+                {
+                    if (cur.bulk_in_ep == 0u)
+                    {
+                        cur.bulk_in_ep = ep_addr;
+                        cur.bulk_in_mps = mps;
+                    }
+                }
+                else
+                {
+                    if (cur.bulk_out_ep == 0u)
+                    {
+                        cur.bulk_out_ep = ep_addr;
+                        cur.bulk_out_mps = mps;
+                    }
+                }
+            }
+        }
+
+        off += static_cast<usize>(b_len);
+    }
+
+    if (commit_if_complete())
+    {
+        return true;
+    }
+
+    ByteZero(out, sizeof(*out));
+    return false;
+}
+
+bool MscSelectTransportProtocol(const u8* cfg_buf, usize cfg_len, MscUsbSpeed speed, MscProtocolSelection* out,
+                                bool allow_uas, u16 host_max_streams)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ByteZero(out, sizeof(*out));
+    if (cfg_buf == nullptr || cfg_len < 9u)
+    {
+        return false;
+    }
+
+    const bool has_uas = uas::ParsePipeUsageConfig(cfg_buf, cfg_len, &out->uas_pipes);
+    const bool has_bbb = MscParseBbbConfig(cfg_buf, cfg_len, &out->bbb_pipes);
+
+    const bool speed_supports_uas =
+        (speed == MscUsbSpeed::HighSpeed || speed == MscUsbSpeed::SuperSpeed || speed == MscUsbSpeed::SuperSpeedPlus);
+    const bool uas_mps_ok = has_uas && out->uas_pipes.HasAllPipes() && out->uas_pipes.cmd_mps > 0u &&
+                            out->uas_pipes.status_mps > 0u && out->uas_pipes.data_in_mps > 0u &&
+                            out->uas_pipes.data_out_mps > 0u;
+
+    if (allow_uas && speed_supports_uas && uas_mps_ok)
+    {
+        out->protocol = MscTransportProtocol::Uas;
+        out->negotiated_streams = (speed == MscUsbSpeed::HighSpeed)
+                                      ? static_cast<u16>(1u)
+                                      : uas::UasNegotiateStreamCount(out->uas_pipes, host_max_streams);
+        out->fell_back_to_bbb = false;
+        return true;
+    }
+
+    if (has_bbb)
+    {
+        out->protocol = MscTransportProtocol::Bbb;
+        out->negotiated_streams = 0u;
+        out->fell_back_to_bbb = true;
+        return true;
+    }
+
+    out->protocol = MscTransportProtocol::None;
+    return false;
+}
+
+bool MscUasSessionInit(uas::UasTransportQueue* queue, const MscProtocolSelection& sel)
+{
+    if (queue == nullptr || sel.protocol != MscTransportProtocol::Uas || !sel.uas_pipes.valid ||
+        sel.negotiated_streams == 0u)
+    {
+        return false;
+    }
+    queue->Init(sel.negotiated_streams);
+    return true;
+}
+
+bool MscUasBuildInquiry(uas::UasTransportQueue* queue, u8 lun, u8 alloc_len, u8* out_wire, usize out_cap,
+                        usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || alloc_len == 0u)
+    {
+        return false;
+    }
+    u8 cdb[6] = {};
+    cdb[0] = kScsiInquiry;
+    cdb[4] = alloc_len;
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 6u, uas::UasDataDir::DataIn,
+                                 static_cast<u32>(alloc_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildReadCapacity16(uas::UasTransportQueue* queue, u8 lun, u32 alloc_len, u8* out_wire, usize out_cap,
+                               usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || alloc_len < 12u)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiServiceActionIn16;
+    cdb[1] = kSaiReadCapacity16;
+    WriteBeU32(cdb + 10u, alloc_len);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataIn, alloc_len, out_wire,
+                                 out_cap, out_wire_len, out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildRead16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size, u8* out_wire,
+                       usize out_cap, usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || num_blocks == 0u || block_size == 0u)
+    {
+        return false;
+    }
+    const u64 data_len = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len == 0u || data_len > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiRead16;
+    WriteBeU64(cdb + 2u, lba);
+    WriteBeU32(cdb + 10u, num_blocks);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataIn,
+                                 static_cast<u32>(data_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildWrite16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size,
+                        bool no_disk_write, u8* out_wire, usize out_cap, usize* out_wire_len, u16* out_tag)
+{
+    if (out_wire_len != nullptr)
+    {
+        *out_wire_len = 0u;
+    }
+    if (out_tag != nullptr)
+    {
+        *out_tag = 0u;
+    }
+    if (no_disk_write || queue == nullptr || num_blocks == 0u || block_size == 0u)
+    {
+        return false;
+    }
+    const u64 data_len = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len == 0u || data_len > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiWrite16;
+    WriteBeU64(cdb + 2u, lba);
+    WriteBeU32(cdb + 10u, num_blocks);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataOut,
+                                 static_cast<u32>(data_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
 }
 
 // ---------------------------------------------------------------
