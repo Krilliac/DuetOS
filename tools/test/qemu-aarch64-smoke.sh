@@ -27,9 +27,16 @@
 #   DUETOS_TIMEOUT=60 tools/test/qemu-aarch64-smoke.sh
 #   DUETOS_SMP=2 tools/test/qemu-aarch64-smoke.sh        # CPU count (default 4)
 #
+# Verdict lines (one per boot, then an overall one):
+#   qemu-aarch64-smoke: main run PASS|FAIL: <reasons>
+#   qemu-aarch64-smoke: panic run PASS|FAIL: <reasons>
+#   qemu-aarch64-smoke: PASS (main run + panic run, ...)   <- only on success
+#
 # Exit code:
-#   0  every marker observed, no panic
-#   1  build failed, QEMU failed, or a marker is missing / a panic was logged
+#   0  both boots passed: every marker observed, no panic / FAIL line in the
+#      main run; every panic-path marker and no success line in the panic run
+#   1  build failed, QEMU failed or timed out, a marker is missing, or a
+#      panic / FAIL line was logged
 #   2  prerequisite missing (toolchain, qemu-system-aarch64, memory headroom)
 
 set -euo pipefail
@@ -47,6 +54,16 @@ SMP="${DUETOS_SMP:-4}"
 NET_MAC="52:54:00:d0:e7:05" # virtio-net MAC the kernel must read back
 # Device SPIs are routed to the last CPU: the virtio-blk IRQ must land there.
 IRQ_CPU_MASK="$(printf '0x%016x' $((1 << (SMP - 1))))"
+# The virtio-pci rng queue interrupt is routed to CPU 1 (CPU 0 if alone).
+PCI_IRQ_CPU=$((SMP > 1 ? 1 : 0))
+PCI_IRQ_MASK="$(printf '0x%016x' $((1 << PCI_IRQ_CPU)))"
+# QEMU virt has a GICv2m MSI frame with GICv2 and an ITS (not driven by the
+# kernel) with GICv3, so the rng interrupt is MSI-X on GICv2 and INTx
+# through the PCIe interrupt-map on GICv3.
+case "${MACHINE}" in
+*gic-version=3*) PCI_IRQ_PATH="via INTx pin INTA -> SPI 36 (level, PCIe interrupt-map; GICv3 ITS present, not driven)" ;;
+*) PCI_IRQ_PATH="via MSI-X vector 0 (table of 2) -> GICv2m SPI 80 (edge, frame of 64 SPIs)" ;;
+esac
 VM_MEM_MB=512
 # Headroom on top of the guest RAM for QEMU itself (TCG translation cache,
 # device models). One small VM only.
@@ -95,9 +112,14 @@ NEEDLES=(
     "[virtio-net] MAC ${NET_MAC}"
     "[virtio-blk] IRQ-driven multi-sector PASS: wrote LBA 8-15 (4096 B, status 0), read back identical"
     "[virtio-net] ARP reply: 10.0.2.2 is-at 52:55:0a:00:02:02"
+    "[virtio-blk] queue depth 8 PASS: 8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data identical"
+    "[virtio-net] DHCP ACK: leased 10.0.2.15 from server 10.0.2.2 (mask 255.255.255.0, router 10.0.2.2, dns 10.0.2.3"
+    "IPv4 header checksum verified, UDP checksum verified"
+    "[virtio-net] ICMP echo reply from 10.0.2.2: 32-byte payload intact"
     "[pci] 00:00.0 1b36:0008 class "
     " virtio-pci rng (1af4:1044): caps common@BAR"
     "virtio-pci device(s) up alongside 2 virtio-mmio device(s) - both transports live"
+    "[virtio-pci] rng virtqueue PASS: 2 x 64-byte entropy requests completed by interrupt ${PCI_IRQ_PATH}, routed to CPU ${PCI_IRQ_CPU}; 2 IRQs on CPU mask ${PCI_IRQ_MASK}, buffers differ"
     "DUETOS-AARCH64-SMOKE: PASS"
 )
 
@@ -176,24 +198,44 @@ for needle in "${NEEDLES[@]}"; do
         missing=$((missing + 1))
     fi
 done
-# The kernel wrote LBA 8-15 through virtio-blk: the host file must hold it
-# (first bytes of the pattern in hw/virtio.cpp ProbeBlk).
-disk_lba8="$(od -An -tx1 -j 4096 -N 4 "${DISK}" | tr -d ' \n')"
-if [ "${disk_lba8}" = "f8ff060d" ]; then
-    echo "  ok      virtio-blk write reached the disk image (LBA 8 = ${disk_lba8})"
-else
-    echo "  MISSING virtio-blk write in the disk image (LBA 8 = ${disk_lba8}, want f8ff060d)"
-    missing=$((missing + 1))
-fi
+# The kernel wrote through virtio-blk: the host file must hold the data.
+# LBA 8-15: the multi-sector pattern (hw/virtio.cpp ProbeBlk); LBA 16-79:
+# the queue-depth batch (QdPattern: byte i of LBA n = n*131 + i*13 + 0x5A),
+# first and last sector of the batch.
+disk_checks=0
+check_disk() { # <lba> <want: first 4 bytes, hex> <what>
+    local got
+    got="$(od -An -tx1 -j $(($1 * 512)) -N 4 "${DISK}" | tr -d ' \n')"
+    disk_checks=$((disk_checks + 1))
+    if [ "${got}" = "$2" ]; then
+        echo "  ok      $3 reached the disk image (LBA $1 = ${got})"
+    else
+        echo "  MISSING $3 in the disk image (LBA $1 = ${got}, want $2)"
+        missing=$((missing + 1))
+    fi
+}
+check_disk 8 f8ff060d "virtio-blk write"
+check_disk 16 8a97a4b1 "virtio-blk queue-depth write (first request)"
+check_disk 79 c7d4e1ee "virtio-blk queue-depth write (last request)"
 panics="$(grep -cF -- "[panic]" "${LOG}" || true)"
+# Every kernel self-test prints "... FAIL ..." (upper case) on failure; no
+# passing line contains that word, so any occurrence fails the run.
+fail_lines="$(grep -cF -- "FAIL" "${LOG}" || true)"
 ticks_lines="$(grep -cF -- "[timer] timer ticks: " "${LOG}" || true)"
-echo "qemu-aarch64-smoke: markers missing=${missing}/${#NEEDLES[@]} panic-lines=${panics} tick-lines=${ticks_lines}"
-
-if [ "${missing}" -ne 0 ] || [ "${panics}" -ne 0 ] || [ "${qemu_rc}" -ne 0 ]; then
-    echo "qemu-aarch64-smoke: FAIL (last 40 serial lines follow)" >&2
+main_total=$((${#NEEDLES[@]} + disk_checks))
+main_why=""
+[ "${missing}" -eq 0 ] || main_why="${main_why} ${missing} marker(s) missing;"
+[ "${panics}" -eq 0 ] || main_why="${main_why} ${panics} [panic] line(s);"
+[ "${fail_lines}" -eq 0 ] || main_why="${main_why} ${fail_lines} FAIL line(s);"
+[ "${ticks_lines}" -ne 0 ] || main_why="${main_why} no timer tick lines;"
+[ "${qemu_rc}" -eq 0 ] || main_why="${main_why} qemu exit code ${qemu_rc} (124 = timeout, kernel never powered off);"
+if [ -n "${main_why}" ]; then
+    echo "qemu-aarch64-smoke: main run FAIL:${main_why} ($((main_total - missing))/${main_total} markers present)" >&2
+    echo "qemu-aarch64-smoke: last 40 serial lines follow" >&2
     tail -n 40 "${LOG}" >&2
     exit 1
 fi
+echo "qemu-aarch64-smoke: main run PASS: ${main_total}/${main_total} markers present, 0 [panic] lines, 0 FAIL lines, ${ticks_lines} tick lines, qemu exit code 0"
 
 # Second, short boot: bootargs duetos.panic_test make a thread on CPU 2
 # panic; the panic path must stop the other CPUs with the stop SGI and
@@ -225,12 +267,22 @@ for needle in "${PANIC_NEEDLES[@]}"; do
         panic_missing=$((panic_missing + 1))
     fi
 done
+# The panic run must NOT reach the end-of-boot verdict: the success line
+# appearing here would mean the panic was not taken.
 panic_pass_lines="$(grep -cF -- "DUETOS-AARCH64-SMOKE: PASS" "${PANIC_LOG}" || true)"
-echo "qemu-aarch64-smoke: panic run qemu exit code ${panic_rc}; markers missing=${panic_missing}/${#PANIC_NEEDLES[@]} smoke-PASS-lines=${panic_pass_lines}"
-if [ "${panic_missing}" -ne 0 ] || [ "${panic_pass_lines}" -ne 0 ] || [ "${panic_rc}" -ne 0 ]; then
-    echo "qemu-aarch64-smoke: FAIL (panic run; last 20 serial lines follow)" >&2
+panic_fail_lines="$(grep -cF -- "FAIL" "${PANIC_LOG}" || true)"
+panic_total=${#PANIC_NEEDLES[@]}
+panic_why=""
+[ "${panic_missing}" -eq 0 ] || panic_why="${panic_why} ${panic_missing} panic-path marker(s) missing;"
+[ "${panic_pass_lines}" -eq 0 ] || panic_why="${panic_why} the success line DUETOS-AARCH64-SMOKE: PASS was printed (the panic did not stop the boot);"
+[ "${panic_fail_lines}" -eq 0 ] || panic_why="${panic_why} ${panic_fail_lines} FAIL line(s);"
+[ "${panic_rc}" -eq 0 ] || panic_why="${panic_why} qemu exit code ${panic_rc} (124 = timeout, the panic path did not power off);"
+if [ -n "${panic_why}" ]; then
+    echo "qemu-aarch64-smoke: panic run FAIL:${panic_why} ($((panic_total - panic_missing))/${panic_total} panic-path markers present)" >&2
+    echo "qemu-aarch64-smoke: last 20 serial lines follow" >&2
     tail -n 20 "${PANIC_LOG}" >&2
     exit 1
 fi
-echo "qemu-aarch64-smoke: PASS"
+echo "qemu-aarch64-smoke: panic run PASS: ${panic_total}/${panic_total} panic-path markers present, success line absent as required, qemu exit code 0"
+echo "qemu-aarch64-smoke: PASS (main run + panic run, machine=${MACHINE} preset=${PRESET})"
 exit 0

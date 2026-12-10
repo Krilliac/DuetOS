@@ -188,10 +188,14 @@ def drop_unused_mask_defs(text: str, names: set[str]) -> tuple[str, int]:
     rewrite left unreferenced (clang -Wunused-* is fatal under -Werror)."""
     removed = 0
     for name in names:
-        if len(re.findall(r"\b" + re.escape(name) + r"\b", text)) != 1:
-            continue
         rx = re.compile(r"^[ \t]*(?:inline[ \t]+)?(?:static[ \t]+)?constexpr[ \t]+u64[ \t]+" + re.escape(name)
                         + r"[ \t]*=[^;\n]*;[ \t]*\n", re.M)
+        # Drop the definitions only when nothing but the definitions names
+        # the constant any more (a file can define it once per function;
+        # ns::name is a different constant).
+        defs = len(rx.findall(text))
+        if defs == 0 or len(re.findall(r"(?<!::)\b" + re.escape(name) + r"\b", text)) != defs:
+            continue
         text, n = rx.subn("", text)
         removed += n
     return text, removed

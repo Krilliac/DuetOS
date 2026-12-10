@@ -126,6 +126,13 @@ struct Node
     u32 ranges_len;
     const u8* bus_range;
     u32 bus_range_len;
+    const u8* interrupt_map;
+    u32 interrupt_map_len;
+    const u8* interrupt_map_mask;
+    u32 interrupt_map_mask_len;
+    u32 phandle;         // 0 = none
+    u32 interrupt_cells; // #interrupt-cells, 0 = absent
+    bool addr_cells_set; // #address-cells present on this node
     bool is_memory;
     bool is_cpu;
 };
@@ -149,6 +156,13 @@ void ResetNode(Node* n, const char* name)
     n->ranges_len = 0;
     n->bus_range = nullptr;
     n->bus_range_len = 0;
+    n->interrupt_map = nullptr;
+    n->interrupt_map_len = 0;
+    n->interrupt_map_mask = nullptr;
+    n->interrupt_map_mask_len = 0;
+    n->phandle = 0;
+    n->interrupt_cells = 0;
+    n->addr_cells_set = false;
     n->is_memory = false;
     n->is_cpu = false;
 }
@@ -211,7 +225,80 @@ u32 GicSpecToIntId(const u8* spec)
     return (type == 1u) ? num + 16u : num + 32u; // 1 = PPI, 0 = SPI
 }
 
-void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandparent, PlatformInfo* out)
+// What the interrupt-map decode needs from two nodes that can appear in
+// either order in the blob (QEMU virt emits the PCIe node before the GIC).
+struct Deferred
+{
+    const u8* imap;
+    u32 imap_len;
+    const u8* imap_mask;
+    u32 imap_mask_len;
+    u32 pci_addr_cells;
+    u32 pci_interrupt_cells;
+    u32 gic_phandle;
+    u32 gic_addr_cells; // 0 when the GIC node has no #address-cells
+    u32 gic_interrupt_cells;
+};
+
+bool IsGicV2Compat(const Node& n)
+{
+    return n.compat != nullptr && (StringListContains(n.compat, n.compat_len, "arm,cortex-a15-gic") ||
+                                   StringListContains(n.compat, n.compat_len, "arm,gic-400") ||
+                                   StringListContains(n.compat, n.compat_len, "arm,cortex-a7-gic"));
+}
+
+bool IsGicV3Compat(const Node& n)
+{
+    return n.compat != nullptr && StringListContains(n.compat, n.compat_len, "arm,gic-v3");
+}
+
+// interrupt-map entry: child unit address (pci #address-cells = 3), child
+// interrupt specifier (pci #interrupt-cells = 1), parent phandle, parent
+// unit address (GIC #address-cells), parent specifier (GIC
+// #interrupt-cells = 3: type, number, flags). Devicetree spec 2.4.3.
+void DecodePciInterruptMap(const Deferred& d, PlatformInfo* out)
+{
+    if (d.imap == nullptr || d.gic_phandle == 0 || d.pci_addr_cells != 3 || d.pci_interrupt_cells != 1 ||
+        d.gic_interrupt_cells != 3 || d.gic_addr_cells > 2)
+    {
+        return;
+    }
+    if (d.imap_mask != nullptr && d.imap_mask_len == 16u)
+    {
+        for (u32 i = 0; i < 4; ++i)
+        {
+            out->pci_intmap_mask[i] = Be32(d.imap_mask + 4u * i);
+        }
+    }
+    else
+    {
+        for (u32 i = 0; i < 4; ++i)
+        {
+            out->pci_intmap_mask[i] = 0xFFFFFFFFu;
+        }
+    }
+    const u32 entry = (3u + 1u + 1u + d.gic_addr_cells + 3u) * 4u;
+    for (u32 off = 0; off + entry <= d.imap_len && out->pci_intmap_count < PlatformInfo::kMaxPciIntMap; off += entry)
+    {
+        const u8* e = d.imap + off;
+        if (Be32(e + 16) != d.gic_phandle)
+        {
+            out->pci_intmap_count = 0; // a parent we cannot size: decode nothing
+            return;
+        }
+        const u8* spec = e + 20u + 4u * d.gic_addr_cells;
+        const u32 flags = Be32(spec + 8) & 0xFu;
+        PciIntMapEntry& m = out->pci_intmap[out->pci_intmap_count++];
+        m.child_addr[0] = Be32(e);
+        m.child_addr[1] = Be32(e + 4);
+        m.child_addr[2] = Be32(e + 8);
+        m.pin = Be32(e + 12);
+        m.intid = GicSpecToIntId(spec);
+        m.edge = flags == 1u || flags == 2u;
+    }
+}
+
+void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandparent, Deferred* def, PlatformInfo* out)
 {
     PhysRange r{};
     if (depth == 2 && grandparent != nullptr && StrEq(parent.name, "reserved-memory"))
@@ -239,6 +326,23 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
             {
                 out->cpus_all_psci = false;
             }
+        }
+        return;
+    }
+    if (depth == 2 && n.compat != nullptr && (IsGicV2Compat(parent) || IsGicV3Compat(parent)))
+    {
+        // GIC children: MSI frames. The GIC's `ranges` is empty (identity)
+        // on QEMU virt, so `reg` is a CPU physical address.
+        if (!out->gic_v2m_found && StringListContains(n.compat, n.compat_len, "arm,gic-v2m-frame") &&
+            RegTuple(n, parent, 0, &r))
+        {
+            out->gic_v2m_found = true;
+            out->gic_v2m_pa = r.base;
+            out->gic_v2m_size = r.size;
+        }
+        if (StringListContains(n.compat, n.compat_len, "arm,gic-v3-its"))
+        {
+            out->gic_its_found = true;
         }
         return;
     }
@@ -272,10 +376,8 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
         }
         return;
     }
-    const bool gic_v2 = StringListContains(n.compat, n.compat_len, "arm,cortex-a15-gic") ||
-                        StringListContains(n.compat, n.compat_len, "arm,gic-400") ||
-                        StringListContains(n.compat, n.compat_len, "arm,cortex-a7-gic");
-    const bool gic_v3 = StringListContains(n.compat, n.compat_len, "arm,gic-v3");
+    const bool gic_v2 = IsGicV2Compat(n);
+    const bool gic_v3 = IsGicV3Compat(n);
     if ((gic_v2 || gic_v3) && out->gic_version == GicVersion::kNone)
     {
         PhysRange d{};
@@ -287,6 +389,9 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
             out->gicd_size = d.size;
             out->gic_cpu_pa = c.base;
             out->gic_cpu_size = c.size;
+            def->gic_phandle = n.phandle;
+            def->gic_addr_cells = n.addr_cells_set ? n.addr_cells : 0u;
+            def->gic_interrupt_cells = n.interrupt_cells;
         }
         return;
     }
@@ -324,6 +429,12 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
         out->pci_found = true;
         out->pci_ecam_pa = ecam.base;
         out->pci_ecam_size = ecam.size;
+        def->imap = n.interrupt_map;
+        def->imap_len = n.interrupt_map_len;
+        def->imap_mask = n.interrupt_map_mask;
+        def->imap_mask_len = n.interrupt_map_mask_len;
+        def->pci_addr_cells = n.addr_cells;
+        def->pci_interrupt_cells = n.interrupt_cells;
         out->pci_bus_start = 0;
         out->pci_bus_end = static_cast<u32>((ecam.size >> 20) - 1);
         if (n.bus_range != nullptr && n.bus_range_len == 8)
@@ -434,6 +545,7 @@ bool FdtParse(u64 dtb_pa, PlatformInfo* out)
     }
 
     Node stack[kMaxDepth];
+    Deferred def{};
     i32 depth = -1;
     u32 off = off_struct;
     const u32 end = off_struct + size_struct;
@@ -478,7 +590,7 @@ bool FdtParse(u64 dtb_pa, PlatformInfo* out)
             if (depth >= 1)
             {
                 const Node* grandparent = (depth >= 2) ? &stack[depth - 2] : nullptr;
-                CommitNode(stack[depth], stack[depth - 1], static_cast<u32>(depth), grandparent, out);
+                CommitNode(stack[depth], stack[depth - 1], static_cast<u32>(depth), grandparent, &def, out);
             }
             --depth;
             break;
@@ -512,6 +624,25 @@ bool FdtParse(u64 dtb_pa, PlatformInfo* out)
             if (StrEq(pname, "#address-cells") && len == 4)
             {
                 node.addr_cells = Be32(value);
+                node.addr_cells_set = true;
+            }
+            else if (StrEq(pname, "#interrupt-cells") && len == 4)
+            {
+                node.interrupt_cells = Be32(value);
+            }
+            else if (StrEq(pname, "phandle") && len == 4)
+            {
+                node.phandle = Be32(value);
+            }
+            else if (StrEq(pname, "interrupt-map"))
+            {
+                node.interrupt_map = value;
+                node.interrupt_map_len = len;
+            }
+            else if (StrEq(pname, "interrupt-map-mask"))
+            {
+                node.interrupt_map_mask = value;
+                node.interrupt_map_mask_len = len;
             }
             else if (StrEq(pname, "#size-cells") && len == 4)
             {
@@ -587,7 +718,12 @@ bool FdtParse(u64 dtb_pa, PlatformInfo* out)
             return false;
         }
     }
-    return depth == -1 && out->mem_count != 0;
+    if (depth != -1 || out->mem_count == 0)
+    {
+        return false;
+    }
+    DecodePciInterruptMap(def, out);
+    return true;
 }
 
 } // namespace duetos::arch::aarch64::hw

@@ -1,14 +1,22 @@
 #include "arch/aarch64/hw/pci.h"
 
+#include "arch/aarch64/cache.h"
 #include "arch/aarch64/hw/console.h"
+#include "arch/aarch64/hw/gic.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/percpu.h"
+#include "arch/aarch64/hw/sched.h"
+#include "arch/aarch64/hw/timer.h"
+#include "mm/frame_allocator.h"
 
 /*
  * DuetOS - AArch64 PCIe ECAM enumeration (see pci.h).
  *
  * References: PCI Express Base 4.0 section 7.2.2 (ECAM), PCI Local Bus 3.0
- * section 6.2.5 (BAR sizing), Virtual I/O Device 1.2 section 4.1.4
- * (virtio-pci capabilities, common configuration layout).
+ * section 6.2.5 (BAR sizing), PCI Local Bus 3.0 section 6.8.2 (MSI-X),
+ * Virtual I/O Device 1.2 section 4.1.4 (virtio-pci capabilities, common
+ * configuration layout) and 4.1.5.1.2 (MSI-X vector configuration), ARM
+ * Server Base System Architecture GICv2m (MSI_TYPER / MSI_SETSPI_NS).
  */
 
 namespace duetos::arch::aarch64::hw
@@ -23,6 +31,11 @@ constexpr u32 kCfgClass = 0x08;
 constexpr u32 kCfgHeader = 0x0C;
 constexpr u32 kCfgBar0 = 0x10;
 constexpr u32 kCfgCapPtr = 0x34;
+constexpr u32 kCfgIntLine = 0x3C;          // interrupt line (7:0) + interrupt pin (15:8)
+constexpr u32 kCommandBusMaster = 1u << 2; // the device may DMA (QEMU gates virtqueue access on it)
+constexpr u32 kCommandIntxDisable = 1u << 10;
+constexpr u8 kCapIdMsix = 0x11;
+constexpr u16 kVirtioRngDevice = 0x1044;
 constexpr u32 kStatusCapList = 1u << (16 + 4);
 constexpr u32 kCommandMemory = 1u << 1;
 constexpr u16 kVendorVirtio = 0x1AF4;
@@ -157,12 +170,466 @@ struct Window
     u64 next; // next free bus address
 };
 
-// Bring up one modern virtio-pci function: find the vendor caps, assign
-// the common-config BAR, enable decode, talk to the common config.
-bool ProbeVirtioPci(u32 bus, u32 dev, u32 fn, u16 device, Window* win)
+// A function's memory BARs after assignment (bar_va 0 = not assigned).
+struct FnBars
+{
+    u64 fva;
+    u32 bus;
+    u32 dev;
+    u32 fn;
+    u64 bar_bus[6];
+    u64 bar_va[6];
+    u64 bar_size[6];
+    bool bar_is64[6];
+};
+
+// Size and place every memory BAR of the function in the mapped part of
+// the 32-bit window (memory decode must be off). A BAR that does not fit
+// stays unassigned.
+void AssignBars(FnBars* fb, Window* win)
+{
+    for (u32 bar = 0; bar < 6; ++bar)
+    {
+        bool is64 = false;
+        const u64 size = SizeBar(fb->fva, bar, &is64);
+        if (size != 0 && (size & (size - 1)) == 0)
+        {
+            const u64 addr = (win->next + size - 1) & ~(size - 1);
+            if (addr + size <= win->bus + kMmio32Mapped && addr + size <= win->bus + win->size)
+            {
+                const u32 off = kCfgBar0 + 4 * bar;
+                CfgW32(fb->fva, off, static_cast<u32>(addr));
+                if (is64)
+                {
+                    CfgW32(fb->fva, off + 4, static_cast<u32>(addr >> 32));
+                }
+                win->next = addr + size;
+                fb->bar_bus[bar] = addr;
+                fb->bar_size[bar] = size;
+                fb->bar_is64[bar] = is64;
+                fb->bar_va[bar] = reinterpret_cast<u64>(PhysToVirt(win->cpu_pa + (addr - win->bus)));
+            }
+        }
+        if (is64)
+        {
+            ++bar; // the upper half of a 64-bit BAR
+        }
+    }
+}
+
+// ---- virtio-pci virtqueue + interrupt (virtio-rng) -----------------------
+
+// Common configuration structure (virtio 1.2 4.1.4.3), byte offsets.
+namespace vcc
+{
+constexpr u64 kDeviceFeatureSelect = 0x00;
+constexpr u64 kDeviceFeature = 0x04;
+constexpr u64 kDriverFeatureSelect = 0x08;
+constexpr u64 kDriverFeature = 0x0C;
+constexpr u64 kConfigMsixVector = 0x10;
+constexpr u64 kDeviceStatus = 0x14;
+constexpr u64 kQueueSelect = 0x16;
+constexpr u64 kQueueSize = 0x18;
+constexpr u64 kQueueMsixVector = 0x1A;
+constexpr u64 kQueueEnable = 0x1C;
+constexpr u64 kQueueNotifyOff = 0x1E;
+constexpr u64 kQueueDesc = 0x20;
+constexpr u64 kQueueDriver = 0x28;
+constexpr u64 kQueueDevice = 0x30;
+} // namespace vcc
+
+constexpr u8 kStAcknowledge = 1;
+constexpr u8 kStDriver = 2;
+constexpr u8 kStDriverOk = 4;
+constexpr u8 kStFeaturesOk = 8;
+constexpr u16 kNoVector = 0xFFFF;
+constexpr u16 kDescWrite = 2;
+constexpr u16 kRngQueueSize = 8;
+constexpr u32 kRngRequests = 2;
+constexpr u32 kRngBytes = 64;
+constexpr u64 kRngTimeoutTicks = 200;
+constexpr u64 kV2mTyper = 0x008;    // GICv2m MSI_TYPER: [25:16] first SPI, [9:0] count
+constexpr u64 kV2mSetSpiNs = 0x040; // GICv2m MSI_SETSPI_NS: write the SPI's INTID
+
+struct Desc
+{
+    u64 addr;
+    u32 len;
+    u16 flags;
+    u16 next;
+};
+static_assert(sizeof(Desc) == 16, "virtq descriptor is 16 bytes");
+
+void W8(u64 va, u8 v)
+{
+    *reinterpret_cast<volatile u8*>(va) = v;
+}
+
+u8 R8(u64 va)
+{
+    return *reinterpret_cast<volatile const u8*>(va);
+}
+
+void W16(u64 va, u16 v)
+{
+    *reinterpret_cast<volatile u16*>(va) = v;
+}
+
+u16 R16(u64 va)
+{
+    return *reinterpret_cast<volatile const u16*>(va);
+}
+
+// 64-bit common-config fields as two 32-bit halves (virtio 1.2 4.1.3.1).
+void W64(u64 va, u64 v)
+{
+    MmioWrite32(va, static_cast<u32>(v));
+    MmioWrite32(va + 4, static_cast<u32>(v >> 32));
+}
+
+// The rng queue interrupt. MSI-X: the GICv2m SPI is edge-triggered and
+// only ours. INTx: a level-triggered SPI shared per interrupt-map line;
+// reading the ISR byte acknowledges the device (deasserts INTx) and tells
+// whether the interrupt was ours.
+struct PciIrq
+{
+    Thread* waiter;
+    u64 irqs;
+    u32 cpu_mask;
+    u64 isr_va; // 0 with MSI-X
+    u32 not_ours;
+};
+
+PciIrq g_rng_irq{};
+
+void OnRngIrq(void* ctx, u32 /*intid*/)
+{
+    auto* q = static_cast<PciIrq*>(ctx);
+    if (q->isr_va != 0 && (R8(q->isr_va) & 1u) == 0)
+    {
+        __atomic_fetch_add(&q->not_ours, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_or(&q->cpu_mask, 1u << ThisCpu()->index, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&q->irqs, 1u, __ATOMIC_RELAXED);
+    Thread* w = __atomic_load_n(&q->waiter, __ATOMIC_ACQUIRE);
+    if (w != nullptr)
+    {
+        Wake(w);
+    }
+}
+
+// INTx line of (bus, dev, fn) through the host bridge's interrupt-map.
+const PciIntMapEntry* LookupIntx(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u32 pin)
+{
+    const u32 child[4] = {(bus << 16) | (dev << 11) | (fn << 8), 0, 0, pin};
+    for (u32 i = 0; i < info.pci_intmap_count; ++i)
+    {
+        const PciIntMapEntry& e = info.pci_intmap[i];
+        const u32 key[4] = {e.child_addr[0], e.child_addr[1], e.child_addr[2], e.pin};
+        bool match = true;
+        for (u32 k = 0; k < 4 && match; ++k)
+        {
+            match = (child[k] & info.pci_intmap_mask[k]) == (key[k] & info.pci_intmap_mask[k]);
+        }
+        if (match)
+        {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+// Bring the virtio-rng function up as a driver (FEATURES_OK, one
+// virtqueue, DRIVER_OK), with its queue interrupt delivered as MSI-X
+// through the GICv2m frame when the DTB has one, else as legacy INTx
+// through the interrupt-map. Posts kRngRequests device-writable buffers
+// one at a time and sleeps until the interrupt reports each completion.
+bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCap* caps, u32 notify_mult, u32 msix_cap)
+{
+    const u64 fva = fb.fva;
+    const u64 common = fb.bar_va[caps[1].bar] + caps[1].offset;
+    const u64 notify_base = fb.bar_va[caps[2].bar] + caps[2].offset;
+    const u64 isr_va = fb.bar_va[caps[3].bar] + caps[3].offset;
+
+    // Interrupt source.
+    bool use_msix = false;
+    u32 intid = 0;
+    bool edge = false;
+    u32 v2m_spis = 0;
+    u32 msix_table_size = 0;
+    u64 msix_table_va = 0;
+    if (info.gic_v2m_found && msix_cap != 0)
+    {
+        const u64 v2m_va = reinterpret_cast<u64>(PhysToVirt(info.gic_v2m_pa));
+        const u32 typer = MmioRead32(v2m_va + kV2mTyper);
+        const u32 table = Cfg32(fva, msix_cap + 4);
+        const u32 bir = table & 0x7u;
+        msix_table_size = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
+        v2m_spis = typer & 0x3FFu;
+        if (v2m_spis != 0 && bir < 6 && fb.bar_va[bir] != 0)
+        {
+            use_msix = true;
+            intid = (typer >> 16) & 0x3FFu;
+            edge = true;
+            msix_table_va = fb.bar_va[bir] + (table & ~0x7u);
+        }
+    }
+    u32 pin = 0;
+    if (!use_msix)
+    {
+        pin = (Cfg32(fva, kCfgIntLine) >> 8) & 0xFFu;
+        const PciIntMapEntry* e = (pin >= 1 && pin <= 4) ? LookupIntx(info, fb.bus, fb.dev, fb.fn, pin) : nullptr;
+        if (e == nullptr)
+        {
+            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: no MSI-X frame and no interrupt-map entry for INT pin ");
+            ConsoleWriteDec(pin);
+            ConsoleWrite("\n");
+            return false;
+        }
+        intid = e->intid;
+        edge = e->edge;
+    }
+
+    // Device initialization (virtio 1.2 3.1.1).
+    W8(common + vcc::kDeviceStatus, 0);
+    for (u32 spins = 0; R8(common + vcc::kDeviceStatus) != 0; ++spins)
+    {
+        if (spins > 1000000u)
+        {
+            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: reset did not complete\n");
+            return false;
+        }
+        asm volatile("yield" ::: "memory");
+    }
+    W8(common + vcc::kDeviceStatus, kStAcknowledge);
+    W8(common + vcc::kDeviceStatus, kStAcknowledge | kStDriver);
+    MmioWrite32(common + vcc::kDeviceFeatureSelect, 1);
+    const u32 feat_hi = MmioRead32(common + vcc::kDeviceFeature);
+    MmioWrite32(common + vcc::kDriverFeatureSelect, 0);
+    MmioWrite32(common + vcc::kDriverFeature, 0);
+    MmioWrite32(common + vcc::kDriverFeatureSelect, 1);
+    MmioWrite32(common + vcc::kDriverFeature, feat_hi & 1u); // VIRTIO_F_VERSION_1 only
+    W8(common + vcc::kDeviceStatus, kStAcknowledge | kStDriver | kStFeaturesOk);
+    if ((R8(common + vcc::kDeviceStatus) & kStFeaturesOk) == 0)
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: FEATURES_OK not accepted\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        return false;
+    }
+
+    // Interrupt plumbing before the queue is enabled.
+    g_rng_irq = PciIrq{};
+    g_rng_irq.isr_va = use_msix ? 0 : isr_va;
+    const u32 cmd = Cfg32(fva, kCfgCommand) & 0xFFFFu;
+    if (use_msix)
+    {
+        // Table entry 0: address = MSI_SETSPI_NS, data = the SPI's INTID,
+        // unmasked; then MSI-X enable with the function mask clear.
+        MmioWrite32(msix_table_va + 0, static_cast<u32>(info.gic_v2m_pa + kV2mSetSpiNs));
+        MmioWrite32(msix_table_va + 4, static_cast<u32>((info.gic_v2m_pa + kV2mSetSpiNs) >> 32));
+        MmioWrite32(msix_table_va + 8, intid);
+        MmioWrite32(msix_table_va + 12, 0);
+        const u32 w0 = Cfg32(fva, msix_cap);
+        CfgW32(fva, msix_cap, (w0 & ~(1u << 30)) | (1u << 31)); // ctrl bit 15 enable, bit 14 mask
+        CfgW32(fva, kCfgCommand, cmd | kCommandBusMaster | kCommandIntxDisable);
+    }
+    else
+    {
+        CfgW32(fva, kCfgCommand, (cmd | kCommandBusMaster) & ~kCommandIntxDisable);
+    }
+    if (!GicEnableIrq(intid, edge, &OnRngIrq, &g_rng_irq))
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: GIC refused INTID ");
+        ConsoleWriteDec(intid);
+        ConsoleWrite("\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        return false;
+    }
+    const u32 target = CpuCountOnline() > 1 ? 1u : 0u;
+    const bool routed = GicSetSpiTarget(intid, target) && GicSpiTarget(intid) == target;
+
+    W16(common + vcc::kConfigMsixVector, kNoVector);
+    W16(common + vcc::kQueueSelect, 0);
+    const u16 qmax = R16(common + vcc::kQueueSize);
+    const u16 qsize = qmax < kRngQueueSize ? qmax : kRngQueueSize;
+    W16(common + vcc::kQueueSize, qsize);
+    const u16 want_vec = use_msix ? 0 : kNoVector;
+    W16(common + vcc::kQueueMsixVector, want_vec);
+    const u16 got_vec = R16(common + vcc::kQueueMsixVector);
+    if (qsize == 0 || got_vec != want_vec)
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: queue size ");
+        ConsoleWriteDec(qmax);
+        ConsoleWrite(", MSI-X vector read back ");
+        ConsoleWriteHex(got_vec);
+        ConsoleWrite("\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        return false;
+    }
+    auto ring = mm::AllocateFrame();
+    auto bufs = mm::AllocateFrame();
+    if (!ring.has_value() || !bufs.has_value())
+    {
+        if (ring.has_value())
+        {
+            mm::FreeFrame(ring.value());
+        }
+        if (bufs.has_value())
+        {
+            mm::FreeFrame(bufs.value());
+        }
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: out of frames\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        return false;
+    }
+    // One frame: descriptors at 0, avail ring at 256, used ring at 1024.
+    auto* rbase = static_cast<u8*>(PhysToVirt(ring.value()));
+    auto* bbase = static_cast<u8*>(PhysToVirt(bufs.value()));
+    for (u64 i = 0; i < kPageSize; ++i)
+    {
+        rbase[i] = 0;
+        bbase[i] = 0;
+    }
+    auto* desc = reinterpret_cast<Desc*>(rbase);
+    auto* avail = reinterpret_cast<volatile u16*>(rbase + 256);
+    const auto* used = reinterpret_cast<const volatile u8*>(rbase + 1024);
+    DcacheCleanRange(rbase, kPageSize);
+    DcacheCleanRange(bbase, kPageSize);
+
+    W64(common + vcc::kQueueDesc, ring.value());
+    W64(common + vcc::kQueueDriver, ring.value() + 256);
+    W64(common + vcc::kQueueDevice, ring.value() + 1024);
+    W16(common + vcc::kQueueEnable, 1);
+    const u64 notify_va = notify_base + static_cast<u64>(R16(common + vcc::kQueueNotifyOff)) * notify_mult;
+    W8(common + vcc::kDeviceStatus, kStAcknowledge | kStDriver | kStFeaturesOk | kStDriverOk);
+
+    // kRngRequests requests, one in flight, each completion by interrupt.
+    __atomic_store_n(&g_rng_irq.waiter, CurrentThread(), __ATOMIC_RELEASE);
+    u16 last_used = 0;
+    u32 done = 0;
+    u32 got_bytes[kRngRequests] = {};
+    for (u32 r = 0; r < kRngRequests; ++r)
+    {
+        const u64 boff = r * 2048u;
+        desc[0] = Desc{bufs.value() + boff, kRngBytes, kDescWrite, 0};
+        DcacheCleanRange(desc, sizeof(Desc));
+        DsbSy();
+        avail[2 + (r % qsize)] = 0;
+        DsbSy();
+        avail[1] = static_cast<u16>(r + 1);
+        DcacheCleanRange(avail, 4 + 2 * kRngQueueSize);
+        DsbSy();
+        W16(notify_va, 0);
+        // Complete = the used ring advanced AND this request's interrupt
+        // arrived (an MSI can land on its CPU after the used-ring write is
+        // already visible here).
+        const u64 deadline = TimerTicks() + kRngTimeoutTicks;
+        bool completed = false;
+        for (;;)
+        {
+            DcacheInvalidateRange(used, 4 + 8 * kRngQueueSize);
+            if (*reinterpret_cast<const volatile u16*>(used + 2) != last_used &&
+                __atomic_load_n(&g_rng_irq.irqs, __ATOMIC_ACQUIRE) > r)
+            {
+                completed = true;
+                break;
+            }
+            const u64 now = TimerTicks();
+            if (now >= deadline)
+            {
+                break;
+            }
+            (void)BlockTimeout(deadline - now);
+        }
+        if (!completed)
+        {
+            break;
+        }
+        const u32 slot = last_used % qsize;
+        got_bytes[r] = *reinterpret_cast<const volatile u32*>(used + 4 + 8 * slot + 4);
+        ++last_used;
+        ++done;
+    }
+    __atomic_store_n(&g_rng_irq.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
+    DcacheInvalidateRange(bbase, kPageSize);
+    bool nonzero = true;
+    bool differ = false;
+    for (u32 r = 0; r < kRngRequests; ++r)
+    {
+        bool any = false;
+        for (u32 i = 0; i < kRngBytes; ++i)
+        {
+            any = any || bbase[r * 2048u + i] != 0;
+            differ = differ || (r > 0 && bbase[r * 2048u + i] != bbase[i]);
+        }
+        nonzero = nonzero && any && got_bytes[r] == kRngBytes;
+    }
+    const u64 irqs = __atomic_load_n(&g_rng_irq.irqs, __ATOMIC_RELAXED);
+    const bool ok = done == kRngRequests && nonzero && differ && irqs >= kRngRequests && routed;
+    // Reset: once device_status reads back 0 the device no longer touches
+    // its queues (virtio 1.2 2.4 / 4.1.4.3.2), so the frames can go back
+    // even after a timeout. A reset that never completes keeps them.
+    W8(common + vcc::kDeviceStatus, 0);
+    bool reset_done = false;
+    for (u32 spins = 0; !reset_done && spins < 1000000u; ++spins)
+    {
+        reset_done = R8(common + vcc::kDeviceStatus) == 0;
+    }
+    if (reset_done)
+    {
+        mm::FreeFrame(ring.value());
+        mm::FreeFrame(bufs.value());
+    }
+
+    ConsoleWrite(ok ? "[virtio-pci] rng virtqueue PASS: " : "[virtio-pci] rng virtqueue FAIL: ");
+    ConsoleWriteDec(done);
+    ConsoleWrite(" x ");
+    ConsoleWriteDec(kRngBytes);
+    ConsoleWrite("-byte entropy requests completed by interrupt via ");
+    if (use_msix)
+    {
+        ConsoleWrite("MSI-X vector 0 (table of ");
+        ConsoleWriteDec(msix_table_size);
+        ConsoleWrite(") -> GICv2m SPI ");
+        ConsoleWriteDec(intid);
+        ConsoleWrite(" (edge, frame of ");
+        ConsoleWriteDec(v2m_spis);
+        ConsoleWrite(" SPIs)");
+    }
+    else
+    {
+        ConsoleWrite("INTx pin INT");
+        ConsolePutc(static_cast<char>('A' + pin - 1));
+        ConsoleWrite(" -> SPI ");
+        ConsoleWriteDec(intid);
+        ConsoleWrite(edge ? " (edge" : " (level");
+        ConsoleWrite(", PCIe interrupt-map");
+        ConsoleWrite(info.gic_its_found ? "; GICv3 ITS present, not driven)" : ")");
+    }
+    ConsoleWrite(", routed to CPU ");
+    ConsoleWriteDec(target);
+    ConsoleWrite(routed ? "" : " (routing FAILED)");
+    ConsoleWrite("; ");
+    ConsoleWriteDec(irqs);
+    ConsoleWrite(" IRQs on CPU mask ");
+    ConsoleWriteHex(__atomic_load_n(&g_rng_irq.cpu_mask, __ATOMIC_RELAXED));
+    ConsoleWrite(", buffers ");
+    ConsoleWrite(differ ? "differ" : "IDENTICAL");
+    ConsoleWrite(nonzero ? "" : ", a buffer came back short or all-zero");
+    ConsoleWrite("\n");
+    return ok;
+}
+
+// Bring up one modern virtio-pci function: find the vendor caps (and
+// MSI-X), assign the memory BARs, enable decode, talk to the common
+// config; for virtio-rng also drive a virtqueue with interrupts.
+bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 device, Window* win)
 {
     const u64 fva = CfgVa(bus, dev, fn);
     VirtioCap caps[6] = {};
+    u32 notify_mult = 0;
+    u32 msix_cap = 0;
     static constexpr const char* kCapName[6] = {"", "common", "notify", "isr", "device", "pci-cfg"};
     if ((Cfg32(fva, kCfgCommand) & kStatusCapList) != 0)
     {
@@ -177,7 +644,15 @@ bool ProbeVirtioPci(u32 bus, u32 dev, u32 fn, u16 device, Window* win)
                 {
                     caps[type] = VirtioCap{true, static_cast<u8>(Cfg32(fva, cap + 4) & 0xFFu), Cfg32(fva, cap + 8),
                                            Cfg32(fva, cap + 12)};
+                    if (type == 2)
+                    {
+                        notify_mult = Cfg32(fva, cap + 16); // virtio_pci_notify_cap.notify_off_multiplier
+                    }
                 }
+            }
+            else if ((w0 & 0xFFu) == kCapIdMsix && msix_cap == 0)
+            {
+                msix_cap = cap;
             }
             cap = (w0 >> 8) & 0xFCu;
         }
@@ -209,29 +684,27 @@ bool ProbeVirtioPci(u32 bus, u32 dev, u32 fn, u16 device, Window* win)
         return false;
     }
 
-    // Size + assign the BAR from the window (decode off while sizing).
+    // Size + assign the memory BARs from the window (decode off while sizing).
     const u32 cmd = Cfg32(fva, kCfgCommand) & 0xFFFFu;
     CfgW32(fva, kCfgCommand, cmd & ~kCommandMemory);
-    bool is64 = false;
-    const u64 size = SizeBar(fva, common.bar, &is64);
-    const u64 addr = (win->next + size - 1) & ~(size - 1);
-    if (size == 0 || (size & (size - 1)) != 0 || addr + size > win->bus + kMmio32Mapped ||
-        addr + size > win->bus + win->size)
+    FnBars fb{};
+    fb.fva = fva;
+    fb.bus = bus;
+    fb.dev = dev;
+    fb.fn = fn;
+    AssignBars(&fb, win);
+    if (fb.bar_va[common.bar] == 0)
     {
         ConsoleWrite("[pci]   common-config BAR cannot be placed in the mapped window\n");
         return false;
     }
-    const u32 off = kCfgBar0 + 4 * common.bar;
-    CfgW32(fva, off, static_cast<u32>(addr));
-    if (is64)
-    {
-        CfgW32(fva, off + 4, static_cast<u32>(addr >> 32));
-    }
-    win->next = addr + size;
     CfgW32(fva, kCfgCommand, cmd | kCommandMemory);
+    const u64 size = fb.bar_size[common.bar];
+    const u64 addr = fb.bar_bus[common.bar];
+    const bool is64 = fb.bar_is64[common.bar];
 
     // Common config (virtio 1.2 4.1.4.3), through the direct map.
-    const u64 cc = reinterpret_cast<u64>(PhysToVirt(win->cpu_pa + (addr - win->bus))) + common.offset;
+    const u64 cc = fb.bar_va[common.bar] + common.offset;
     MmioWrite32(cc + 0x00, 0); // device_feature_select
     const u32 feat_lo = MmioRead32(cc + 0x04);
     MmioWrite32(cc + 0x00, 1);
@@ -258,6 +731,30 @@ bool ProbeVirtioPci(u32 bus, u32 dev, u32 fn, u16 device, Window* win)
     ConsoleWrite(", device_status ACKNOWLEDGE read back ");
     ConsoleWriteDec(ack_back);
     ConsoleWrite(", reset\n");
+    for (u32 bar = 0; bar < 6; ++bar)
+    {
+        if (bar != common.bar && fb.bar_va[bar] != 0)
+        {
+            ConsoleWrite("[pci]   BAR");
+            ConsoleWriteDec(bar);
+            ConsoleWrite(fb.bar_is64[bar] ? " (64-bit, " : " (32-bit, ");
+            ConsoleWriteDec(fb.bar_size[bar] >> 10);
+            ConsoleWrite(" KiB) -> ");
+            ConsoleWriteHex(fb.bar_bus[bar]);
+            ConsoleWrite(msix_cap != 0 && (Cfg32(fva, msix_cap + 4) & 0x7u) == bar ? " (MSI-X table)\n" : "\n");
+        }
+    }
+    if (ok && device == kVirtioRngDevice)
+    {
+        const bool caps_ok = caps[2].present && caps[3].present && caps[2].bar < 6 && caps[3].bar < 6 &&
+                             fb.bar_va[caps[2].bar] != 0 && fb.bar_va[caps[3].bar] != 0;
+        if (!caps_ok)
+        {
+            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: notify/ISR capability missing or unmapped\n");
+            return false;
+        }
+        return RngVirtqueueTest(info, fb, caps, notify_mult, msix_cap);
+    }
     return ok;
 }
 
@@ -325,7 +822,7 @@ PciReport PciProbe(const PlatformInfo& info, u32 virtio_mmio_devices)
             ConsoleWrite(")\n");
             if (vendor == kVendorVirtio && device >= kVirtioModernBase && device < kVirtioModernBase + 0x40)
             {
-                const bool ok = ProbeVirtioPci(bus, dev, fn, device, &win);
+                const bool ok = ProbeVirtioPci(info, bus, dev, fn, device, &win);
                 r.virtio_pci += ok ? 1u : 0u;
                 virtio_all_ok = virtio_all_ok && ok;
             }

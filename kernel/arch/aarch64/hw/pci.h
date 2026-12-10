@@ -16,14 +16,22 @@
  * too) and logs vendor:device, class and header type. For a modern
  * virtio-pci function (vendor 0x1af4, device 0x1040 + type) it walks the
  * capability list for the virtio vendor capabilities (common, notify,
- * ISR, device config), sizes and assigns the BAR holding the common
- * config from the 32-bit window (firmware did not, the kernel is booted
- * directly), enables memory decode and reads the device's feature word
- * and queue count through it - the same device model as the virtio-mmio
- * transports, over the second transport.
+ * ISR, device config) and MSI-X, sizes and assigns its memory BARs from
+ * the 32-bit window (firmware did not, the kernel is booted directly),
+ * enables memory decode and reads the device's feature word and queue
+ * count through the common config.
  *
- * Context: boot CPU, thread context, once. No allocation. Bus numbers
- * > 0 (bridges) are not scanned in this tier.
+ * virtio-rng (1af4:1044) is then driven as a driver: FEATURES_OK, one
+ * virtqueue, bus mastering, DRIVER_OK, two 64-byte entropy requests each
+ * completed by an interrupt. The interrupt is MSI-X vector 0 aimed at the
+ * GICv2m frame's MSI_SETSPI_NS (GICv2) or, without a v2m frame (GICv3:
+ * QEMU provides an ITS, which this tier does not drive), legacy INTx
+ * through the host bridge's DTB interrupt-map (level SPI, the ISR read
+ * acknowledges it).
+ *
+ * Context: boot CPU, thread context, once (sleeps while waiting for the
+ * rng interrupt). Allocates two frames for the rng queue, freed after the
+ * test. Bus numbers > 0 (bridges) are not scanned in this tier.
  */
 
 namespace duetos::arch::aarch64::hw

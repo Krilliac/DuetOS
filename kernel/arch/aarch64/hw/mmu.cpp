@@ -315,6 +315,10 @@ MmuSummary MmuInitFinal(const PlatformInfo& info, u64 kernel_pa)
     MapDevice("PL011", ConsolePhysBase(), 0x1000);
     MapDevice("GIC distributor", info.gicd_pa, info.gicd_size);
     MapDevice("GIC cpu/redistributor", info.gic_cpu_pa, info.gic_cpu_size);
+    if (info.gic_v2m_found)
+    {
+        MapDevice("GICv2m MSI frame", info.gic_v2m_pa, info.gic_v2m_size);
+    }
     for (u32 i = 0; i < info.virtio_count; ++i)
     {
         MapDevice("virtio-mmio", info.virtio[i].pa, info.virtio[i].size);

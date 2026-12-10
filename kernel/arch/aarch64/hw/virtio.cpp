@@ -69,7 +69,7 @@ constexpr u32 kNetFeatureMac = 1u << 5;     // VIRTIO_NET_F_MAC
 constexpr u16 kDescNext = 1;
 constexpr u16 kDescWrite = 2;
 
-constexpr u16 kQueueSize = 8;
+constexpr u16 kQueueSize = 32;
 constexpr u64 kUsedRingOffset = 4096; // also the legacy QueueAlign boundary
 constexpr u32 kBlkTypeIn = 0;
 constexpr u32 kBlkTypeOut = 1;
@@ -343,75 +343,175 @@ bool WaitUsed(Device* d, const Virtq& q, u64 ticks)
 
 // ---- virtio-blk -----------------------------------------------------------
 
+constexpr u32 kBlkDescsPerReq = 3; // header, data, status
+constexpr u32 kBlkMaxInFlight = kQueueSize / kBlkDescsPerReq;
+
+// One block request of a batch. `io` holds nsect * 512 bytes: the source
+// of a write (kBlkTypeOut) or the destination of a read (kBlkTypeIn).
+struct BlkIo
+{
+    u32 type;
+    u64 sector;
+    u32 nsect; // 1..kBlkMaxSectors
+    u8* io;
+    u8 status; // device status after BlkBatch; 0xFF = not completed
+};
+
+struct BlkBatchStats
+{
+    u32 completed;
+    u32 harvests;     // passes over the used ring that found new entries
+    u32 max_per_pass; // most completions found in one pass
+};
+
 Device g_blk{};
 u32 g_blk_requests = 0;
 
-// One request of `nsect` sectors at `sector`. kBlkTypeIn fills `io`,
-// kBlkTypeOut sends it. Returns the device status (0 = OK), 0xFF on a
-// timeout or OOM.
-u8 BlkRequest(u32 type, u64 sector, u32 nsect, u8* io)
+// Submit `n` requests (n <= kBlkMaxInFlight) together: request i owns
+// descriptors 3i..3i+2 (header / data / status), all n chains are
+// published before a single notify, then the used ring is harvested until
+// every request completed or kIoTimeoutTicks passed. The used-ring id (the
+// chain head) names the request, so completions may arrive in any order.
+// A request that timed out keeps its frames (the device may still write
+// them); everything else is freed.
+BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
 {
-    if (nsect == 0 || nsect > kBlkMaxSectors)
+    BlkBatchStats st{};
+    mm::PhysAddr ctl[kBlkMaxInFlight] = {};
+    mm::PhysAddr dat[kBlkMaxInFlight] = {};
+    bool done[kBlkMaxInFlight] = {};
+    if (n == 0 || n > kBlkMaxInFlight)
     {
-        return 0xFF;
+        return st;
     }
-    auto ctl = mm::AllocateFrame();
-    auto dat = mm::AllocateFrame();
-    if (!ctl.has_value() || !dat.has_value())
+    for (u32 i = 0; i < n; ++i)
     {
-        if (ctl.has_value())
+        ios[i].status = 0xFF;
+        if (ios[i].nsect == 0 || ios[i].nsect > kBlkMaxSectors)
         {
-            mm::FreeFrame(ctl.value());
+            return st;
         }
-        if (dat.has_value())
-        {
-            mm::FreeFrame(dat.value());
-        }
-        return 0xFF;
     }
-    const u64 bytes = nsect * kSectorBytes;
-    auto* page = static_cast<u8*>(PhysToVirt(ctl.value()));
-    auto* data = static_cast<u8*>(PhysToVirt(dat.value()));
-    auto* hdr = reinterpret_cast<BlkReqHeader*>(page);
-    volatile u8* status = page + 512;
-    *hdr = BlkReqHeader{type, 0, sector};
-    *status = 0xFF;
-    for (u64 i = 0; i < bytes; ++i)
+    for (u32 i = 0; i < n; ++i)
     {
-        data[i] = (type == kBlkTypeOut) ? io[i] : 0xEE;
+        auto c = mm::AllocateFrame();
+        auto d = mm::AllocateFrame();
+        if (!c.has_value() || !d.has_value())
+        {
+            if (c.has_value())
+            {
+                mm::FreeFrame(c.value());
+            }
+            if (d.has_value())
+            {
+                mm::FreeFrame(d.value());
+            }
+            for (u32 j = 0; j < i; ++j)
+            {
+                mm::FreeFrame(ctl[j]);
+                mm::FreeFrame(dat[j]);
+            }
+            return st;
+        }
+        ctl[i] = c.value();
+        dat[i] = d.value();
     }
-    DcacheCleanRange(page, kPageSize);
-    DcacheCleanRange(data, kPageSize);
 
     Virtq& q = g_blk.q[0];
-    const u16 data_flags = static_cast<u16>(kDescNext | (type == kBlkTypeIn ? kDescWrite : 0));
-    q.desc[0] = VirtqDesc{ctl.value(), sizeof(BlkReqHeader), kDescNext, 1};
-    q.desc[1] = VirtqDesc{dat.value(), static_cast<u32>(bytes), data_flags, 2};
-    q.desc[2] = VirtqDesc{ctl.value() + 512, 1, kDescWrite, 0};
-    __atomic_store_n(&g_blk.waiter, CurrentThread(), __ATOMIC_RELEASE);
-    Publish(&q, 0);
-    Notify(g_blk, q);
-    ++g_blk_requests;
-    const bool done = WaitUsed(&g_blk, q, kIoTimeoutTicks);
-    __atomic_store_n(&g_blk.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
-    if (!done)
+    for (u32 i = 0; i < n; ++i)
     {
-        return 0xFF; // the device may still write the buffers: do not reuse them
-    }
-    q.last_used = UsedIdx(q);
-    DcacheInvalidateRange(page, kPageSize);
-    DcacheInvalidateRange(data, kPageSize);
-    const u8 st = *status;
-    if (type == kBlkTypeIn)
-    {
-        for (u64 i = 0; i < bytes; ++i)
+        const BlkIo& r = ios[i];
+        const u64 bytes = r.nsect * kSectorBytes;
+        auto* page = static_cast<u8*>(PhysToVirt(ctl[i]));
+        auto* data = static_cast<u8*>(PhysToVirt(dat[i]));
+        *reinterpret_cast<BlkReqHeader*>(page) = BlkReqHeader{r.type, 0, r.sector};
+        page[512] = 0xFF; // status byte, overwritten by the device
+        for (u64 b = 0; b < bytes; ++b)
         {
-            io[i] = data[i];
+            data[b] = (r.type == kBlkTypeOut) ? r.io[b] : 0xEE;
         }
+        DcacheCleanRange(page, kPageSize);
+        DcacheCleanRange(data, kPageSize);
+        const u16 h = static_cast<u16>(i * kBlkDescsPerReq);
+        const u16 data_flags = static_cast<u16>(kDescNext | (r.type == kBlkTypeIn ? kDescWrite : 0));
+        q.desc[h] = VirtqDesc{ctl[i], sizeof(BlkReqHeader), kDescNext, static_cast<u16>(h + 1)};
+        q.desc[h + 1] = VirtqDesc{dat[i], static_cast<u32>(bytes), data_flags, static_cast<u16>(h + 2)};
+        q.desc[h + 2] = VirtqDesc{ctl[i] + 512, 1, kDescWrite, 0};
     }
-    mm::FreeFrame(ctl.value());
-    mm::FreeFrame(dat.value());
+    __atomic_store_n(&g_blk.waiter, CurrentThread(), __ATOMIC_RELEASE);
+    for (u32 i = 0; i < n; ++i)
+    {
+        Publish(&q, static_cast<u16>(i * kBlkDescsPerReq));
+    }
+    Notify(g_blk, q);
+    g_blk_requests += n;
+
+    const u64 deadline = TimerTicks() + kIoTimeoutTicks;
+    while (st.completed < n)
+    {
+        const u64 now = TimerTicks();
+        if (!WaitUsed(&g_blk, q, deadline > now ? deadline - now : 0))
+        {
+            break;
+        }
+        u32 found = 0;
+        const u16 used = UsedIdx(q);
+        while (q.last_used != used)
+        {
+            const VirtqUsedElem e = UsedElem(q, q.last_used);
+            ++q.last_used;
+            const u32 i = e.id / kBlkDescsPerReq;
+            if (e.id % kBlkDescsPerReq == 0 && i < n && !done[i])
+            {
+                done[i] = true;
+                ++st.completed;
+                ++found;
+            }
+        }
+        ++st.harvests;
+        st.max_per_pass = found > st.max_per_pass ? found : st.max_per_pass;
+    }
+    __atomic_store_n(&g_blk.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
+
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (!done[i])
+        {
+            continue; // timed out: the device may still DMA into these frames
+        }
+        BlkIo& r = ios[i];
+        auto* page = static_cast<u8*>(PhysToVirt(ctl[i]));
+        auto* data = static_cast<u8*>(PhysToVirt(dat[i]));
+        DcacheInvalidateRange(page, kPageSize);
+        DcacheInvalidateRange(data, kPageSize);
+        r.status = *static_cast<volatile u8*>(page + 512);
+        if (r.type == kBlkTypeIn)
+        {
+            for (u64 b = 0; b < r.nsect * kSectorBytes; ++b)
+            {
+                r.io[b] = data[b];
+            }
+        }
+        mm::FreeFrame(ctl[i]);
+        mm::FreeFrame(dat[i]);
+    }
     return st;
+}
+
+// One request of `nsect` sectors at `sector` (a batch of one). Returns the
+// device status (0 = OK), 0xFF on a timeout or OOM.
+u8 BlkRequest(u32 type, u64 sector, u32 nsect, u8* io)
+{
+    BlkIo r{type, sector, nsect, io, 0xFF};
+    (void)BlkBatch(&r, 1);
+    return r.status;
+}
+
+// Queue-depth pattern: sector `lba`, byte `i`. The smoke script checks the
+// first bytes of LBA 16 and LBA 79 in the host disk image.
+u8 QdPattern(u64 lba, u64 i)
+{
+    return static_cast<u8>(lba * 131u + i * 13u + 0x5Au);
 }
 
 constexpr char kSector0Magic[] = "DUETOS-AARCH64-VIRTIO-BLK-SECTOR0";
@@ -512,16 +612,101 @@ bool ProbeBlk(const Transport& t)
     ConsoleWrite(", ");
     ConsoleWriteDec(g_blk.timeouts);
     ConsoleWrite(" timeouts\n");
-    return ok;
+
+    // 4. Queue depth: kQd 8-sector writes in flight together (published
+    // before one notify), then the same LBAs read back as kQd reads in
+    // flight together.
+    constexpr u32 kQd = 8;
+    constexpr u64 kQdLba = 16;
+    static_assert(kQd <= kBlkMaxInFlight, "queue-depth test exceeds the ring");
+    static u8 qw[kQd][kBlkMaxSectors * kSectorBytes];
+    static u8 qr[kQd][kBlkMaxSectors * kSectorBytes];
+    BlkIo ios[kQd] = {};
+    for (u32 k = 0; k < kQd; ++k)
+    {
+        const u64 lba = kQdLba + k * kBlkMaxSectors;
+        for (u64 i = 0; i < sizeof(qw[k]); ++i)
+        {
+            qw[k][i] = QdPattern(lba + i / kSectorBytes, i % kSectorBytes);
+            qr[k][i] = 0;
+        }
+        ios[k] = BlkIo{kBlkTypeOut, lba, kBlkMaxSectors, qw[k], 0xFF};
+    }
+    const BlkBatchStats ws = BlkBatch(ios, kQd);
+    bool qd_ok = ws.completed == kQd;
+    for (u32 k = 0; k < kQd; ++k)
+    {
+        qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
+        ios[k] = BlkIo{kBlkTypeIn, kQdLba + k * kBlkMaxSectors, kBlkMaxSectors, qr[k], 0xFF};
+    }
+    const BlkBatchStats rs = BlkBatch(ios, kQd);
+    qd_ok = qd_ok && rs.completed == kQd;
+    for (u32 k = 0; k < kQd; ++k)
+    {
+        qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
+        for (u64 i = 0; qd_ok && i < sizeof(qr[k]); ++i)
+        {
+            qd_ok = qr[k][i] == qw[k][i];
+        }
+    }
+    ConsoleWrite(qd_ok ? "[virtio-blk] queue depth 8 PASS: " : "[virtio-blk] queue depth 8 FAIL: ");
+    ConsoleWrite("8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data ");
+    ConsoleWrite(qd_ok ? "identical" : "DIFFERENT or incomplete");
+    ConsoleWrite(" (writes: ");
+    ConsoleWriteDec(ws.completed);
+    ConsoleWrite(" done over ");
+    ConsoleWriteDec(ws.harvests);
+    ConsoleWrite(" used-ring pass(es), max ");
+    ConsoleWriteDec(ws.max_per_pass);
+    ConsoleWrite(" per pass; reads: ");
+    ConsoleWriteDec(rs.completed);
+    ConsoleWrite(" done over ");
+    ConsoleWriteDec(rs.harvests);
+    ConsoleWrite(" pass(es), max ");
+    ConsoleWriteDec(rs.max_per_pass);
+    ConsoleWrite(" per pass; ring of ");
+    ConsoleWriteDec(kQueueSize);
+    ConsoleWrite(" descriptors = ");
+    ConsoleWriteDec(kBlkMaxInFlight);
+    ConsoleWrite(" requests max)\n");
+    return ok && qd_ok;
 }
 
 // ---- virtio-net -----------------------------------------------------------
 
 Device g_net{};
 u8 g_mac[6] = {};
+u8* g_rx_base = nullptr; // kQueueSize RX buffers of kNetRxBufBytes
+u8* g_txb = nullptr;     // one TX frame (virtio_net_hdr + Ethernet frame)
+u64 g_tx_pa = 0;
+u32 g_hdr_len = 0;
+bool g_tx_busy = false;
+u32 g_rx_frames = 0;
+u32 g_tx_frames = 0;
 
 constexpr u8 kGuestIp[4] = {10, 0, 2, 15};
 constexpr u8 kGatewayIp[4] = {10, 0, 2, 2};
+constexpr u8 kBroadcastIp[4] = {255, 255, 255, 255};
+constexpr u8 kZeroIp[4] = {0, 0, 0, 0};
+constexpr u32 kMaxFrame = 1514;
+constexpr u64 kTxTimeoutTicks = 100;
+constexpr u64 kDhcpTimeoutTicks = 300;
+constexpr u16 kEtherIpv4 = 0x0800;
+constexpr u16 kEtherArp = 0x0806;
+constexpr u8 kIpProtoIcmp = 1;
+constexpr u8 kIpProtoUdp = 17;
+constexpr u16 kDhcpServerPort = 67;
+constexpr u16 kDhcpClientPort = 68;
+constexpr u32 kEthLen = 14;
+constexpr u32 kIpLen = 20; // no options on the frames we build
+constexpr u32 kUdpLen = 8;
+constexpr u32 kBootpFixed = 236; // op .. file, RFC 2131 section 2
+constexpr u32 kBootpMin = 300;   // RFC 951 minimum BOOTP payload
+constexpr u8 kDhcpCookie[4] = {99, 130, 83, 99};
+constexpr u8 kDhcpDiscover = 1;
+constexpr u8 kDhcpOffer = 2;
+constexpr u8 kDhcpRequest = 3;
+constexpr u8 kDhcpAck = 5;
 
 void PutBe16(u8* p, u16 v)
 {
@@ -532,6 +717,67 @@ void PutBe16(u8* p, u16 v)
 u16 GetBe16(const u8* p)
 {
     return static_cast<u16>((p[0] << 8) | p[1]);
+}
+
+u32 GetBe32(const u8* p)
+{
+    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) | (static_cast<u32>(p[2]) << 8) | p[3];
+}
+
+void Copy(u8* dst, const u8* src, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+    {
+        dst[i] = src[i];
+    }
+}
+
+bool Equal(const u8* a, const u8* b, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// RFC 1071 one's-complement sum over big-endian 16-bit words (an odd
+// trailing byte is padded with zero), accumulated into `sum`.
+u32 SumBe16(const u8* p, u32 len, u32 sum)
+{
+    for (u32 i = 0; i + 1 < len; i += 2)
+    {
+        sum += GetBe16(p + i);
+    }
+    if ((len & 1u) != 0)
+    {
+        sum += static_cast<u32>(p[len - 1]) << 8;
+    }
+    return sum;
+}
+
+u16 FoldChecksum(u32 sum)
+{
+    while ((sum >> 16) != 0)
+    {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<u16>(~sum);
+}
+
+// UDP checksum over the IPv4 pseudo-header + `udp` (header with the
+// checksum field as stored + payload). Building: store 0 first, then the
+// result (0 is sent as 0xFFFF). Verifying: a correct datagram folds to 0.
+u16 UdpChecksum(const u8* src_ip, const u8* dst_ip, const u8* udp, u32 udp_len)
+{
+    u32 sum = SumBe16(src_ip, 4, 0);
+    sum = SumBe16(dst_ip, 4, sum);
+    sum += kIpProtoUdp;
+    sum += udp_len;
+    return FoldChecksum(SumBe16(udp, udp_len, sum));
 }
 
 void WriteMac(const u8* mac)
@@ -548,57 +794,407 @@ void WriteMac(const u8* mac)
     }
 }
 
-// 42-byte ARP request "who-has 10.0.2.2 tell 10.0.2.15", padded to 60.
-u32 BuildArpRequest(u8* f)
+void WriteIp(const u8* ip)
 {
-    for (u32 i = 0; i < 60; ++i)
-    {
-        f[i] = 0;
-    }
-    for (u32 i = 0; i < 6; ++i)
-    {
-        f[i] = 0xFF; // broadcast
-        f[6 + i] = g_mac[i];
-        f[22 + i] = g_mac[i]; // sender hardware address
-    }
-    PutBe16(f + 12, 0x0806); // ARP
-    PutBe16(f + 14, 1);      // Ethernet
-    PutBe16(f + 16, 0x0800); // IPv4
-    f[18] = 6;
-    f[19] = 4;
-    PutBe16(f + 20, 1); // request
     for (u32 i = 0; i < 4; ++i)
     {
-        f[28 + i] = kGuestIp[i];
-        f[38 + i] = kGatewayIp[i];
+        ConsoleWriteDec(ip[i]);
+        if (i != 3)
+        {
+            ConsolePutc('.');
+        }
     }
-    return 60;
 }
 
-bool IsArpReplyFromGateway(const u8* f, u32 len, u8* out_mac)
+// Ethernet header: dst, our MAC, ethertype.
+void BuildEth(u8* f, const u8* dst_mac, u16 type)
 {
-    if (len < 42 || GetBe16(f + 12) != 0x0806 || GetBe16(f + 20) != 2)
+    Copy(f, dst_mac, 6);
+    Copy(f + 6, g_mac, 6);
+    PutBe16(f + 12, type);
+}
+
+// 20-byte IPv4 header (no options, DF clear, TTL 64) with its checksum.
+void BuildIpv4(u8* ip, u8 proto, const u8* src, const u8* dst, u32 payload_len, u16 id)
+{
+    ip[0] = 0x45;
+    ip[1] = 0;
+    PutBe16(ip + 2, static_cast<u16>(kIpLen + payload_len));
+    PutBe16(ip + 4, id);
+    PutBe16(ip + 6, 0);
+    ip[8] = 64;
+    ip[9] = proto;
+    PutBe16(ip + 10, 0);
+    Copy(ip + 12, src, 4);
+    Copy(ip + 16, dst, 4);
+    PutBe16(ip + 10, FoldChecksum(SumBe16(ip, kIpLen, 0)));
+}
+
+// Wait for the previous TX frame to be consumed (one TX descriptor), then
+// send `len` bytes of Ethernet frame from `frame` (zero virtio_net_hdr: no
+// offloads). Frames shorter than 60 bytes are zero-padded.
+bool NetSend(const u8* frame, u32 len)
+{
+    Virtq& tx = g_net.q[1];
+    if (len > kMaxFrame)
     {
         return false;
     }
-    for (u32 i = 0; i < 4; ++i)
+    if (g_tx_busy)
     {
-        if (f[28 + i] != kGatewayIp[i] || f[38 + i] != kGuestIp[i])
+        if (!WaitUsed(&g_net, tx, kTxTimeoutTicks))
         {
             return false;
         }
+        tx.last_used = UsedIdx(tx);
+        g_tx_busy = false;
     }
+    for (u32 i = 0; i < g_hdr_len; ++i)
+    {
+        g_txb[i] = 0;
+    }
+    const u32 wire = len < 60 ? 60 : len;
+    for (u32 i = 0; i < wire; ++i)
+    {
+        g_txb[g_hdr_len + i] = i < len ? frame[i] : 0;
+    }
+    DcacheCleanRange(g_txb, g_hdr_len + wire);
+    tx.desc[0] = VirtqDesc{g_tx_pa, g_hdr_len + wire, 0, 0};
+    Publish(&tx, 0);
+    Notify(g_net, tx);
+    g_tx_busy = true;
+    ++g_tx_frames;
+    return true;
+}
+
+// Receive until `want(frame, len, ctx)` accepts a frame or `ticks` pass.
+// Every RX buffer is handed straight back to the device.
+using FrameFilter = bool (*)(const u8* f, u32 len, void* ctx);
+
+bool NetReceive(FrameFilter want, void* ctx, u64 ticks)
+{
+    Virtq& rx = g_net.q[0];
+    const u64 deadline = TimerTicks() + ticks;
+    bool got = false;
+    while (!got)
+    {
+        const u64 now = TimerTicks();
+        if (now >= deadline || !WaitUsed(&g_net, rx, deadline - now))
+        {
+            break;
+        }
+        const u16 used = UsedIdx(rx);
+        while (rx.last_used != used)
+        {
+            const VirtqUsedElem e = UsedElem(rx, rx.last_used);
+            ++rx.last_used;
+            ++g_rx_frames;
+            if (e.id < kQueueSize && e.len > g_hdr_len && e.len <= kNetRxBufBytes)
+            {
+                const u8* buf = g_rx_base + e.id * kNetRxBufBytes;
+                DcacheInvalidateRange(buf, kNetRxBufBytes);
+                got = got || want(buf + g_hdr_len, e.len - g_hdr_len, ctx);
+                Publish(&rx, static_cast<u16>(e.id)); // recycle the buffer
+            }
+        }
+        Notify(g_net, rx);
+    }
+    return got;
+}
+
+// 42-byte ARP request "who-has 10.0.2.2 tell 10.0.2.15".
+u32 BuildArpRequest(u8* f)
+{
+    static constexpr u8 kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    BuildEth(f, kBroadcastMac, kEtherArp);
+    PutBe16(f + 14, 1);          // Ethernet
+    PutBe16(f + 16, kEtherIpv4); // IPv4
+    f[18] = 6;
+    f[19] = 4;
+    PutBe16(f + 20, 1); // request
+    Copy(f + 22, g_mac, 6);
+    Copy(f + 28, kGuestIp, 4);
     for (u32 i = 0; i < 6; ++i)
     {
-        out_mac[i] = f[22 + i];
+        f[32 + i] = 0;
     }
+    Copy(f + 38, kGatewayIp, 4);
+    return 42;
+}
+
+bool IsArpReplyFromGateway(const u8* f, u32 len, void* ctx)
+{
+    if (len < 42 || GetBe16(f + 12) != kEtherArp || GetBe16(f + 20) != 2)
+    {
+        return false;
+    }
+    if (!Equal(f + 28, kGatewayIp, 4) || !Equal(f + 38, kGuestIp, 4))
+    {
+        return false;
+    }
+    Copy(static_cast<u8*>(ctx), f + 22, 6);
     return true;
+}
+
+// Locate the UDP datagram for `port` in an IPv4 frame, verifying the IPv4
+// header checksum and (if non-zero) the UDP checksum. Returns the UDP
+// payload and its length, or nullptr.
+const u8* UdpPayload(const u8* f, u32 len, u16 port, u32* out_len, const u8** out_ip)
+{
+    if (len < kEthLen + kIpLen + kUdpLen || GetBe16(f + 12) != kEtherIpv4)
+    {
+        return nullptr;
+    }
+    const u8* ip = f + kEthLen;
+    const u32 ihl = (ip[0] & 0xFu) * 4u;
+    const u32 total = GetBe16(ip + 2);
+    if ((ip[0] >> 4) != 4 || ihl < kIpLen || total < ihl + kUdpLen || kEthLen + total > len || ip[9] != kIpProtoUdp ||
+        (GetBe16(ip + 6) & 0x3FFFu) != 0 /* fragment */)
+    {
+        return nullptr;
+    }
+    if (FoldChecksum(SumBe16(ip, ihl, 0)) != 0)
+    {
+        return nullptr; // corrupt IPv4 header
+    }
+    const u8* udp = ip + ihl;
+    const u32 ulen = GetBe16(udp + 4);
+    if (GetBe16(udp + 2) != port || ulen < kUdpLen || ulen > total - ihl)
+    {
+        return nullptr;
+    }
+    if (GetBe16(udp + 6) != 0 && UdpChecksum(ip + 12, ip + 16, udp, ulen) != 0)
+    {
+        return nullptr; // corrupt UDP datagram
+    }
+    *out_len = ulen - kUdpLen;
+    *out_ip = ip;
+    return udp + kUdpLen;
+}
+
+struct DhcpReply
+{
+    u32 xid;
+    u8 want_type; // kDhcpOffer or kDhcpAck
+    u8 yiaddr[4];
+    u8 server[4];
+    u8 mask[4];
+    u8 router[4];
+    u8 dns[4];
+    u32 lease_s;
+    bool udp_csum_present;
+};
+
+// DHCP client message: Ethernet broadcast, 0.0.0.0:68 -> 255.255.255.255:67,
+// BOOTP with the broadcast flag, options 53 (type), 50 + 54 (REQUEST
+// only), 55 (subnet, router, DNS, lease), end, zero-padded to 300 bytes.
+u32 BuildDhcp(u8* f, u8 type, u32 xid, const DhcpReply* offer)
+{
+    static constexpr u8 kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const u32 total = kEthLen + kIpLen + kUdpLen + kBootpMin;
+    for (u32 i = 0; i < total; ++i)
+    {
+        f[i] = 0;
+    }
+    BuildEth(f, kBroadcastMac, kEtherIpv4);
+    u8* udp = f + kEthLen + kIpLen;
+    u8* b = udp + kUdpLen;
+    b[0] = 1; // BOOTREQUEST
+    b[1] = 1; // Ethernet
+    b[2] = 6;
+    b[4] = static_cast<u8>(xid >> 24);
+    b[5] = static_cast<u8>(xid >> 16);
+    b[6] = static_cast<u8>(xid >> 8);
+    b[7] = static_cast<u8>(xid);
+    PutBe16(b + 10, 0x8000); // broadcast reply: we have no address yet
+    Copy(b + 28, g_mac, 6);  // chaddr
+    u8* o = b + kBootpFixed;
+    Copy(o, kDhcpCookie, 4);
+    o += 4;
+    *o++ = 53;
+    *o++ = 1;
+    *o++ = type;
+    if (type == kDhcpRequest && offer != nullptr)
+    {
+        *o++ = 50; // requested IP address
+        *o++ = 4;
+        Copy(o, offer->yiaddr, 4);
+        o += 4;
+        *o++ = 54; // server identifier
+        *o++ = 4;
+        Copy(o, offer->server, 4);
+        o += 4;
+    }
+    *o++ = 55; // parameter request list
+    *o++ = 4;
+    *o++ = 1;  // subnet mask
+    *o++ = 3;  // router
+    *o++ = 6;  // DNS
+    *o++ = 51; // lease time
+    *o++ = 255;
+    PutBe16(udp, kDhcpClientPort);
+    PutBe16(udp + 2, kDhcpServerPort);
+    PutBe16(udp + 4, static_cast<u16>(kUdpLen + kBootpMin));
+    BuildIpv4(f + kEthLen, kIpProtoUdp, kZeroIp, kBroadcastIp, kUdpLen + kBootpMin, static_cast<u16>(xid));
+    const u16 cs = UdpChecksum(kZeroIp, kBroadcastIp, udp, kUdpLen + kBootpMin);
+    PutBe16(udp + 6, cs == 0 ? 0xFFFF : cs);
+    return total;
+}
+
+bool IsDhcpReply(const u8* f, u32 len, void* ctx)
+{
+    auto* r = static_cast<DhcpReply*>(ctx);
+    u32 plen = 0;
+    const u8* ip = nullptr;
+    const u8* b = UdpPayload(f, len, kDhcpClientPort, &plen, &ip);
+    if (b == nullptr || plen < kBootpFixed + 4 || b[0] != 2 /* BOOTREPLY */ || GetBe32(b + 4) != r->xid ||
+        !Equal(b + 28, g_mac, 6) || !Equal(b + kBootpFixed, kDhcpCookie, 4))
+    {
+        return false;
+    }
+    u8 type = 0;
+    DhcpReply got = *r;
+    Copy(got.yiaddr, b + 16, 4);
+    for (u32 i = kBootpFixed + 4; i < plen;)
+    {
+        const u8 code = b[i];
+        if (code == 0)
+        {
+            ++i; // pad
+            continue;
+        }
+        if (code == 255 || i + 1 >= plen)
+        {
+            break;
+        }
+        const u32 olen = b[i + 1];
+        const u8* v = b + i + 2;
+        if (i + 2 + olen > plen)
+        {
+            return false; // option runs past the datagram
+        }
+        if (code == 53 && olen == 1)
+        {
+            type = v[0];
+        }
+        else if (code == 54 && olen == 4)
+        {
+            Copy(got.server, v, 4);
+        }
+        else if (code == 1 && olen == 4)
+        {
+            Copy(got.mask, v, 4);
+        }
+        else if (code == 3 && olen >= 4)
+        {
+            Copy(got.router, v, 4);
+        }
+        else if (code == 6 && olen >= 4)
+        {
+            Copy(got.dns, v, 4);
+        }
+        else if (code == 51 && olen == 4)
+        {
+            got.lease_s = GetBe32(v);
+        }
+        i += 2 + olen;
+    }
+    if (type != r->want_type)
+    {
+        return false;
+    }
+    got.udp_csum_present = GetBe16(ip + (ip[0] & 0xFu) * 4u + 6) != 0;
+    *r = got;
+    return true;
+}
+
+// ICMP echo to the gateway from the leased address; QEMU user networking
+// answers echo requests addressed to its virtual host.
+struct EchoCtx
+{
+    u16 id;
+    u16 seq;
+    const u8* payload;
+    u32 payload_len;
+};
+
+constexpr u32 kEchoPayload = 32;
+
+u32 BuildEcho(u8* f, const u8* gw_mac, const u8* src_ip, const EchoCtx& e)
+{
+    BuildEth(f, gw_mac, kEtherIpv4);
+    u8* icmp = f + kEthLen + kIpLen;
+    icmp[0] = 8; // echo request
+    icmp[1] = 0;
+    PutBe16(icmp + 2, 0);
+    PutBe16(icmp + 4, e.id);
+    PutBe16(icmp + 6, e.seq);
+    Copy(icmp + 8, e.payload, e.payload_len);
+    PutBe16(icmp + 2, FoldChecksum(SumBe16(icmp, 8 + e.payload_len, 0)));
+    BuildIpv4(f + kEthLen, kIpProtoIcmp, src_ip, kGatewayIp, 8 + e.payload_len, e.id);
+    return kEthLen + kIpLen + 8 + e.payload_len;
+}
+
+bool IsEchoReply(const u8* f, u32 len, void* ctx)
+{
+    const auto* e = static_cast<const EchoCtx*>(ctx);
+    if (len < kEthLen + kIpLen + 8 || GetBe16(f + 12) != kEtherIpv4)
+    {
+        return false;
+    }
+    const u8* ip = f + kEthLen;
+    const u32 ihl = (ip[0] & 0xFu) * 4u;
+    const u32 total = GetBe16(ip + 2);
+    if ((ip[0] >> 4) != 4 || ihl < kIpLen || total < ihl + 8 || kEthLen + total > len || ip[9] != kIpProtoIcmp ||
+        !Equal(ip + 12, kGatewayIp, 4) || FoldChecksum(SumBe16(ip, ihl, 0)) != 0)
+    {
+        return false;
+    }
+    const u8* icmp = ip + ihl;
+    const u32 icmp_len = total - ihl;
+    return icmp[0] == 0 /* echo reply */ && icmp[1] == 0 && FoldChecksum(SumBe16(icmp, icmp_len, 0)) == 0 &&
+           GetBe16(icmp + 4) == e->id && GetBe16(icmp + 6) == e->seq && icmp_len == 8 + e->payload_len &&
+           Equal(icmp + 8, e->payload, e->payload_len);
+}
+
+// DISCOVER -> OFFER -> REQUEST -> ACK against QEMU's user-network DHCP
+// server. Prints the lease line; returns true on an ACK.
+bool RunDhcp(DhcpReply* ack, u64* out_ms)
+{
+    static u8 frame[kMaxFrame];
+    const u64 t0 = TimerNowNs();
+    const u32 xid = 0xD0E7A640u ^ static_cast<u32>(DUETOS_A64_READ_SYSREG(cntvct_el0));
+    DhcpReply offer{};
+    offer.xid = xid;
+    offer.want_type = kDhcpOffer;
+    if (!NetSend(frame, BuildDhcp(frame, kDhcpDiscover, xid, nullptr)) ||
+        !NetReceive(&IsDhcpReply, &offer, kDhcpTimeoutTicks))
+    {
+        ConsoleWrite("[virtio-net] DHCP FAILED: no OFFER for DISCOVER\n");
+        return false;
+    }
+    *ack = DhcpReply{};
+    ack->xid = xid;
+    ack->want_type = kDhcpAck;
+    if (!NetSend(frame, BuildDhcp(frame, kDhcpRequest, xid, &offer)) ||
+        !NetReceive(&IsDhcpReply, ack, kDhcpTimeoutTicks))
+    {
+        ConsoleWrite("[virtio-net] DHCP FAILED: no ACK for REQUEST of ");
+        WriteIp(offer.yiaddr);
+        ConsoleWrite("\n");
+        return false;
+    }
+    *out_ms = (TimerNowNs() - t0) / 1000000ULL;
+    return Equal(ack->yiaddr, offer.yiaddr, 4);
 }
 
 bool ProbeNet(const Transport& t)
 {
     g_net = Device{};
     g_net.t = t;
+    g_tx_busy = false;
+    g_rx_frames = 0;
+    g_tx_frames = 0;
     u32 offered = 0;
     const bool negotiated = Negotiate(t, kNetFeatureMac, &offered);
     const bool has_mac = (offered & kNetFeatureMac) != 0;
@@ -620,7 +1216,7 @@ bool ProbeNet(const Transport& t)
     }
 
     // virtio_net_hdr: 10 bytes legacy (no MRG_RXBUF), 12 with VERSION_1.
-    const u32 hdr_len = (t.version >= 2) ? 12 : 10;
+    g_hdr_len = (t.version >= 2) ? 12 : 10;
     Virtq& rx = g_net.q[0];
     Virtq& tx = g_net.q[1];
     auto rx_run = mm::AllocateContiguousFrames(kQueueSize * kNetRxBufBytes / kPageSize);
@@ -641,8 +1237,10 @@ bool ProbeNet(const Transport& t)
     RouteIrq(t, "virtio-net", net_cpu);
 
     // RX: every descriptor one device-writable 2 KiB buffer.
-    auto* rx_base = static_cast<u8*>(PhysToVirt(rx_run.value()));
-    DcacheCleanInvalidateRange(rx_base, kQueueSize * kNetRxBufBytes);
+    g_rx_base = static_cast<u8*>(PhysToVirt(rx_run.value()));
+    g_txb = static_cast<u8*>(PhysToVirt(tx_frame.value()));
+    g_tx_pa = tx_frame.value();
+    DcacheCleanInvalidateRange(g_rx_base, kQueueSize * kNetRxBufBytes);
     for (u16 i = 0; i < kQueueSize; ++i)
     {
         rx.desc[i] = VirtqDesc{rx_run.value() + i * kNetRxBufBytes, static_cast<u32>(kNetRxBufBytes), kDescWrite, 0};
@@ -655,49 +1253,13 @@ bool ProbeNet(const Transport& t)
     DriverOk(t);
     Notify(g_net, rx);
 
-    // TX: header (all zero: no offloads) + the ARP request.
-    auto* txb = static_cast<u8*>(PhysToVirt(tx_frame.value()));
-    for (u32 i = 0; i < hdr_len; ++i)
-    {
-        txb[i] = 0;
-    }
-    const u32 flen = BuildArpRequest(txb + hdr_len);
-    DcacheCleanRange(txb, hdr_len + flen);
-    tx.desc[0] = VirtqDesc{tx_frame.value(), hdr_len + flen, 0, 0};
-    const u64 t0 = TimerNowNs();
-    Publish(&tx, 0);
-    Notify(g_net, tx);
-
-    // RX until the gateway's ARP reply (other frames are recycled).
-    bool got = false;
+    // 1. ARP: resolve the gateway.
+    static u8 frame[kMaxFrame];
     u8 gw_mac[6] = {};
-    u32 rx_frames = 0;
-    const u64 deadline = TimerTicks() + kArpTimeoutTicks;
-    while (!got)
-    {
-        const u64 now = TimerTicks();
-        if (now >= deadline || !WaitUsed(&g_net, rx, deadline - now))
-        {
-            break;
-        }
-        const u16 used = UsedIdx(rx);
-        while (rx.last_used != used)
-        {
-            const VirtqUsedElem e = UsedElem(rx, rx.last_used);
-            ++rx.last_used;
-            ++rx_frames;
-            if (e.id < kQueueSize && e.len > hdr_len)
-            {
-                const u8* buf = rx_base + e.id * kNetRxBufBytes;
-                DcacheInvalidateRange(buf, kNetRxBufBytes);
-                got = got || IsArpReplyFromGateway(buf + hdr_len, e.len - hdr_len, gw_mac);
-                Publish(&rx, static_cast<u16>(e.id)); // recycle the buffer
-            }
-        }
-        Notify(g_net, rx);
-    }
+    const u64 t0 = TimerNowNs();
+    const bool sent = NetSend(frame, BuildArpRequest(frame));
+    const bool got = sent && NetReceive(&IsArpReplyFromGateway, gw_mac, kArpTimeoutTicks);
     const u64 ms = (TimerNowNs() - t0) / 1000000ULL;
-    __atomic_store_n(&g_net.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
     const bool tx_done = UsedIdx(tx) != tx.last_used;
     ConsoleWrite(got ? "[virtio-net] ARP reply: 10.0.2.2 is-at " : "[virtio-net] ARP FAILED: no reply from 10.0.2.2 ");
     WriteMac(gw_mac);
@@ -706,13 +1268,63 @@ bool ProbeNet(const Transport& t)
     ConsoleWrite("; reply after ");
     ConsoleWriteDec(ms);
     ConsoleWrite(" ms, ");
-    ConsoleWriteDec(rx_frames);
+    ConsoleWriteDec(g_rx_frames);
     ConsoleWrite(" RX frame(s), ");
     ConsoleWriteDec(__atomic_load_n(&g_net.irqs, __ATOMIC_RELAXED));
     ConsoleWrite(" IRQs on CPU mask ");
     ConsoleWriteHex(__atomic_load_n(&g_net.irq_cpu_mask, __ATOMIC_RELAXED));
     ConsoleWrite(")\n");
-    return got;
+
+    // 2. DHCP over IPv4/UDP: lease an address from the user-network server.
+    DhcpReply ack{};
+    u64 dhcp_ms = 0;
+    const bool dhcp_ok = got && RunDhcp(&ack, &dhcp_ms);
+    if (dhcp_ok)
+    {
+        ConsoleWrite("[virtio-net] DHCP ACK: leased ");
+        WriteIp(ack.yiaddr);
+        ConsoleWrite(" from server ");
+        WriteIp(ack.server);
+        ConsoleWrite(" (mask ");
+        WriteIp(ack.mask);
+        ConsoleWrite(", router ");
+        WriteIp(ack.router);
+        ConsoleWrite(", dns ");
+        WriteIp(ack.dns);
+        ConsoleWrite(", lease ");
+        ConsoleWriteDec(ack.lease_s);
+        ConsoleWrite(" s); DISCOVER/OFFER/REQUEST/ACK in ");
+        ConsoleWriteDec(dhcp_ms);
+        ConsoleWrite(" ms, IPv4 header checksum verified");
+        ConsoleWrite(ack.udp_csum_present ? ", UDP checksum verified\n" : ", UDP checksum absent (0)\n");
+    }
+
+    // 3. ICMP echo to the gateway from the leased address.
+    bool echo_ok = false;
+    if (dhcp_ok)
+    {
+        u8 payload[kEchoPayload];
+        for (u32 i = 0; i < kEchoPayload; ++i)
+        {
+            payload[i] = static_cast<u8>('a' + i % 26);
+        }
+        EchoCtx e{0xD0E7, 1, payload, kEchoPayload};
+        const u64 e0 = TimerNowNs();
+        echo_ok =
+            NetSend(frame, BuildEcho(frame, gw_mac, ack.yiaddr, e)) && NetReceive(&IsEchoReply, &e, kArpTimeoutTicks);
+        ConsoleWrite(echo_ok ? "[virtio-net] ICMP echo reply from 10.0.2.2: "
+                             : "[virtio-net] ICMP echo FAILED: no reply from 10.0.2.2 ");
+        ConsoleWriteDec(kEchoPayload);
+        ConsoleWrite("-byte payload intact (id 0xd0e7 seq 1, ");
+        ConsoleWriteDec((TimerNowNs() - e0) / 1000000ULL);
+        ConsoleWrite(" ms; ");
+        ConsoleWriteDec(g_tx_frames);
+        ConsoleWrite(" TX / ");
+        ConsoleWriteDec(g_rx_frames);
+        ConsoleWrite(" RX frames total)\n");
+    }
+    __atomic_store_n(&g_net.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
+    return got && dhcp_ok && echo_ok;
 }
 
 } // namespace

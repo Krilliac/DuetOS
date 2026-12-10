@@ -45,12 +45,23 @@ struct VirtioMmioSlot
     bool edge; // interrupt flags: edge (1/2) vs level (4/8)
 };
 
+// One decoded interrupt-map entry of the PCIe host bridge: a (masked)
+// child unit address + INTx pin -> GIC INTID.
+struct PciIntMapEntry
+{
+    u32 child_addr[3]; // phys.hi, phys.mid, phys.lo as listed in the map
+    u32 pin;           // 1 = INTA .. 4 = INTD
+    u32 intid;         // GIC INTID (SPI + 32)
+    bool edge;
+};
+
 struct PlatformInfo
 {
     static constexpr u32 kMaxMem = 8;
     static constexpr u32 kMaxReserved = 16;
     static constexpr u32 kMaxCpus = 8;
     static constexpr u32 kMaxVirtio = 32;
+    static constexpr u32 kMaxPciIntMap = 32;
 
     u64 dtb_pa = 0;
     u32 dtb_size = 0;
@@ -99,6 +110,20 @@ struct PlatformInfo
     u64 pci_mmio32_pa = 0;
     u64 pci_mmio32_bus = 0;
     u64 pci_mmio32_size = 0;
+    // Legacy INTx routing from the host bridge's interrupt-map /
+    // interrupt-map-mask, decoded against the GIC node (phandle,
+    // #address-cells, #interrupt-cells) after the walk. Entries whose
+    // parent is not the GIC are not decoded (pci_intmap_count stays 0).
+    PciIntMapEntry pci_intmap[kMaxPciIntMap]{};
+    u32 pci_intmap_count = 0;
+    u32 pci_intmap_mask[4]{}; // 3 address cells + pin
+
+    // GICv2m MSI frame ("arm,gic-v2m-frame" under the GICv2 node) and the
+    // GICv3 ITS ("arm,gic-v3-its", detected only, not driven).
+    bool gic_v2m_found = false;
+    u64 gic_v2m_pa = 0;
+    u64 gic_v2m_size = 0;
+    bool gic_its_found = false;
 
     char bootargs[128]{}; // /chosen/bootargs (NUL-terminated, truncated)
 

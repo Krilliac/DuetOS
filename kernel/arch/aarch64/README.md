@@ -18,6 +18,11 @@ Configurations exercised: default (GICv2, EL1 entry),
 `DUETOS_MACHINE=virt,gic-version=3`, `DUETOS_MACHINE=virt,virtualization=on`
 (EL2 entry, secondaries also start at EL2). `DUETOS_VIRTIO_MODERN=1`
 switches the virtio-mmio transports from legacy (v1) to modern (v2).
+Each boot prints one verdict line (`main run PASS|FAIL: <reasons>`,
+`panic run PASS|FAIL: <reasons>`); any missing marker, `[panic]` line in
+the main boot, `FAIL` line, QEMU timeout or success line in the panic
+boot fails the run. CI runs all of these plus the release image in the
+`build-aarch64` job of `.github/workflows/build.yml`.
 
 Toolchain: clang + lld (`cmake/toolchains/aarch64-kernel.cmake`,
 `--target=aarch64-none-elf -mgeneral-regs-only`, freestanding). The output
@@ -34,7 +39,7 @@ the symbols for gdb and objdump.
 | `context_switch.S` | `AArch64ContextSwitch`: x19-x30 + SP (the scheduler's switch) |
 | `linker.ld` | Linked at VA 0xFFFFFF8000000000 (TTBR1 L0[511]), loaded at PA 0x40200000 |
 | `hw/console.*` | PL011 console, SMP-safe (recursive per-CPU ticket lock); implements the arch-neutral serial API |
-| `hw/fdt.*` | Bounds-checked DTB parser: memory, reserved ranges, UART, GIC, timer, PSCI, `/cpus`, `virtio,mmio`, `pci-host-ecam-generic`, `/chosen/bootargs` |
+| `hw/fdt.*` | Bounds-checked DTB parser: memory, reserved ranges, UART, GIC (+ v2m frame, ITS presence), timer, PSCI, `/cpus`, `virtio,mmio`, `pci-host-ecam-generic` (+ `interrupt-map`), `/chosen/bootargs` |
 | `hw/pmm.*` | Per-region bitmap frame allocator over every DTB range; implements the `mm::AllocateFrame` family |
 | `hw/mmu.*`, `hw/mmu_switch.S` | Final 4K W^X tables, direct map at 0xFFFF000000000000 (kernel text/rodata alias RO+XN), TTBR0 walks for EL0 |
 | `hw/spinlock.h` | Ticket `SpinLock`, `IrqSpinLock` (DAIF save/restore), `IrqSpinGuard` |
@@ -46,8 +51,8 @@ the symbols for gdb and objdump.
 | `hw/smp.*`, `hw/secondary.S` | PSCI CPU_ON bring-up, secondary entry (EL drop, MMU on, per-CPU GIC/timer), reschedule SGI |
 | `hw/user.*`, `hw/user_entry.S`, `hw/user/*.S` | EL0 processes: per-process TTBR0, ASID generations with rollover, ELF64 loader, SVC syscalls, fault kill; embedded asm test programs |
 | `hw/user/init/` | Freestanding C `/init` (own linker script, `duetos-el0-init` target), embedded into the kernel with `.incbin` |
-| `hw/virtio.*` | virtio-mmio (legacy + modern): IRQ-driven virtio-blk read/write (up to 8 sectors), virtio-net RX/TX with an ARP exchange |
-| `hw/pci.*` | PCIe ECAM enumeration of bus 0; modern virtio-pci capability walk, BAR assignment, common-config access |
+| `hw/virtio.*` | virtio-mmio (legacy + modern): IRQ-driven virtio-blk read/write (up to 8 sectors per request, 10 requests in flight), virtio-net RX/TX with ARP, DHCP (IPv4/UDP) and ICMP echo |
+| `hw/pci.*` | PCIe ECAM enumeration of bus 0; modern virtio-pci capability walk, BAR assignment, common-config access; virtio-rng virtqueue with MSI-X (GICv2m) or INTx (DTB interrupt-map) completions |
 | `hw/gic.*` | GICv2 (native MMIO) and GICv3 (through `GicV3State`), per-CPU interface/redistributor, SGIs |
 | `hw/timer.*` | EL1 virtual generic timer at 100 Hz on every CPU; implements `time::TickCount`, `arch::TimerTicks` |
 | `hw/psci.*` | SMCCC/PSCI over hvc or smc (conduit from the DTB): VERSION, CPU_ON, SYSTEM_OFF |
@@ -146,9 +151,10 @@ security/stack_canary.cpp (cpuid, rdrand).
 - The heap has per-class locks, not per-CPU magazines.
 - EL0: one thread per process, no signals, no fork/exec; the file table
   is a fixed in-kernel `/etc/motd`; kernel FP/SIMD is not supported.
-- virtio: one request in flight per device (queue depth 1 for blk, one
-  TX); net has no IP stack beyond the ARP probe; virtio-pci stops at the
-  common config (no virtqueues over PCI, no MSI-X); bus 0 only.
+- virtio: net sends one TX frame at a time and has no socket layer (the
+  ARP / DHCP / ICMP exchanges run in the probe); virtio-pci drives only
+  virtio-rng, one request in flight; MSI-X needs the GICv2m frame (GICv3
+  ITS: not driven, INTx is used there); bus 0 only.
 - A CPU spinning with IRQs masked cannot take the panic stop SGI (no
   pseudo-NMI); the panic reports it as not answering.
 - Canary entropy is CNTPCT, mixed with RNDR when FEAT_RNG is present.
@@ -158,9 +164,28 @@ security/stack_canary.cpp (cpuid, rdrand).
 1. Run `tools/switch-arch-seams.py --apply` at a quiet checkpoint, add the
    proposed `arch_timer.h` / `arch_cpu.h` seams, then grow
    `DUETOS_AARCH64_NEUTRAL_SOURCES` (sync, log, time, then sched/mm
-   against the hw/ backends).
+   against the hw/ backends). Evaluated 2026-12-10 on a copy of HEAD: the
+   x86_64-debug build, the bringup-4cpu smoke row, the host tests that
+   compile rewritten code and the fuzz harnesses stay green, but six
+   structural contract tests in `tools/test/` pin the old tokens
+   (`arch::Cli()`, `arch::ReadRflags`) and must be updated in the same
+   change: test-tlb-shootdown, test-user-tlb-reclaim,
+   test-cancellable-wait, test-service-process-endpoint-teardown,
+   test-virtio-net-restart and test-service-runtime-reaper.
 2. Multi-threaded EL0 processes, fork/exec, a VFS-backed fd table.
-3. Queue depth > 1 for virtio-blk; virtio-pci virtqueues with MSI-X
-   through the GICv3 ITS; bridges / buses > 0.
+   `hw/user.cpp` ties one `Thread` to one `Process` (`AttachThread`), and
+   the fd table is a fixed array over the built-in `/etc/motd`. Needed: a
+   per-process thread list with per-thread user stacks and a clone-style
+   syscall; fork = copy-on-write or eager copy of every TTBR0 user page
+   (`AsMap` walk) plus a duplicated trap frame returning 0 in the child;
+   exec = `LoadElf` into a fresh address space that replaces the old one
+   on success; fds backed by the arch-neutral VFS once `fs/` builds for
+   aarch64 (seam step 1).
+3. MSI-X through the GICv3 ITS (command queue, device + collection
+   tables, ITT, LPI configuration/pending tables); virtio-blk / net over
+   PCI; bridges / buses > 0.
 4. GICv3 pseudo-NMI (priority masking) so the panic stop reaches CPUs
-   that spin with IRQs masked.
+   that spin with IRQs masked: `IrqSpinLock` and the trap entry would mask
+   through ICC_PMR_EL1 (regular IRQs at a lower priority) instead of
+   PSTATE.I, with the panic-stop SGI at the highest priority; GICv2 keeps
+   the current behaviour.
