@@ -73,6 +73,32 @@ struct PropChunk
 // regexp.h; carried by a JsObject whose `regexp` field is non-null.
 struct JsRegExp;
 
+// Host-object kind tag (D-S1). Names the C++ type behind JsObject::hostData.
+//
+// A host-callback native (nativeId == kNativeCallback) receives its `this`
+// and its arguments from the caller, and page JS chooses both freely through
+// Function.prototype.call / apply / bind and Reflect.apply. A native that
+// static_casts `recv.as.obj->hostData` without checking what kind of object
+// it got therefore reinterprets one host payload as another (an event's
+// EventState as an element's NodeBind, and so on): a type-confused pointer
+// write in kernel context. The rule:
+//   * every site that installs `hostData` does it through ObjSetHost, which
+//     records the kind together with the payload;
+//   * every native reads a caller-supplied object's payload only through
+//     ObjHostData / JsValueHostData with the kind it expects, and treats a
+//     nullptr as "wrong object" (throw a TypeError).
+// Zero (the arena-zeroed default) is "not a host object": ObjHostData never
+// returns a payload for it, so an object that skipped ObjSetHost fails closed.
+// Add new kinds at the end; the values are not persisted anywhere.
+enum class JsHostKind : u8
+{
+    None = 0,
+    DomNode = 1,      // web/js_dom.cpp NodeBind: element / text / document wrapper
+    DomClassList = 2, // web/js_dom.cpp NodeBind of the owning element: element.classList facade
+    DomEvent = 3,     // web/js_dom.cpp EventState: listener event object
+    PrivBinding = 4,  // web/priv_binding.h priv::PrivBind: duetos / window / fs / proc / net / kernel
+};
+
 // SEC-002: dense-array index upper bound. ECMAScript indices run 0..2^32-2,
 // but DuetOS bounds the dense fast path far lower so `idx + 1` and the
 // capacity doubling in ArrEnsure can never wrap a u32. Indices at/above this
@@ -114,6 +140,10 @@ struct JsObject
     // Object.freeze on an array: dense elements (which carry no per-slot
     // attributes) become read-only and the length is fixed.
     bool frozen = false;
+    // Host-object kind tag (see the host embedding block below). Declared
+    // here so it sits in the padding after the flags instead of growing
+    // every arena-allocated JsObject.
+    JsHostKind hostKind = JsHostKind::None;
 
     // Dense array storage. For arrays, elements 0..length-1 live here.
     JsValue* elems;
@@ -126,6 +156,9 @@ struct JsObject
     // `hostData` carrying the backing native pointer (a DOM Node*).
     // A miss in `hostGet` (Undefined) falls through to the plain
     // property map, so a host object can still hold ad-hoc JS props.
+    // `hostKind` (declared with the flags above) names hostData's C++ type;
+    // set both through ObjSetHost and read hostData from caller-supplied
+    // values only through ObjHostData / JsValueHostData (see JsHostKind).
     void* hostData = nullptr;
     JsHostGet hostGet = nullptr;
     JsHostSet hostSet = nullptr;
@@ -162,6 +195,20 @@ bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFun
 // Remove an own string-keyed property (slot is freed for reuse).
 // Returns true when a property was removed.
 bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen);
+
+// ---- host objects (see JsHostKind) ----
+// Turn `o` into a host object of `kind` backed by `data`. `kind` must not be
+// None and `data` must not be null (both are refused: returns false and
+// leaves `o` unchanged). `hostGet` / `hostSet` may be null. The payload is
+// borrowed: the caller keeps ownership and must keep it alive for as long
+// as `o` is reachable (in practice both live in the same JS arena).
+bool ObjSetHost(JsObject* o, JsHostKind kind, void* data, JsHostGet hostGet, JsHostSet hostSet);
+// Checked payload read: `o->hostData` iff `o` is non-null and tagged
+// `kind` (which must not be None); nullptr otherwise.
+void* ObjHostData(const JsObject* o, JsHostKind kind);
+// Same check on a JS value: nullptr unless `v` is an Object tagged `kind`.
+// Use this on every native's `recv` and object arguments.
+void* JsValueHostData(const JsValue& v, JsHostKind kind);
 
 // ---- array helpers ----
 bool ArrPush(JsObject* arr, Arena& a, const JsValue& v);
