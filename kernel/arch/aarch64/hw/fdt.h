@@ -119,11 +119,24 @@ struct PlatformInfo
     u32 pci_intmap_mask[4]{}; // 3 address cells + pin
 
     // GICv2m MSI frame ("arm,gic-v2m-frame" under the GICv2 node) and the
-    // GICv3 ITS ("arm,gic-v3-its", detected only, not driven).
+    // GICv3 ITS ("arm,gic-v3-its" under the GICv3 node; its.cpp).
     bool gic_v2m_found = false;
     u64 gic_v2m_pa = 0;
     u64 gic_v2m_size = 0;
     bool gic_its_found = false;
+    u64 gic_its_pa = 0;
+    u64 gic_its_size = 0;
+    u32 gic_its_phandle = 0;
+
+    // First msi-map entry of the PCIe host bridge (<rid-base msi-controller
+    // msi-base length>): requester ID rid in [rid_base, rid_base + length)
+    // reaches msi-controller `pci_msi_phandle` as DeviceID
+    // rid - rid_base + msi_base.
+    bool pci_msi_map_found = false;
+    u32 pci_msi_rid_base = 0;
+    u32 pci_msi_phandle = 0;
+    u32 pci_msi_base = 0;
+    u32 pci_msi_length = 0;
 
     char bootargs[128]{}; // /chosen/bootargs (NUL-terminated, truncated)
 

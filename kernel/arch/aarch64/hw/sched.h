@@ -126,6 +126,8 @@ void SchedInitBoot();
 /// nullptr on allocation failure.
 Thread* ThreadCreate(const char* name, void (*entry)(void*), void* arg, u32 cpu);
 void ThreadStart(Thread* t);
+/// Free a thread that was created but never started (creation rollback).
+void ThreadDiscard(Thread* t);
 /// Allow idle CPUs to steal `t` (call before ThreadStart).
 void ThreadSetMigratable(Thread* t, bool migratable);
 

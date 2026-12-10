@@ -3,6 +3,7 @@
 #include "arch/aarch64/cache.h"
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/gic.h"
+#include "arch/aarch64/hw/nmi.h"
 #include "arch/aarch64/hw/hw.h"
 #include "arch/aarch64/hw/panic.h"
 #include "arch/aarch64/hw/percpu.h"
@@ -72,8 +73,11 @@ void HammerMain(void* /*arg*/)
 
 bool SmpInstallReschedSgi()
 {
+    // The panic stop and the NMI test SGI are NMI class (GICv3 pseudo-NMI):
+    // they reach a CPU spinning with IRQs masked.
     if (!GicEnableIrq(kSgiReschedule, true, &OnReschedSgi, nullptr) ||
-        !GicEnableIrq(kSgiPanicStop, true, &PanicStopSgiHandler, nullptr))
+        !GicEnableNmi(kSgiPanicStop, true, &PanicStopSgiHandler, nullptr) ||
+        !GicEnableNmi(kSgiNmiTest, true, &NmiTestSgiHandler, nullptr))
     {
         return false;
     }
@@ -236,7 +240,15 @@ extern "C" [[noreturn]] void SecondaryMainC(hw::CpuLocal* cpu, duetos::u64 entry
     {
         duetos::core::Panic("smp/aarch64", "secondary entry: TPIDR_EL1 does not match the boot block");
     }
-    if (!hw::GicInitThisCpu() || !hw::TimerStartThisCpu() || !hw::SmpInstallReschedSgi())
+    // Once the CPU interface is up: IRQs masked through the PMR with
+    // PSTATE.I clear (pseudo-NMI), so the lock spins below and in the idle
+    // loop stay reachable by the panic stop.
+    const bool gic_ok = hw::GicInitThisCpu();
+    if (gic_ok)
+    {
+        hw::IrqMaskNmiable();
+    }
+    if (!gic_ok || !hw::TimerStartThisCpu() || !hw::SmpInstallReschedSgi())
     {
         duetos::core::PanicWithValue("smp/aarch64", "secondary CPU interrupt bring-up failed", cpu->index);
     }

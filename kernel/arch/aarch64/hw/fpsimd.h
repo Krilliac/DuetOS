@@ -51,6 +51,16 @@ void FpSwitchOut(CpuLocal* c, Thread* prev, bool prev_exiting);
 /// Free a thread's FP state (thread teardown).
 void FpRelease(Thread* t);
 
+/// fork(): give `child` (not yet started) a copy of `parent`'s FP/SIMD
+/// state. `parent` is the current thread (IRQs masked): live registers are
+/// saved first. Nothing to do if the parent never used FP. False on OOM.
+bool FpCopyForFork(Thread* parent, Thread* child);
+
+/// execve(): drop the current thread's FP/SIMD state (IRQs masked). The
+/// new image starts with FP trapping again and zeroed registers on first
+/// use.
+void FpResetForExec(Thread* t);
+
 struct FpStats
 {
     u64 traps;    // EL0 first-use traps served

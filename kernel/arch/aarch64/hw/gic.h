@@ -30,6 +30,16 @@ namespace duetos::arch::aarch64::hw
 
 inline constexpr u32 kGicMaxHandledIntId = 1020;
 
+/// LPIs (GICv3, delivered through the ITS): INTIDs from kGicLpiBase, with
+/// handler slots for the first kGicMaxLpis of them.
+inline constexpr u32 kGicLpiBase = 8192;
+inline constexpr u32 kGicMaxLpis = 64;
+
+/// Priority of the pseudo-NMI class (GICv3): more urgent than the masked
+/// PMR (hw.h kPmrIrqMasked = 0x80), so it is signalled inside IRQ-masked
+/// sections. Normal sources use kGicDefaultPriority (0xA0).
+inline constexpr u8 kGicNmiPriority = 0x20;
+
 using IrqHandler = void (*)(void* ctx, u32 intid);
 
 /// Initialise distributor + this CPU's interface. Returns false (and the
@@ -51,6 +61,25 @@ u32 GicMaxIntId();
 /// Configure `intid` (SGI/PPI/SPI) at the default priority, level or edge
 /// triggered, route SPIs to this CPU, register `fn`, and enable it.
 bool GicEnableIrq(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx);
+
+/// GicEnableIrq at the NMI priority when pseudo-NMI is active (GICv3; see
+/// hw.h): the source is then delivered even while the target CPU has IRQs
+/// masked (an IrqSpinLock held, the scheduler's switch path, ...), though
+/// not while it runs an exception handler (PSTATE.I). On GICv2 it falls
+/// back to the normal priority (delivered only when IRQs are unmasked).
+/// The handler must be lock-free and must not reschedule; it can run
+/// inside any IRQ-masked section of the interrupted CPU.
+bool GicEnableNmi(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx);
+
+/// Install the handler for LPI `intid` (kGicLpiBase <= intid <
+/// kGicLpiBase + kGicMaxLpis). Only the slot: the LPI itself is enabled
+/// through its configuration-table byte and an ITS INV (its.cpp), which
+/// must come after this call. False for an INTID outside the slots.
+bool GicSetLpiHandler(u32 intid, IrqHandler fn, void* ctx);
+
+/// True once GicInit brought up a GICv3 CPU interface: IRQ masking goes
+/// through ICC_PMR_EL1 and GicEnableNmi sources are real NMIs.
+bool GicNmiAvailable();
 
 /// Route SPI `intid` to the CPU with CpuLocal index `cpu_index` (must be
 /// online: its GIC interface bit / MPIDR is known). False for an SGI/PPI,

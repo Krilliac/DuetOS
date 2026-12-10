@@ -7,6 +7,8 @@
 #include "arch/aarch64/hw/hw.h"
 #include "arch/aarch64/hw/kheap.h"
 #include "arch/aarch64/hw/mmu.h"
+#include "arch/aarch64/hw/its.h"
+#include "arch/aarch64/hw/nmi.h"
 #include "arch/aarch64/hw/panic.h"
 #include "arch/aarch64/hw/pci.h"
 #include "arch/aarch64/hw/percpu.h"
@@ -535,7 +537,14 @@ extern "C" [[noreturn]] __attribute__((no_stack_protector)) void KernelMainAArch
         Finish(false);
     }
     if (!SchedSelfTest() || !KstackSelfTest() || !SmpSelfTest() || !SchedBalanceSelfTest() || !HeapSmpSelfTest() ||
-        !UserSelfTest() || !FpSelfTest() || !UserElfSelfTest() || !UserAsidRolloverSelfTest())
+        !UserSelfTest() || !FpSelfTest() || !UserElfSelfTest() || !UserAsidRolloverSelfTest() || !UserProcSelfTest() ||
+        !NmiSelfTest())
+    {
+        Finish(false);
+    }
+    // GICv3 ITS + LPIs (after SMP: one collection per online CPU), before
+    // PCI so MSI-X can be translated to LPIs.
+    if (GicActiveVersion() == GicVersion::kV3 && info.gic_its_found && !ItsInit(info))
     {
         Finish(false);
     }

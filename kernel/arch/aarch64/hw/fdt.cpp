@@ -130,6 +130,8 @@ struct Node
     u32 interrupt_map_len;
     const u8* interrupt_map_mask;
     u32 interrupt_map_mask_len;
+    const u8* msi_map;
+    u32 msi_map_len;
     u32 phandle;         // 0 = none
     u32 interrupt_cells; // #interrupt-cells, 0 = absent
     bool addr_cells_set; // #address-cells present on this node
@@ -160,6 +162,8 @@ void ResetNode(Node* n, const char* name)
     n->interrupt_map_len = 0;
     n->interrupt_map_mask = nullptr;
     n->interrupt_map_mask_len = 0;
+    n->msi_map = nullptr;
+    n->msi_map_len = 0;
     n->phandle = 0;
     n->interrupt_cells = 0;
     n->addr_cells_set = false;
@@ -340,9 +344,13 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
             out->gic_v2m_pa = r.base;
             out->gic_v2m_size = r.size;
         }
-        if (StringListContains(n.compat, n.compat_len, "arm,gic-v3-its"))
+        if (!out->gic_its_found && StringListContains(n.compat, n.compat_len, "arm,gic-v3-its") &&
+            RegTuple(n, parent, 0, &r))
         {
             out->gic_its_found = true;
+            out->gic_its_pa = r.base;
+            out->gic_its_size = r.size;
+            out->gic_its_phandle = n.phandle;
         }
         return;
     }
@@ -435,6 +443,14 @@ void CommitNode(const Node& n, const Node& parent, u32 depth, const Node* grandp
         def->imap_mask_len = n.interrupt_map_mask_len;
         def->pci_addr_cells = n.addr_cells;
         def->pci_interrupt_cells = n.interrupt_cells;
+        if (n.msi_map != nullptr && n.msi_map_len >= 16u)
+        {
+            out->pci_msi_map_found = true;
+            out->pci_msi_rid_base = Be32(n.msi_map);
+            out->pci_msi_phandle = Be32(n.msi_map + 4);
+            out->pci_msi_base = Be32(n.msi_map + 8);
+            out->pci_msi_length = Be32(n.msi_map + 12);
+        }
         out->pci_bus_start = 0;
         out->pci_bus_end = static_cast<u32>((ecam.size >> 20) - 1);
         if (n.bus_range != nullptr && n.bus_range_len == 8)
@@ -643,6 +659,11 @@ bool FdtParse(u64 dtb_pa, PlatformInfo* out)
             {
                 node.interrupt_map_mask = value;
                 node.interrupt_map_mask_len = len;
+            }
+            else if (StrEq(pname, "msi-map"))
+            {
+                node.msi_map = value;
+                node.msi_map_len = len;
             }
             else if (StrEq(pname, "#size-cells") && len == 4)
             {

@@ -23,6 +23,7 @@ extern "C"
     void Aarch64ThreadTrampoline();
     // Called from sched_entry.S.
     void SchedFinishSwitchC();
+    void SchedThreadIrqsOnC();
     [[noreturn]] void SchedThreadReturnedC();
 
     extern char __boot_stack_bottom[];
@@ -261,7 +262,7 @@ bool TrySteal(CpuLocal* self)
         {
             // WFI with IRQs masked still wakes on a pending IRQ; it is taken
             // as soon as the mask drops below.
-            Wfi();
+            WfiMasked();
         }
         IrqEnable();
     }
@@ -517,6 +518,14 @@ Thread* ThreadCreate(const char* name, void (*entry)(void*), void* arg, u32 cpu)
     t->state = ThreadState::kReady;
     StatAdd(&g_stats.threads_created);
     return t;
+}
+
+void ThreadDiscard(Thread* t)
+{
+    if (t != nullptr)
+    {
+        FreeThread(t);
+    }
 }
 
 void ThreadSetMigratable(Thread* t, bool migratable)
@@ -816,7 +825,7 @@ bool SchedBalanceSelfTest()
     ConsoleWrite("..+16K); thread killed\n");
     if (t->proc != nullptr)
     {
-        UserMarkKilled(t->proc, "kernel stack overflow", far);
+        UserKillCurrentThread("kernel stack overflow", far); // the whole process goes
     }
     ThreadExit();
 }
@@ -1011,6 +1020,11 @@ bool SchedSelfTest()
 // C entry points used by sched_entry.S.
 // ---------------------------------------------------------------------------
 namespace hw = ::duetos::arch::aarch64::hw;
+
+extern "C" void SchedThreadIrqsOnC()
+{
+    hw::IrqEnable(); // DAIF.I, and the PMR in pseudo-NMI mode
+}
 
 extern "C" void SchedFinishSwitchC()
 {

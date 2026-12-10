@@ -96,6 +96,44 @@ void FpRelease(Thread* t)
     }
 }
 
+bool FpCopyForFork(Thread* parent, Thread* child)
+{
+    if (parent->fp == nullptr)
+    {
+        return true;
+    }
+    if (parent->fp_live)
+    {
+        Aarch64FpSave(parent->fp); // FPEN is on while the state is live
+        StatAdd(&g_stats.saves);
+    }
+    auto* st = static_cast<FpState*>(HeapAlloc(sizeof(FpState)));
+    if (st == nullptr)
+    {
+        return false;
+    }
+    *st = *parent->fp;
+    child->fp = st;
+    child->fp_live = false;
+    StatAdd(&g_stats.states);
+    return true;
+}
+
+void FpResetForExec(Thread* t)
+{
+    if (t->fp_live)
+    {
+        CpuLocal* c = ThisCpu();
+        t->fp_live = false;
+        if (c->fp_enabled)
+        {
+            SetFpen(false);
+            c->fp_enabled = false;
+        }
+    }
+    FpRelease(t);
+}
+
 FpStats FpGetStats()
 {
     FpStats s{};

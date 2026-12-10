@@ -27,7 +27,7 @@
 namespace duetos::arch::aarch64::hw
 {
 
-inline constexpr u32 kSgiReschedule = 1; // kSgiPanicStop (panic.h) = 2
+inline constexpr u32 kSgiReschedule = 1; // kSgiPanicStop (panic.h) = 2, kSgiNmiTest (nmi.h) = 3
 
 /// Layout fixed by hw/secondary.S.
 struct SecondaryBootBlock

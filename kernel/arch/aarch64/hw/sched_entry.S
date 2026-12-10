@@ -9,7 +9,8 @@
  *
  * 1. SchedFinishSwitchC releases the rq_lock (and retires an exiting
  *    predecessor) exactly as the tail of SwitchFromLocked would.
- * 2. IRQs on: a new thread always starts preemptible.
+ * 2. IRQs on (SchedThreadIrqsOnC: PSTATE.I and, with the GICv3
+ *    pseudo-NMI, the PMR): a new thread always starts preemptible.
  * 3. entry(arg); if it returns, SchedThreadReturnedC exits the thread.
  *
  * x19/x20 are callee-saved, so they survive the C call in step 1.
@@ -20,7 +21,7 @@
     .type   Aarch64ThreadTrampoline, %function
 Aarch64ThreadTrampoline:
     bl      SchedFinishSwitchC
-    msr     daifclr, #2
+    bl      SchedThreadIrqsOnC
     mov     x0, x20
     blr     x19
     bl      SchedThreadReturnedC

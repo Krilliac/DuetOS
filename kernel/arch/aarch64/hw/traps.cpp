@@ -4,6 +4,7 @@
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/gic.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/nmi.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/user.h"
 #include "core/panic.h"
@@ -168,6 +169,7 @@ extern "C"
     {
         ++hw::g_sync_count;
         hw::PrintSyndrome("EL1 sync on a kernel stack that hit its guard page", frame);
+        (void)hw::NmiWindowOpen(); // the kill path takes rq_locks: stay reachable by the panic stop
         hw::SchedKillOnStackOverflow(frame->sp_el0 - sizeof(Arm64TrapFrame), frame->far_el1, frame->elr_el1);
     }
 
@@ -195,8 +197,23 @@ extern "C"
 
     void AArch64KernelIrq(Arm64TrapFrame* /*frame*/)
     {
+        // Pseudo-NMI: an NMI-class interrupt taken inside a PMR-masked
+        // section must not reschedule (the section may hold rq_lock or any
+        // other lock); its handler is lock-free and leaves the PMR as is.
+        const bool pmr_mode = hw::IrqPmrMasking();
+        const ::duetos::u64 pmr_in = pmr_mode ? DUETOS_A64_READ_SYSREG(icc_pmr_el1) : 0;
         (void)hw::GicHandlePendingIrqs();
+        if (pmr_mode && pmr_in <= hw::kPmrIrqMasked)
+        {
+            hw::NmiNoteMaskedEntry();
+            return;
+        }
+        // The preemption point runs NMI-able too (it spins on rq_locks). On
+        // return, back to the entry state whatever PMR mask the thread we
+        // switched from left behind.
+        (void)hw::NmiWindowOpen();
         hw::SchedIrqExit(); // preemption point: may switch threads and return later
+        hw::NmiWindowClose(pmr_in);
     }
 
     void AArch64KernelFiq(Arm64TrapFrame* frame)
@@ -211,13 +228,20 @@ extern "C"
 
     void AArch64UserSyncException(Arm64TrapFrame* frame)
     {
+        // Syscalls run with normal IRQs masked; with the pseudo-NMI that is
+        // the PMR, so an NMI (panic stop) still reaches a blocked syscall.
+        (void)hw::NmiWindowOpen();
         hw::UserSyncException(frame); // SVC dispatch; any fault kills the process, not the kernel
+        hw::IrqMaskForEret();         // EL0 runs with the PMR open
     }
 
     void AArch64UserIrq(Arm64TrapFrame* /*frame*/)
     {
         (void)hw::GicHandlePendingIrqs();
+        (void)hw::NmiWindowOpen(); // the preemption point runs NMI-able (see AArch64KernelIrq)
         hw::SchedIrqExit();
+        hw::UserReturnToEl0Check(); // exit_group / fatal fault in a sibling thread
+        hw::IrqMaskForEret();       // EL0 runs with the PMR open whatever the last switch left
     }
 
     void AArch64UserFiq(Arm64TrapFrame* frame)

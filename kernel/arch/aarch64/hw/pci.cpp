@@ -4,6 +4,7 @@
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/gic.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/its.h"
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/timer.h"
@@ -288,7 +289,7 @@ void W64(u64 va, u64 v)
 }
 
 // The rng queue interrupt. MSI-X: the GICv2m SPI is edge-triggered and
-// only ours. INTx: a level-triggered SPI shared per interrupt-map line;
+// only ours; an ITS LPI is edge (message) and only ours. INTx: a level-triggered SPI shared per interrupt-map line;
 // reading the ISR byte acknowledges the device (deasserts INTx) and tells
 // whether the interrupt was ours.
 struct PciIrq
@@ -342,7 +343,8 @@ const PciIntMapEntry* LookupIntx(const PlatformInfo& info, u32 bus, u32 dev, u32
 
 // Bring the virtio-rng function up as a driver (FEATURES_OK, one
 // virtqueue, DRIVER_OK), with its queue interrupt delivered as MSI-X
-// through the GICv2m frame when the DTB has one, else as legacy INTx
+// through the GICv3 ITS (an LPI) or the GICv2m frame (an SPI) when the DTB
+// has one and the msi-map covers the function, else as legacy INTx
 // through the interrupt-map. Posts kRngRequests device-writable buffers
 // one at a time and sleeps until the interrupt reports each completion.
 bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCap* caps, u32 notify_mult, u32 msix_cap)
@@ -359,7 +361,29 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     u32 v2m_spis = 0;
     u32 msix_table_size = 0;
     u64 msix_table_va = 0;
-    if (info.gic_v2m_found && msix_cap != 0)
+    // GICv3 ITS: DeviceID = the requester ID through the msi-map.
+    const u32 rid = (fb.bus << 8) | (fb.dev << 3) | fb.fn;
+    const bool its_ok = info.gic_its_found && ItsGetInfo().up && msix_cap != 0 && info.pci_msi_map_found &&
+                        info.pci_msi_phandle == info.gic_its_phandle && rid >= info.pci_msi_rid_base &&
+                        rid - info.pci_msi_rid_base < info.pci_msi_length;
+    const u32 its_device_id = its_ok ? rid - info.pci_msi_rid_base + info.pci_msi_base : 0;
+    bool use_its = false;
+    u64 its_doorbell = 0;
+    const u32 target = CpuCountOnline() > 1 ? 1u : 0u;
+    if (its_ok)
+    {
+        const u32 table = Cfg32(fva, msix_cap + 4);
+        const u32 bir = table & 0x7u;
+        if (bir < 6 && fb.bar_va[bir] != 0)
+        {
+            msix_table_size = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
+            msix_table_va = fb.bar_va[bir] + (table & ~0x7u);
+            use_its = true;
+            use_msix = true;
+            edge = true;
+        }
+    }
+    if (!use_msix && info.gic_v2m_found && msix_cap != 0)
     {
         const u64 v2m_va = reinterpret_cast<u64>(PhysToVirt(info.gic_v2m_pa));
         const u32 typer = MmioRead32(v2m_va + kV2mTyper);
@@ -422,13 +446,29 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     g_rng_irq = PciIrq{};
     g_rng_irq.isr_va = use_msix ? 0 : isr_va;
     const u32 cmd = Cfg32(fva, kCfgCommand) & 0xFFFFu;
+    if (use_its)
+    {
+        // MAPD/MAPTI/INV/SYNC: (DeviceID, EventID 0) -> a fresh LPI on the
+        // target CPU's collection, handler installed first.
+        intid = ItsMapMsi(its_device_id, 0, target, &OnRngIrq, &g_rng_irq, &its_doorbell);
+        if (intid == 0)
+        {
+            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: ITS refused DeviceID ");
+            ConsoleWriteDec(its_device_id);
+            ConsoleWrite("\n");
+            W8(common + vcc::kDeviceStatus, 0);
+            return false;
+        }
+    }
     if (use_msix)
     {
-        // Table entry 0: address = MSI_SETSPI_NS, data = the SPI's INTID,
-        // unmasked; then MSI-X enable with the function mask clear.
-        MmioWrite32(msix_table_va + 0, static_cast<u32>(info.gic_v2m_pa + kV2mSetSpiNs));
-        MmioWrite32(msix_table_va + 4, static_cast<u32>((info.gic_v2m_pa + kV2mSetSpiNs) >> 32));
-        MmioWrite32(msix_table_va + 8, intid);
+        // Table entry 0: address = the doorbell (GITS_TRANSLATER or
+        // MSI_SETSPI_NS), data = EventID 0 or the SPI's INTID, unmasked;
+        // then MSI-X enable with the function mask clear.
+        const u64 msi_addr = use_its ? its_doorbell : info.gic_v2m_pa + kV2mSetSpiNs;
+        MmioWrite32(msix_table_va + 0, static_cast<u32>(msi_addr));
+        MmioWrite32(msix_table_va + 4, static_cast<u32>(msi_addr >> 32));
+        MmioWrite32(msix_table_va + 8, use_its ? 0u : intid);
         MmioWrite32(msix_table_va + 12, 0);
         const u32 w0 = Cfg32(fva, msix_cap);
         CfgW32(fva, msix_cap, (w0 & ~(1u << 30)) | (1u << 31)); // ctrl bit 15 enable, bit 14 mask
@@ -438,7 +478,7 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     {
         CfgW32(fva, kCfgCommand, (cmd | kCommandBusMaster) & ~kCommandIntxDisable);
     }
-    if (!GicEnableIrq(intid, edge, &OnRngIrq, &g_rng_irq))
+    if (!use_its && !GicEnableIrq(intid, edge, &OnRngIrq, &g_rng_irq))
     {
         ConsoleWrite("[virtio-pci] rng virtqueue FAIL: GIC refused INTID ");
         ConsoleWriteDec(intid);
@@ -446,8 +486,9 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
         W8(common + vcc::kDeviceStatus, 0);
         return false;
     }
-    const u32 target = CpuCountOnline() > 1 ? 1u : 0u;
-    const bool routed = GicSetSpiTarget(intid, target) && GicSpiTarget(intid) == target;
+    // An LPI goes to its collection's CPU (checked from the IRQ CPU mask
+    // below); an SPI is re-routed through GICD_ITARGETSR / GICD_IROUTER.
+    bool routed = use_its || (GicSetSpiTarget(intid, target) && GicSpiTarget(intid) == target);
 
     W16(common + vcc::kConfigMsixVector, kNoVector);
     W16(common + vcc::kQueueSelect, 0);
@@ -566,6 +607,10 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
         nonzero = nonzero && any && got_bytes[r] == kRngBytes;
     }
     const u64 irqs = __atomic_load_n(&g_rng_irq.irqs, __ATOMIC_RELAXED);
+    if (use_its)
+    {
+        routed = __atomic_load_n(&g_rng_irq.cpu_mask, __ATOMIC_RELAXED) == (1u << target);
+    }
     const bool ok = done == kRngRequests && nonzero && differ && irqs >= kRngRequests && routed;
     // Reset: once device_status reads back 0 the device no longer touches
     // its queues (virtio 1.2 2.4 / 4.1.4.3.2), so the frames can go back
@@ -587,7 +632,19 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     ConsoleWrite(" x ");
     ConsoleWriteDec(kRngBytes);
     ConsoleWrite("-byte entropy requests completed by interrupt via ");
-    if (use_msix)
+    if (use_its)
+    {
+        ConsoleWrite("MSI-X vector 0 (table of ");
+        ConsoleWriteDec(msix_table_size);
+        ConsoleWrite(") -> GICv3 ITS DeviceID ");
+        ConsoleWriteDec(its_device_id);
+        ConsoleWrite(" EventID 0 -> LPI ");
+        ConsoleWriteDec(intid);
+        ConsoleWrite(" (MAPD+MAPTI+INV+SYNC, collection ");
+        ConsoleWriteDec(target);
+        ConsoleWrite(")");
+    }
+    else if (use_msix)
     {
         ConsoleWrite("MSI-X vector 0 (table of ");
         ConsoleWriteDec(msix_table_size);
@@ -605,7 +662,7 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
         ConsoleWriteDec(intid);
         ConsoleWrite(edge ? " (edge" : " (level");
         ConsoleWrite(", PCIe interrupt-map");
-        ConsoleWrite(info.gic_its_found ? "; GICv3 ITS present, not driven)" : ")");
+        ConsoleWrite(")");
     }
     ConsoleWrite(", routed to CPU ");
     ConsoleWriteDec(target);

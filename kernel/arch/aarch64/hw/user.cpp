@@ -10,6 +10,8 @@
 #include "arch/aarch64/hw/spinlock.h"
 #include "arch/aarch64/hw/timer.h"
 #include "arch/aarch64/hw/traps.h"
+#include "arch/aarch64/hw/kstack.h"
+#include "arch/aarch64/hw/vfs.h"
 #include "arch/aarch64/mmu_arm64.h"
 #include "arch/arch_serial.h"
 #include "core/panic.h"
@@ -25,9 +27,14 @@ extern "C"
     // hw/user/el0_init.S (in .rodata).
     extern const duetos::u8 __el0_image_start[];
     extern const duetos::u8 __el0_image_end[];
-    // <build>/kernel/arch/aarch64/el0_init_elf.S: the /init ELF (.incbin).
+    // <build>/kernel/arch/aarch64/el0_init_elf.S: the embedded EL0 ELF
+    // programs (.incbin): /init, /bin/proctest, /bin/child.
     extern const duetos::u8 __el0_init_elf_start[];
     extern const duetos::u8 __el0_init_elf_end[];
+    extern const duetos::u8 __el0_proctest_elf_start[];
+    extern const duetos::u8 __el0_proctest_elf_end[];
+    extern const duetos::u8 __el0_child_elf_start[];
+    extern const duetos::u8 __el0_child_elf_end[];
     // hw/user_entry.S
     [[noreturn]] void Aarch64EnterUser(duetos::arch::aarch64::Arm64TrapFrame* frame);
 }
@@ -52,17 +59,34 @@ constexpr u64 kSysBrk = 8;
 constexpr u64 kSysNanosleep = 9;
 constexpr u64 kSysExitGroup = 10;
 constexpr u64 kSysClockGettime = 11;
+constexpr u64 kSysDup = 12;
+constexpr u64 kSysFork = 13;
+constexpr u64 kSysExecve = 14;
+constexpr u64 kSysWait4 = 15;
+constexpr u64 kSysThreadCreate = 16;
+constexpr u64 kSysThreadJoin = 17;
+constexpr u64 kSysGettid = 18;
+constexpr u64 kSysGetcpu = 19;
+constexpr u64 kSysGetppid = 20;
 
 constexpr u64 Err(u64 e)
 {
     return static_cast<u64>(-static_cast<i64>(e));
 }
 constexpr u64 kErrNoent = Err(2);
+constexpr u64 kErrSrch = Err(3);
+constexpr u64 kErrIntr = Err(4);
+constexpr u64 kErr2Big = Err(7);
+constexpr u64 kErrNoexec = Err(8);
 constexpr u64 kErrBadf = Err(9);
+constexpr u64 kErrChild = Err(10);
+constexpr u64 kErrAgain = Err(11);
 constexpr u64 kErrNomem = Err(12);
 constexpr u64 kErrFault = Err(14);
+constexpr u64 kErrBusy = Err(16);
 constexpr u64 kErrInval = Err(22);
 constexpr u64 kErrMfile = Err(24);
+constexpr u64 kErrDeadlk = Err(35);
 constexpr u64 kErrNoSys = Err(38);
 
 constexpr u64 kMaxIoBytes = 4096;
@@ -71,9 +95,12 @@ constexpr u64 kUserMmapBase = 0x10000000ULL; // ELF segments must end below; mma
 constexpr u64 kUserMmapLimit = 0x40000000ULL;
 constexpr u64 kMaxMmapPages = 64;
 constexpr u64 kBrkMaxBytes = 1ULL << 20;
-constexpr u32 kMaxFds = 8;
-constexpr u32 kFirstFd = 3;
+constexpr u32 kMaxFds = 16;
+constexpr u32 kMaxThreads = 8; // EL0 threads per process
 constexpr u32 kMaxArgs = 8;
+constexpr u32 kMaxArgBytes = 64;     // per execve argument, NUL included
+constexpr u64 kIoChunk = 256;        // kernel bounce buffer for file I/O
+constexpr i64 kWaitKilledStatus = 9; // wait4 status of a killed process (SIGKILL)
 constexpr u32 kMaxPhdrs = 16;
 
 constexpr u64 kProtRead = 1;
@@ -81,10 +108,6 @@ constexpr u64 kProtWrite = 2;
 constexpr u64 kProtExec = 4;
 constexpr u64 kMapPrivate = 0x02;
 constexpr u64 kMapAnonymous = 0x20;
-
-constexpr char kMotdPath[] = "/etc/motd";
-constexpr char kMotd[] = "Welcome to DuetOS on aarch64 (in-memory /etc/motd)\n";
-constexpr u64 kMotdBytes = sizeof(kMotd) - 1;
 
 // ---- ASIDs: 8 bits + generation (see user.h) ---------------------------
 
@@ -100,7 +123,10 @@ u64 g_active_asid[kMaxCpus] = {};      // ctx live on each CPU; 0 = must take th
 u64 g_reserved_asid[kMaxCpus] = {};    // ctx each CPU was running at the last rollover
 u32 g_flush_pending = 0;               // CPUs that owe a local TLBI VMALLE1
 u32 g_rollovers = 0;
-u32 g_next_pid = 1;
+u32 g_next_pid = 1; // pids and tids share one number space (a main thread's tid is its pid)
+u32 g_forks = 0;
+u32 g_execs = 0;
+u32 g_reaped = 0;
 
 bool AsidUsed(u64 asid)
 {
@@ -249,7 +275,9 @@ bool AsNewFrame(AddressSpace* as, u64* out_pa)
     return true;
 }
 
-bool AsMap(AddressSpace* as, u64 va, u64 pa, const PageAttrs& attrs)
+// Install the leaf descriptor `desc` for `va` (tables created on demand);
+// fails if `va` is already mapped.
+bool AsMapDesc(AddressSpace* as, u64 va, u64 desc)
 {
     if ((va >> 48) != 0 || (va & kArm64PageMask) != 0)
     {
@@ -263,12 +291,12 @@ bool AsMap(AddressSpace* as, u64 va, u64 pa, const PageAttrs& attrs)
         if ((e & kDescTypeMask) == kDescInvalid)
         {
             u64 next = 0;
-            u64 desc = 0;
-            if (!AsNewFrame(as, &next) || MakeTableDesc(next, &desc) != MmuStatus::kOk)
+            u64 tdesc = 0;
+            if (!AsNewFrame(as, &next) || MakeTableDesc(next, &tdesc) != MmuStatus::kOk)
             {
                 return false;
             }
-            e = desc;
+            e = tdesc;
         }
         else if ((e & kDescTypeMask) != kDescTable)
         {
@@ -277,13 +305,18 @@ bool AsMap(AddressSpace* as, u64 va, u64 pa, const PageAttrs& attrs)
         table = e & kArm64TableOaMask;
     }
     u64& leaf = TableVa(table)[VaL3Index(va)];
-    u64 desc = 0;
-    if ((leaf & kDescTypeMask) != kDescInvalid || MakePageDesc4K(pa, attrs, &desc) != MmuStatus::kOk)
+    if ((leaf & kDescTypeMask) != kDescInvalid)
     {
         return false;
     }
     leaf = desc;
     return true;
+}
+
+bool AsMap(AddressSpace* as, u64 va, u64 pa, const PageAttrs& attrs)
+{
+    u64 desc = 0;
+    return MakePageDesc4K(pa, attrs, &desc) == MmuStatus::kOk && AsMapDesc(as, va, desc);
 }
 
 // Fresh zeroed frame mapped at `va`; returns its PA (0 on failure).
@@ -415,12 +448,36 @@ u64 PageUp(u64 v)
 
 } // namespace
 
+struct UThread
+{
+    Process* proc;
+    Thread* t;    // set under proc->lock once created
+    u32 tid;      // the main thread's tid is the pid
+    bool exited;  // ExitThread bookkeeping done (proc->lock)
+    bool claimed; // a thread_join owns this slot (proc->lock)
+    i64 exit_code;
+    Thread* join_waiter;  // thread blocked in thread_join on this one (proc->lock)
+    Arm64TrapFrame start; // copied into the kernel-stack trap frame slot at first entry
+};
+
 struct Process
 {
     u32 pid;
-    u32 cpu;
+    u32 cpu; // CPU the first thread was created on
     AddressSpace as;
-    Thread* thread;
+    IrqSpinLock lock;    // threads[], live, zombie, exit state, children, waiters, fds[], output
+    IrqSpinLock mm_lock; // the page tables of `as`, brk_*, mmap_next
+    Process* parent;
+    Process* children; // unreaped children, linked through `sibling` (lock)
+    Process* sibling;
+    UThread* threads[kMaxThreads];
+    u32 live;             // threads not yet exited, reserved slots included
+    u32 threads_total;    // threads ever created, the main one included
+    bool zombie;          // every thread exited: written under lock, read atomically
+    bool group_exit;      // exit_group / fatal fault: every thread leaves at its next kernel exit
+    Thread* child_waiter; // thread of this process blocked in wait4
+    Thread* exit_waiter;  // kernel thread blocked in ProcessWait / a reaper
+    OpenFile* fds[kMaxFds];
     u64 entry_pc;
     u64 entry_sp;
     u64 entry_x0;
@@ -429,8 +486,6 @@ struct Process
     u64 brk_cur;    // current break (exact)
     u64 brk_mapped; // pages are mapped up to here
     u64 mmap_next;
-    bool fd_open[kMaxFds];
-    u64 fd_off[kMaxFds];
     i64 exit_code;
     bool killed;
     bool started;
@@ -443,32 +498,132 @@ struct Process
     char output[160];
     char kill_reason[48];
     u64 fault_far;
+    u32 cpu_mask;    // CPUs that switched a thread of this process in
+    u64 preemptions; // involuntary switch-outs of the exited threads
+    u32 execs;
 };
 
 namespace
 {
 
+struct EmbeddedImage
+{
+    const char* path;
+    const u8* start;
+    const u8* end;
+};
+
+const EmbeddedImage kImages[] = {
+    {"/init", __el0_init_elf_start, __el0_init_elf_end},
+    {"/bin/proctest", __el0_proctest_elf_start, __el0_proctest_elf_end},
+    {"/bin/child", __el0_child_elf_start, __el0_child_elf_end},
+};
+
+const EmbeddedImage* FindImage(const char* path)
+{
+    for (const auto& img : kImages)
+    {
+        u32 i = 0;
+        for (; img.path[i] != '\0' && img.path[i] == path[i]; ++i)
+        {
+        }
+        if (img.path[i] == path[i])
+        {
+            return &img;
+        }
+    }
+    return nullptr;
+}
+
+void ZeroBytes(void* dst, u64 n)
+{
+    auto* d = static_cast<u8*>(dst);
+    for (u64 i = 0; i < n; ++i)
+    {
+        d[i] = 0;
+    }
+}
+
+[[noreturn]] void ExitThread(Process* p, i64 code);
+
 void UserThreadEntry(void* arg)
 {
-    auto* p = static_cast<Process*>(arg);
+    auto* ut = static_cast<UThread*>(arg);
     Thread* me = CurrentThread();
     auto* frame = reinterpret_cast<Arm64TrapFrame*>(me->stack_base + kSchedStackBytes - sizeof(Arm64TrapFrame));
-    *frame = Arm64TrapFrame{};
-    frame->x[0] = p->entry_x0;
-    frame->x[1] = p->entry_x1;
-    frame->sp_el0 = p->entry_sp;
-    frame->elr_el1 = p->entry_pc;
-    frame->spsr_el1 = 0; // EL0t, DAIF clear: IRQs enabled at EL0
-    (void)IrqSaveDisable();
+    *frame = ut->start;
+    IrqMaskForEret(); // PSTATE.I until the ERET; EL0 always runs with the PMR open
+    if (__atomic_load_n(&ut->proc->group_exit, __ATOMIC_ACQUIRE))
+    {
+        ExitThread(ut->proc, kExitKilled); // the process died before this thread first ran
+    }
     Aarch64EnterUser(frame);
 }
 
-[[noreturn]] void ExitCurrent(Process* p, i64 code, bool killed)
+// The calling EL0 thread is done. Last thread out makes the process a
+// zombie and wakes whoever waits for it (kernel waiter, parent in wait4).
+// Every Wake happens under the lock that also guards the waiter's
+// registration, so the woken thread cannot have been freed in between.
+[[noreturn]] void ExitThread(Process* p, i64 code)
 {
-    p->exit_code = code;
-    p->killed = killed;
-    p->rollovers_at_exit = __atomic_load_n(&g_rollovers, __ATOMIC_RELAXED);
+    Thread* me = CurrentThread();
+    auto* ut = static_cast<UThread*>(me->arg);
+    const u64 daif = p->lock.LockIrqSave();
+    ut->exit_code = code;
+    ut->exited = true;
+    p->preemptions += me->preempted;
+    Wake(ut->join_waiter);
+    const bool last = --p->live == 0;
+    if (last)
+    {
+        if (!p->group_exit)
+        {
+            p->exit_code = code;
+        }
+        p->rollovers_at_exit = __atomic_load_n(&g_rollovers, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->zombie, true, __ATOMIC_RELEASE);
+        Wake(p->exit_waiter);
+    }
+    // The parent outlives this thread: reaping the parent reaps (joins)
+    // its children first.
+    Process* parent = last ? p->parent : nullptr;
+    p->lock.UnlockIrqRestore(daif);
+    if (parent != nullptr)
+    {
+        const u64 pd = parent->lock.LockIrqSave();
+        Wake(parent->child_waiter);
+        parent->lock.UnlockIrqRestore(pd);
+    }
     ThreadExit();
+}
+
+// exit_group / fatal fault: record the process's fate once and wake every
+// other thread so a blocked one returns to its syscall exit, where it
+// leaves (UserReturnToEl0Check / the end of UserSyncException). Threads
+// running at EL0 leave at their next IRQ (the timer tick at the latest).
+void BeginGroupExit(Process* p, i64 code, bool killed, const char* reason, u64 far)
+{
+    Thread* me = CurrentThread();
+    const u64 daif = p->lock.LockIrqSave();
+    if (!p->group_exit)
+    {
+        p->exit_code = code;
+        p->killed = killed;
+        p->fault_far = far;
+        if (reason != nullptr)
+        {
+            CopyStr(p->kill_reason, sizeof(p->kill_reason), reason);
+        }
+        __atomic_store_n(&p->group_exit, true, __ATOMIC_RELEASE);
+    }
+    for (UThread* ut : p->threads)
+    {
+        if (ut != nullptr && ut->t != nullptr && !ut->exited && ut->t != me)
+        {
+            Wake(ut->t);
+        }
+    }
+    p->lock.UnlockIrqRestore(daif);
 }
 
 Process* NewProcess()
@@ -478,7 +633,9 @@ Process* NewProcess()
     {
         return nullptr;
     }
-    *p = Process{};
+    // Process is an aggregate of plain data and zero-valid ticket locks:
+    // all-zero bytes are its empty state.
+    ZeroBytes(p, sizeof(Process));
     p->pid = __atomic_fetch_add(&g_next_pid, 1u, __ATOMIC_RELAXED);
     p->mmap_next = kUserMmapBase;
     p->rollovers_at_create = __atomic_load_n(&g_rollovers, __ATOMIC_RELAXED);
@@ -490,39 +647,204 @@ Process* NewProcess()
     return p;
 }
 
+// fds 0, 1, 2: one console description, three references (a tty).
+bool InstallConsoleFds(Process* p)
+{
+    OpenFile* con = VfsOpenConsole();
+    if (con == nullptr)
+    {
+        return false;
+    }
+    VfsRef(con);
+    VfsRef(con);
+    p->fds[0] = con;
+    p->fds[1] = con;
+    p->fds[2] = con;
+    return true;
+}
+
+void ReleaseFds(Process* p)
+{
+    for (auto& f : p->fds)
+    {
+        if (f != nullptr)
+        {
+            VfsUnref(f);
+            f = nullptr;
+        }
+    }
+}
+
+// A process none of whose threads ever started (creation failure).
 void DiscardProcess(Process* p)
 {
+    for (auto& ut : p->threads)
+    {
+        if (ut != nullptr)
+        {
+            if (ut->t != nullptr)
+            {
+                ThreadDiscard(ut->t);
+            }
+            HeapFree(ut);
+            ut = nullptr;
+        }
+    }
+    ReleaseFds(p);
     AsDestroy(&p->as, false);
     HeapFree(p);
 }
 
-// Create the process's thread (not started).
-bool AttachThread(Process* p, u32 cpu)
+// A new EL0 thread of `p` on `cpu`, entering EL0 with `start` (not
+// started: ThreadStart(ut->t)). `tid` 0 allocates one. The slot is
+// reserved and counted live before the kernel thread exists, so the
+// process cannot turn zombie under a thread being created. nullptr when
+// the table is full or on OOM.
+UThread* NewUserThread(Process* p, u32 cpu, const Arm64TrapFrame& start, u32 tid, bool migratable)
 {
+    auto* ut = static_cast<UThread*>(HeapAlloc(sizeof(UThread)));
+    if (ut == nullptr)
+    {
+        return nullptr;
+    }
+    *ut = UThread{};
+    ut->proc = p;
+    ut->start = start;
+    ut->tid = (tid != 0) ? tid : __atomic_fetch_add(&g_next_pid, 1u, __ATOMIC_RELAXED);
+    u32 slot = kMaxThreads;
+    {
+        IrqSpinGuard guard(p->lock);
+        for (u32 i = 0; i < kMaxThreads; ++i)
+        {
+            if (p->threads[i] == nullptr)
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot != kMaxThreads)
+        {
+            p->threads[slot] = ut;
+            ++p->live;
+            ++p->threads_total;
+        }
+    }
+    if (slot == kMaxThreads)
+    {
+        HeapFree(ut);
+        return nullptr;
+    }
     // Table/leaf stores and freshly copied code must reach the walker and
     // the I-side before the first switch-in.
     DsbIshSt();
     asm volatile("ic ialluis\n\tdsb ish\n\tisb" ::: "memory");
-    Thread* t = ThreadCreate("el0", &UserThreadEntry, p, cpu);
+    Thread* t = ThreadCreate("el0", &UserThreadEntry, ut, cpu);
     if (t == nullptr)
     {
-        return false;
+        {
+            IrqSpinGuard guard(p->lock);
+            p->threads[slot] = nullptr;
+            --p->live;
+            --p->threads_total;
+        }
+        HeapFree(ut);
+        return nullptr;
     }
     t->proc = p;
     t->ttbr0 = 0; // per switch-in: UserSwitchTtbr0
     // Reserve the trap-frame slot at the top of the kernel stack (see
     // user_entry.S): the thread's C frames start below it.
     t->ctx.sp -= sizeof(Arm64TrapFrame);
-    p->thread = t;
-    p->cpu = t->cpu;
+    ThreadSetMigratable(t, migratable);
+    IrqSpinGuard guard(p->lock);
+    ut->t = t;
+    return ut;
+}
+
+// The first thread of a fresh process (pinned to `cpu`).
+bool AttachMainThread(Process* p, u32 cpu)
+{
+    Arm64TrapFrame f{};
+    f.x[0] = p->entry_x0;
+    f.x[1] = p->entry_x1;
+    f.sp_el0 = p->entry_sp;
+    f.elr_el1 = p->entry_pc;
+    f.spsr_el1 = 0; // EL0t, DAIF clear: IRQs enabled at EL0
+    UThread* ut = NewUserThread(p, cpu, f, p->pid, false);
+    if (ut == nullptr)
+    {
+        return false;
+    }
+    p->cpu = ut->t->cpu;
     return true;
 }
 
-bool MapStack(Process* p)
+// Kernel-side wait until `p` is a zombie.
+void WaitZombie(Process* p)
+{
+    Thread* me = CurrentThread();
+    for (;;)
+    {
+        const u64 daif = p->lock.LockIrqSave();
+        if (p->zombie)
+        {
+            if (p->exit_waiter == me)
+            {
+                p->exit_waiter = nullptr;
+            }
+            p->lock.UnlockIrqRestore(daif);
+            return;
+        }
+        p->exit_waiter = me;
+        p->lock.UnlockIrqRestore(daif);
+        Block();
+    }
+}
+
+// `p` is a zombie nobody else references: join its threads (each is past
+// its exit bookkeeping, so Join only waits for the last switch-out), reap
+// its children (waiting for each to exit), drop its descriptors and its
+// address space (no CPU runs its TTBR0 any more), free it.
+void ReapProcess(Process* p)
+{
+    for (auto& ut : p->threads)
+    {
+        if (ut != nullptr)
+        {
+            (void)Join(ut->t);
+            HeapFree(ut);
+            ut = nullptr;
+        }
+    }
+    for (;;)
+    {
+        Process* c = nullptr;
+        {
+            IrqSpinGuard guard(p->lock);
+            c = p->children;
+            if (c != nullptr)
+            {
+                p->children = c->sibling;
+            }
+        }
+        if (c == nullptr)
+        {
+            break;
+        }
+        WaitZombie(c);
+        ReapProcess(c);
+    }
+    ReleaseFds(p);
+    AsDestroy(&p->as, p->started);
+    __atomic_fetch_add(&g_reaped, 1u, __ATOMIC_RELAXED);
+    HeapFree(p);
+}
+
+bool MapStack(AddressSpace* as)
 {
     for (u64 i = 0; i < kUserStackPages; ++i)
     {
-        if (AsMapNewPage(&p->as, kUserStackTop - (i + 1) * kPageSize, UserData()) == 0)
+        if (AsMapNewPage(as, kUserStackTop - (i + 1) * kPageSize, UserData()) == 0)
         {
             return false;
         }
@@ -579,9 +901,9 @@ void CopyBytes(void* dst, const u8* src, u64 n)
     }
 }
 
-// Validate, then map every PT_LOAD of `elf` into `p`. Sets entry and the
-// initial break.
-bool LoadElf(Process* p, const u8* elf, u64 size, u64* out_entry)
+// Validate, then map every PT_LOAD of `elf` into `as`. Returns the entry
+// point and the page-aligned top of the image (the initial break).
+bool LoadElf(AddressSpace* as, const u8* elf, u64 size, u64* out_entry, u64* out_top)
 {
     if (size < sizeof(Elf64Ehdr))
     {
@@ -661,7 +983,7 @@ bool LoadElf(Process* p, const u8* elf, u64 size, u64* out_entry)
         const u64 file_end = s.vaddr + s.filesz;
         for (u64 va = s.vaddr & ~(kPageSize - 1); va < s.vaddr + s.memsz; va += kPageSize)
         {
-            const u64 pa = AsMapNewPage(&p->as, va, attrs);
+            const u64 pa = AsMapNewPage(as, va, attrs);
             if (pa == 0)
             {
                 return false;
@@ -680,15 +1002,13 @@ bool LoadElf(Process* p, const u8* elf, u64 size, u64* out_entry)
         }
     }
     *out_entry = eh.entry;
-    p->brk_start = top;
-    p->brk_cur = top;
-    p->brk_mapped = top;
+    *out_top = top;
     return true;
 }
 
 // SysV initial stack: strings at the top, then (16-byte aligned) argc,
 // argv[], NULL, envp NULL, auxv {AT_NULL, 0}.
-bool BuildArgStack(Process* p, const char* const* argv, u32 argc, u64* out_sp, u64* out_argv)
+bool BuildArgStack(const AddressSpace& as, const char* const* argv, u32 argc, u64* out_sp, u64* out_argv)
 {
     if (argc > kMaxArgs)
     {
@@ -704,7 +1024,7 @@ bool BuildArgStack(Process* p, const char* const* argv, u32 argc, u64* out_sp, u
             ++len;
         }
         cursor -= len + 1;
-        if (!CopyToUser(p->as, cursor, argv[i], len + 1))
+        if (!CopyToUser(as, cursor, argv[i], len + 1))
         {
             return false;
         }
@@ -723,7 +1043,7 @@ bool BuildArgStack(Process* p, const char* const* argv, u32 argc, u64* out_sp, u
     vec[n++] = 0; // AT_NULL
     vec[n++] = 0;
     cursor = (cursor - n * sizeof(u64)) & ~15ULL;
-    if (!CopyToUser(p->as, cursor, vec, n * sizeof(u64)))
+    if (!CopyToUser(as, cursor, vec, n * sizeof(u64)))
     {
         return false;
     }
@@ -734,26 +1054,63 @@ bool BuildArgStack(Process* p, const char* const* argv, u32 argc, u64* out_sp, u
 
 // ---- syscalls ------------------------------------------------------------
 
-u64 SysWrite(Process* p, u64 fd, u64 buf, u64 len)
+// NUL-terminated string from EL0 into `dst` (capacity `cap`). Returns its
+// length, -1 on a bad pointer, or `cap` if no NUL fits (dst then holds a
+// truncated, terminated prefix).
+i64 CopyUserString(const AddressSpace& as, char* dst, u64 cap, u64 uva)
 {
-    if (fd != 1 && fd != 2)
+    for (u64 i = 0; i < cap; ++i)
     {
-        return kErrBadf;
+        if (!CopyFromUser(as, &dst[i], uva + i, 1))
+        {
+            dst[0] = '\0';
+            return -1;
+        }
+        if (dst[i] == '\0')
+        {
+            return static_cast<i64>(i);
+        }
     }
-    if (len > kMaxIoBytes)
-    {
-        return kErrInval;
-    }
-    // Validate the whole range first: nothing is printed for a bad buffer.
+    dst[cap - 1] = '\0';
+    return static_cast<i64>(cap);
+}
+
+bool UserRangeOk(const AddressSpace& as, u64 va, u64 len, bool write)
+{
     for (u64 off = 0; off < len;)
     {
         u64 pa = 0;
-        if (!AsTranslateEl0(p->as, buf + off, false, &pa))
+        if (va + off < va || !AsTranslateEl0(as, va + off, write, &pa))
         {
-            return kErrFault;
+            return false;
         }
-        off += kPageSize - ((buf + off) & (kPageSize - 1));
+        off += kPageSize - ((va + off) & (kPageSize - 1));
     }
+    return true;
+}
+
+// A reference to the description behind `fd` (nullptr: not open). The
+// caller drops it with VfsUnref, so a concurrent close cannot free the
+// description under it.
+OpenFile* FdGet(Process* p, u64 fd)
+{
+    if (fd >= kMaxFds)
+    {
+        return nullptr;
+    }
+    IrqSpinGuard guard(p->lock);
+    OpenFile* f = p->fds[fd];
+    if (f != nullptr)
+    {
+        VfsRef(f);
+    }
+    return f;
+}
+
+// Console write of an already validated EL0 range, one line prefixed with
+// the pid; the first bytes are kept in p->output for the self-tests.
+void ConsoleWriteUser(Process* p, u64 buf, u64 len)
+{
     arch::SerialLineGuard line;
     ConsoleWrite("[el0 pid ");
     ConsoleWriteDec(p->pid);
@@ -766,6 +1123,7 @@ u64 SysWrite(Process* p, u64 fd, u64 buf, u64 len)
         const char c = *static_cast<const volatile char*>(PhysToVirt(pa));
         ConsolePutc(c);
         last = c;
+        IrqSpinGuard guard(p->lock); // console lock -> process lock
         if (p->out_len + 1 < sizeof(p->output))
         {
             p->output[p->out_len++] = c;
@@ -776,88 +1134,179 @@ u64 SysWrite(Process* p, u64 fd, u64 buf, u64 len)
     {
         ConsolePutc('\n');
     }
-    p->bytes_written += len;
-    return len;
 }
 
-u64 SysOpen(Process* p, u64 upath, u64 flags)
+u64 SysWrite(Process* p, u64 fd, u64 buf, u64 len)
 {
-    char path[64] = {};
-    u64 len = 0;
-    for (; len < sizeof(path) - 1; ++len)
+    if (len > kMaxIoBytes)
     {
-        if (!CopyFromUser(p->as, &path[len], upath + len, 1))
+        return kErrInval;
+    }
+    OpenFile* f = FdGet(p, fd);
+    if (f == nullptr)
+    {
+        return kErrBadf;
+    }
+    u64 ret = 0;
+    // Validate the whole range first: nothing is written for a bad buffer.
+    if (!VfsWritable(f))
+    {
+        ret = kErrBadf;
+    }
+    else if (!UserRangeOk(p->as, buf, len, false))
+    {
+        ret = kErrFault;
+    }
+    else if (VfsKind(f) == FileKind::kConsole)
+    {
+        ConsoleWriteUser(p, buf, len);
+        ret = len;
+    }
+    else
+    {
+        u8 chunk[kIoChunk];
+        while (ret < len)
         {
-            return kErrFault;
-        }
-        if (path[len] == '\0')
-        {
-            break;
-        }
-    }
-    if (flags != 0)
-    {
-        return kErrInval; // read-only file system
-    }
-    for (u64 i = 0; i < sizeof(kMotdPath); ++i)
-    {
-        if (path[i] != kMotdPath[i])
-        {
-            return kErrNoent;
+            const u64 n = (len - ret < kIoChunk) ? len - ret : kIoChunk;
+            (void)CopyFromUser(p->as, chunk, buf + ret, n);
+            const i64 w = VfsWrite(f, chunk, n);
+            if (w < 0)
+            {
+                ret = (ret == 0) ? static_cast<u64>(w) : ret;
+                break;
+            }
+            ret += static_cast<u64>(w);
+            if (static_cast<u64>(w) < n)
+            {
+                break;
+            }
         }
     }
-    for (u32 fd = 0; fd < kMaxFds; ++fd)
+    if (static_cast<i64>(ret) > 0)
     {
-        if (!p->fd_open[fd])
-        {
-            p->fd_open[fd] = true;
-            p->fd_off[fd] = 0;
-            return kFirstFd + fd;
-        }
+        __atomic_fetch_add(&p->bytes_written, ret, __ATOMIC_RELAXED);
     }
-    return kErrMfile;
-}
-
-bool FdSlot(const Process* p, u64 fd, u32* out)
-{
-    if (fd < kFirstFd || fd >= kFirstFd + kMaxFds || !p->fd_open[fd - kFirstFd])
-    {
-        return false;
-    }
-    *out = static_cast<u32>(fd - kFirstFd);
-    return true;
+    VfsUnref(f);
+    return ret;
 }
 
 u64 SysRead(Process* p, u64 fd, u64 buf, u64 len)
 {
-    u32 slot = 0;
-    if (!FdSlot(p, fd, &slot))
-    {
-        return kErrBadf;
-    }
     if (len > kMaxIoBytes)
     {
         len = kMaxIoBytes;
     }
-    const u64 off = p->fd_off[slot];
-    const u64 n = (off >= kMotdBytes) ? 0 : ((kMotdBytes - off < len) ? kMotdBytes - off : len);
-    if (n != 0 && !CopyToUser(p->as, buf, kMotd + off, n))
+    OpenFile* f = FdGet(p, fd);
+    if (f == nullptr)
+    {
+        return kErrBadf;
+    }
+    u64 ret = 0;
+    if (!VfsReadable(f))
+    {
+        ret = kErrBadf;
+    }
+    else if (!UserRangeOk(p->as, buf, len, true))
+    {
+        ret = kErrFault;
+    }
+    else
+    {
+        u8 chunk[kIoChunk];
+        while (ret < len)
+        {
+            const u64 n = (len - ret < kIoChunk) ? len - ret : kIoChunk;
+            const i64 r = VfsRead(f, chunk, n);
+            if (r <= 0)
+            {
+                ret = (r < 0 && ret == 0) ? static_cast<u64>(r) : ret;
+                break;
+            }
+            (void)CopyToUser(p->as, buf + ret, chunk, static_cast<u64>(r));
+            ret += static_cast<u64>(r);
+            if (static_cast<u64>(r) < n)
+            {
+                break;
+            }
+        }
+    }
+    VfsUnref(f);
+    return ret;
+}
+
+u64 SysOpen(Process* p, u64 upath, u64 flags)
+{
+    char path[kVfsNameMax] = {};
+    const i64 n = CopyUserString(p->as, path, sizeof(path), upath);
+    if (n < 0)
     {
         return kErrFault;
     }
-    p->fd_off[slot] = off + n;
-    return n;
+    if (n >= static_cast<i64>(sizeof(path)) || (flags >> 32) != 0)
+    {
+        return kErrInval;
+    }
+    OpenFile* f = nullptr;
+    const i64 r = VfsOpen(path, static_cast<u32>(flags), &f);
+    if (r < 0)
+    {
+        return static_cast<u64>(r);
+    }
+    IrqSpinGuard guard(p->lock); // process lock -> VFS lock
+    for (u32 fd = 0; fd < kMaxFds; ++fd)
+    {
+        if (p->fds[fd] == nullptr)
+        {
+            p->fds[fd] = f;
+            return fd;
+        }
+    }
+    VfsUnref(f);
+    return kErrMfile;
 }
 
 u64 SysClose(Process* p, u64 fd)
 {
-    u32 slot = 0;
-    if (!FdSlot(p, fd, &slot))
+    if (fd >= kMaxFds)
     {
         return kErrBadf;
     }
-    p->fd_open[slot] = false;
+    OpenFile* f = nullptr;
+    {
+        IrqSpinGuard guard(p->lock);
+        f = p->fds[fd];
+        p->fds[fd] = nullptr;
+    }
+    if (f == nullptr)
+    {
+        return kErrBadf;
+    }
+    VfsUnref(f);
     return 0;
+}
+
+u64 SysDup(Process* p, u64 fd)
+{
+    if (fd >= kMaxFds)
+    {
+        return kErrBadf;
+    }
+    IrqSpinGuard guard(p->lock);
+    OpenFile* f = p->fds[fd];
+    if (f == nullptr)
+    {
+        return kErrBadf;
+    }
+    for (u32 nfd = 0; nfd < kMaxFds; ++nfd)
+    {
+        if (p->fds[nfd] == nullptr)
+        {
+            VfsRef(f);
+            p->fds[nfd] = f;
+            return nfd;
+        }
+    }
+    return kErrMfile;
 }
 
 u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
@@ -868,11 +1317,12 @@ u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
         return kErrInval; // anonymous RW / R only; no executable anonymous memory (W^X)
     }
     const u64 pages = PageUp(len) / kPageSize;
+    const PageAttrs attrs = (prot & kProtWrite) != 0 ? UserData() : UserRo();
+    IrqSpinGuard guard(p->mm_lock);
     if (pages > kMaxMmapPages || p->mmap_next + pages * kPageSize > kUserMmapLimit)
     {
         return kErrNomem;
     }
-    const PageAttrs attrs = (prot & kProtWrite) != 0 ? UserData() : UserRo();
     const u64 va = p->mmap_next;
     for (u64 i = 0; i < pages; ++i)
     {
@@ -889,6 +1339,7 @@ u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
 
 u64 SysBrk(Process* p, u64 addr)
 {
+    IrqSpinGuard guard(p->mm_lock);
     if (addr <= p->brk_start || addr > p->brk_start + kBrkMaxBytes)
     {
         return p->brk_cur;
@@ -944,12 +1395,485 @@ u64 SysClockGettime(Process* p, u64 clk, u64 uts)
     return CopyToUser(p->as, uts, &ts, sizeof(ts)) ? 0 : kErrFault;
 }
 
+// thread_create(entry, stack_top, arg): a new thread of the calling
+// process enters EL0 at `entry` with SP = stack_top (16-byte aligned) and
+// x0 = arg. It must leave through exit (returning from `entry` jumps to
+// LR = 0 and faults the process). Migratable; spread over the CPUs by tid.
+u64 SysThreadCreate(Process* p, u64 entry, u64 stack_top, u64 arg)
+{
+    if (entry == 0 || stack_top == 0 || (stack_top & 15) != 0 || (entry >> 48) != 0 || (stack_top >> 48) != 0)
+    {
+        return kErrInval;
+    }
+    Arm64TrapFrame f{};
+    f.elr_el1 = entry;
+    f.sp_el0 = stack_top;
+    f.x[0] = arg;
+    f.spsr_el1 = 0;
+    const u32 tid = __atomic_fetch_add(&g_next_pid, 1u, __ATOMIC_RELAXED);
+    UThread* ut = NewUserThread(p, tid % CpuCountOnline(), f, tid, true);
+    if (ut == nullptr)
+    {
+        return kErrAgain;
+    }
+    ThreadStart(ut->t);
+    return tid;
+}
+
+// thread_join(tid) -> the thread's exit code; frees its kernel thread,
+// kernel stack and slot. -ESRCH: no such (unjoined) thread; -EDEADLK:
+// self; -EINVAL: someone else is joining it; -EINTR: the process is
+// exiting.
+u64 SysThreadJoin(Process* p, u64 tid)
+{
+    Thread* me = CurrentThread();
+    if (tid == static_cast<UThread*>(me->arg)->tid)
+    {
+        return kErrDeadlk;
+    }
+    UThread* target = nullptr;
+    u32 slot = 0;
+    for (;;)
+    {
+        const u64 daif = p->lock.LockIrqSave();
+        target = nullptr;
+        for (u32 i = 0; i < kMaxThreads; ++i)
+        {
+            if (p->threads[i] != nullptr && p->threads[i]->tid == tid)
+            {
+                target = p->threads[i];
+                slot = i;
+            }
+        }
+        u64 err = 0;
+        if (target == nullptr || target->claimed)
+        {
+            err = kErrSrch;
+        }
+        else if (target->join_waiter != nullptr && target->join_waiter != me)
+        {
+            err = kErrInval;
+        }
+        else if (target->exited)
+        {
+            target->claimed = true;
+            target->join_waiter = nullptr;
+            p->lock.UnlockIrqRestore(daif);
+            break;
+        }
+        else if (p->group_exit)
+        {
+            target->join_waiter = nullptr;
+            err = kErrIntr;
+        }
+        if (err != 0)
+        {
+            p->lock.UnlockIrqRestore(daif);
+            return err;
+        }
+        target->join_waiter = me;
+        p->lock.UnlockIrqRestore(daif);
+        Block();
+    }
+    const i64 code = target->exit_code;
+    (void)Join(target->t);
+    {
+        IrqSpinGuard guard(p->lock);
+        p->threads[slot] = nullptr;
+    }
+    HeapFree(target);
+    return static_cast<u64>(code);
+}
+
+// Eager fork copy: every EL0 page of `src` gets a fresh frame in `dst`
+// with the same contents and the same descriptor (attributes, AP, nG,
+// PXN/UXN). The caller holds the source's mm_lock.
+bool AsCopy(AddressSpace* dst, const AddressSpace& src)
+{
+    const u64* l0 = TableVa(src.root_pa);
+    for (u64 i0 = 0; i0 < kArm64EntriesPerTable; ++i0)
+    {
+        if ((l0[i0] & kDescTypeMask) != kDescTable)
+        {
+            continue;
+        }
+        const u64* l1 = TableVa(l0[i0] & kArm64TableOaMask);
+        for (u64 i1 = 0; i1 < kArm64EntriesPerTable; ++i1)
+        {
+            if ((l1[i1] & kDescTypeMask) != kDescTable)
+            {
+                continue;
+            }
+            const u64* l2 = TableVa(l1[i1] & kArm64TableOaMask);
+            for (u64 i2 = 0; i2 < kArm64EntriesPerTable; ++i2)
+            {
+                if ((l2[i2] & kDescTypeMask) != kDescTable)
+                {
+                    continue;
+                }
+                const u64* l3 = TableVa(l2[i2] & kArm64TableOaMask);
+                for (u64 i3 = 0; i3 < kArm64EntriesPerTable; ++i3)
+                {
+                    const u64 leaf = l3[i3];
+                    if ((leaf & kDescTypeMask) != kDescPage)
+                    {
+                        continue;
+                    }
+                    const u64 va = (i0 << 39) | (i1 << 30) | (i2 << 21) | (i3 << 12);
+                    u64 pa = 0;
+                    if (!AsNewFrame(dst, &pa))
+                    {
+                        return false;
+                    }
+                    const auto* s = static_cast<const u64*>(PhysToVirt(leaf & kArm64TableOaMask));
+                    auto* d = static_cast<u64*>(PhysToVirt(pa));
+                    for (u32 w = 0; w < kPageSize / sizeof(u64); ++w)
+                    {
+                        d[w] = s[w];
+                    }
+                    if ((leaf & kDescUxnBit) == 0)
+                    {
+                        DcacheCleanRange(d, kPageSize); // EL0 fetches the copy
+                    }
+                    if (!AsMapDesc(dst, va, (leaf & ~kArm64TableOaMask) | pa))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// fork(): a child process with an eager copy of the address space, the
+// descriptor table (shared descriptions, one more reference each), the
+// brk/mmap cursors and the FP/SIMD state, whose one thread resumes from
+// the parent's trap frame with x0 = 0. Only the calling thread is copied.
+u64 SysFork(Process* p, const Arm64TrapFrame* frame)
+{
+    Thread* me = CurrentThread();
+    Process* c = NewProcess();
+    if (c == nullptr)
+    {
+        return kErrNomem;
+    }
+    c->parent = p;
+    bool ok = false;
+    {
+        IrqSpinGuard guard(p->mm_lock);
+        ok = AsCopy(&c->as, p->as);
+        c->brk_start = p->brk_start;
+        c->brk_cur = p->brk_cur;
+        c->brk_mapped = p->brk_mapped;
+        c->mmap_next = p->mmap_next;
+        c->entry_pc = p->entry_pc;
+    }
+    if (ok)
+    {
+        IrqSpinGuard guard(p->lock);
+        for (u32 fd = 0; fd < kMaxFds; ++fd)
+        {
+            if (p->fds[fd] != nullptr)
+            {
+                VfsRef(p->fds[fd]);
+                c->fds[fd] = p->fds[fd];
+            }
+        }
+    }
+    UThread* ut = nullptr;
+    if (ok)
+    {
+        Arm64TrapFrame f = *frame;
+        f.x[0] = 0;
+        ut = NewUserThread(c, c->pid % CpuCountOnline(), f, c->pid, true);
+        ok = ut != nullptr && FpCopyForFork(me, ut->t);
+    }
+    if (!ok)
+    {
+        DiscardProcess(c);
+        return kErrNomem;
+    }
+    c->cpu = ut->t->cpu;
+    c->started = true;
+    {
+        IrqSpinGuard guard(p->lock);
+        c->sibling = p->children;
+        p->children = c;
+    }
+    __atomic_fetch_add(&g_forks, 1u, __ATOMIC_RELAXED);
+    ThreadStart(ut->t);
+    return c->pid;
+}
+
+// Exchange the page tables and frame lists of two address spaces; each
+// keeps its own ASID context.
+void SwapAsTables(AddressSpace* a, AddressSpace* b)
+{
+    const u64 root = a->root_pa;
+    a->root_pa = b->root_pa;
+    b->root_pa = root;
+    const u32 n = (a->frame_count > b->frame_count) ? a->frame_count : b->frame_count;
+    for (u32 i = 0; i < n; ++i)
+    {
+        const u64 f = a->frames[i];
+        a->frames[i] = b->frames[i];
+        b->frames[i] = f;
+    }
+    const u32 cnt = a->frame_count;
+    a->frame_count = b->frame_count;
+    b->frame_count = cnt;
+}
+
+// execve(path, argv, envp): replace the calling (single-threaded)
+// process's image with an embedded ELF. Everything that can fail happens
+// before the old address space is touched; descriptors are kept (no
+// close-on-exec), FP/SIMD state is dropped. -EBUSY while other threads
+// exist (no implicit kill of the siblings in this tier).
+u64 SysExecve(Process* p, Arm64TrapFrame* frame, u64 upath, u64 uargv)
+{
+    char path[kMaxArgBytes] = {};
+    const i64 plen = CopyUserString(p->as, path, sizeof(path), upath);
+    if (plen < 0)
+    {
+        return kErrFault;
+    }
+    const EmbeddedImage* img = (plen < static_cast<i64>(sizeof(path))) ? FindImage(path) : nullptr;
+    if (img == nullptr)
+    {
+        return kErrNoent;
+    }
+    char args[kMaxArgs][kMaxArgBytes] = {};
+    const char* argv[kMaxArgs] = {};
+    u32 argc = 0;
+    for (; uargv != 0; ++argc)
+    {
+        u64 uptr = 0;
+        if (!CopyFromUser(p->as, &uptr, uargv + argc * sizeof(u64), sizeof(u64)))
+        {
+            return kErrFault;
+        }
+        if (uptr == 0)
+        {
+            break;
+        }
+        if (argc == kMaxArgs)
+        {
+            return kErr2Big;
+        }
+        const i64 n = CopyUserString(p->as, args[argc], kMaxArgBytes, uptr);
+        if (n < 0)
+        {
+            return kErrFault;
+        }
+        if (n >= static_cast<i64>(kMaxArgBytes))
+        {
+            return kErr2Big;
+        }
+        argv[argc] = args[argc];
+    }
+    {
+        IrqSpinGuard guard(p->lock);
+        if (p->live != 1)
+        {
+            return kErrBusy;
+        }
+    }
+    auto* nas = static_cast<AddressSpace*>(HeapAlloc(sizeof(AddressSpace)));
+    if (nas == nullptr)
+    {
+        return kErrNomem;
+    }
+    ZeroBytes(nas, sizeof(AddressSpace));
+    u64 entry = 0;
+    u64 top = 0;
+    u64 sp = 0;
+    u64 new_argv = 0;
+    if (!AsNewFrame(nas, &nas->root_pa) ||
+        !LoadElf(nas, img->start, static_cast<u64>(img->end - img->start), &entry, &top) || !MapStack(nas) ||
+        !BuildArgStack(*nas, argv, argc, &sp, &new_argv))
+    {
+        AsDestroy(nas, false);
+        HeapFree(nas);
+        return kErrNoexec;
+    }
+    // Point of no return. IRQs stay masked (syscall context) so the TTBR0
+    // write and the TLBI happen on this CPU, in this order.
+    const u64 daif = IrqSaveDisable();
+    {
+        IrqSpinGuard guard(p->mm_lock);
+        SwapAsTables(&p->as, nas); // nas now holds the old image's tables
+        p->brk_start = top;
+        p->brk_cur = top;
+        p->brk_mapped = top;
+        p->mmap_next = kUserMmapBase;
+        p->entry_pc = entry;
+    }
+    const u64 old_ctx = __atomic_load_n(&p->as.asid_ctx, __ATOMIC_ACQUIRE);
+    DsbIshSt();
+    asm volatile("ic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+    // New root first, then drop every translation the old tables left
+    // under this ASID (on all CPUs), so no walk can refill from them.
+    DUETOS_A64_WRITE_SYSREG(ttbr0_el1, UserSwitchTtbr0(p, ThisCpu()->index));
+    Isb();
+    if (old_ctx != 0)
+    {
+        const u64 op = (old_ctx & kAsidMask) << 48;
+        asm volatile("dsb ishst\n\ttlbi aside1is, %0\n\tdsb ish\n\tisb" ::"r"(op) : "memory");
+    }
+    AsDestroy(nas, false); // asid_ctx 0: the TLBI above already ran
+    HeapFree(nas);
+    FpResetForExec(CurrentThread());
+    IrqRestore(daif);
+    *frame = Arm64TrapFrame{};
+    frame->elr_el1 = entry;
+    frame->sp_el0 = sp;
+    frame->x[1] = new_argv;
+    frame->spsr_el1 = 0;
+    __atomic_fetch_add(&p->execs, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_execs, 1u, __ATOMIC_RELAXED);
+    return argc; // lands in x0
+}
+
+// wait4(pid, int* status): reap a zombie child (pid -1: any). Status is
+// the Linux encoding: exit code << 8, or 9 (SIGKILL) for a killed child.
+// -ECHILD: no matching child; -EAGAIN: another thread of this process is
+// already waiting; -EINTR: this process is exiting. Reaping also reaps the
+// child's own children (waiting for them to exit).
+u64 SysWait4(Process* p, u64 upid, u64 ustatus)
+{
+    const i64 want = static_cast<i64>(upid);
+    if (want == 0 || want < -1)
+    {
+        return kErrInval;
+    }
+    Thread* me = CurrentThread();
+    Process* z = nullptr;
+    for (;;)
+    {
+        const u64 daif = p->lock.LockIrqSave();
+        bool any = false;
+        Process** link = &p->children;
+        while (*link != nullptr)
+        {
+            Process* c = *link;
+            if (want == -1 || c->pid == static_cast<u64>(want))
+            {
+                any = true;
+                if (__atomic_load_n(&c->zombie, __ATOMIC_ACQUIRE))
+                {
+                    *link = c->sibling;
+                    c->sibling = nullptr;
+                    z = c;
+                    break;
+                }
+            }
+            link = &c->sibling;
+        }
+        u64 err = 0;
+        if (z == nullptr && !any)
+        {
+            err = kErrChild;
+        }
+        else if (z == nullptr && p->group_exit)
+        {
+            err = kErrIntr;
+        }
+        else if (z == nullptr && p->child_waiter != nullptr && p->child_waiter != me)
+        {
+            err = kErrAgain;
+        }
+        if (z != nullptr || err != 0)
+        {
+            if (p->child_waiter == me)
+            {
+                p->child_waiter = nullptr;
+            }
+            p->lock.UnlockIrqRestore(daif);
+            if (z != nullptr)
+            {
+                break;
+            }
+            return err;
+        }
+        p->child_waiter = me;
+        p->lock.UnlockIrqRestore(daif);
+        Block();
+    }
+    const u32 status = z->killed ? static_cast<u32>(kWaitKilledStatus) : static_cast<u32>((z->exit_code & 0xFF) << 8);
+    const u32 pid = z->pid;
+    ReapProcess(z);
+    if (ustatus != 0 && !CopyToUser(p->as, ustatus, &status, sizeof(status)))
+    {
+        return kErrFault;
+    }
+    return pid;
+}
+
 // Write a u64 into a live process's memory (test control word).
 bool PokeUser(Process* p, u64 va, u64 value)
 {
     const bool ok = CopyToUser(p->as, va, &value, sizeof(value));
     DsbIsh();
     return ok;
+}
+
+u64 Dispatch(Process* p, Arm64TrapFrame* frame)
+{
+    const u64 a0 = frame->x[0];
+    const u64 a1 = frame->x[1];
+    const u64 a2 = frame->x[2];
+    const u64 a3 = frame->x[3];
+    switch (frame->x[8])
+    {
+    case kSysWrite:
+        return SysWrite(p, a0, a1, a2);
+    case kSysYield:
+        __atomic_fetch_add(&p->yields, 1u, __ATOMIC_RELAXED);
+        Yield();
+        return 0;
+    case kSysExit:
+        ExitThread(p, static_cast<i64>(a0));
+    case kSysExitGroup:
+        BeginGroupExit(p, static_cast<i64>(a0), false, nullptr, 0);
+        ExitThread(p, static_cast<i64>(a0));
+    case kSysGetpid:
+        return p->pid;
+    case kSysOpen:
+        return SysOpen(p, a0, a1);
+    case kSysRead:
+        return SysRead(p, a0, a1, a2);
+    case kSysClose:
+        return SysClose(p, a0);
+    case kSysMmap:
+        return SysMmap(p, a0, a1, a2, a3);
+    case kSysBrk:
+        return SysBrk(p, a0);
+    case kSysNanosleep:
+        return SysNanosleep(p, a0);
+    case kSysClockGettime:
+        return SysClockGettime(p, a0, a1);
+    case kSysDup:
+        return SysDup(p, a0);
+    case kSysFork:
+        return SysFork(p, frame);
+    case kSysExecve:
+        return SysExecve(p, frame, a0, a1);
+    case kSysWait4:
+        return SysWait4(p, a0, a1);
+    case kSysThreadCreate:
+        return SysThreadCreate(p, a0, a1, a2);
+    case kSysThreadJoin:
+        return SysThreadJoin(p, a0);
+    case kSysGettid:
+        return static_cast<UThread*>(CurrentThread()->arg)->tid;
+    case kSysGetcpu:
+        return ThisCpu()->index; // syscalls run with IRQs masked: no migration here
+    case kSysGetppid:
+        return (p->parent != nullptr) ? p->parent->pid : 0;
+    default:
+        return kErrNoSys;
+    }
 }
 
 } // namespace
@@ -977,13 +1901,13 @@ Process* ProcessCreate(const u8* image, u64 image_bytes, u64 arg0, u32 cpu)
         // Code written through the D-side direct map is fetched by EL0.
         DcacheCleanRange(dst, kPageSize);
     }
-    ok = ok && MapStack(p);
+    ok = ok && MapStack(&p->as) && InstallConsoleFds(p);
     p->entry_pc = kUserTextVa;
     p->entry_sp = kUserStackTop;
     p->entry_x0 = arg0;
     p->entry_x1 = p->pid;
     p->brk_start = p->brk_cur = p->brk_mapped = kUserTextVa + kPageSize;
-    if (!ok || !AttachThread(p, cpu))
+    if (!ok || !AttachMainThread(p, cpu))
     {
         DiscardProcess(p);
         return nullptr;
@@ -1003,18 +1927,23 @@ Process* ProcessCreateElf(const u8* elf, u64 elf_bytes, const char* const* argv,
         return nullptr;
     }
     u64 entry = 0;
+    u64 top = 0;
     u64 sp = 0;
     u64 uargv = 0;
-    if (!LoadElf(p, elf, elf_bytes, &entry) || !MapStack(p) || !BuildArgStack(p, argv, argc, &sp, &uargv))
+    if (!LoadElf(&p->as, elf, elf_bytes, &entry, &top) || !MapStack(&p->as) ||
+        !BuildArgStack(p->as, argv, argc, &sp, &uargv) || !InstallConsoleFds(p))
     {
         DiscardProcess(p);
         return nullptr;
     }
+    p->brk_start = top;
+    p->brk_cur = top;
+    p->brk_mapped = top;
     p->entry_pc = entry;
     p->entry_sp = sp;
     p->entry_x0 = argc;
     p->entry_x1 = uargv;
-    if (!AttachThread(p, cpu))
+    if (!AttachMainThread(p, cpu))
     {
         DiscardProcess(p);
         return nullptr;
@@ -1025,12 +1954,12 @@ Process* ProcessCreateElf(const u8* elf, u64 elf_bytes, const char* const* argv,
 void ProcessStart(Process* p)
 {
     p->started = true;
-    ThreadStart(p->thread);
+    ThreadStart(p->threads[0]->t);
 }
 
 void ProcessWait(Process* p, ProcessResult* out)
 {
-    (void)Join(p->thread);
+    WaitZombie(p);
     *out = ProcessResult{};
     out->pid = p->pid;
     out->asid_ctx = __atomic_load_n(&p->as.asid_ctx, __ATOMIC_ACQUIRE);
@@ -1045,12 +1974,20 @@ void ProcessWait(Process* p, ProcessResult* out)
     CopyStr(out->output, sizeof(out->output), p->output);
     CopyStr(out->kill_reason, sizeof(out->kill_reason), p->kill_reason);
     out->fault_far = p->fault_far;
-    AsDestroy(&p->as, p->started);
-    HeapFree(p);
+    out->threads = p->threads_total;
+    out->cpu_mask = __atomic_load_n(&p->cpu_mask, __ATOMIC_RELAXED);
+    out->preemptions = p->preemptions;
+    out->execs = p->execs;
+    ReapProcess(p);
 }
 
 u64 UserSwitchTtbr0(Process* p, u32 cpu)
 {
+    const u32 cpu_bit = 1u << cpu;
+    if ((__atomic_load_n(&p->cpu_mask, __ATOMIC_RELAXED) & cpu_bit) == 0)
+    {
+        __atomic_fetch_or(&p->cpu_mask, cpu_bit, __ATOMIC_RELAXED);
+    }
     AddressSpace& as = p->as;
     u64 ctx = __atomic_load_n(&as.asid_ctx, __ATOMIC_RELAXED);
     u64 old_active = __atomic_load_n(&g_active_asid[cpu], __ATOMIC_RELAXED);
@@ -1079,13 +2016,20 @@ u64 UserSwitchTtbr0(Process* p, u32 cpu)
     return as.root_pa | ((ctx & kAsidMask) << 48);
 }
 
-void UserMarkKilled(Process* p, const char* reason, u64 far)
+void UserKillCurrentThread(const char* reason, u64 far)
 {
-    p->exit_code = kExitKilled;
-    p->killed = true;
-    p->fault_far = far;
-    p->rollovers_at_exit = __atomic_load_n(&g_rollovers, __ATOMIC_RELAXED);
-    CopyStr(p->kill_reason, sizeof(p->kill_reason), reason);
+    Process* p = CurrentThread()->proc;
+    BeginGroupExit(p, kExitKilled, true, reason, far);
+    ExitThread(p, kExitKilled);
+}
+
+void UserReturnToEl0Check()
+{
+    Process* p = CurrentThread()->proc;
+    if (p != nullptr && __atomic_load_n(&p->group_exit, __ATOMIC_ACQUIRE))
+    {
+        ExitThread(p, kExitKilled);
+    }
 }
 
 void UserSyncException(Arm64TrapFrame* frame)
@@ -1100,53 +2044,10 @@ void UserSyncException(Arm64TrapFrame* frame)
     const EsrEl1 esr{frame->esr_el1};
     if (esr.Ec() == ExceptionClass::kSvc64)
     {
-        ++p->syscalls;
-        u64& ret = frame->x[0];
-        const u64 a0 = frame->x[0];
-        const u64 a1 = frame->x[1];
-        const u64 a2 = frame->x[2];
-        const u64 a3 = frame->x[3];
-        switch (frame->x[8])
-        {
-        case kSysWrite:
-            ret = SysWrite(p, a0, a1, a2);
-            return;
-        case kSysYield:
-            ++p->yields;
-            Yield();
-            ret = 0;
-            return;
-        case kSysExit:
-        case kSysExitGroup:
-            ExitCurrent(p, static_cast<i64>(a0), false);
-        case kSysGetpid:
-            ret = p->pid;
-            return;
-        case kSysOpen:
-            ret = SysOpen(p, a0, a1);
-            return;
-        case kSysRead:
-            ret = SysRead(p, a0, a1, a2);
-            return;
-        case kSysClose:
-            ret = SysClose(p, a0);
-            return;
-        case kSysMmap:
-            ret = SysMmap(p, a0, a1, a2, a3);
-            return;
-        case kSysBrk:
-            ret = SysBrk(p, a0);
-            return;
-        case kSysNanosleep:
-            ret = SysNanosleep(p, a0);
-            return;
-        case kSysClockGettime:
-            ret = SysClockGettime(p, a0, a1);
-            return;
-        default:
-            ret = kErrNoSys;
-            return;
-        }
+        __atomic_fetch_add(&p->syscalls, 1u, __ATOMIC_RELAXED);
+        frame->x[0] = Dispatch(p, frame);
+        UserReturnToEl0Check(); // exit_group / a fatal fault in a sibling
+        return;
     }
     if (esr.Ec() == ExceptionClass::kFpSimdAccess && FpTrapEl0(me))
     {
@@ -1154,9 +2055,8 @@ void UserSyncException(Arm64TrapFrame* frame)
     }
     // Anything else from EL0 is fatal for the process only.
     TrapPrintSyndrome("EL0 sync (process killed)", frame);
-    CopyStr(p->kill_reason, sizeof(p->kill_reason), ExceptionClassName(esr.Ec()));
-    p->fault_far = frame->far_el1;
-    ExitCurrent(p, kExitKilled, true);
+    BeginGroupExit(p, kExitKilled, true, ExceptionClassName(esr.Ec()), frame->far_el1);
+    ExitThread(p, kExitKilled);
 }
 
 bool UserSelfTest()
@@ -1372,6 +2272,85 @@ bool UserAsidRolloverSelfTest()
     ConsoleWriteDec(static_cast<u64>(rl.exit_code));
     ConsoleWrite("\n");
     return ok;
+}
+
+bool UserProcSelfTest()
+{
+    const u64 frames0 = mm::FreeFramesCount();
+    const u32 stacks0 = KstackInUse();
+    const u32 open0 = VfsOpenCount();
+    const u32 forks0 = __atomic_load_n(&g_forks, __ATOMIC_RELAXED);
+    const u32 execs0 = __atomic_load_n(&g_execs, __ATOMIC_RELAXED);
+    const u32 reaped0 = __atomic_load_n(&g_reaped, __ATOMIC_RELAXED);
+    const u32 ncpu = CpuCountOnline();
+    static const char* const kArgv[] = {"/bin/proctest"};
+    const u64 bytes = static_cast<u64>(__el0_proctest_elf_end - __el0_proctest_elf_start);
+    Process* p = ProcessCreateElf(__el0_proctest_elf_start, bytes, kArgv, 1, 0);
+    if (p == nullptr)
+    {
+        ConsoleWrite("[el0] multithreaded FAIL: /bin/proctest did not load\n");
+        return false;
+    }
+    ThreadSetMigratable(p->threads[0]->t, true);
+    ProcessStart(p);
+    ProcessResult r{};
+    ProcessWait(p, &r);
+    const u32 forks = __atomic_load_n(&g_forks, __ATOMIC_RELAXED) - forks0;
+    const u32 execs = __atomic_load_n(&g_execs, __ATOMIC_RELAXED) - execs0;
+    const u32 reaped = __atomic_load_n(&g_reaped, __ATOMIC_RELAXED) - reaped0;
+    const u32 cpus = static_cast<u32>(__builtin_popcount(r.cpu_mask));
+    const bool exit_ok = !r.killed && r.exit_code == 0;
+    // 1 main thread + 4 thread_create; >= 2 CPUs whenever 2 are online;
+    // 5 CPU-bound threads cannot all run without a timer preemption.
+    const bool mt_ok = exit_ok && r.threads == 5 && cpus >= (ncpu > 1 ? 2u : 1u) && r.preemptions >= 1;
+    // fork x3 (exec child, exit_group child, killed child), one execve,
+    // the three children reaped by wait4 plus proctest itself.
+    const bool fx_ok = exit_ok && forks == 3 && execs == 1 && reaped == 4;
+    const u64 frames1 = mm::FreeFramesCount();
+    const u32 stacks1 = KstackInUse();
+    const u32 open1 = VfsOpenCount();
+    const bool clean = frames1 == frames0 && stacks1 == stacks0 && open1 == open0;
+
+    ConsoleWrite(mt_ok ? "[el0] multithreaded PASS: /bin/proctest pid "
+                       : "[el0] multithreaded FAIL: /bin/proctest pid ");
+    ConsoleWriteDec(r.pid);
+    ConsoleWrite(" ran ");
+    ConsoleWriteDec(r.threads);
+    ConsoleWrite(" EL0 threads (4 via thread_create, each with its own kernel stack + trap frame) on ");
+    ConsoleWriteDec(cpus);
+    ConsoleWrite(" CPU(s) (mask ");
+    ConsoleWriteHex(r.cpu_mask);
+    ConsoleWrite(", ");
+    ConsoleWriteDec(ncpu);
+    ConsoleWrite(" online), ");
+    ConsoleWriteDec(r.preemptions);
+    ConsoleWrite(" timer preemption(s), exit ");
+    ConsoleWriteDec(static_cast<u64>(r.exit_code));
+    ConsoleWrite("\n");
+
+    ConsoleWrite(fx_ok ? "[el0] fork/exec/wait PASS: " : "[el0] fork/exec/wait FAIL: ");
+    ConsoleWriteDec(forks);
+    ConsoleWrite(" fork(s) (eager page-table copy), ");
+    ConsoleWriteDec(execs);
+    ConsoleWrite(" execve of an embedded ELF, ");
+    ConsoleWriteDec(reaped);
+    ConsoleWrite(" process(es) reaped (3 by wait4)\n");
+
+    ConsoleWrite(clean ? "[el0] process teardown PASS: " : "[el0] process teardown FAIL: ");
+    ConsoleWrite("frames ");
+    ConsoleWriteDec(frames1);
+    ConsoleWrite("/");
+    ConsoleWriteDec(frames0);
+    ConsoleWrite(", kernel stacks ");
+    ConsoleWriteDec(stacks1);
+    ConsoleWrite("/");
+    ConsoleWriteDec(stacks0);
+    ConsoleWrite(", open file descriptions ");
+    ConsoleWriteDec(open1);
+    ConsoleWrite("/");
+    ConsoleWriteDec(open0);
+    ConsoleWrite(" (now/before)\n");
+    return mt_ok && fx_ok && clean;
 }
 
 } // namespace duetos::arch::aarch64::hw

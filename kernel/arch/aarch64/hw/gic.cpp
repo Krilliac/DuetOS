@@ -56,6 +56,7 @@ u64 g_gicc_va = 0; // v2 CPU interface
 u32 g_max_intid = 0;
 u64 g_unhandled = 0;
 Slot g_slots[kGicMaxHandledIntId];
+Slot g_lpi_slots[kGicMaxLpis];
 GicV3State g_v3;               // distributor (SPIs) + the boot CPU's redistributor
 GicV3State g_v3_cpu[kMaxCpus]; // per-CPU copy: own redistributor for SGIs/PPIs
 u64 g_gicr_region_pa = 0;
@@ -328,6 +329,9 @@ bool GicInit(const PlatformInfo& info)
     if (ok)
     {
         g_version = info.gic_version;
+        // Pseudo-NMI: from here on IRQ masking goes through ICC_PMR_EL1
+        // (hw.h). Boot CPU, IRQs masked by PSTATE.I, no secondary yet.
+        __atomic_store_n(&g_irq_pmr_masking, info.gic_version == GicVersion::kV3, __ATOMIC_RELEASE);
     }
     return ok;
 }
@@ -342,7 +346,45 @@ u32 GicMaxIntId()
     return g_max_intid;
 }
 
+bool g_irq_pmr_masking = false;
+
+namespace
+{
+
+bool EnableIrqAt(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx, u8 prio);
+
+} // namespace
+
 bool GicEnableIrq(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx)
+{
+    return EnableIrqAt(intid, edge_triggered, fn, ctx, kPriority);
+}
+
+bool GicEnableNmi(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx)
+{
+    return EnableIrqAt(intid, edge_triggered, fn, ctx, GicNmiAvailable() ? kGicNmiPriority : kPriority);
+}
+
+bool GicSetLpiHandler(u32 intid, IrqHandler fn, void* ctx)
+{
+    if (intid < kGicLpiBase || intid - kGicLpiBase >= kGicMaxLpis)
+    {
+        return false;
+    }
+    g_lpi_slots[intid - kGicLpiBase] = Slot{fn, ctx};
+    DsbSy(); // visible before the ITS INV that enables the LPI
+    return true;
+}
+
+bool GicNmiAvailable()
+{
+    return IrqPmrMasking();
+}
+
+namespace
+{
+
+bool EnableIrqAt(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx, u8 prio)
 {
     if (g_version == GicVersion::kNone || intid > g_max_intid || intid >= kGicMaxHandledIntId || fn == nullptr)
     {
@@ -356,7 +398,7 @@ bool GicEnableIrq(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx)
         // SGIs/PPIs live in the calling CPU's redistributor.
         GicV3State& st = (intid < kIntIdSpiMin) ? g_v3_cpu[ThisCpu()->index] : g_v3;
         const TriggerMode tm = edge_triggered ? TriggerMode::kEdge : TriggerMode::kLevel;
-        ok = st.ConfigureInt(intid, kPriority, tm) == GicStatus::kOk;
+        ok = st.ConfigureInt(intid, prio, tm) == GicStatus::kOk;
         if (ok && intid >= kIntIdSpiMin)
         {
             ok = st.SetSpiRoute(intid, DecodeMpidrAffinity(DUETOS_A64_READ_SYSREG(mpidr_el1))) == GicStatus::kOk;
@@ -368,7 +410,7 @@ bool GicEnableIrq(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx)
         // Priority byte (RMW of the containing word: word access is always legal).
         const u32 prio_off = v2::kDIpriorityr + (intid & ~3u);
         const u32 shift = (intid & 3u) * 8u;
-        WD32(prio_off, (D32(prio_off) & ~(0xFFu << shift)) | (static_cast<u32>(kPriority) << shift));
+        WD32(prio_off, (D32(prio_off) & ~(0xFFu << shift)) | (static_cast<u32>(prio) << shift));
         if (intid >= 32)
         {
             const u32 tgt_off = v2::kDItargetsr + (intid & ~3u);
@@ -387,6 +429,8 @@ bool GicEnableIrq(u32 intid, bool edge_triggered, IrqHandler fn, void* ctx)
     g_cfg_lock.UnlockIrqRestore(daif);
     return ok;
 }
+
+} // namespace
 
 bool GicSetSpiTarget(u32 intid, u32 cpu_index)
 {
@@ -449,6 +493,12 @@ u32 GicHandlePendingIrqs()
     {
         return 0;
     }
+    // Pseudo-NMI: a normal IRQ entry (PSTATE.I set by the exception, PMR
+    // open) runs each handler with the PMR masked and PSTATE.I clear, so an
+    // NMI can nest. The acknowledge must see the open PMR (IAR only returns
+    // interrupts above the mask). An NMI entry (PMR already masked) keeps
+    // PSTATE.I set.
+    const bool nest = IrqPmrMasking() && DUETOS_A64_READ_SYSREG(icc_pmr_el1) > kPmrIrqMasked;
     for (;;)
     {
         const u32 iar = Acknowledge();
@@ -457,13 +507,23 @@ u32 GicHandlePendingIrqs()
         {
             break; // 1020..1023: nothing (more) pending for us
         }
+        const u64 pmr = nest ? NmiWindowOpen() : 0;
         if (intid < kGicMaxHandledIntId && g_slots[intid].fn != nullptr)
         {
             g_slots[intid].fn(g_slots[intid].ctx, intid);
         }
+        else if (intid >= kGicLpiBase && intid - kGicLpiBase < kGicMaxLpis &&
+                 g_lpi_slots[intid - kGicLpiBase].fn != nullptr)
+        {
+            g_lpi_slots[intid - kGicLpiBase].fn(g_lpi_slots[intid - kGicLpiBase].ctx, intid);
+        }
         else
         {
             __atomic_fetch_add(&g_unhandled, 1u, __ATOMIC_RELAXED);
+        }
+        if (nest)
+        {
+            NmiWindowClose(pmr);
         }
         EndOfInterrupt(iar);
         ++handled;

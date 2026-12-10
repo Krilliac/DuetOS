@@ -234,7 +234,7 @@ SpinLock g_test_raw;
 
 bool IrqsMasked()
 {
-    return (DUETOS_A64_READ_SYSREG(daif) & (1ULL << 7)) != 0;
+    return IrqsMaskedNow(); // PSTATE.I or, in pseudo-NMI mode, the PMR
 }
 
 void SpinFor(u64 counter_ticks)

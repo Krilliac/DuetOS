@@ -57,11 +57,17 @@ IRQ_CPU_MASK="$(printf '0x%016x' $((1 << (SMP - 1))))"
 # The virtio-pci rng queue interrupt is routed to CPU 1 (CPU 0 if alone).
 PCI_IRQ_CPU=$((SMP > 1 ? 1 : 0))
 PCI_IRQ_MASK="$(printf '0x%016x' $((1 << PCI_IRQ_CPU)))"
-# QEMU virt has a GICv2m MSI frame with GICv2 and an ITS (not driven by the
-# kernel) with GICv3, so the rng interrupt is MSI-X on GICv2 and INTx
-# through the PCIe interrupt-map on GICv3.
+# QEMU virt has a GICv2m MSI frame with GICv2 and an ITS with GICv3, so the
+# rng interrupt is MSI-X either way: an SPI through GICv2m, or an LPI the
+# kernel maps through the ITS (MAPD/MAPTI/INV/SYNC) on GICv3. The rng
+# function sits at 00:01.0, so its requester ID / DeviceID is 8.
+# GICv3: IRQ masking through ICC_PMR_EL1 and a real pseudo-NMI; GICv2: DAIF.
 case "${MACHINE}" in
-*gic-version=3*) PCI_IRQ_PATH="via INTx pin INTA -> SPI 36 (level, PCIe interrupt-map; GICv3 ITS present, not driven)" ;;
+*gic-version=3*) NMI_LINE="[nmi] pseudo-NMI PASS: SGI 3 at priority 0x0000000000000020 handled 2/2 time(s) on CPU 1 inside an IrqSpinLock section (ICC_PMR_EL1=0x0000000000000080, PSTATE.I clear; handler saw PMR=0x0000000000000080); timer ticks during the 30 ms hold: 0, after it: " ;;
+*) NMI_LINE="[nmi] GICv2: no priority masking; IRQs are masked with PSTATE.I (DAIF fallback), the NMI-class SGIs 2/3 run at the normal priority" ;;
+esac
+case "${MACHINE}" in
+*gic-version=3*) PCI_IRQ_PATH="via MSI-X vector 0 (table of 2) -> GICv3 ITS DeviceID 8 EventID 0 -> LPI 8192 (MAPD+MAPTI+INV+SYNC, collection ${PCI_IRQ_CPU})" ;;
 *) PCI_IRQ_PATH="via MSI-X vector 0 (table of 2) -> GICv2m SPI 80 (edge, frame of 64 SPIs)" ;;
 esac
 VM_MEM_MB=512
@@ -107,6 +113,19 @@ NEEDLES=(
     "[el0] ELF /init ran: \"init: argc=2 argv[1]=hello motd=51B mmap=8K brk=+8292 sleep="
     "ms wx=denied fails=0\" exit_group(0)"
     "[el0] ASID rollover PASS: generation 1 -> 2 after "
+    "] proctest threads: 5 EL0 threads, shared atomic counter "
+    " = sum of per-thread counts, getcpu mask 0x"
+    ", thread_join codes 100-103 ok"
+    "] child: exec'd /bin/child argv[1]=3 argv[2]=via-exec pid="
+    ", wrote X1; through the inherited fd"
+    "] proctest fork/exec/wait: exec'd child status 42, exit_group child status 7 (its spinning thread stopped), killed child status 9, wait4 without children -ECHILD, fork copy isolated"
+    "] proctest fds: /tmp/log = \"P1;P2;C1;X1;P3;\" (dup, fork and execve share one offset) fails=0"
+    "[el0] multithreaded PASS: /bin/proctest pid "
+    " ran 5 EL0 threads (4 via thread_create, each with its own kernel stack + trap frame) on "
+    " online), "
+    "[el0] fork/exec/wait PASS: 3 fork(s) (eager page-table copy), 1 execve of an embedded ELF, 4 process(es) reaped (3 by wait4)"
+    "[el0] process teardown PASS: frames "
+    "${NMI_LINE}"
     "[virtio] slot "
     "[virtio-blk] sector 0 read OK: \"DUETOS-AARCH64-VIRTIO-BLK-SECTOR0\" sig=0x00000000000055aa"
     "[virtio-net] MAC ${NET_MAC}"
@@ -122,6 +141,14 @@ NEEDLES=(
     "[virtio-pci] rng virtqueue PASS: 2 x 64-byte entropy requests completed by interrupt ${PCI_IRQ_PATH}, routed to CPU ${PCI_IRQ_CPU}; 2 IRQs on CPU mask ${PCI_IRQ_MASK}, buffers differ"
     "DUETOS-AARCH64-SMOKE: PASS"
 )
+case "${MACHINE}" in
+*gic-version=3*)
+    NEEDLES+=(
+        "[its] GICv3 ITS up: device table "
+        " redistributor(s) (8 KiB config table, 64 KiB-aligned pending tables); MAPC+SYNC collections 0-$((SMP - 1)) -> CPUs by "
+    )
+    ;;
+esac
 
 die_prereq() {
     echo "qemu-aarch64-smoke: PREREQ: $*" >&2
