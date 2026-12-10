@@ -106,15 +106,26 @@ struct Socket
 {
     bool in_use;
     bool closing; // owner/last-handle teardown has begun
-    u8 _pad0[2];
-    u32 refs;        // dup() bumps; close() drops
+    // True while a native SYS_SOCKET_OP handle (the native/Win32 ABI hands
+    // the raw pool index to `owner_pid`) holds one of `refs`. Linux sockets
+    // are held by their KFile instead and never set this; kernel-internal
+    // sockets (DRSH, shell, browser) hold raw refs and never set it either.
+    bool native_handle;
+    u8 _pad0[1];
+    u32 refs;        // one per holder: native handle, KFile, kernel caller
     u32 pins;        // transient operation pins; never exposed to userland
     u16 family;      // AF_INET, AF_INET6, or AF_UNIX
     u16 type;        // SOCK_DGRAM or SOCK_STREAM
     u32 iface_index; // selected interface slot (new sockets default to slot 0)
-    // Owning userland PID, stamped by the SYS_SOCKET_OP handler on
-    // create/accept so process teardown can reclaim leaked sockets via
-    // SocketReleaseByOwner. 0 = kernel-owned (e.g. DRSH) — never swept
+    // Incarnation tag, taken from a global monotonic counter each time the
+    // slot is published by SocketAlloc. Never 0 for a live socket and never
+    // reused, so a SocketRef captured before a blocking step can be
+    // revalidated afterwards and never aliases a recycled slot.
+    u64 generation;
+    // PID whose native handle holds a reference (meaningful iff
+    // native_handle). Stamped by SocketSetOwner from the SYS_SOCKET_OP
+    // create/accept paths; cleared when that handle is closed or swept.
+    // 0 = no native holder (kernel-owned or Linux-KFile-held) — never swept
     // by a process exit.
     u64 owner_pid;
 
@@ -198,29 +209,75 @@ void SocketRetain(u32 idx);
 /// + close any owned TCB.
 void SocketRelease(u32 idx);
 
-/// Stamp the owning userland PID on a socket (called by the
-/// SYS_SOCKET_OP handler after create/accept). Idempotent on bad idx.
+/// Generation-tagged identity of one socket incarnation. `idx` names the
+/// pool slot; `generation` names the incarnation published in it. A ref
+/// captured under the pool lock stays meaningful across a blocking step:
+/// once the slot is released and reused, the generation no longer matches.
+struct SocketRef
+{
+    u32 idx;
+    u64 generation;
+};
+
+inline constexpr SocketRef kInvalidSocketRef{kSocketPoolCap, 0};
+
+inline constexpr bool SocketRefIsValid(SocketRef ref)
+{
+    return ref.idx < kSocketPoolCap && ref.generation != 0;
+}
+
+/// Capture the identity of the live incarnation in `idx` (invalid when the
+/// slot is dead or closing). Only stable while the caller holds a reference
+/// or pin on that socket.
+SocketRef SocketRefOf(u32 idx);
+
+/// True iff `ref` still names the live (in_use && !closing) incarnation.
+bool SocketRefIsLive(SocketRef ref);
+
+/// Mark the creation reference of a freshly created/accepted socket as the
+/// native SYS_SOCKET_OP handle of `pid`. The native ABI returns the raw pool
+/// index, so every later native call is resolved through SocketPinOwned /
+/// SocketReleaseOwned against this owner. Only the native syscall layer may
+/// call this; Linux sockets are held by a KFile and kernel sockets by their
+/// creator. No-op on a bad/dead idx.
 void SocketSetOwner(u32 idx, u64 pid);
 
-/// Read the owning userland PID of a live socket (0 if dead or kernel-owned).
+/// PID of the native handle holding a live socket (0 if dead, kernel-owned,
+/// or held only by Linux KFiles).
 u64 SocketOwnerOf(u32 idx);
 
 /// Atomically verify under `g_sock_lock` that `idx` is live (in_use && !closing)
-/// and owned by `pid`: userland callers (`pid != 0`) match ONLY `owner_pid == pid`
-/// (never kernel-owned `owner_pid == 0` sockets); kernel callers (`pid == 0`)
-/// match `owner_pid == 0`.
+/// and owned by `pid`: userland callers (`pid != 0`) match ONLY a native
+/// handle of `pid` (never kernel-owned or Linux-KFile-held sockets); kernel
+/// callers (`pid == 0`) match only sockets with no native holder.
 bool SocketOwnedBy(u32 idx, u64 pid);
+
+/// Resolve a native handle against its caller and pin it in one lock
+/// transaction: succeeds only when `idx` is live and its native handle
+/// belongs to `pid`. On success the caller must SocketUnpin(idx); the pin
+/// keeps this incarnation in the slot for the whole operation. On failure
+/// no pin is taken.
+bool SocketPinOwned(u32 idx, u64 pid);
+
+/// Close the native handle of `pid` on `idx`: drops exactly the one
+/// reference that handle holds and clears its ownership, atomically under
+/// the pool lock. Returns false (and changes nothing) when `idx` is dead or
+/// its native handle does not belong to `pid` — a foreign or repeated close
+/// can never drop a reference some other holder owns.
+bool SocketReleaseOwned(u32 idx, u64 pid);
 
 /// Snapshot the wire TCP TcbId of a live, non-loopback stream socket
 /// (tcp::kInvalidTcbId otherwise). Lock-protected; never exposes the slot.
 tcp::TcbId SocketTcbOf(u32 idx);
 
-/// Force-release every socket owned by `pid`, regardless of refcount —
-/// called from process teardown (proc/process.cpp ProcessRelease) so a
-/// process that exits without closing its sockets doesn't leak the pool
-/// slot or leave its listener port bound (which would make a
-/// restart=Always respawn fail with EADDRINUSE). pid 0 is a no-op
-/// (kernel-owned sockets are never swept).
+/// Drop every native handle reference `pid` still holds — called from
+/// process teardown (proc/process.cpp ProcessRelease) so a process that
+/// exits without closing its native sockets doesn't leak the pool slot or
+/// leave its listener port bound (which would make a restart=Always respawn
+/// fail with EADDRINUSE). Only the exiting process's own native reference
+/// is dropped: a socket some other holder still references (a forked
+/// child's inherited KFile, a kernel caller) stays alive. Linux sockets are
+/// released by their KFile, never by this sweep. pid 0 is a no-op.
 void SocketReleaseByOwner(u64 pid);
 
 /// True iff `idx` is a live pool entry.
@@ -237,6 +294,30 @@ const Socket* SocketPin(u32 idx);
 /// handle references, this may complete the deferred socket teardown.
 void SocketUnpin(u32 idx);
 
+/// Scoped native-handle pin for SYS_SOCKET_OP handlers. Not copyable or
+/// movable; owns one operation pin from construction to destruction when
+/// `operator bool` is true. Thread affinity: the constructing task.
+class SocketOwnedPin
+{
+  public:
+    SocketOwnedPin(u32 idx, u64 pid) : idx_(idx), pinned_(SocketPinOwned(idx, pid)) {}
+    ~SocketOwnedPin()
+    {
+        if (pinned_)
+            SocketUnpin(idx_);
+    }
+    SocketOwnedPin(const SocketOwnedPin&) = delete;
+    SocketOwnedPin& operator=(const SocketOwnedPin&) = delete;
+    SocketOwnedPin(SocketOwnedPin&&) = delete;
+    SocketOwnedPin& operator=(SocketOwnedPin&&) = delete;
+    explicit operator bool() const { return pinned_; }
+    u32 index() const { return idx_; }
+
+  private:
+    u32 idx_;
+    bool pinned_;
+};
+
 /// Lock-protected snapshots for short syscall checks; these avoid
 /// exposing an unpinned Socket pointer to callers.
 bool SocketIsListening(u32 idx);
@@ -251,6 +332,13 @@ bool SocketStreamWriteReady(u32 idx);
 bool SocketPeerClosed(u32 idx);
 i32 SocketUnixPeerOf(u32 idx);
 i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
+
+/// Generation-tagged forms of SocketUnixPeerOf / SocketFindUnixBound: the
+/// peer index and its incarnation are read in one pool-lock transaction, so
+/// a caller that blocks before using the target can detect that the peer
+/// was closed and its slot reused. kInvalidSocketRef when there is none.
+SocketRef SocketUnixPeerRef(u32 idx);
+SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type);
 
 /// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b);

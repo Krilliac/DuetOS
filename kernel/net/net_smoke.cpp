@@ -90,7 +90,8 @@ enum class DnsLookupResult : u8
 DnsLookupResult DoDnsLookup(u32 iface_index, Ipv4Address resolver, const char* name, Ipv4Address& out_ip,
                             u32 timeout_ticks)
 {
-    if (!NetDnsQueryA(iface_index, resolver, name))
+    DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
+    if (!NetDnsQueryA(iface_index, resolver, name, &receipt))
     {
         // Distinguishes "query never made it onto the wire" (ARP fail
         // or UDP send rejected — kernel-side issue worth investigating)
@@ -101,12 +102,14 @@ DnsLookupResult DoDnsLookup(u32 iface_index, Ipv4Address resolver, const char* n
     for (u32 i = 0; i < timeout_ticks; ++i)
     {
         duetos::sched::SchedSleepTicks(1);
-        const auto r = NetDnsResultRead();
+        const auto r = NetDnsResultRead(receipt);
         if (r.resolved)
         {
             out_ip = r.ip;
             return DnsLookupResult::Ok;
         }
+        if (r.superseded)
+            return DnsLookupResult::Timeout; // replaced by another lookup; never ours to read
     }
     return DnsLookupResult::Timeout;
 }

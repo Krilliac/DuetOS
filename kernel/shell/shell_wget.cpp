@@ -172,12 +172,15 @@ bool ResolveHost(const char* host, duetos::net::Ipv4Address* out_ip)
     duetos::net::Ipv4InterfaceConfig config{};
     if (!duetos::net::ActiveIpv4ConfigRead(&iface_index, &config, duetos::net::Ipv4ConfigRequirement::Dns))
         return false;
-    if (!duetos::net::NetDnsQueryA(iface_index, config.dns, host))
+    duetos::net::DnsQueryReceipt receipt = duetos::net::kInvalidDnsQueryReceipt;
+    if (!duetos::net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
     for (u32 i = 0; i < 200; ++i)
     {
         duetos::sched::SchedSleepTicks(1);
-        const auto r = duetos::net::NetDnsResultRead();
+        const auto r = duetos::net::NetDnsResultRead(receipt);
+        if (r.superseded)
+            return false; // another lookup replaced ours; its answer is not ours
         if (r.resolved)
         {
             *out_ip = r.ip;

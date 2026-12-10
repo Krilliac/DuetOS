@@ -640,8 +640,10 @@ PingResult NetPingRead();
 // Single in-flight query at a time. `NetDnsQueryA` sends a UDP
 // packet to the configured resolver and registers an ephemeral
 // port callback; the RX path parses the answer section for the
-// first A-record + stashes it. `NetDnsResultRead` polls the
-// resolution state.
+// first A-record + stashes it. `NetDnsResultRead(receipt)` polls the
+// resolution state of exactly the caller's own query: a later query
+// supersedes an earlier one (its reader sees `superseded` and should
+// re-query), and can never hand its answer to the earlier caller.
 // -------------------------------------------------------------------
 
 inline constexpr u32 kDnsMaxName = 253;
@@ -650,19 +652,30 @@ struct DnsResult
 {
     bool resolved;
     Ipv4Address ip;
+    // True when the receipt's query is no longer the current one (a later
+    // query replaced it, it failed, or its interface was rebound): its
+    // answer will never be published, so a poller should stop waiting and
+    // re-query instead of timing out.
+    bool superseded;
 };
 
-/// Exact identity of one DNS query publication. The interface generation
-/// prevents a receipt from crossing NIC restart/rebind; the monotonic
-/// transaction prevents a later query on the same binding from satisfying an
-/// earlier caller.
+/// Owner tag for kernel-internal DNS callers (shell, smoke, TLS revocation).
+/// Userland-driven queries carry the requesting PID.
+inline constexpr u64 kDnsOwnerKernel = 0;
+
+/// Exact identity of one DNS query publication — the query receipt. The
+/// interface generation prevents a receipt from crossing NIC restart/rebind;
+/// the monotonic transaction id prevents a later query on the same binding
+/// from satisfying an earlier caller; the owner ties the answer to the
+/// principal that asked, so a receipt carrying another owner reads nothing.
 struct DnsQueryReceipt
 {
     NetInterfaceBinding binding;
     u64 transaction;
+    u64 owner;
 };
 
-inline constexpr DnsQueryReceipt kInvalidDnsQueryReceipt{kInvalidNetInterfaceBinding, 0};
+inline constexpr DnsQueryReceipt kInvalidDnsQueryReceipt{kInvalidNetInterfaceBinding, 0, kDnsOwnerKernel};
 
 inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 {
@@ -674,26 +687,37 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// DNS server (typically the DHCP-supplied value or 10.0.2.3 for
 /// QEMU SLIRP). Returns false on oversized name, malformed
 /// labels, interface missing, or unresolved L2 destination
-/// after direct ARP + gateway fallback attempts. Compatibility form for
-/// externally serialized callers; concurrent code uses the receipt overload.
+/// after direct ARP + gateway fallback attempts.
+///
+/// DEPRECATED: receipt-less; pair it only with the receipt-less
+/// NetDnsResultRead(), which may observe another caller's answer. Kept
+/// solely for kernel/apps/browser.cpp until it moves to the receipt API;
+/// every other caller uses the receipt overloads. (Not [[deprecated]]: the
+/// kernel builds with -Werror and the browser still calls it.)
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name);
 
-/// Receipt-bearing DNS query start. `*out_receipt` is invalidated first and
-/// receives the exact interface generation + transaction only if the UDP
-/// binding is live, TX succeeds, and the transaction was not concurrently
+/// Receipt-bearing DNS query start on behalf of `owner` (a PID, or
+/// kDnsOwnerKernel). `*out_receipt` is invalidated first and receives the
+/// exact interface generation + transaction + owner only if the UDP binding
+/// is live, TX succeeds, and the transaction was not concurrently
 /// superseded. This is the required form for concurrent/restartable callers.
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt);
+
+/// Receipt-bearing DNS query start for a kernel-internal caller
+/// (owner = kDnsOwnerKernel).
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt);
 
-/// Snapshot of the latest DNS query state. `resolved` is true
-/// iff the RX path parsed a matching A-record since the last
-/// NetDnsQueryA. Callers should read this after polling for
-/// reply arrival. Compatibility form; it may observe whichever query is
-/// latest, so concurrent/restartable callers must pass their exact receipt.
+/// Snapshot of the latest DNS query state.
+///
+/// DEPRECATED: it observes whichever query is latest, so it can return the
+/// answer to someone else's query. Kept solely for kernel/apps/browser.cpp
+/// until it moves to NetDnsResultRead(receipt).
 DnsResult NetDnsResultRead();
 
 /// Read only the result belonging to `receipt`. A stale interface generation,
-/// superseded transaction, pending query, or invalid receipt returns an empty
-/// result and can never expose a newer caller's answer.
+/// superseded transaction, foreign owner, pending query, or invalid receipt
+/// returns an unresolved result and can never expose another caller's
+/// answer; `superseded` tells the caller its query will never complete.
 DnsResult NetDnsResultRead(DnsQueryReceipt receipt);
 
 // -------------------------------------------------------------------

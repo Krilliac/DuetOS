@@ -37,6 +37,10 @@ Socket g_pool[kSocketPoolCap] = {};
 // handles, and are committed or rolled back under g_sock_lock.
 bool g_slot_reserved[kSocketPoolCap] = {};
 SocketStats g_stats = {};
+// Source of Socket::generation. Guarded by g_sock_lock; bumped once per
+// publication so every incarnation of every slot gets a distinct, nonzero
+// tag (u64: no realistic wrap).
+u64 g_socket_generation_seq = 0;
 
 // Guards `g_pool`, `g_slot_reserved`, and `g_stats`. Acquire disables
 // interrupts, so the same lock serialises the NIC RX dispatch
@@ -382,6 +386,8 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     out.taken = true;
     s.in_use = false;
     s.closing = false;
+    s.native_handle = false;
+    s.owner_pid = 0;
     s.refs = 0;
     s.pins = 0;
     s.bound = false;
@@ -461,7 +467,12 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.family = domain;
     s.type = type;
     s.iface_index = kInvalidNetInterfaceIndex;
-    s.owner_pid = 0; // stamped by SocketSetOwner from the syscall handler
+    ++g_socket_generation_seq;
+    if (g_socket_generation_seq == 0)
+        ++g_socket_generation_seq;
+    s.generation = g_socket_generation_seq;
+    s.native_handle = false; // set by SocketSetOwner from the native syscall layer
+    s.owner_pid = 0;
     s.bound = false;
     s.connected = false;
     s.listening = false;
@@ -651,13 +662,39 @@ void SocketRetain(u32 idx)
         ++g_pool[idx].refs;
 }
 
+SocketRef SocketRefOf(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return kInvalidSocketRef;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing)
+        return kInvalidSocketRef;
+    return SocketRef{idx, s.generation};
+}
+
+bool SocketRefIsLive(SocketRef ref)
+{
+    if (!SocketRefIsValid(ref))
+        return false;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[ref.idx];
+    return s.in_use && !s.closing && s.generation == ref.generation;
+}
+
 void SocketSetOwner(u32 idx, u64 pid)
 {
     if (idx >= kSocketPoolCap)
         return;
     sync::SpinLockGuard guard(g_sock_lock);
-    if (g_pool[idx].in_use && !g_pool[idx].closing)
-        g_pool[idx].owner_pid = pid;
+    Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing)
+        return;
+    // The creation reference now belongs to `pid`'s native handle. A second
+    // stamp would let two handles share one reference, so it is refused.
+    KASSERT(!s.native_handle, "net/socket", "native handle stamped twice");
+    s.native_handle = true;
+    s.owner_pid = pid;
 }
 
 u64 SocketOwnerOf(u32 idx)
@@ -665,7 +702,8 @@ u64 SocketOwnerOf(u32 idx)
     if (idx >= kSocketPoolCap)
         return 0;
     sync::SpinLockGuard guard(g_sock_lock);
-    return (g_pool[idx].in_use && !g_pool[idx].closing) ? g_pool[idx].owner_pid : 0;
+    const Socket& s = g_pool[idx];
+    return (s.in_use && !s.closing && s.native_handle) ? s.owner_pid : 0;
 }
 
 bool SocketOwnedBy(u32 idx, u64 pid)
@@ -676,7 +714,53 @@ bool SocketOwnedBy(u32 idx, u64 pid)
     const Socket& s = g_pool[idx];
     if (!s.in_use || s.closing)
         return false;
-    return (pid != 0) ? (s.owner_pid == pid) : (s.owner_pid == 0);
+    return (pid != 0) ? (s.native_handle && s.owner_pid == pid) : !s.native_handle;
+}
+
+bool SocketPinOwned(u32 idx, u64 pid)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_sock_lock);
+    Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing || !s.native_handle || s.owner_pid != pid)
+        return false;
+    ++s.pins;
+    return true;
+}
+
+bool SocketReleaseOwned(u32 idx, u64 pid)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    auto flags = sync::SpinLockAcquire(g_sock_lock);
+    Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing || !s.native_handle || s.owner_pid != pid || s.refs == 0)
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
+    s.native_handle = false;
+    s.owner_pid = 0;
+    --s.refs;
+    bool became_closing = false;
+    if (s.refs == 0)
+    {
+        s.closing = true;
+        became_closing = true;
+        sched::WaitQueueWakeAll(&s.read_wq);
+        sched::WaitQueueWakeAll(&s.accept_wq);
+    }
+    SocketTeardown td;
+    (void)TakeSocketTeardownLocked(s, td);
+    sync::SpinLockRelease(g_sock_lock, flags);
+    if (became_closing && !td.taken)
+    {
+        NotifySocketClose(idx);
+        NotifySocketPollWake();
+    }
+    FinishSocketTeardown(td);
+    return true;
 }
 
 tcp::TcbId SocketTcbOf(u32 idx)
@@ -697,30 +781,38 @@ void SocketReleaseByOwner(u64 pid)
     for (u32 i = 0; i < kSocketPoolCap; ++i)
     {
         auto flags = sync::SpinLockAcquire(g_sock_lock);
-        const bool match = g_pool[i].in_use && g_pool[i].owner_pid == pid;
+        Socket& s = g_pool[i];
+        const bool match = s.in_use && s.native_handle && s.owner_pid == pid && s.refs != 0;
+        bool became_closing = false;
         if (match)
         {
-            // Force the full teardown regardless of any lingering dup
-            // refs: the owning process is gone, so no valid handle to
-            // this slot survives. Mark it closing and defer the actual
-            // resource release until transient operation pins drain.
-            g_pool[i].refs = 0;
-            g_pool[i].closing = true;
-            sched::WaitQueueWakeAll(&g_pool[i].read_wq);
-            sched::WaitQueueWakeAll(&g_pool[i].accept_wq);
-            g_pool[i].owner_pid = 0;
+            // The exiting process's native handle is gone: drop exactly the
+            // one reference it held. Any other holder (an inherited KFile in
+            // a forked child, a kernel caller) keeps the socket alive; when
+            // this was the last reference, teardown is deferred until
+            // transient operation pins drain.
+            s.native_handle = false;
+            s.owner_pid = 0;
+            --s.refs;
+            if (s.refs == 0)
+            {
+                s.closing = true;
+                became_closing = true;
+                sched::WaitQueueWakeAll(&s.read_wq);
+                sched::WaitQueueWakeAll(&s.accept_wq);
+            }
         }
         SocketTeardown td;
         if (match)
-            (void)TakeSocketTeardownLocked(g_pool[i], td);
-        // SocketRelease takes g_sock_lock itself, and the lock is not
-        // recursive — drop it before the teardown call.
+            (void)TakeSocketTeardownLocked(s, td);
+        // FinishSocketTeardown may call SocketRelease, which takes
+        // g_sock_lock itself (not recursive) — drop it first.
         sync::SpinLockRelease(g_sock_lock, flags);
         if (match)
         {
             // Detach subsystem associations (IOCP/KEvent) immediately even if
             // a transient operation pin defers FinishSocketTeardown.
-            if (!td.taken)
+            if (became_closing && !td.taken)
             {
                 NotifySocketClose(i);
                 NotifySocketPollWake();
@@ -2045,6 +2137,34 @@ i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type)
     sync::SpinLockGuard guard(g_sock_lock);
     const u32 found = FindUnixBoundLocked(path, path_len, type);
     return (found < kSocketPoolCap) ? static_cast<i32>(found) : -1;
+}
+
+SocketRef SocketUnixPeerRef(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return kInvalidSocketRef;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing || s.family != kSocketDomainUnix || s.unix_peer_idx < 0 ||
+        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap)
+        return kInvalidSocketRef;
+    const u32 peer_idx = static_cast<u32>(s.unix_peer_idx);
+    const Socket& peer = g_pool[peer_idx];
+    if (!peer.in_use || peer.closing)
+        return kInvalidSocketRef;
+    return SocketRef{peer_idx, peer.generation};
+}
+
+SocketRef SocketFindUnixBoundRef(const char* path, u32 path_len, u16 type)
+{
+    sync::SpinLockGuard guard(g_sock_lock);
+    const u32 found = FindUnixBoundLocked(path, path_len, type);
+    if (found >= kSocketPoolCap)
+        return kInvalidSocketRef;
+    const Socket& s = g_pool[found];
+    if (!s.in_use || s.closing)
+        return kInvalidSocketRef;
+    return SocketRef{found, s.generation};
 }
 
 bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)

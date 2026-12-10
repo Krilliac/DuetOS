@@ -1,0 +1,370 @@
+// Deep-pass L3: socket ownership, socket lifetime and DNS receipt isolation,
+// against the real kernel/net/socket.cpp + kernel/net/stack.cpp.
+//
+//   D-S3  a native socket handle resolves only for the process that owns it;
+//         a foreign or repeated close never drops another holder's reference.
+//   D-S13 a process-exit sweep drops only the exiting process's own native
+//         reference, so a socket another holder (a forked child) still
+//         references survives its creator's exit.
+//   B-S5  (socket half) generation tags: a ref captured before a slot is
+//         released never names the socket later published in that slot.
+//   D-S7  a DNS answer is readable only through the receipt (transaction +
+//         owner) of the query it answers; a superseded query is told so.
+
+#include "net/socket.h"
+#include "net/stack.h"
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+
+namespace duetos::net
+{
+void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+} // namespace duetos::net
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::net;
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                                                    \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                       \
+            ++g_failures;                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+constexpr u64 kPidA = 1001;
+constexpr u64 kPidB = 2002;
+
+i32 AllocDgram()
+{
+    const i32 idx = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
+    if (idx < 0)
+    {
+        std::fprintf(stderr, "FATAL: SocketAlloc failed\n");
+        std::exit(2);
+    }
+    return idx;
+}
+
+// D-S3: every native op resolves (idx, caller) — another process's index,
+// a kernel-owned socket and a Linux-KFile-held socket are all refused.
+void TestNativeHandleResolvesAgainstCaller()
+{
+    const u32 owned = static_cast<u32>(AllocDgram());
+    SocketSetOwner(owned, kPidA);
+    const u32 kernel_owned = static_cast<u32>(AllocDgram()); // DRSH-style: no native owner
+
+    CHECK(SocketOwnerOf(owned) == kPidA);
+    CHECK(SocketOwnedBy(owned, kPidA));
+    CHECK(!SocketOwnedBy(owned, kPidB));
+    CHECK(!SocketOwnedBy(kernel_owned, kPidA));
+
+    // Cross-process access: pid B may not pin (bind/connect/send/recv/accept/
+    // listen/shutdown/getsockname/poll all go through this) nor close.
+    CHECK(!SocketPinOwned(owned, kPidB));
+    {
+        const SocketOwnedPin foreign(owned, kPidB);
+        CHECK(!foreign);
+    }
+    CHECK(!SocketReleaseOwned(owned, kPidB));
+    CHECK(SocketAlive(owned));
+
+    // Kernel-owned sockets are unreachable through the native ABI, for any pid.
+    CHECK(!SocketPinOwned(kernel_owned, kPidA));
+    CHECK(!SocketPinOwned(kernel_owned, 0));
+    CHECK(!SocketReleaseOwned(kernel_owned, kPidA));
+    CHECK(!SocketReleaseOwned(kernel_owned, 0));
+    CHECK(SocketAlive(kernel_owned));
+
+    // The owner itself resolves; the pin is released by the scope guard.
+    {
+        const SocketOwnedPin mine(owned, kPidA);
+        CHECK(static_cast<bool>(mine));
+        CHECK(mine.index() == owned);
+    }
+
+    // Owner close works exactly once.
+    CHECK(SocketReleaseOwned(owned, kPidA));
+    CHECK(!SocketAlive(owned));
+    CHECK(!SocketReleaseOwned(owned, kPidA));
+    CHECK(!SocketPinOwned(owned, kPidA));
+
+    SocketRelease(kernel_owned);
+    CHECK(!SocketAlive(kernel_owned));
+}
+
+// D-S3: a repeated native close may not drop a reference some other holder
+// owns (the old kSockOpClose was a bare SocketRelease(idx)).
+void TestRepeatedCloseCannotStealReference()
+{
+    const u32 idx = static_cast<u32>(AllocDgram());
+    SocketSetOwner(idx, kPidA);
+    SocketRetain(idx); // a second holder
+    CHECK(SocketReleaseOwned(idx, kPidA));
+    CHECK(SocketAlive(idx));
+    CHECK(!SocketReleaseOwned(idx, kPidA)); // second close: refused
+    CHECK(SocketAlive(idx));                // the other holder's ref is intact
+    SocketRelease(idx);
+    CHECK(!SocketAlive(idx));
+}
+
+// D-S13: parent creates, child inherits (an extra holder), parent exits.
+void TestInheritedSocketSurvivesOwnerExit()
+{
+    const u32 shared = static_cast<u32>(AllocDgram());
+    SocketSetOwner(shared, kPidA);
+    SocketRetain(shared); // the forked child's inherited reference
+
+    SocketReleaseByOwner(kPidA); // parent process teardown
+    CHECK(SocketAlive(shared));  // RED before the fix: the sweep forced refs = 0
+    CHECK(SocketOwnerOf(shared) == 0);
+    CHECK(!SocketPinOwned(shared, kPidA)); // the dead parent's handle is gone
+
+    // The child can still use it, and its own release frees it.
+    CHECK(SocketBind(shared, Ipv4Address{{127, 0, 0, 1}}, 40123));
+    SocketRelease(shared);
+    CHECK(!SocketAlive(shared));
+
+    // A Linux-KFile-held socket (never SetOwner) is untouched by any sweep.
+    const u32 linux_held = static_cast<u32>(AllocDgram());
+    SocketReleaseByOwner(kPidA);
+    SocketReleaseByOwner(kPidB);
+    CHECK(SocketAlive(linux_held));
+    SocketRelease(linux_held);
+
+    // The sweep still reclaims a socket whose only holder was the exiting
+    // process's native handle (no leaked slot / bound port).
+    const u32 leaked = static_cast<u32>(AllocDgram());
+    SocketSetOwner(leaked, kPidB);
+    CHECK(SocketBind(leaked, Ipv4Address{{127, 0, 0, 1}}, 40124));
+    SocketReleaseByOwner(kPidB);
+    CHECK(!SocketAlive(leaked));
+    const u32 rebinder = static_cast<u32>(AllocDgram());
+    CHECK(SocketBind(rebinder, Ipv4Address{{127, 0, 0, 1}}, 40124)); // port freed
+    SocketRelease(rebinder);
+}
+
+// Generation tags: a captured ref goes stale when its slot is reused.
+void TestGenerationTagsNeverAliasRecycledSlot()
+{
+    const u32 first = static_cast<u32>(AllocDgram());
+    const SocketRef first_ref = SocketRefOf(first);
+    CHECK(SocketRefIsValid(first_ref));
+    CHECK(first_ref.idx == first);
+    CHECK(SocketRefIsLive(first_ref));
+    SocketRelease(first);
+    CHECK(!SocketRefIsLive(first_ref));
+    CHECK(!SocketRefIsValid(SocketRefOf(first)));
+
+    // Lowest free slot is reused: same index, new incarnation.
+    const u32 second = static_cast<u32>(AllocDgram());
+    CHECK(second == first);
+    const SocketRef second_ref = SocketRefOf(second);
+    CHECK(second_ref.generation != first_ref.generation);
+    CHECK(!SocketRefIsLive(first_ref));
+    CHECK(SocketRefIsLive(second_ref));
+    SocketRelease(second);
+
+    // Unix peer refs carry the peer's incarnation.
+    i32 a = -1;
+    i32 b = -1;
+    CHECK(SocketPairUnix(kSocketTypeDgram, &a, &b)); // stream pairs need real pipes
+    const SocketRef peer = SocketUnixPeerRef(static_cast<u32>(a));
+    CHECK(peer.idx == static_cast<u32>(b));
+    CHECK(peer.generation == SocketRefOf(static_cast<u32>(b)).generation);
+    SocketRelease(static_cast<u32>(b));
+    CHECK(!SocketRefIsLive(peer));
+    CHECK(!SocketRefIsValid(SocketUnixPeerRef(static_cast<u32>(a))));
+    SocketRelease(static_cast<u32>(a));
+}
+
+// ---------------------------------------------------------------- DNS ---
+
+struct OutboundDatagram
+{
+    u32 iface_index{};
+    Ipv4Address dst_ip{};
+    u16 src_port{};
+    u16 dst_port{};
+    u16 payload_len{};
+    std::array<u8, 512> payload{};
+};
+
+struct TxContext
+{
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<OutboundDatagram> pending;
+};
+
+bool Tx(void* raw, u32 iface_index, const void* frame, u64 frame_len)
+{
+    auto* context = static_cast<TxContext*>(raw);
+    if (frame == nullptr || frame_len < 42)
+        return true;
+    const auto* bytes = static_cast<const u8*>(frame);
+    if (bytes[12] != 0x08 || bytes[13] != 0x00 || bytes[23] != 17)
+        return true;
+    const u64 ip_header_len = static_cast<u64>(bytes[14] & 0x0F) * 4;
+    const u64 udp_offset = 14 + ip_header_len;
+    if (ip_header_len < 20 || frame_len < udp_offset + 8)
+        return true;
+    const u16 udp_len =
+        static_cast<u16>((static_cast<u16>(bytes[udp_offset + 4]) << 8) | static_cast<u16>(bytes[udp_offset + 5]));
+    if (udp_len < 8 || frame_len < udp_offset + udp_len || udp_len - 8 > 512)
+        return true;
+    OutboundDatagram datagram{};
+    datagram.iface_index = iface_index;
+    for (u32 i = 0; i < 4; ++i)
+        datagram.dst_ip.octets[i] = bytes[30 + i];
+    datagram.src_port =
+        static_cast<u16>((static_cast<u16>(bytes[udp_offset]) << 8) | static_cast<u16>(bytes[udp_offset + 1]));
+    datagram.dst_port =
+        static_cast<u16>((static_cast<u16>(bytes[udp_offset + 2]) << 8) | static_cast<u16>(bytes[udp_offset + 3]));
+    datagram.payload_len = static_cast<u16>(udp_len - 8);
+    std::memcpy(datagram.payload.data(), bytes + udp_offset + 8, datagram.payload_len);
+    {
+        std::lock_guard lock(context->mutex);
+        context->pending.push_back(datagram);
+    }
+    context->ready.notify_one();
+    return true;
+}
+
+bool PopDatagram(TxContext& context, OutboundDatagram& out)
+{
+    std::unique_lock lock(context.mutex);
+    if (!context.ready.wait_for(lock, std::chrono::seconds(10), [&] { return !context.pending.empty(); }))
+        return false;
+    out = context.pending.front();
+    context.pending.pop_front();
+    return true;
+}
+
+// Answer `request` with A = 198.51.100.<last_octet>.
+void DispatchDnsAnswer(const OutboundDatagram& request, u8 last_octet)
+{
+    const u32 qsec_len = static_cast<u32>(request.payload_len) - 12u;
+    std::array<u8, 512> response{};
+    response[0] = request.payload[0];
+    response[1] = request.payload[1];
+    response[2] = 0x81;
+    response[3] = 0x80;
+    response[5] = 1; // QDCOUNT
+    response[7] = 1; // ANCOUNT
+    std::memcpy(response.data() + 12, request.payload.data() + 12, qsec_len);
+    const u32 ans = 12u + qsec_len;
+    response[ans + 0] = 0xC0;
+    response[ans + 1] = 0x0C;
+    response[ans + 3] = 1;  // A
+    response[ans + 5] = 1;  // IN
+    response[ans + 11] = 4; // RDLENGTH
+    response[ans + 12] = 198;
+    response[ans + 13] = 51;
+    response[ans + 14] = 100;
+    response[ans + 15] = last_octet;
+    NetUdpDispatch(request.iface_index, request.dst_ip, 53, request.src_port, response.data(), ans + 16u);
+}
+
+void TestDnsReceiptIsolation()
+{
+    TxContext tx{};
+    const MacAddress mac{{0x02, 0, 0, 0, 0, 7}};
+    const Ipv4Address ip{{10, 0, 0, 7}};
+    NetInterfaceBinding binding = kInvalidNetInterfaceBinding;
+    CHECK(NetStackBindInterfaceOwned(0, mac, ip, Tx, &tx, &binding));
+    const Ipv4Address dns_server{{10, 0, 0, 53}};
+    ArpInsert(0, dns_server, MacAddress{{0x52, 0x54, 0, 0, 0, 53}});
+
+    // Process A starts a lookup; process B's lookup supersedes it before
+    // A's poll completes; B's answer arrives.
+    DnsQueryReceipt receipt_a = kInvalidDnsQueryReceipt;
+    CHECK(NetDnsQueryA(0, dns_server, "a.example", kPidA, &receipt_a));
+    CHECK(DnsQueryReceiptIsValid(receipt_a));
+    CHECK(receipt_a.owner == kPidA);
+    OutboundDatagram query_a{};
+    CHECK(PopDatagram(tx, query_a));
+
+    DnsQueryReceipt receipt_b = kInvalidDnsQueryReceipt;
+    CHECK(NetDnsQueryA(0, dns_server, "b.example", kPidB, &receipt_b));
+    CHECK(receipt_b.owner == kPidB);
+    CHECK(receipt_b.transaction != receipt_a.transaction);
+    OutboundDatagram query_b{};
+    CHECK(PopDatagram(tx, query_b));
+
+    // Before B's answer: A is told it was superseded, B is pending.
+    DnsResult a_result = NetDnsResultRead(receipt_a);
+    CHECK(!a_result.resolved);
+    CHECK(a_result.superseded);
+    DnsResult b_result = NetDnsResultRead(receipt_b);
+    CHECK(!b_result.resolved);
+    CHECK(!b_result.superseded);
+
+    DispatchDnsAnswer(query_b, 22);
+
+    // A never reads B's answer; B does.
+    a_result = NetDnsResultRead(receipt_a);
+    CHECK(!a_result.resolved);
+    CHECK(a_result.superseded);
+    CHECK(a_result.ip.octets[3] == 0);
+    b_result = NetDnsResultRead(receipt_b);
+    CHECK(b_result.resolved);
+    CHECK(b_result.ip.octets[0] == 198 && b_result.ip.octets[3] == 22);
+
+    // A receipt for B's transaction carrying A's owner reads nothing.
+    DnsQueryReceipt forged = receipt_b;
+    forged.owner = kPidA;
+    const DnsResult forged_result = NetDnsResultRead(forged);
+    CHECK(!forged_result.resolved);
+
+    // A's late reply (its port was unbound when B superseded it) changes
+    // nothing for either receipt.
+    DispatchDnsAnswer(query_a, 11);
+    CHECK(!NetDnsResultRead(receipt_a).resolved);
+    b_result = NetDnsResultRead(receipt_b);
+    CHECK(b_result.resolved && b_result.ip.octets[3] == 22);
+
+    // Kernel callers use owner kDnsOwnerKernel.
+    DnsQueryReceipt kernel_receipt = kInvalidDnsQueryReceipt;
+    CHECK(NetDnsQueryA(0, dns_server, "k.example", &kernel_receipt));
+    CHECK(kernel_receipt.owner == kDnsOwnerKernel);
+    OutboundDatagram query_k{};
+    CHECK(PopDatagram(tx, query_k));
+    DispatchDnsAnswer(query_k, 33);
+    const DnsResult k_result = NetDnsResultRead(kernel_receipt);
+    CHECK(k_result.resolved && k_result.ip.octets[3] == 33);
+    CHECK(NetDnsResultRead(receipt_b).superseded);
+}
+
+} // namespace
+
+int main()
+{
+    NetStackInit();
+    TestNativeHandleResolvesAgainstCaller();
+    TestRepeatedCloseCannotStealReference();
+    TestInheritedSocketSurvivesOwnerExit();
+    TestGenerationTagsNeverAliasRecycledSlot();
+    TestDnsReceiptIsolation();
+    if (g_failures != 0)
+    {
+        std::fprintf(stderr, "test_net_socket_ownership_deep: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_net_socket_ownership_deep: all checks passed\n");
+    return 0;
+}
