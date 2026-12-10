@@ -203,6 +203,11 @@ struct Port
     bool online;
     bool detached;
     bool suspended_online;
+    // Set by Slot0FailedLocked when the command engine would not stop
+    // (PxCMD.CR stayed set even after COMRESET): the HBA may still own slot 0,
+    // the command table and the scratch page, so the scratch page is never
+    // freed and the port is not re-programmed until CR/FR read 0.
+    bool hba_owns_slot0;
     sched::Mutex lock; // Serialises slot-0 + scratch_dma across SMP callers.
     // Leaf IRQ synchronization for optional single-MSI completion path.
     sync::SpinLock irq_lock;
@@ -251,6 +256,36 @@ struct AhciPanicWriteScope
     ~AhciPanicWriteScope() { g_ahci_panic_write_active = false; }
     AhciPanicWriteScope(const AhciPanicWriteScope&) = delete;
     AhciPanicWriteScope& operator=(const AhciPanicWriteScope&) = delete;
+};
+
+// True only while the panic writer runs inside a real kernel panic
+// (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may have
+// died holding p.lock or p.irq_lock). A ring-3 crash minidump runs the same
+// writer on a live system, so it and every other CPU keep taking the locks.
+bool AhciPanicBypassLocks()
+{
+    return __atomic_load_n(&g_ahci_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress();
+}
+
+// Port lock taken unless `take` is false (a real kernel panic, see
+// AhciPanicBypassLocks).
+struct OptionalPortLockScope
+{
+    sched::Mutex* m;
+    bool held;
+
+    OptionalPortLockScope(sched::Mutex& mu, bool take) : m(&mu), held(take)
+    {
+        if (held)
+            sched::MutexLock(m);
+    }
+    ~OptionalPortLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(m);
+    }
+    OptionalPortLockScope(const OptionalPortLockScope&) = delete;
+    OptionalPortLockScope& operator=(const OptionalPortLockScope&) = delete;
 };
 
 struct PortLockScope
@@ -812,9 +847,113 @@ void TryBindControllerMsi(CachedCtrl& cc, u32 ctrl_idx)
     core::LogWith2Values(core::LogLevel::Info, "drivers/ahci", "single-MSI bound", "ctrl", ctrl_idx, "vector", vector);
 }
 
+enum class Slot0Recovery : u8
+{
+    Restarted, // engine stopped and restarted: slot 0 and the port are usable again
+    Stopped,   // engine idle (HBA owns nothing) but the port needs re-enumeration
+    Stuck,     // PxCMD.CR never cleared: the HBA may still own slot 0 and its buffers
+};
+
+// AHCI 1.3.1 sec 6.2.2.1 (non-queued error recovery) and sec 10.4.2 (port
+// reset), run after PxIS.TFES or a command timeout on slot 0, before slot 0,
+// its command table or the caller's PRDT buffer can be reused:
+//   1. PxCMD.ST=0 and wait up to 500 ms for PxCMD.CR=0. Clearing ST also
+//      clears PxCI, so once CR=0 the HBA owns neither slot 0 nor the buffer.
+//   2. CR still set: COMRESET (sec 10.4.2), then CR must read 0.
+//   3. RW1C-clear PxSERR and PxIS (and the IRQ-latched copy).
+//   4. PxTFD.STS.BSY or DRQ still set: COMRESET. The device was reset, so it
+//      must be re-identified before use (Stopped).
+//   5. PxCMD.FRE|ST=1 (PortStart) and restore PxIE.
+// Caller holds p.lock, or runs inside a real kernel panic (p.irq_lock is then skipped).
+// Thread context; polls MMIO for up to the PortStop/COMRESET budgets.
+Slot0Recovery Slot0RecoverLocked(Port& p)
+{
+    volatile u8* port = p.regs;
+    const u32 ie = Reg(port, kPortRegIe);
+    if (ie == kMmioGone || Reg(port, kPortRegCmd) == kMmioGone)
+    {
+        // The HBA no longer decodes MMIO (surprise removal): nothing to stop.
+        return Slot0Recovery::Stopped;
+    }
+    Reg(port, kPortRegIe) = 0u;
+    Reg(port, kPortRegCmd) &= ~kCmdSt;
+    bool reset_done = false;
+    if (!AhciPollMmio(port, kPortRegCmd, kCmdCr, 0u, /*budget_ms=*/500, /*max_pause_iters=*/10000))
+    {
+        (void)PortComreset(port);
+        reset_done = true;
+        if ((Reg(port, kPortRegCmd) & kCmdCr) != 0u)
+        {
+            return Slot0Recovery::Stuck;
+        }
+    }
+    ClearPortSerrRw1c(port);
+    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
+    if (!AhciPanicBypassLocks())
+    {
+        sync::SpinLockGuard irq_guard(p.irq_lock);
+        p.irq_status_latched = 0u;
+    }
+    else
+    {
+        p.irq_status_latched = 0u;
+    }
+    if (AhciPortVanished(port))
+    {
+        return Slot0Recovery::Stopped;
+    }
+    if ((Reg(port, kPortRegTfd) & (kTfdBsy | kTfdDrq)) != 0u)
+    {
+        if (!reset_done)
+        {
+            (void)PortComreset(port);
+        }
+        return Slot0Recovery::Stopped;
+    }
+    if (reset_done || !PortStart(port))
+    {
+        return Slot0Recovery::Stopped;
+    }
+    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
+    Reg(port, kPortRegIe) = ie;
+    return Slot0Recovery::Restarted;
+}
+
+// Slot 0 failed (TFES or timeout). Recover the port before IssueSlot0 returns
+// so no later command reuses slot 0 while the HBA may still run the old one.
+// If the engine could not simply be restarted, close admission: the port goes
+// offline (detached unless in a real kernel panic) and the hotplug poll re-enumerates it
+// with a fresh IDENTIFY. Caller holds p.lock (or runs inside a real kernel panic).
+void Slot0FailedLocked(Port& p)
+{
+    const Slot0Recovery r = Slot0RecoverLocked(p);
+    if (r == Slot0Recovery::Restarted)
+    {
+        return;
+    }
+    if (r == Slot0Recovery::Stuck)
+    {
+        p.hba_owns_slot0 = true;
+    }
+    if (AhciPanicBypassLocks())
+    {
+        __atomic_store_n(&p.online, false, __ATOMIC_SEQ_CST);
+        return;
+    }
+    core::LogWith2Values(core::LogLevel::Error, "drivers/ahci", "slot0 recovery failed; port offline", "port_idx",
+                         p.port_idx, "engine_stuck", (r == Slot0Recovery::Stuck) ? 1u : 0u);
+    if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE) || p.block_handle != kBlockHandleInvalid)
+    {
+        (void)DetachPortLocked(p, "slot0-recovery");
+    }
+}
+
 // Issue command on slot 0 and wait for completion via optional single-MSI
 // interrupt path (`allow_irq == true` and controller MSI active) or polling
-// fallback. Clears PxSERR RW1C before issue and on TFES error.
+// fallback. Clears PxSERR RW1C before issue. On TFES or timeout the port is
+// recovered (Slot0FailedLocked) before returning false, so a false return
+// means the HBA no longer owns slot 0 or the PRDT buffer -- except when
+// p.hba_owns_slot0 is set, in which case the port is offline for good.
 bool IssueSlot0(Port& p, bool allow_irq)
 {
     volatile u8* port = p.regs;
@@ -824,8 +963,8 @@ bool IssueSlot0(Port& p, bool allow_irq)
     }
 
     // Clear stale interrupt status, latched ISR error bits, and RW1C PxSERR.
-    // Skip irq_lock during panic writes in case a peer CPU panicked while holding it.
-    if (!g_ahci_panic_write_active)
+    // Skip irq_lock only during a real kernel panic write in case a peer CPU panicked while holding it.
+    if (!AhciPanicBypassLocks())
     {
         sync::SpinLockGuard irq_guard(p.irq_lock);
         p.irq_status_latched = 0u;
@@ -866,16 +1005,9 @@ bool IssueSlot0(Port& p, bool allow_irq)
         {
             const u32 tfd = Reg(port, kPortRegTfd);
             const u32 serr = Reg(port, kPortRegSerr);
-            if (serr != 0u && serr != kMmioGone)
-            {
-                Reg(port, kPortRegSerr) = serr; // RW1C clear
-            }
-            if (is != 0u)
-            {
-                Reg(port, kPortRegIs) = is; // RW1C clear
-            }
             core::LogWith2Values(core::LogLevel::Error, "drivers/ahci", "slot0 task-file error (PxIS.TFES)", "PxTFD",
                                  tfd, "PxSERR", serr);
+            Slot0FailedLocked(p);
             return false;
         }
         const u32 ci = Reg(port, kPortRegCi);
@@ -908,6 +1040,11 @@ bool IssueSlot0(Port& p, bool allow_irq)
             if (final_is != kMmioGone && ((final_is | final_latched) & kIsTfes) == 0u && (final_ci & 1u) == 0u)
             {
                 return true;
+            }
+            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "slot0 command timed out; PxCI", final_ci);
+            if (final_is != kMmioGone)
+            {
+                Slot0FailedLocked(p);
             }
             return false;
         }
@@ -1315,6 +1452,7 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     p.online = false;
     p.detached = false;
     p.suspended_online = false;
+    p.hba_owns_slot0 = false;
     p.irq_seq = 0;
     p.irq_status_latched = 0;
     p.io_wait = {};
@@ -1357,7 +1495,20 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "IDENTIFY DEVICE failed idx", port_idx);
         PortStop(port_regs);
-        mm::FreeDmaCoherent(p.scratch_dma);
+        if (p.hba_owns_slot0)
+        {
+            // The engine never stopped: the HBA may still write the IDENTIFY
+            // buffer or received-FIS area. Leak the page rather than recycle it.
+            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "scratch page leaked (engine stuck) idx",
+                               port_idx);
+        }
+        else
+        {
+            mm::FreeDmaCoherent(p.scratch_dma);
+        }
+        p.scratch_dma = {};
+        p.scratch_phys = 0;
+        p.scratch_virt = nullptr;
         return false;
     }
 
@@ -1957,9 +2108,18 @@ bool ReattachPortLocked(Port& p)
         p.scratch_phys = p.scratch_dma.phys;
         p.scratch_virt = static_cast<u8*>(p.scratch_dma.virt);
     }
+    // AHCI 1.3.1 sec 3.3.1/3.3.3: PxCLB/PxFB may only be re-programmed (and
+    // the command list rewritten) once PxCMD.CR and FR read 0.
+    PortStop(p.regs);
+    if ((Reg(p.regs, kPortRegCmd) & (kCmdCr | kCmdFr)) != 0u)
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: command engine still running idx",
+                           port_idx);
+        return false;
+    }
+    p.hba_owns_slot0 = false;
     VolatileZero(p.scratch_virt, mm::kPageSize);
 
-    PortStop(p.regs);
     const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
     const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
     const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
@@ -2192,6 +2352,15 @@ Port* PanicPrimaryPort()
     return nullptr;
 }
 
+// Panic-write bounce page. The payload is copied in (exactly the bytes the
+// caller owns, zero-filled up to the sector boundary) so the HBA never reads
+// past the caller's object, and every PRDT entry describes one page-aligned,
+// physically contiguous page whatever the payload's own layout. Static BSS:
+// the panic path must not allocate, and VirtToPhys covers the kernel image.
+constexpr u32 kPanicBounceBytes = 4096u;
+static_assert(kPanicBounceBytes == mm::kPageSize, "panic bounce buffer is one page");
+alignas(4096) constinit u8 g_panic_bounce[kPanicBounceBytes] = {};
+
 u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reserved_first, u64 reserved_last)
 {
     AhciPanicWriteScope panic_scope;
@@ -2201,7 +2370,15 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     {
         return 0;
     }
-    if (bytes == nullptr || len == 0 || p.sector_size == 0u)
+    // Slot 0, the command table and the bounce page are shared with live I/O
+    // unless this is a real kernel panic (ring-3 crash minidumps run here on a
+    // live system): serialise on the port lock like every other command path.
+    OptionalPortLockScope port_guard(p.lock, !AhciPanicBypassLocks());
+    if (!__atomic_load_n(&p.online, __ATOMIC_ACQUIRE))
+    {
+        return 0;
+    }
+    if (bytes == nullptr || len == 0 || p.sector_size == 0u || p.sector_size > kPanicBounceBytes)
     {
         return 0;
     }
@@ -2210,7 +2387,17 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
         return 0;
     }
     const u32 ss = p.sector_size;
-    const u32 max_chunk_bytes = kMaxSectorsPerXfer * ss;
+    u32 sectors_per_cmd = kPanicBounceBytes / ss;
+    if (sectors_per_cmd > kMaxSectorsPerXfer)
+    {
+        sectors_per_cmd = kMaxSectorsPerXfer;
+    }
+    const u32 max_chunk_bytes = sectors_per_cmd * ss;
+    const mm::PhysAddr bounce_phys = mm::VirtToPhys(g_panic_bounce);
+    if (!AhciDmaAddrSupported(bounce_phys, kPanicBounceBytes, ControllerSupports64BitDma(p.ctrl_idx)))
+    {
+        return 0;
+    }
     u64 written = 0;
     u64 cur_lba = base_lba;
     while (written < len)
@@ -2226,15 +2413,17 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
         {
             break;
         }
-        const mm::PhysAddr buf_phys = mm::VirtToPhys(const_cast<u8*>(bytes + written));
         const u32 xfer_bytes = sectors * ss;
-        if (!AhciDmaAddrSupported(buf_phys, xfer_bytes, ControllerSupports64BitDma(p.ctrl_idx)))
+        for (u32 i = 0u; i < chunk_bytes; ++i)
         {
-            g_panic_last_bytes = written;
-            return written;
+            g_panic_bounce[i] = bytes[written + i];
         }
-        BuildCmd(p, kAtaCmdWriteDmaExt, cur_lba, static_cast<u16>(sectors), buf_phys, xfer_bytes, /*dir_write=*/true,
-                 /*ioc=*/false);
+        for (u32 i = chunk_bytes; i < xfer_bytes; ++i)
+        {
+            g_panic_bounce[i] = 0;
+        }
+        BuildCmd(p, kAtaCmdWriteDmaExt, cur_lba, static_cast<u16>(sectors), bounce_phys, xfer_bytes,
+                 /*dir_write=*/true, /*ioc=*/false);
         if (!IssueSlot0(p, /*allow_irq=*/false))
         {
             g_panic_last_bytes = written;

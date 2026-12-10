@@ -2655,6 +2655,23 @@ if(NOT MSVC)
 endif()
 target_link_libraries(test_complex_apps_regression PRIVATE Threads::Threads)
 
+# Deep-pass L1 (security B-G1): SPIR-V vector/matrix counts and u64 composite
+# sizing (S1), recursive/forward/oversized type graphs + duplicate ids (S2),
+# per-owner shader-module kheap quota (S3), per-call OpKill flag (S25).
+add_host_test(spirv_type_bounds)
+target_compile_definitions(test_spirv_type_bounds PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_spirv_type_bounds
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_spirv_type_bounds PRIVATE Threads::Threads)
+
 # Broad Linux ABI loader, PIE / PT_INTERP / AT_PHDR inspection, SysV AMD64
 # initial stack layout, ForkUserFrame ABI offsets, and uname compatibility.
 add_host_test(linux_broad_abi)
@@ -4842,6 +4859,19 @@ if(NOT MSVC)
     target_compile_options(test_web_js_timers PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# js_dom.cpp host-object kind tags (D-S1: cross-kind `this` / arguments via
+# .call/.apply throw TypeError), uncapped collections and text (D-S20), and
+# wrapper identity past 256 nodes (D-S21).
+add_host_test(web_js_host_kind)
+target_sources(
+    test_web_js_host_kind
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_host_kind PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # COW fork ledger, page-cache core, vDSO vvar + generated vDSO ELF.
 add_host_test(mm_cow_pagecache_vdso)
 target_compile_definitions(test_mm_cow_pagecache_vdso PRIVATE DUETOS_HOST_TEST=1)
@@ -5170,3 +5200,109 @@ host_kernel_function_optional(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u3
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u64 DuetFsNodeGeneration" dfs_node_generation)
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsUnlinkPathTracked" dfs_unlink_path_tracked)
 host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsRenameTracked" dfs_rename_tracked)
+
+# Deep pass C-S2/C-S8 (NVMe): SubmitAndWait matches completions by CID/SQID,
+# discards stale CQEs, reclaims a timed-out command (Abort, else CC.EN=0
+# reset) before failing; DSM keeps its range page while the controller may
+# own it; the panic writer never persists bytes past the payload. Production
+# functions compiled verbatim against a fake controller.
+add_host_test(storage_nvme_cid_timeout_deep)
+target_compile_definitions(test_storage_nvme_cid_timeout_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool CompleteCqSlot" nvc_complete_cq_slot)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void ConsumeCqSlot" nvc_consume_cq_slot)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool CqeStatusOk" nvc_cqe_status_ok)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "CqeWait WaitForCqe" nvc_wait_for_cqe)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "u16 PostSqe" nvc_post_sqe)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool WaitControllerNotReady" nvc_wait_not_ready)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void QuiesceController" nvc_quiesce_controller)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void RecoverTimedOutCommand" nvc_recover_timed_out)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmePanicBypassLocks" nvc_panic_bypass)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool SubmitAndWait" nvc_submit_and_wait)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool SubmitDsmTrimInternal" nvc_dsm_trim)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void BuildPrp" nvc_build_prp)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIoBounded" nvc_do_io_bounded)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIo" nvc_do_io)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "u64 PanicWriteChunked" nvc_panic_write_chunked)
+
+# Deep pass C-S3/C-S8 (AHCI): IssueSlot0 runs AHCI 1.3.1 sec 6.2.2.1 recovery
+# (ST=0, CR=0, clear errors, COMRESET when needed) before failing, and the
+# panic writer DMAs only from a zero-padded bounce page. Production functions
+# compiled verbatim against a fake HBA.
+add_host_test(storage_ahci_slot0_recovery_deep)
+target_compile_definitions(test_storage_ahci_slot0_recovery_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPollMmio" asr_poll_mmio)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void ClearPortSerrRw1c" asr_clear_serr)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPortVanished" asr_port_vanished)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void VolatileZero" asr_volatile_zero)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool PortStart" asr_port_start)
+host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "Slot0Recovery Slot0RecoverLocked" asr_slot0_recover)
+host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void Slot0FailedLocked" asr_slot0_failed)
+host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPanicBypassLocks" asr_panic_bypass)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool IssueSlot0" asr_issue_slot0)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void BuildCmd" asr_build_cmd)
+host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "u64 PanicWriteChunked" asr_panic_write_chunked)
+
+# Deep-pass L3 (D-S3, D-S13, D-S7, B-S5 socket half): native socket handles
+# resolve only for their owning process, a process-exit sweep drops only the
+# exiting process's own reference, socket refs are generation-tagged, and DNS
+# answers are readable only through their query receipt (transaction + owner).
+# Real kernel/net/{socket,stack}.cpp under the hosted net shim.
+add_host_test(net_socket_ownership_deep)
+target_compile_definitions(test_net_socket_ownership_deep PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_net_socket_ownership_deep
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_socket_ownership_deep
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_socket_ownership_deep
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_net_socket_ownership_deep
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_net_socket_ownership_deep duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_net_socket_ownership_deep
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_socket_ownership_deep
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+# Deep-pass L3 (B-S5): SCM_RIGHTS in-flight descriptors are keyed by target
+# socket incarnation; enqueue after the target's close, or onto a recycled
+# slot, is refused. Header-only production queue.
+add_host_test(linux_scm_rights_generation_deep)
+
+# Deep-pass L3 (B-S6, B-S27): ftruncate on a memfd holds its fd reference
+# across the resize, and the memfd page count never wraps for sizes near
+# 2^64. Production functions compiled verbatim against recording fakes.
+add_host_test(linux_memfd_lifetime_deep)
+target_compile_definitions(test_linux_memfd_lifetime_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/syscall_fs_mut.cpp "i64 TryFtruncateMemfd" lmd_try_ftruncate_memfd)
+host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/extra_syscalls.cpp "bool MemfdPagesForSize" lmd_memfd_pages_for_size)

@@ -34,6 +34,7 @@
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/boot_safety_policy.h"
 #include "core/init.h"
 #include "core/panic.h"
@@ -94,6 +95,7 @@ constexpr u8 kAdminOpCreateSq = 0x01;
 constexpr u8 kAdminOpGetLogPage = 0x02;
 constexpr u8 kAdminOpCreateCq = 0x05;
 constexpr u8 kAdminOpIdentify = 0x06;
+constexpr u8 kAdminOpAbort = 0x08;
 constexpr u8 kAdminOpSetFeatures = 0x09;
 
 // NVM I/O opcodes.
@@ -231,6 +233,15 @@ struct Controller
     bool suspended_online;
     bool detached;
     bool pending_detach;
+    // Set by QuiesceController when a command timed out and could not be
+    // reclaimed with Abort, or the controller reported a fatal status: the
+    // controller was disabled so it no longer owns any DMA buffer, and every
+    // SubmitAndWait is refused until ReattachController re-initialises the
+    // queues. dma_quiesce_failed: neither CSTS.RDY=0 nor clearing PCI bus
+    // mastering could be confirmed, so the controller may still own the
+    // staging buffer, PRP list and queue pages; they are leaked, never freed.
+    bool faulted;
+    bool dma_quiesce_failed;
     // Wave 23 capabilities, quirks, CMB, and SMART telemetry snapshot.
     NvmeControllerCaps id_caps;
     NvmeCmbInfo cmb;
@@ -484,12 +495,22 @@ struct PanicWriteScope
     ~PanicWriteScope() { g_panic_write_active = false; }
 };
 
+// The panic writers set g_panic_write_active. Queue/staging locks are bypassed
+// only when that happens inside a real kernel panic (arch::PanicInProgress():
+// the panic CPU NMI-halts the others, which may have died holding a lock). A
+// ring-3 crash minidump runs the same writers on a live system, so then every
+// CPU, the writer included, keeps taking the locks like normal I/O.
+bool NvmePanicBypassLocks()
+{
+    return __atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress();
+}
+
 struct QueueSubmitScope
 {
     sched::Mutex* m;
     bool held;
 
-    explicit QueueSubmitScope(sched::Mutex& mu) : m(&mu), held(!g_panic_write_active)
+    explicit QueueSubmitScope(sched::Mutex& mu) : m(&mu), held(!NvmePanicBypassLocks())
     {
         if (held)
             sched::MutexLock(m);
@@ -503,16 +524,11 @@ struct QueueSubmitScope
     QueueSubmitScope& operator=(const QueueSubmitScope&) = delete;
 };
 
-bool CompleteCqSlot(Controller& ctrl, Queue& q, u32 head, u32 dw3, const SqEntry& entry, u32* out_cmd_specific)
+// Hand the CQE at `head` back to the controller: advance cq_head, flip the
+// expected phase on wrap, and ring the CQ head doorbell. The caller holds
+// q.lock (or runs in panic mode) and has already read every CQE field it needs.
+void ConsumeCqSlot(Controller& ctrl, Queue& q, u32 head)
 {
-    const u32 cmd_specific = q.cq[head].cmd_specific;
-    if (out_cmd_specific != nullptr)
-    {
-        *out_cmd_specific = cmd_specific;
-    }
-    const u32 status_full = (dw3 >> 17u) & 0x7FFFu;
-    const u32 sc = status_full & 0xFFu;
-    const u32 sct = (status_full >> 8u) & 0x7u;
     const u32 new_head = (head + 1u) % q.entries;
     __atomic_store_n(&q.cq_head, new_head, __ATOMIC_RELEASE);
     if (new_head == 0u)
@@ -523,32 +539,172 @@ bool CompleteCqSlot(Controller& ctrl, Queue& q, u32 head, u32 dw3, const SqEntry
     // Ensure CQE fields are fully read before returning the slot to the controller.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     *CqHeadDoorbell(ctrl, q.id) = new_head;
-    if (status_full != 0u)
-    {
-        const u8 op = static_cast<u8>(entry.cdw0 & 0xFFu);
-        const bool is_admin = (q.id == 0u);
-        core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "command failed", "sct", static_cast<u64>(sct),
-                             "sc", static_cast<u64>(sc));
-        core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  status", "name",
-                            NvmeStatusName(static_cast<u8>(sct), static_cast<u8>(sc)));
-        core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  opcode", "name",
-                            NvmeOpcodeName(is_admin ? 0 : 1, op));
-        return false;
-    }
-    return true;
 }
 
-bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_specific = nullptr)
+// Decode the status field (DW3 bits 31:17) of a matched CQE. Logs and returns
+// false for any non-zero status.
+bool CqeStatusOk(const Queue& q, u32 dw3, const SqEntry& entry)
 {
-    QueueSubmitScope guard(q.lock);
-
-    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0u || ctrl.mmio == nullptr ||
-        (q.id != 0u && !__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE)))
+    const u32 status_full = (dw3 >> 17u) & 0x7FFFu;
+    if (status_full == 0u)
     {
-        return false;
+        return true;
     }
+    const u32 sc = status_full & 0xFFu;
+    const u32 sct = (status_full >> 8u) & 0x7u;
+    const u8 op = static_cast<u8>(entry.cdw0 & 0xFFu);
+    const bool is_admin = (q.id == 0u);
+    core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "command failed", "sct", static_cast<u64>(sct), "sc",
+                         static_cast<u64>(sc));
+    core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  status", "name",
+                        NvmeStatusName(static_cast<u8>(sct), static_cast<u8>(sc)));
+    core::LogWithString(core::LogLevel::Error, "drivers/nvme", "  opcode", "name",
+                        NvmeOpcodeName(is_admin ? 0 : 1, op));
+    return false;
+}
 
-    const u16 cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+enum class CqeWait : u8
+{
+    Matched,  // the CQE for the command was consumed; the out values are valid
+    Gone,     // CSTS read all-ones or CFS; the controller was marked gone
+    TimedOut, // no CQE for the command within the budget
+};
+
+// Wait on `q` for the completion of the command whose identifier is `cid`.
+// NVMe base spec 2.0 sec 4.6: a CQE names its command by CID (DW3 bits 15:0)
+// and submission queue (DW2 bits 31:16); its position in the CQ means
+// nothing. A phase-valid CQE for any other command (the late completion of a
+// command that already timed out, or a device bug) is consumed so the queue
+// keeps moving, logged, and never reported as this command's result. A
+// controller that posts more than q.entries such CQEs in one wait is treated
+// as timed out. Caller holds q.lock (or runs in panic mode).
+CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_dw3, u32* out_cmd_specific)
+{
+    const bool have_hpet = HpetOnline();
+    const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0u;
+    u64 pause_iters = 0u;
+    u32 stale = 0u;
+
+    for (;;)
+    {
+        // FL-04(a): full memory barrier BEFORE reading CQ phase dword.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const u32 head = q.cq_head;
+        const u32 dw3 = q.cq[head].cid_phase_status;
+        if (((dw3 >> 16u) & 0x1u) == q.expected_phase)
+        {
+            const u32 dw2 = q.cq[head].sqhd_sqid;
+            const u32 cmd_specific = q.cq[head].cmd_specific;
+            ConsumeCqSlot(ctrl, q, head);
+            if ((dw3 & 0xFFFFu) == cid && (dw2 >> 16u) == q.id)
+            {
+                *out_dw3 = dw3;
+                *out_cmd_specific = cmd_specific;
+                return CqeWait::Matched;
+            }
+            core::LogWith2Values(core::LogLevel::Warn, "drivers/nvme", "stale CQE discarded (CID/SQID mismatch)",
+                                 "cqe_cid", static_cast<u64>(dw3 & 0xFFFFu), "want_cid", static_cast<u64>(cid));
+            if (++stale > q.entries)
+            {
+                core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "stale CQE flood; treating as timeout",
+                                   static_cast<u64>(stale));
+                return CqeWait::TimedOut;
+            }
+            continue;
+        }
+
+        const u32 csts = Reg32(ctrl, kRegCsts);
+        if (NvmeCstsGone(csts))
+        {
+            NvmeMarkGone(ctrl, csts);
+            return CqeWait::Gone;
+        }
+
+        bool budget_expired = false;
+        if (have_hpet)
+        {
+            budget_expired = HpetDeadlinePassed(deadline);
+        }
+        else if (++pause_iters >= kFallbackPauseBudget)
+        {
+            budget_expired = true;
+        }
+
+        if (budget_expired)
+        {
+            // FL-04(b): ONE final fenced CQ phase recheck after deadline expiry
+            // before failing, so a host scheduling stall right after the DMA
+            // completion landed is not reported as a timeout. A phase-valid CQE
+            // goes back through the CID match at the top of the loop.
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const u32 final_dw3 = q.cq[q.cq_head].cid_phase_status;
+            if (NvmeCompletionCheckAfterDeadline(/*deadline_passed=*/true, final_dw3, q.expected_phase) ==
+                NvmeDeadlineOutcome::CompletedOnRecheck)
+            {
+                continue;
+            }
+            if (have_hpet)
+            {
+                core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "completion timed out (ms)", budget_ms);
+            }
+            else
+            {
+                core::Log(core::LogLevel::Error, "drivers/nvme", "completion timed out (no HPET)");
+            }
+            return CqeWait::TimedOut;
+        }
+
+        // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
+        // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
+        // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
+        if (ctrl.irq_vector != 0u && q.id != 0u && !g_panic_write_active)
+        {
+            u64 observed_seq = 0u;
+            bool ready_now = false;
+            {
+                sync::SpinLockGuard irq_guard(ctrl.cq_irq_lock);
+                observed_seq = __atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                const u32 dw3_locked = q.cq[q.cq_head].cid_phase_status;
+                if (((dw3_locked >> 16u) & 0x1u) == q.expected_phase)
+                {
+                    ready_now = true;
+                }
+            }
+            if (ready_now)
+            {
+                continue;
+            }
+            duetos::arch::Cli();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            const u32 dw3_recheck = q.cq[q.cq_head].cid_phase_status;
+            const bool seq_changed = (__atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
+            if (((dw3_recheck >> 16u) & 0x1u) == q.expected_phase || seq_changed)
+            {
+                duetos::arch::Sti();
+                continue;
+            }
+            duetos::sched::WaitQueueBlockTimeout(&ctrl.cq_wait, /*ticks=*/1);
+            duetos::arch::Sti();
+        }
+        else
+        {
+            CpuPause();
+        }
+    }
+}
+
+// Copy `entry` into the next SQ slot under a fresh command identifier and ring
+// the SQ tail doorbell. Returns the CID. CID FFFFh is skipped: the Error
+// Information log uses it to mean "no command". Caller holds q.lock (or runs in
+// panic mode).
+u16 PostSqe(Controller& ctrl, Queue& q, SqEntry& entry)
+{
+    u16 cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+    if (cid == 0xFFFFu)
+    {
+        cid = static_cast<u16>(__atomic_fetch_add(&ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+    }
     entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16u);
 
     const u32 tail = q.sq_tail;
@@ -573,105 +729,182 @@ bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_speci
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     asm volatile("sfence" ::: "memory");
     *SqTailDoorbell(ctrl, q.id) = new_tail;
+    return cid;
+}
 
+// Poll CSTS for RDY=0 after CC.EN was cleared. Unlike WaitReady this does not
+// give up on CSTS.CFS: a controller in fatal status still has to drop RDY
+// before it is guaranteed to have stopped touching host memory. Returns true
+// once RDY=0 or CSTS reads all-ones (the function no longer decodes MMIO),
+// false if the CAP.TO budget expires with RDY still set.
+bool WaitControllerNotReady(Controller& ctrl)
+{
     const bool have_hpet = HpetOnline();
-    // FL-04(c): honor silicon CAP.TO on bare metal; scale safely under TCG.
     const u64 budget_ms = NvmeEvaluateTimeoutBudget(ctrl.cap_to_ms, arch::IsEmulator());
     const u64 deadline = have_hpet ? HpetDeadlineMs(budget_ms) : 0u;
-    const u32 head = q.cq_head;
-    volatile CqEntry& cq_slot = q.cq[head];
     u64 pause_iters = 0u;
-
     for (;;)
     {
-        // FL-04(a): full memory barrier BEFORE reading CQ phase dword.
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        const u32 dw3 = cq_slot.cid_phase_status;
-        const u32 phase = (dw3 >> 16u) & 0x1u;
-        if (phase == q.expected_phase)
-        {
-            return CompleteCqSlot(ctrl, q, head, dw3, entry, out_cmd_specific);
-        }
-
         const u32 csts = Reg32(ctrl, kRegCsts);
-        if (NvmeCstsGone(csts))
+        if (csts == kMmioGone || (csts & kCstsReady) == 0u)
         {
-            NvmeMarkGone(ctrl, csts);
-            return false;
+            return true;
         }
+        const bool expired = have_hpet ? HpetDeadlinePassed(deadline) : (++pause_iters >= kFallbackPauseBudget);
+        if (expired)
+        {
+            const u32 final_csts = Reg32(ctrl, kRegCsts);
+            return final_csts == kMmioGone || (final_csts & kCstsReady) == 0u;
+        }
+        CpuPause();
+    }
+}
 
-        bool budget_expired = false;
-        if (have_hpet)
+// Reclaim every command the controller still owns by disabling it (CC.EN 1->0;
+// NVMe base spec 2.0 sec 3.7.2: a controller reset aborts all outstanding
+// commands and deletes the I/O queues) and waiting for CSTS.RDY=0. If RDY does
+// not drop, PCI Command.BME is cleared so the function cannot master memory
+// any more. Only if neither can be confirmed is dma_quiesce_failed set; the
+// DMA pages are then leaked rather than freed or reused. Marks the controller
+// faulted and offline: SubmitAndWait refuses everything until the hotplug /
+// health poll has detached it and ReattachController re-initialised it.
+// Idempotent. Caller holds the lock of the queue that faulted (or runs in panic
+// mode); touches only registers, PCI config space and atomics.
+void QuiesceController(Controller& ctrl, const char* why)
+{
+    if (__atomic_exchange_n(&ctrl.faulted, true, __ATOMIC_SEQ_CST))
+    {
+        return;
+    }
+    if (__atomic_exchange_n(&ctrl.online, false, __ATOMIC_SEQ_CST))
+    {
+        __atomic_store_n(&ctrl.pending_detach, true, __ATOMIC_RELEASE);
+    }
+    u32 csts = kMmioGone;
+    bool quiesced = true;
+    if (ctrl.mmio != nullptr)
+    {
+        csts = Reg32(ctrl, kRegCsts);
+        if (csts != kMmioGone)
         {
-            budget_expired = HpetDeadlinePassed(deadline);
-        }
-        else if (++pause_iters >= kFallbackPauseBudget)
-        {
-            budget_expired = true;
-        }
-
-        if (budget_expired)
-        {
-            // FL-04(b): perform ONE final lock-safe CQ slot phase recheck after
-            // deadline expiry before logging timeout and failing. Prevents false
-            // timeouts when host OS scheduling stalls the guest right after DMA
-            // completion lands in RAM.
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const u32 final_dw3 = cq_slot.cid_phase_status;
-            if (NvmeCompletionCheckAfterDeadline(/*deadline_passed=*/true, final_dw3, q.expected_phase) ==
-                NvmeDeadlineOutcome::CompletedOnRecheck)
-            {
-                return CompleteCqSlot(ctrl, q, head, final_dw3, entry, out_cmd_specific);
-            }
-            if (have_hpet)
-            {
-                core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "completion timed out (ms)", budget_ms);
-            }
-            else
-            {
-                core::Log(core::LogLevel::Error, "drivers/nvme", "completion timed out (no HPET)");
-            }
-            return false;
-        }
-
-        // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
-        // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
-        // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
-        if (ctrl.irq_vector != 0u && q.id != 0u && !g_panic_write_active)
-        {
-            u64 observed_seq = 0u;
-            bool ready_now = false;
-            {
-                sync::SpinLockGuard irq_guard(ctrl.cq_irq_lock);
-                observed_seq = __atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE);
-                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                const u32 dw3_locked = cq_slot.cid_phase_status;
-                if (((dw3_locked >> 16u) & 0x1u) == q.expected_phase)
-                {
-                    ready_now = true;
-                }
-            }
-            if (ready_now)
-            {
-                continue;
-            }
-            duetos::arch::Cli();
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const u32 dw3_recheck = cq_slot.cid_phase_status;
-            const bool seq_changed = (__atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
-            if (((dw3_recheck >> 16u) & 0x1u) == q.expected_phase || seq_changed)
-            {
-                duetos::arch::Sti();
-                continue;
-            }
-            duetos::sched::WaitQueueBlockTimeout(&ctrl.cq_wait, /*ticks=*/1);
-            duetos::arch::Sti();
-        }
-        else
-        {
-            CpuPause();
+            Reg32(ctrl, kRegCc) = Reg32(ctrl, kRegCc) & ~kCcEnable;
+            quiesced = WaitControllerNotReady(ctrl);
         }
     }
+    if (!quiesced && ctrl.has_pci_addr && !NvmePanicBypassLocks())
+    {
+        const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>((cmd_status & 0xFFFFu) & ~static_cast<u32>(kPciCmdBusMaster));
+            pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(cmd));
+            quiesced = true;
+        }
+    }
+    if (!quiesced)
+    {
+        __atomic_store_n(&ctrl.dma_quiesce_failed, true, __ATOMIC_RELEASE);
+        core::LogWithString(core::LogLevel::Error, "drivers/nvme",
+                            "controller did not quiesce; its DMA pages are leaked, never reused", "why", why);
+    }
+    core::LogWithString(core::LogLevel::Warn, "drivers/nvme", "controller disabled after a command fault; offline",
+                        "why", why);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::StorageError,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, ctrl.index, csts, 0, "drv.nvme");
+}
+
+// A command on `q` timed out. It still owns its SQ slot and every buffer its
+// PRPs (or a DSM range list) describe, and the controller may complete it, and
+// DMA, at any later time. Reclaim it before SubmitAndWait reports failure:
+//   1. I/O queue, outside a real kernel panic: Abort (admin opcode 08h, CDW10 = SQID |
+//      CID << 16; NVMe base spec 2.0 sec 5.1). If the Abort succeeds with
+//      DW0 bit 0 clear, the target command owes a CQE ("Command Abort
+//      Requested" or its normal status); wait for it and consume it. The queue
+//      is then consistent and the buffers are free again.
+//   2. Anything else (admin queue, real kernel panic, Abort failed, refused or timed
+//      out, or the aborted command never completed): QuiesceController.
+// Caller holds q.lock; the Abort takes admin.lock, which follows io.lock in
+// the driver's lock order (it is never issued for an admin-queue timeout).
+void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms)
+{
+    if (q.id != 0u && !NvmePanicBypassLocks())
+    {
+        bool aborted = false;
+        {
+            QueueSubmitScope admin_guard(ctrl.admin.lock);
+            if (!__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) && ctrl.admin.sq != nullptr &&
+                ctrl.admin.cq != nullptr && ctrl.admin.entries != 0u)
+            {
+                SqEntry abort_cmd{};
+                abort_cmd.cdw0 = kAdminOpAbort;
+                abort_cmd.cdw10 = (q.id & 0xFFFFu) | (static_cast<u32>(cid) << 16u);
+                const u16 abort_cid = PostSqe(ctrl, ctrl.admin, abort_cmd);
+                u32 abort_dw3 = 0u;
+                u32 abort_dw0 = 0u;
+                if (WaitForCqe(ctrl, ctrl.admin, abort_cid, budget_ms, &abort_dw3, &abort_dw0) == CqeWait::Matched)
+                {
+                    aborted = CqeStatusOk(ctrl.admin, abort_dw3, abort_cmd) && (abort_dw0 & 0x1u) == 0u;
+                    core::LogWith2Values(core::LogLevel::Warn, "drivers/nvme", "Abort for timed-out command", "cid",
+                                         static_cast<u64>(cid), "dw0", static_cast<u64>(abort_dw0));
+                }
+            }
+        }
+        if (aborted)
+        {
+            u32 dw3 = 0u;
+            u32 cmd_specific = 0u;
+            if (WaitForCqe(ctrl, q, cid, budget_ms, &dw3, &cmd_specific) == CqeWait::Matched)
+            {
+                core::LogWith2Values(core::LogLevel::Warn, "drivers/nvme", "timed-out command reclaimed after Abort",
+                                     "cid", static_cast<u64>(cid), "status", static_cast<u64>((dw3 >> 17u) & 0x7FFFu));
+                return;
+            }
+        }
+    }
+    QuiesceController(ctrl, (q.id == 0u) ? "admin-command-timeout" : "io-command-timeout");
+}
+
+// Submit one command on `q` and wait for its own completion. Returns true iff
+// the controller completed that command (matched by CID) with status 0. On
+// false the command no longer owns any buffer: it completed with an error, was
+// reclaimed with Abort, or the controller was quiesced (ctrl.faulted). The one
+// exception is ctrl.dma_quiesce_failed, which callers that free a per-command
+// DMA page must check (see SubmitDsmTrimInternal).
+bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_specific = nullptr)
+{
+    QueueSubmitScope guard(q.lock);
+
+    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0u || ctrl.mmio == nullptr ||
+        __atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) ||
+        (q.id != 0u && !__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE)))
+    {
+        return false;
+    }
+
+    const u16 cid = PostSqe(ctrl, q, entry);
+
+    // FL-04(c): honor silicon CAP.TO on bare metal; scale safely under TCG.
+    const u64 budget_ms = NvmeEvaluateTimeoutBudget(ctrl.cap_to_ms, arch::IsEmulator());
+    u32 dw3 = 0u;
+    u32 cmd_specific = 0u;
+    const CqeWait r = WaitForCqe(ctrl, q, cid, budget_ms, &dw3, &cmd_specific);
+    if (r == CqeWait::Matched)
+    {
+        if (out_cmd_specific != nullptr)
+        {
+            *out_cmd_specific = cmd_specific;
+        }
+        return CqeStatusOk(q, dw3, entry);
+    }
+    if (r == CqeWait::Gone)
+    {
+        // All-ones CSTS (surprise removal) or CFS: disable the controller so
+        // a fatal-status controller stops any DMA the command still owes.
+        QuiesceController(ctrl, "fatal-status");
+        return false;
+    }
+    RecoverTimedOutCommand(ctrl, q, cid, budget_ms);
+    return false;
 }
 
 // --- PCI discovery + controller enable --------------------------------------
@@ -1185,14 +1418,20 @@ bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out
     return true;
 }
 
-i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
+// Transfer `count` sectors through the controller's staging buffer. Only
+// `user_bytes` bytes of `user_buf` are touched (1 <= user_bytes <= count * ss):
+// a write copies them and zero-fills the rest of the last sector, a read copies
+// out only that many. The panic writers pass a payload whose tail is not
+// sector-sized and must never read past it.
+i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf,
+                    u64 user_bytes)
 {
     if (write && !NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return -1;
     }
     NvmeIoFlightScope flight;
-    if (count == 0u)
+    if (count == 0u || user_bytes == 0u)
     {
         return -1;
     }
@@ -1227,6 +1466,10 @@ i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba,
 
     auto* bytes = static_cast<u8*>(user_buf);
     const u64 total_bytes = static_cast<u64>(count) * ss;
+    if (user_bytes > total_bytes)
+    {
+        return -1;
+    }
 
     QueueSubmitScope staging_guard(ctrl.staging_lock);
     if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.io_buf_virt == nullptr ||
@@ -1237,8 +1480,10 @@ i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba,
 
     if (write)
     {
-        for (u64 i = 0; i < total_bytes; ++i)
+        for (u64 i = 0; i < user_bytes; ++i)
             ctrl.io_buf_virt[i] = bytes[i];
+        for (u64 i = user_bytes; i < total_bytes; ++i)
+            ctrl.io_buf_virt[i] = 0;
     }
 
     u64 prp1 = 0;
@@ -1261,10 +1506,16 @@ i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba,
 
     if (!write)
     {
-        for (u64 i = 0; i < total_bytes; ++i)
+        for (u64 i = 0; i < user_bytes; ++i)
             bytes[i] = ctrl.io_buf_virt[i];
     }
     return 0;
+}
+
+i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
+{
+    return NvmeDoIoBounded(ctrl, ns, write, lba, count, user_buf,
+                           static_cast<u64>(count) * static_cast<u64>(ns.sector_size));
 }
 
 i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)
@@ -1369,6 +1620,14 @@ bool SubmitDsmTrimInternal(Controller& ctrl, const NvmeNamespaceDesc& ns, const 
     e.cdw11 = dsm_cmd.cdw11;
 
     const bool ok = SubmitAndWait(ctrl, ctrl.io, e);
+    // A failed command has been reclaimed (completed, aborted or controller
+    // quiesced) unless the quiesce could not be confirmed; then the controller
+    // may still read the range list, so the page is leaked, never recycled.
+    if (!ok && __atomic_load_n(&ctrl.dma_quiesce_failed, __ATOMIC_ACQUIRE))
+    {
+        KLOG_ERROR("drivers/nvme", "DSM range page leaked: controller DMA not quiesced");
+        return false;
+    }
     mm::FreeFrame(range_phys);
     return ok;
 }
@@ -1472,33 +1731,42 @@ bool RegisterAsBlockDevice(Controller& ctrl)
 
 void FreeControllerDmaResources(Controller& ctrl)
 {
-    if (ctrl.admin.sq_phys != 0)
+    // A controller whose quiesce could not be confirmed may still DMA into
+    // these pages: forget them (leak) instead of returning them to the allocator.
+    if (__atomic_load_n(&ctrl.dma_quiesce_failed, __ATOMIC_ACQUIRE))
     {
-        mm::FreeFrame(ctrl.admin.sq_phys);
+        KLOG_ERROR("drivers/nvme", "controller DMA not quiesced: queue/staging pages leaked");
     }
-    if (ctrl.admin.cq_phys != 0)
+    else
     {
-        mm::FreeFrame(ctrl.admin.cq_phys);
-    }
-    if (ctrl.io.sq_phys != 0)
-    {
-        mm::FreeFrame(ctrl.io.sq_phys);
-    }
-    if (ctrl.io.cq_phys != 0)
-    {
-        mm::FreeFrame(ctrl.io.cq_phys);
-    }
-    if (ctrl.io_buf_virt != nullptr)
-    {
-        const mm::PhysAddr stage_phys = mm::VirtToPhys(ctrl.io_buf_virt);
-        if (stage_phys != 0)
+        if (ctrl.admin.sq_phys != 0)
         {
-            mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+            mm::FreeFrame(ctrl.admin.sq_phys);
         }
-    }
-    if (ctrl.prp_list_phys != 0)
-    {
-        mm::FreeFrame(ctrl.prp_list_phys);
+        if (ctrl.admin.cq_phys != 0)
+        {
+            mm::FreeFrame(ctrl.admin.cq_phys);
+        }
+        if (ctrl.io.sq_phys != 0)
+        {
+            mm::FreeFrame(ctrl.io.sq_phys);
+        }
+        if (ctrl.io.cq_phys != 0)
+        {
+            mm::FreeFrame(ctrl.io.cq_phys);
+        }
+        if (ctrl.io_buf_virt != nullptr)
+        {
+            const mm::PhysAddr stage_phys = mm::VirtToPhys(ctrl.io_buf_virt);
+            if (stage_phys != 0)
+            {
+                mm::FreeContiguousFrames(stage_phys, kIoBufPages);
+            }
+        }
+        if (ctrl.prp_list_phys != 0)
+        {
+            mm::FreeFrame(ctrl.prp_list_phys);
+        }
     }
 
     auto reset_queue_fields = [](Queue& q)
@@ -1545,6 +1813,8 @@ bool BringUpController(const pci::Device& dev, u32 ctrl_idx)
     ctrl.ns_sector_count = 0;
     ctrl.ns_sector_size = 0;
     ctrl.ns_count = 0u;
+    __atomic_store_n(&ctrl.faulted, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl.dma_quiesce_failed, false, __ATOMIC_RELEASE);
     for (u32 i = 0u; i < kNvmeMaxNamespaces; ++i)
     {
         ctrl.namespaces[i] = NvmeNamespaceDesc{};
@@ -1789,26 +2059,27 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
         return 0;
     }
 
+    // Whole sectors per command, so the zero-filled tail of a short final
+    // chunk always fits in the staging buffer.
+    const u32 max_chunk_bytes = per_cmd_max_sectors * ss;
     while (written < len)
     {
         const u64 chunk_bytes_raw = len - written;
-        const u32 chunk_bytes = chunk_bytes_raw > per_cmd_bytes ? per_cmd_bytes : static_cast<u32>(chunk_bytes_raw);
+        const u32 chunk_bytes = chunk_bytes_raw > max_chunk_bytes ? max_chunk_bytes : static_cast<u32>(chunk_bytes_raw);
         const u32 sectors = (chunk_bytes + ss - 1u) / ss;
         if (sectors == 0u)
         {
             break;
         }
-        const u32 padded_bytes = sectors * ss;
         if (cur_lba + sectors > reserved_last)
         {
             break;
         }
-        for (u32 i = 0u; i < padded_bytes; ++i)
-        {
-            ctrl.io_buf_virt[i] = 0;
-        }
-        const i32 rc =
-            NvmeDoIo(ctrl, ctrl.namespaces[0], /*write=*/true, cur_lba, sectors, const_cast<u8*>(bytes + written));
+        // Copies exactly chunk_bytes from the payload into the staging buffer
+        // and zero-fills the rest of the last sector: nothing past `len` is
+        // read or written to the media.
+        const i32 rc = NvmeDoIoBounded(ctrl, ctrl.namespaces[0], /*write=*/true, cur_lba, sectors,
+                                       const_cast<u8*>(bytes + written), chunk_bytes);
         if (rc != 0)
         {
             g_panic_last_bytes = written;
@@ -1950,6 +2221,16 @@ bool ReattachController(Controller& ctrl)
                 return false;
             }
         }
+        // A controller quiesced after a command fault already has CC.EN=0 but
+        // may still report RDY=1; the queues below are only zeroed and reused
+        // once it has confirmed the reset (CSTS.RDY=0). That also ends the
+        // fault: commands are admitted again for the re-initialisation.
+        if ((Reg32(ctrl, kRegCsts) & kCstsReady) != 0u && !WaitControllerNotReady(ctrl))
+        {
+            return false;
+        }
+        __atomic_store_n(&ctrl.dma_quiesce_failed, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctrl.faulted, false, __ATOMIC_RELEASE);
 
         if (ctrl.admin.sq_phys == 0 || ctrl.admin.cq_phys == 0)
         {
