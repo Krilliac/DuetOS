@@ -66,3 +66,4 @@ QEMU run proves it), DEFERRED (needs hardware or a missing subsystem), RESOLVED
 | FL-52 | boot | flake: [klog-persist] pending queue full (2/22 rows; 256-line queue drained 1/s vs ~190 lines/s selftest burst) | OPEN | lane G |
 | FL-53 | boot | flake: nvme completion timed out 15000 ms under TCG matched qemu_timeout pattern (1/22 rows, boot itself passed 75/0) | NOTED | watch in CI |
 | FL-54 | fs | FAT32 open files broke on rename/unlink (EIO), truncate race could hit replacement file | FIXED | forward/orphan tables, slot-keyed truncate; Win32 share-delete semantics in lane G |
+| FL-55 | ci | fuzz-all: fuzz_fat32 link failed (Fat32TrackResetVolume added by FAT32 tracking; fuzz links read TUs only) | FIXED | host_shim/fat32_track_stub.cpp |

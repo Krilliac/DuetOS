@@ -166,7 +166,8 @@ $(BIN)/fuzz_gpt: fuzz_gpt.cpp $(FS)/gpt.cpp $(UTIL)/crc32.cpp | $(BIN)
 # FAT32 volume parser. Same read-only-disk shim as fuzz_gpt; the
 # probe spans fat32.cpp plus the lookup/dir/read companion TUs.
 $(BIN)/fuzz_fat32: fuzz_fat32.cpp $(FS)/fat32.cpp $(FS)/fat32_lookup.cpp \
-		$(FS)/fat32_dir.cpp $(FS)/fat32_read.cpp host_shim/fs_stubs.cpp | $(BIN)
+		$(FS)/fat32_dir.cpp $(FS)/fat32_read.cpp host_shim/fs_stubs.cpp \
+		host_shim/fat32_track_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # exFAT volume parser. Byte parsing is the no_std duetos_exfat
