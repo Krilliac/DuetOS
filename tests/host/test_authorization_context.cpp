@@ -9,6 +9,7 @@
 
 #include "host_test_helper.h"
 #include "proc/authorization_context.h"
+#include "proc/authorization_lease_probe.h"
 #include "proc/process.h"
 
 #include <array>
@@ -158,6 +159,111 @@ void ReleaseIfValid(AuthorizationContextKey& key)
     }
 }
 
+// Scripted monotonic clock: each read returns the current value, then adds the
+// next scripted step (the last step repeats). Models "time passes between two
+// samples" without a real timer.
+struct ScriptedClock
+{
+    u64 now;
+    std::vector<u64> steps;
+    std::size_t next = 0;
+
+    u64 operator()()
+    {
+        const u64 value = now;
+        if (!steps.empty())
+        {
+            now += steps[next < steps.size() ? next : steps.size() - 1];
+            ++next;
+        }
+        return value;
+    }
+};
+
+// The cap-gate boot self-test grants a 1 ms lease and watches it expire. Under
+// QEMU/TCG on a loaded host the vCPU can stall between the probe sampling the
+// clock and the grant sampling it again, so the grant sees an expired deadline
+// ("cap-gate: lazy-expiry lease setup failed"). Drive the real
+// AuthorizationGrantLease the way ProcessCapsGrantLease does (clock sampled,
+// then the service called) through the probe helper.
+void LeaseProbeSurvivesClockStalls()
+{
+    constexpr u64 kWindowNs = 1'000'000; // the self-test's 1 ms window
+    const CapSet net{Bit(kCapNet)};
+
+    // 1. First attempt stalls 1.5 ms between probe and grant: the probe must
+    //    retry with a wider window and end up holding a live lease.
+    {
+        AuthorizationContextKey key = kInvalidAuthorizationContextKey;
+        EXPECT_TRUE(AuthorizationCreateTrusted(CapSetEmpty(), net, 100, &key));
+        ScriptedClock clock{1'000'000'000, {1'500'000, 1'500'000, 10, 10}};
+        auto grant = [&](u64 deadline_ns, u64 generation)
+        { return AuthorizationGrantLease(key, kCapNet, clock(), deadline_ns, generation); };
+        const AuthorizationLeaseProbeResult probe =
+            AuthorizationGrantShortLease(clock, grant, kWindowNs, 8, /*first_generation=*/0x100);
+        EXPECT_TRUE(probe.granted);
+        EXPECT_FALSE(probe.clock_failed);
+        EXPECT_TRUE(probe.attempts >= 2U);
+        EXPECT_TRUE(AuthorizationHas(key, kCapNet, probe.deadline_ns - 1));
+        EXPECT_TRUE(AuthorizationWaitPastDeadline(clock, probe.deadline_ns, 1000));
+        EXPECT_FALSE(AuthorizationHas(key, kCapNet, clock()));
+        EXPECT_FALSE(AuthorizationRevokeLease(key, kCapNet, probe.generation));
+        ReleaseIfValid(key);
+    }
+
+    // 2. A refusal that is not about time (bit outside the ceiling) is reported
+    //    after one attempt instead of being retried away.
+    {
+        AuthorizationContextKey key = kInvalidAuthorizationContextKey;
+        EXPECT_TRUE(AuthorizationCreateTrusted(CapSetEmpty(), net, 100, &key));
+        ScriptedClock clock{1'000'000'000, {10}};
+        auto grant = [&](u64 deadline_ns, u64 generation)
+        { return AuthorizationGrantLease(key, kCapFsRead, clock(), deadline_ns, generation); };
+        const AuthorizationLeaseProbeResult probe = AuthorizationGrantShortLease(clock, grant, kWindowNs, 8, 0x200);
+        EXPECT_FALSE(probe.granted);
+        EXPECT_FALSE(probe.clock_failed);
+        EXPECT_EQ(probe.attempts, 1U);
+        ReleaseIfValid(key);
+    }
+
+    // 3. An unavailable clock fails closed without issuing a grant.
+    {
+        u32 grants = 0;
+        auto zero_clock = [] { return u64{0}; };
+        auto grant = [&](u64, u64)
+        {
+            ++grants;
+            return true;
+        };
+        const AuthorizationLeaseProbeResult probe = AuthorizationGrantShortLease(zero_clock, grant, kWindowNs, 8, 1);
+        EXPECT_FALSE(probe.granted);
+        EXPECT_TRUE(probe.clock_failed);
+        EXPECT_EQ(grants, 0U);
+    }
+
+    // 4. A clock that always outruns the window gives up after max_attempts.
+    {
+        AuthorizationContextKey key = kInvalidAuthorizationContextKey;
+        EXPECT_TRUE(AuthorizationCreateTrusted(CapSetEmpty(), net, 100, &key));
+        ScriptedClock clock{1'000'000'000, {1ULL << 40}};
+        auto grant = [&](u64 deadline_ns, u64 generation)
+        { return AuthorizationGrantLease(key, kCapNet, clock(), deadline_ns, generation); };
+        const AuthorizationLeaseProbeResult probe = AuthorizationGrantShortLease(clock, grant, kWindowNs, 4, 0x300);
+        EXPECT_FALSE(probe.granted);
+        EXPECT_EQ(probe.attempts, 4U);
+        ReleaseIfValid(key);
+    }
+
+    // 5. Waiting for expiry is bounded by a stalled clock, not by total reads:
+    //    a 1 ns/read clock needs 4M reads to pass a 4 ms deadline.
+    {
+        ScriptedClock slow{1'000, {1}};
+        EXPECT_TRUE(AuthorizationWaitPastDeadline(slow, 1'000 + 4'000'000, 1000));
+        ScriptedClock stuck{1'000, {0}};
+        EXPECT_FALSE(AuthorizationWaitPastDeadline(stuck, 2'000, 1000));
+    }
+}
+
 bool SnapshotAuthorityIsCanonical(const AuthorizationContextSnapshot& snapshot)
 {
     const u64 known = CapSetTrusted().bits;
@@ -172,6 +278,7 @@ bool SnapshotAuthorityIsCanonical(const AuthorizationContextSnapshot& snapshot)
 int main()
 {
     EXPECT_TRUE(AuthorizationSelfTest());
+    LeaseProbeSurvivesClockStalls();
     EXPECT_FALSE(AuthorizationContextKeyIsValid(kInvalidAuthorizationContextKey));
     EXPECT_TRUE(AuthorizationContextKeyIsValid(AuthorizationContextKey{0, 1}));
     EXPECT_FALSE(AuthorizationContextKeyIsValid(AuthorizationContextKey{0, 0}));
