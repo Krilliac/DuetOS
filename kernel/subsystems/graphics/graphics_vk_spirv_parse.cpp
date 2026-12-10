@@ -150,14 +150,24 @@ u32 StringWordCount(const u32* words, u32 max_words)
     return 0;
 }
 
-void RegisterId(Program* p, u32 id, IdKind kind, u32 table_index)
+// Record the kind + table index for a result id. SPIR-V requires
+// every result id to be defined exactly once; a second definition
+// would let `id_to_index` name a slot in a *different* table than
+// the one the later passes index (e.g. a constant index up to
+// kMaxConstants used against `types[kMaxTypes]`), so it rejects the
+// module. Out-of-range ids are ignored, as before (callers that care
+// range-check them first).
+bool RegisterId(Program* p, u32 id, IdKind kind, u32 table_index)
 {
     if (id == 0 || id >= kMaxIds)
-        return;
+        return true;
+    if (p->id_kinds[id] != IdKind::None)
+        return false;
     p->id_kinds[id] = kind;
     p->id_to_index[id] = table_index;
     if (id + 1u > p->id_bound)
         p->id_bound = id + 1u;
+    return true;
 }
 
 // Round byte size up to 4-byte alignment for storage placement.
@@ -166,15 +176,38 @@ u32 AlignUp4(u32 n)
     return (n + 3u) & ~3u;
 }
 
+// Type-graph bounds. BuildTypesAndConstants only accepts composite type
+// operands that name a type declared earlier in the module, so the type
+// graph is a DAG. These caps also bound the work of every recursive walk
+// over it (here and in the executor's ComponentCount / TypeByteSize):
+//   - kMaxTypeDepth: longest composite nesting chain (stack depth).
+//   - kMaxTypeWalk: node count of an unmemoised walk from one type (a
+//     struct of 16 copies of a struct of 16 copies ... is a DAG, but an
+//     unmemoised walk over it is exponential).
+// Any byte size above kMaxTypeBytes saturates to the 0xFFFFFFFF "too
+// large" sentinel the Array arm already used.
+constexpr u32 kMaxTypeDepth = 16;
+constexpr u32 kMaxTypeWalk = 4096;
+constexpr u64 kMaxTypeBytes = 0x00FFFFFFull;
+constexpr u32 kTypeSizeTooLarge = 0xFFFFFFFFu;
+
+u32 SaturateTypeBytes(u64 n)
+{
+    return (n > kMaxTypeBytes) ? kTypeSizeTooLarge : static_cast<u32>(n);
+}
+
 // Resolve a type's byte size. Called after the type has been
 // fully built (composite types depend on prior types being
-// sized).
-u32 ComputeByteSize(Program* p, u32 type_id);
-
-u32 ComputeByteSize(Program* p, u32 type_id)
+// sized). All arithmetic is u64 and saturates to kTypeSizeTooLarge,
+// so a hostile vector/array/struct cannot wrap a u32 size. The depth
+// guard is belt-and-braces: BuildTypesAndConstants already rejects
+// cycles and nesting deeper than kMaxTypeDepth.
+u32 ComputeByteSize(Program* p, u32 type_id, u32 depth = 0)
 {
     if (type_id == 0 || type_id >= kMaxIds || p->id_kinds[type_id] != IdKind::Type)
         return 0;
+    if (depth > kMaxTypeDepth)
+        return kTypeSizeTooLarge;
     TypeRecord& t = p->types[p->id_to_index[type_id]];
     if (t.byte_size != 0)
         return t.byte_size;
@@ -188,19 +221,18 @@ u32 ComputeByteSize(Program* p, u32 type_id)
         break;
     case TypeKind::Int:
     case TypeKind::Float:
-        t.byte_size = (t.width + 7u) / 8u;
-        if (t.byte_size < 4u)
-            t.byte_size = 4u;
+    {
+        const u64 b = (static_cast<u64>(t.width) + 7u) / 8u;
+        t.byte_size = SaturateTypeBytes((b < 4u) ? 4u : b);
         break;
+    }
     case TypeKind::Vector:
-        t.byte_size = ComputeByteSize(p, t.component_id) * t.component_count;
-        break;
     case TypeKind::Matrix:
     {
-        // Column-major: each column is a vector of `component_count` rows;
-        // `component_id` is the column-vector type. Matrix size = column_count * column_size.
-        const u32 col_size = ComputeByteSize(p, t.component_id);
-        t.byte_size = col_size * t.component_count;
+        // Matrix is column-major: `component_id` is the column-vector type and
+        // `component_count` the column count, so size = column_count * column_size.
+        const u64 elem = ComputeByteSize(p, t.component_id, depth + 1u);
+        t.byte_size = SaturateTypeBytes(elem * static_cast<u64>(t.component_count));
         break;
     }
     case TypeKind::Array:
@@ -210,34 +242,23 @@ u32 ComputeByteSize(Program* p, u32 type_id)
             t.byte_size = 0;
             break;
         }
-        const u32 elem_size = (t.array_stride != 0) ? t.array_stride : ComputeByteSize(p, t.component_id);
-        if (elem_size == 0xFFFFFFFFu)
-        {
-            t.byte_size = 0xFFFFFFFFu;
-            break;
-        }
-        const u64 total = static_cast<u64>(elem_size) * static_cast<u64>(t.component_count);
-        if (total > 0x00FFFFFFull)
-        {
-            t.byte_size = 0xFFFFFFFFu;
-            break;
-        }
-        t.byte_size = static_cast<u32>(total);
+        const u32 elem_size = (t.array_stride != 0) ? t.array_stride : ComputeByteSize(p, t.component_id, depth + 1u);
+        t.byte_size = SaturateTypeBytes(static_cast<u64>(elem_size) * static_cast<u64>(t.component_count));
         break;
     }
     case TypeKind::Struct:
     {
-        u32 sz = 0;
+        u64 sz = 0;
         for (u32 i = 0; i < t.member_count; ++i)
         {
-            const u32 ms = ComputeByteSize(p, t.members[i]);
-            const u32 effective = (t.member_offsets[i] != 0) ? t.member_offsets[i] + ms : sz + ms;
+            const u64 ms = ComputeByteSize(p, t.members[i], depth + 1u);
+            const u64 effective = (t.member_offsets[i] != 0) ? t.member_offsets[i] + ms : sz + ms;
             if (effective > sz)
                 sz = effective;
             else
                 sz += ms;
         }
-        t.byte_size = AlignUp4(sz);
+        t.byte_size = SaturateTypeBytes((sz + 3u) & ~3ull);
         break;
     }
     case TypeKind::Pointer:
@@ -364,7 +385,8 @@ bool FirstPassScan(Program* p)
         case kOpTypeSampledImage:
             if (wc < 2 || next_type_idx >= kMaxTypes || p->words[i + 1] == 0 || p->words[i + 1] >= kMaxIds)
                 return false;
-            RegisterId(p, p->words[i + 1], IdKind::Type, next_type_idx++);
+            if (!RegisterId(p, p->words[i + 1], IdKind::Type, next_type_idx++))
+                return false;
             break;
         case kOpConstantTrue:
         case kOpConstantFalse:
@@ -373,32 +395,38 @@ bool FirstPassScan(Program* p)
         case kOpConstantNull:
             if (wc < 3 || next_const_idx >= kMaxConstants || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
-            RegisterId(p, p->words[i + 2], IdKind::Constant, next_const_idx++);
+            if (!RegisterId(p, p->words[i + 2], IdKind::Constant, next_const_idx++))
+                return false;
             break;
         case kOpVariable:
             if (wc < 4 || next_var_idx >= kMaxVariables || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
-            RegisterId(p, p->words[i + 2], IdKind::Variable, next_var_idx++);
+            if (!RegisterId(p, p->words[i + 2], IdKind::Variable, next_var_idx++))
+                return false;
             break;
         case kOpFunction:
             if (wc < 3 || next_func_idx >= kMaxFunctions || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
-            RegisterId(p, p->words[i + 2], IdKind::Function, next_func_idx++);
+            if (!RegisterId(p, p->words[i + 2], IdKind::Function, next_func_idx++))
+                return false;
             break;
         case kOpFunctionParameter:
             if (wc < 3)
                 return false;
-            RegisterId(p, p->words[i + 2], IdKind::Param, 0);
+            if (!RegisterId(p, p->words[i + 2], IdKind::Param, 0))
+                return false;
             break;
         case kOpLabel:
             if (wc < 2)
                 return false;
-            RegisterId(p, p->words[i + 1], IdKind::Label, 0);
+            if (!RegisterId(p, p->words[i + 1], IdKind::Label, 0))
+                return false;
             break;
         case kOpExtInstImport:
             if (wc < 3)
                 return false;
-            RegisterId(p, p->words[i + 1], IdKind::ExtInst, 0);
+            if (!RegisterId(p, p->words[i + 1], IdKind::ExtInst, 0))
+                return false;
             if (StringEqualsC(&p->words[i + 2], wc - 2, "GLSL.std.450"))
                 p->ext_inst_glsl_id = p->words[i + 1];
             break;
@@ -414,8 +442,69 @@ bool FirstPassScan(Program* p)
     return true;
 }
 
+// A composite type's operand must name a type declared earlier in the
+// stream. FirstPassScan hands out type-table indices in stream order, so
+// "declared earlier" is "smaller index": this rejects self references
+// (index == cur_index) and forward references (index > cur_index), which
+// keeps the type graph a DAG and every recursive walk over it finite.
+// SPIR-V only permits forward type references through OpTypeForwardPointer,
+// which this parser does not accept. Pointer pointees stay unchecked: no
+// size / component-count walk follows a Pointer.
+bool IsEarlierType(const Program* p, u32 id, u32 cur_index)
+{
+    return id != 0 && id < kMaxIds && p->id_kinds[id] == IdKind::Type && p->id_to_index[id] < cur_index;
+}
+
+TypeKind KindOfType(const Program* p, u32 id)
+{
+    return p->types[p->id_to_index[id]].kind;
+}
+
+// Record the nesting depth and unmemoised walk size of the composite at
+// type index `idx` (operands already accepted by IsEarlierType) and enforce
+// kMaxTypeDepth / kMaxTypeWalk. Entries for non-composite types stay 0 and
+// count as 1 (a leaf: no walk recurses past a scalar, Pointer, Image, ...).
+bool RecordTypeShape(const Program* p, u32 idx, u8* depth, u16* walk)
+{
+    const TypeRecord& t = p->types[idx];
+    u32 d = 1;
+    u32 w = 1;
+    const auto child = [&](u32 child_id)
+    {
+        const u32 c = p->id_to_index[child_id];
+        const u32 cd = (depth[c] != 0) ? depth[c] : 1u;
+        const u32 cw = (walk[c] != 0) ? walk[c] : 1u;
+        if (cd + 1u > d)
+            d = cd + 1u;
+        w += cw;
+    };
+    if (t.kind == TypeKind::Struct)
+    {
+        for (u32 m = 0; m < t.member_count; ++m)
+        {
+            child(t.members[m]);
+            if (w > kMaxTypeWalk)
+                return false;
+        }
+    }
+    else
+    {
+        child(t.component_id);
+    }
+    if (d > kMaxTypeDepth || w > kMaxTypeWalk)
+        return false;
+    depth[idx] = static_cast<u8>(d);
+    walk[idx] = static_cast<u16>(w);
+    return true;
+}
+
 bool BuildTypesAndConstants(Program* p)
 {
+    // Per-type nesting depth / walk size for RecordTypeShape, indexed like
+    // `p->types` (768 bytes of stack; FirstPassScan bounds indices).
+    u8 type_depth[kMaxTypes] = {};
+    u16 type_walk[kMaxTypes] = {};
+    static_assert(kMaxTypeDepth <= 0xFFu && kMaxTypeWalk <= 0xFFFFu, "shape tables are u8 / u16");
     u32 i = 5;
     while (i < p->word_count)
     {
@@ -460,27 +549,48 @@ bool BuildTypesAndConstants(Program* p)
         {
             if (wc < 4)
                 return false;
-            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            const u32 idx = p->id_to_index[p->words[i + 1]];
+            TypeRecord& t = p->types[idx];
             t.kind = TypeKind::Vector;
             t.component_id = p->words[i + 2];
             t.component_count = p->words[i + 3];
+            // Vulkan SPIR-V vectors have 2..4 components (8 and 16 need the
+            // Kernel-only Vector16 capability) of an earlier scalar type. An
+            // unchecked count wraps the executor's u32 composite sizing.
+            if (t.component_count < 2u || t.component_count > 4u || !IsEarlierType(p, t.component_id, idx))
+                return false;
+            const TypeKind ck = KindOfType(p, t.component_id);
+            if (ck != TypeKind::Bool && ck != TypeKind::Int && ck != TypeKind::Float)
+                return false;
+            if (!RecordTypeShape(p, idx, type_depth, type_walk))
+                return false;
             break;
         }
         case kOpTypeMatrix:
         {
             if (wc < 4)
                 return false;
-            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            const u32 idx = p->id_to_index[p->words[i + 1]];
+            TypeRecord& t = p->types[idx];
             t.kind = TypeKind::Matrix;
             t.component_id = p->words[i + 2];
             t.component_count = p->words[i + 3];
+            // 2..4 columns, each an earlier float vector (SPIR-V OpTypeMatrix).
+            if (t.component_count < 2u || t.component_count > 4u || !IsEarlierType(p, t.component_id, idx))
+                return false;
+            const TypeRecord& col = p->types[p->id_to_index[t.component_id]];
+            if (col.kind != TypeKind::Vector || KindOfType(p, col.component_id) != TypeKind::Float)
+                return false;
+            if (!RecordTypeShape(p, idx, type_depth, type_walk))
+                return false;
             break;
         }
         case kOpTypeArray:
         {
             if (wc < 4)
                 return false;
-            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            const u32 idx = p->id_to_index[p->words[i + 1]];
+            TypeRecord& t = p->types[idx];
             t.kind = TypeKind::Array;
             t.is_runtime_array = false;
             t.component_id = p->words[i + 2];
@@ -492,30 +602,42 @@ bool BuildTypesAndConstants(Program* p)
             if (c.components[0].bits == 0u)
                 return false;
             t.component_count = c.components[0].bits;
+            if (!IsEarlierType(p, t.component_id, idx) || !RecordTypeShape(p, idx, type_depth, type_walk))
+                return false;
             break;
         }
         case kOpTypeRuntimeArray:
         {
             if (wc < 3)
                 return false;
-            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            const u32 idx = p->id_to_index[p->words[i + 1]];
+            TypeRecord& t = p->types[idx];
             t.kind = TypeKind::Array;
             t.is_runtime_array = true;
             t.component_id = p->words[i + 2];
             t.component_count = 0; // runtime-sized; bounds checked against descriptor_data_size
+            if (!IsEarlierType(p, t.component_id, idx) || !RecordTypeShape(p, idx, type_depth, type_walk))
+                return false;
             break;
         }
         case kOpTypeStruct:
         {
-            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            const u32 idx = p->id_to_index[p->words[i + 1]];
+            TypeRecord& t = p->types[idx];
             t.kind = TypeKind::Struct;
             t.member_count = wc - 2;
             if (t.member_count > 16)
                 t.member_count = 16;
             for (u32 m = 0; m < t.member_count; ++m)
+            {
                 t.members[m] = p->words[i + 2 + m];
+                if (!IsEarlierType(p, t.members[m], idx))
+                    return false;
+            }
             for (u32 m = 0; m < 16; ++m)
                 t.member_builtins[m] = 0xFFFFFFFFu;
+            if (!RecordTypeShape(p, idx, type_depth, type_walk))
+                return false;
             break;
         }
         case kOpTypePointer:

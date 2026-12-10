@@ -230,6 +230,11 @@ struct ShaderRecord
     // pass the v1 parser, in which case the rasterizer falls
     // back to the fixed-function path.
     spirv::Program* spirv_program;
+    // Kernel-heap bytes this module holds (code_copy + spirv_program),
+    // charged to the slot's owner pid until the record is freed. The
+    // per-process / global shader quotas in VkCreateShaderModule sum it
+    // over live g_shader_pool slots.
+    u64 charged_bytes;
     u32 replay_pins;
     u32 pipeline_pins;
     bool pending_destroy;
@@ -1111,3 +1116,17 @@ u32 ImageClearPixelsCount();
 bool LeakCheckHandlePools();
 
 } // namespace duetos::subsystems::graphics::internal
+
+namespace duetos::subsystems::graphics::spirv
+{
+
+/// Execute the named entry point exactly like `ExecuteEntryPoint` and
+/// report through `out_killed` whether this invocation hit `OpKill`
+/// (fragment discard). The flag is per call, so concurrent shader runs on
+/// other CPUs, or a task that preempts this one, cannot change it. Writes
+/// false on entry; `out_killed` may be null. Defined in
+/// graphics_vk_spirv_exec.cpp. Thread affinity: any; `prog` must not be
+/// executed concurrently by another caller (it holds per-run I/O heaps).
+bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_killed);
+
+} // namespace duetos::subsystems::graphics::spirv
