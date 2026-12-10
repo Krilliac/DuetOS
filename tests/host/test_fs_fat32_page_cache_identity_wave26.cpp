@@ -26,6 +26,7 @@
 #include "mm/page_cache.h"
 #include "mm/page_cache_core.h"
 #include "mm/page_ref.h"
+#include "proc/linux_ofd_pool.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
@@ -51,6 +52,24 @@ struct RamDisk
 };
 RamDisk g_disk;
 std::recursive_mutex g_fat32_mutex;
+// Outermost-hold depth of the FAT32 guard (changed only with the mutex held)
+// and a one-shot hook run at every outermost hold boundary (just before an
+// outermost acquire, just after an outermost release): lets a test put
+// another task's operation exactly between two guard holds of one call.
+int g_fat32_depth = 0;
+void (*g_outer_boundary_hook)() = nullptr;
+
+void RunOuterBoundaryHook()
+{
+    if (g_outer_boundary_hook == nullptr)
+        return;
+    void (*hook)() = g_outer_boundary_hook;
+    g_outer_boundary_hook = nullptr;
+    hook();
+}
+// Leaf-spinlock acquisitions (the Win32 hold registry's lock): marks when a
+// share-mode check has run.
+unsigned long g_spin_acquires = 0;
 
 struct FrameWorld
 {
@@ -143,6 +162,7 @@ namespace duetos::sync
 IrqFlags SpinLockAcquire(SpinLock&)
 {
     g_spin_backing.lock();
+    ++g_spin_acquires;
     return IrqFlags{};
 }
 void SpinLockRelease(SpinLock&, IrqFlags)
@@ -207,14 +227,23 @@ namespace duetos::fs::fat32::internal
 {
 u8 g_scratch[4096] = {};
 
+// Host tests drive FAT32 from one thread, so the depth read before locking
+// is this thread's own.
 Fat32Guard::Fat32Guard() : owns_(true)
 {
+    if (g_fat32_depth == 0)
+        RunOuterBoundaryHook();
     g_fat32_mutex.lock();
+    ++g_fat32_depth;
 }
 Fat32Guard::~Fat32Guard()
 {
-    if (owns_)
-        g_fat32_mutex.unlock();
+    if (!owns_)
+        return;
+    const bool outermost = --g_fat32_depth == 0;
+    g_fat32_mutex.unlock();
+    if (outermost)
+        RunOuterBoundaryHook();
 }
 void VZero(void* p, u64 n)
 {
@@ -257,6 +286,17 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
     return LeU32(g_scratch + byte_off % v.bytes_per_sector) & 0x0FFFFFFFu;
 }
 } // namespace duetos::fs::fat32::internal
+
+// The kernel's FAT32 volume registry (fat32.cpp) is not linked here; the OFD
+// release funnel resolves its volume index through this one.
+const duetos::fs::fat32::Volume* g_registered_volume = nullptr;
+namespace duetos::fs::fat32
+{
+const Volume* Fat32Volume(u32 index)
+{
+    return index == 0 ? g_registered_volume : nullptr;
+}
+} // namespace duetos::fs::fat32
 
 #include "../../kernel/mm/page_cache.cpp"
 
@@ -350,6 +390,41 @@ bool CreateFilled(const fat32::Volume& v, const char* path, u8 fill, u64 len)
 {
     std::vector<u8> buf(len, fill);
     return fat32::Fat32CreateAtPath(&v, path, buf.data(), len) >= 0;
+}
+
+// Free data clusters per FAT copy 0 (one-sector clusters, see MakeVolume).
+u32 FreeClusters(const fat32::Volume& v)
+{
+    const u32 data_clusters = v.total_sectors - v.data_start_sector;
+    const std::size_t fat = static_cast<std::size_t>(v.reserved_sectors) * kSectorBytes;
+    u32 n = 0;
+    for (u32 c = 2; c < data_clusters + 2; ++c)
+    {
+        const u8* e = &g_disk.bytes[fat + static_cast<std::size_t>(c) * 4];
+        const u32 val = static_cast<u32>(e[0]) | (static_cast<u32>(e[1]) << 8) | (static_cast<u32>(e[2]) << 16) |
+                        (static_cast<u32>(e[3]) << 24);
+        n += (val & 0x0FFFFFFFu) == 0 ? 1u : 0u;
+    }
+    return n;
+}
+
+// First byte of the file incarnation (`pos`, `gen`) or -1 if it is gone.
+int ByteAtSlot(const fat32::Volume& v, u64 pos, u64 gen, u64 off)
+{
+    fat32::DirEntry live{};
+    if (!fat32::Fat32EntryAtSlot(&v, pos, gen, &live))
+        return -1;
+    u8 b = 0;
+    return fat32::Fat32ReadAt(&v, &live, off, &b, 1) == 1 ? b : -1;
+}
+
+int ByteAtPath(const fat32::Volume& v, const char* path, u64 off)
+{
+    fat32::DirEntry e{};
+    if (!fat32::Fat32LookupPath(&v, path, &e))
+        return -1;
+    u8 b = 0;
+    return fat32::Fat32ReadAt(&v, &e, off, &b, 1) == 1 ? b : -1;
 }
 
 // Truncate-to-0 frees the chain; another file then gets the same cluster.
@@ -926,6 +1001,470 @@ void TestWin32HoldRegistryBounded()
     EXPECT_FALSE(win32fs::Win32Fat32HeldByHandle(0x1000, 77));
 }
 
+// ---------------------------------------------------------------------------
+// Fix lane H.
+// ---------------------------------------------------------------------------
+
+// Linux open file descriptions as FAT32 holders, through the kernel's OFD
+// pool primitives (proc/linux_ofd_pool.h) on a test-owned pool.
+namespace ofdpool = duetos::core::linux_ofd;
+using Proc = duetos::core::Process;
+constexpr u32 kTestOfdCap = 8;
+ofdpool::OpenFileDescription g_test_ofds[kTestOfdCap] = {};
+duetos::sync::SpinLock g_test_ofd_lock{};
+
+bool TestOfdProbe(u64 pos, u64 gen)
+{
+    duetos::sync::SpinLockGuard guard(g_test_ofd_lock);
+    return ofdpool::OfdReferencesFat32IdentityLocked(g_test_ofds, kTestOfdCap, pos, gen);
+}
+
+// open(2): a fresh description of `e` on backing `backing`, volume 0.
+u16 TestOpenDescription(const fat32::DirEntry& e, u8 backing)
+{
+    Proc::LinuxFd fd{};
+    fd.state = 2;
+    fd.vfs_backing = backing;
+    fd.vfs_volume = 0;
+    fd.first_cluster = e.first_cluster;
+    fd.size = e.size_bytes;
+    fd.vfs_object = e.slot_pos;
+    fd.vfs_generation = e.slot_gen;
+    duetos::sync::SpinLockGuard guard(g_test_ofd_lock);
+    return ofdpool::OfdAllocLocked(g_test_ofds, kTestOfdCap, 0, 0, fd.flags, fd.first_cluster, fd.size, fd.vfs_object,
+                                   fd.vfs_generation, ofdpool::Fat32VolumeTag(fd));
+}
+
+// A process opens a file, unlinks it, writes it (growing the orphan), and
+// exits WITHOUT close(): its fd table is torn down, every descriptor dropping
+// its description reference through the release funnel (the path exit,
+// close-on-exec, LinuxFdClose and dup2 displacement all take). The chain must
+// be freed once the last reference is gone. Before the fix only close(2) of
+// fd >= 3 reaped, so the chain stayed allocated until some unrelated close /
+// unlink / rename on the volume.
+void TestProcessExitWithoutCloseFreesUnlinkedChain()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestOfdProbe));
+    // Clusters 2..6: root dir + E + three free.
+    fat32::Volume v = MakeVolume(5);
+    g_registered_volume = &v;
+    EXPECT_TRUE(CreateFilled(v, "/E.BIN", 'E', kSectorBytes));
+    fat32::DirEntry e{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/E.BIN", &e));
+    const u16 d = TestOpenDescription(e, Proc::kLinuxFdBackingFat32);
+    EXPECT_TRUE(d != 0);
+    {
+        duetos::sync::SpinLockGuard guard(g_test_ofd_lock);
+        EXPECT_TRUE(ofdpool::OfdRetainLocked(g_test_ofds, kTestOfdCap, d)); // dup(fd): two fds, one description
+    }
+    EXPECT_EQ(FreeClusters(v), 3u);
+
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/E.BIN"));
+    EXPECT_EQ(ByteAtSlot(v, e.slot_pos, e.slot_gen, 0), 'E');
+    std::vector<u8> more(kSectorBytes, 'W');
+    EXPECT_EQ(fat32::Fat32AppendAtSlot(&v, e.slot_pos, e.slot_gen, more.data(), more.size()),
+              static_cast<i64>(kSectorBytes));
+    EXPECT_EQ(ByteAtSlot(v, e.slot_pos, e.slot_gen, kSectorBytes), 'W');
+    EXPECT_EQ(FreeClusters(v), 2u);
+
+    // Exit: the first descriptor goes; the dup still holds the file.
+    ofdpool::OfdReleaseAndReap(g_test_ofds, kTestOfdCap, g_test_ofd_lock, d);
+    EXPECT_EQ(ByteAtSlot(v, e.slot_pos, e.slot_gen, 0), 'E');
+    EXPECT_EQ(FreeClusters(v), 2u);
+    // The last one: both clusters of the orphan are free again, no later
+    // close / unlink / rename needed.
+    ofdpool::OfdReleaseAndReap(g_test_ofds, kTestOfdCap, g_test_ofd_lock, d);
+    EXPECT_EQ(ByteAtSlot(v, e.slot_pos, e.slot_gen, 0), -1);
+    EXPECT_EQ(FreeClusters(v), 4u);
+    g_registered_volume = nullptr;
+}
+
+// Only FAT32 descriptions hold FAT32 files: a description of another backing
+// whose object id / generation happen to equal a FAT32 identity (NTFS MFT
+// reference, DuetFS node, ...) must not keep an unlinked FAT32 file alive.
+void TestNonFat32DescriptionDoesNotHoldFat32File()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestOfdProbe));
+    fat32::Volume v = MakeVolume(4);
+    g_registered_volume = &v;
+    EXPECT_TRUE(CreateFilled(v, "/N.BIN", 'N', kSectorBytes));
+    fat32::DirEntry e{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/N.BIN", &e));
+    const u16 d = TestOpenDescription(e, Proc::kLinuxFdBackingNtfs);
+    EXPECT_TRUE(d != 0);
+    EXPECT_FALSE(TestOfdProbe(e.slot_pos, e.slot_gen));
+    const u32 free_before = FreeClusters(v);
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/N.BIN"));
+    EXPECT_EQ(ByteAtSlot(v, e.slot_pos, e.slot_gen, 0), -1);
+    EXPECT_EQ(FreeClusters(v), free_before + 1);
+    ofdpool::OfdReleaseAndReap(g_test_ofds, kTestOfdCap, g_test_ofd_lock, d);
+    g_registered_volume = nullptr;
+}
+
+// Writable unmount frees the chains of unlinked files whose last holder went
+// away without a reap point since; a still-referenced one is left alone. A
+// fresh mount drops leftover rows without freeing anything (they would name
+// another volume's clusters).
+void TestUnmountFreesUnreferencedOrphanChains()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestHeldProbe));
+    // Clusters 2..7: root dir + A + B(2) + two free.
+    fat32::Volume v = MakeVolume(6);
+    EXPECT_TRUE(CreateFilled(v, "/A.BIN", 'A', kSectorBytes));
+    EXPECT_TRUE(CreateFilled(v, "/B.BIN", 'B', 2 * kSectorBytes));
+    fat32::DirEntry a{};
+    fat32::DirEntry b{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/A.BIN", &a));
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/B.BIN", &b));
+    g_held = {{a.slot_pos, a.slot_gen}, {b.slot_pos, b.slot_gen}};
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/A.BIN"));
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/B.BIN"));
+    EXPECT_EQ(FreeClusters(v), 2u);
+    // B's holder goes away; nothing reaps before the unmount.
+    g_held = {{a.slot_pos, a.slot_gen}};
+    {
+        fat32::internal::Fat32VolumeGuard guard(&v);
+        fat32::internal::Fat32SlotGenerationReset(&v, /*unmount=*/true);
+    }
+    EXPECT_EQ(FreeClusters(v), 4u); // B's two clusters; A (still open) is not freed
+    g_held.clear();
+
+    // Clusters 2..4: root dir + C + one free.
+    fat32::Volume w = MakeVolume(3);
+    EXPECT_TRUE(CreateFilled(w, "/C.BIN", 'C', kSectorBytes));
+    fat32::DirEntry c{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&w, "/C.BIN", &c));
+    g_held = {{c.slot_pos, c.slot_gen}};
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&w, "/C.BIN"));
+    g_held.clear();
+    {
+        fat32::internal::Fat32VolumeGuard guard(&w);
+        fat32::internal::Fat32SlotGenerationReset(&w, /*unmount=*/false);
+    }
+    EXPECT_EQ(FreeClusters(w), 1u);
+    EXPECT_EQ(ByteAtSlot(w, c.slot_pos, c.slot_gen, 0), -1); // row dropped
+    fat32::Fat32ReapUnreferenced(&w);
+    EXPECT_EQ(FreeClusters(w), 1u);
+}
+
+// Fat32WriteInPlace TOCTOU: a handle's DirEntry snapshot is taken under an
+// earlier guard hold. Another holder truncates the file to 0 and another file
+// reuses the freed cluster; the handle's in-place write must never land in
+// that other file. Once the file regrows, the same snapshot writes the file's
+// live chain.
+void TestWriteInPlaceNeverWritesAReusedChain()
+{
+    // Clusters 2..4: root dir + F + H (full).
+    fat32::Volume v = MakeVolume(3);
+    EXPECT_TRUE(CreateFilled(v, "/F.BIN", 'F', kSectorBytes));
+    EXPECT_TRUE(CreateFilled(v, "/H.BIN", 'H', kSectorBytes));
+    fat32::DirEntry stale{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/F.BIN", &stale));
+
+    EXPECT_EQ(fat32::Fat32TruncateAtSlot(&v, stale.slot_pos, stale.slot_gen, 0), 0);
+    EXPECT_TRUE(CreateFilled(v, "/G.BIN", 'G', kSectorBytes));
+    fat32::DirEntry g{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/G.BIN", &g));
+    EXPECT_EQ(g.first_cluster, stale.first_cluster); // F's old cluster
+
+    EXPECT_EQ(fat32::Fat32WriteInPlace(&v, &stale, 0, "XX", 2), -1);
+    EXPECT_EQ(ByteAtPath(v, "/G.BIN", 0), 'G');
+    EXPECT_EQ(ByteAtPath(v, "/G.BIN", 1), 'G');
+
+    // F regrows through the other holder onto H's freed cluster.
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/H.BIN"));
+    std::vector<u8> regrow(kSectorBytes, 'f');
+    EXPECT_EQ(fat32::Fat32AppendAtSlot(&v, stale.slot_pos, stale.slot_gen, regrow.data(), regrow.size()),
+              static_cast<i64>(kSectorBytes));
+    EXPECT_EQ(fat32::Fat32WriteInPlace(&v, &stale, 0, "XX", 2), 2);
+    EXPECT_EQ(ByteAtSlot(v, stale.slot_pos, stale.slot_gen, 0), 'X');
+    EXPECT_EQ(ByteAtSlot(v, stale.slot_pos, stale.slot_gen, 2), 'f');
+    EXPECT_EQ(ByteAtPath(v, "/G.BIN", 0), 'G');
+}
+
+// M5: orphan table overflow. Every unlinked-while-open file past the table's
+// capacity is deleted outright: its chain goes back to the pool (no chain is
+// ever kept without a row), its holders fail closed, and the rows that did
+// fit are reaped normally.
+void TestOrphanTableOverflowFreesChain()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestHeldProbe));
+    constexpr u32 kFiles = 17; // orphan table holds 16
+    fat32::Volume v = MakeVolume(40);
+    std::vector<fat32::DirEntry> files(kFiles);
+    char name[16];
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        std::snprintf(name, sizeof(name), "/O%02u.BIN", i);
+        EXPECT_TRUE(CreateFilled(v, name, static_cast<u8>('a' + i), kSectorBytes));
+        EXPECT_TRUE(fat32::Fat32LookupPath(&v, name, &files[i]));
+    }
+    g_held.clear();
+    for (const auto& f : files)
+        g_held.emplace_back(f.slot_pos, f.slot_gen);
+    const u32 free_created = FreeClusters(v);
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        std::snprintf(name, sizeof(name), "/O%02u.BIN", i);
+        EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, name));
+    }
+    for (u32 i = 0; i + 1 < kFiles; ++i)
+        EXPECT_EQ(ByteAtSlot(v, files[i].slot_pos, files[i].slot_gen, 0), static_cast<int>('a' + i));
+    EXPECT_EQ(ByteAtSlot(v, files[kFiles - 1].slot_pos, files[kFiles - 1].slot_gen, 0), -1);
+    EXPECT_EQ(FreeClusters(v), free_created + 1);
+
+    g_held.clear();
+    fat32::Fat32ReapUnreferenced(&v);
+    for (const auto& f : files)
+        EXPECT_EQ(ByteAtSlot(v, f.slot_pos, f.slot_gen, 0), -1);
+    EXPECT_EQ(FreeClusters(v), free_created + kFiles);
+}
+
+// M5: an orphan-table overflow also gives back the forward row of the file
+// it deleted outright, so a later rename of another open file can still be
+// followed.
+void TestOrphanOverflowReleasesForwardRow()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestHeldProbe));
+    constexpr u32 kRows = 16; // both tables
+    fat32::Volume v = MakeVolume(80);
+    char a[16];
+    char b[16];
+    g_held.clear();
+    for (u32 i = 0; i < kRows; ++i)
+    {
+        std::snprintf(a, sizeof(a), "/O%02u.BIN", i);
+        EXPECT_TRUE(CreateFilled(v, a, 'o', kSectorBytes));
+        fat32::DirEntry e{};
+        EXPECT_TRUE(fat32::Fat32LookupPath(&v, a, &e));
+        g_held.emplace_back(e.slot_pos, e.slot_gen);
+        EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, a)); // orphan table: full
+    }
+    std::vector<fat32::DirEntry> moved(kRows);
+    for (u32 i = 0; i < kRows; ++i)
+    {
+        std::snprintf(a, sizeof(a), "/F%02u.BIN", i);
+        std::snprintf(b, sizeof(b), "/G%02u.BIN", i);
+        EXPECT_TRUE(CreateFilled(v, a, 'f', kSectorBytes));
+        EXPECT_TRUE(fat32::Fat32LookupPath(&v, a, &moved[i]));
+        g_held.emplace_back(moved[i].slot_pos, moved[i].slot_gen);
+        EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, a, b)); // forward table: full
+    }
+    // Unlinking a renamed open file overflows the orphan table: it goes
+    // outright (its holder fails closed) and its forward row is released.
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/G15.BIN"));
+    EXPECT_EQ(ByteAtSlot(v, moved[kRows - 1].slot_pos, moved[kRows - 1].slot_gen, 0), -1);
+    // So the next renamed open file is still followed.
+    EXPECT_TRUE(CreateFilled(v, "/P.BIN", 'p', kSectorBytes));
+    fat32::DirEntry pe{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/P.BIN", &pe));
+    g_held.emplace_back(pe.slot_pos, pe.slot_gen);
+    EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, "/P.BIN", "/Q.BIN"));
+    EXPECT_EQ(ByteAtSlot(v, pe.slot_pos, pe.slot_gen, 0), 'p');
+
+    g_held.clear();
+    fat32::Fat32ReapUnreferenced(&v);
+    EXPECT_EQ(ByteAtSlot(v, pe.slot_pos, pe.slot_gen, 0), -1);
+    EXPECT_EQ(ByteAtSlot(v, moved[0].slot_pos, moved[0].slot_gen, 0), -1);
+}
+
+// M5: forward table overflow. A renamed open file past the forward table's
+// capacity is unreachable through its holder's old identity (fail closed),
+// its data stays intact under the new name, and the holder pins no chain:
+// unlinking the new name frees it at once.
+void TestForwardTableOverflowFailsClosed()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestHeldProbe));
+    constexpr u32 kFiles = 17; // forward table holds 16
+    fat32::Volume v = MakeVolume(48);
+    std::vector<fat32::DirEntry> files(kFiles);
+    char src[16];
+    char dst[16];
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        std::snprintf(src, sizeof(src), "/F%02u.BIN", i);
+        EXPECT_TRUE(CreateFilled(v, src, static_cast<u8>('a' + i), kSectorBytes));
+        EXPECT_TRUE(fat32::Fat32LookupPath(&v, src, &files[i]));
+    }
+    g_held.clear();
+    for (const auto& f : files)
+        g_held.emplace_back(f.slot_pos, f.slot_gen);
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        std::snprintf(src, sizeof(src), "/F%02u.BIN", i);
+        std::snprintf(dst, sizeof(dst), "/G%02u.BIN", i);
+        EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, src, dst));
+    }
+    for (u32 i = 0; i + 1 < kFiles; ++i)
+        EXPECT_EQ(ByteAtSlot(v, files[i].slot_pos, files[i].slot_gen, 0), static_cast<int>('a' + i));
+    const fat32::DirEntry& last = files[kFiles - 1];
+    EXPECT_EQ(ByteAtSlot(v, last.slot_pos, last.slot_gen, 0), -1);
+    EXPECT_EQ(ByteAtPath(v, "/G16.BIN", 0), static_cast<int>('a' + kFiles - 1));
+
+    const u32 free_before = FreeClusters(v);
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/G16.BIN"));
+    EXPECT_EQ(FreeClusters(v), free_before + 1);
+    EXPECT_EQ(ByteAtSlot(v, last.slot_pos, last.slot_gen, 0), -1);
+
+    g_held.clear();
+    fat32::Fat32ReapUnreferenced(&v);
+    EXPECT_EQ(ByteAtSlot(v, files[0].slot_pos, files[0].slot_gen, 0), -1);
+    EXPECT_EQ(ByteAtPath(v, "/G00.BIN", 0), 'a');
+    EXPECT_EQ(ByteAtPath(v, "/G15.BIN", 0), static_cast<int>('a' + 15));
+    EXPECT_EQ(FreeClusters(v), free_before + 1); // forwards never held chains
+}
+
+// M8: atomic save of a file another task has open. The editor renames the
+// old file aside, writes the new one, renames it into place and unlinks the
+// backup; then a second save replaces the file by rename-over. Every open fd
+// keeps reading the contents it opened, and the replaced chains are freed
+// when the fds go.
+void TestAtomicSaveKeepsOpenFileReadable()
+{
+    EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestHeldProbe));
+    fat32::Volume v = MakeVolume(16);
+    EXPECT_TRUE(CreateFilled(v, "/DOC.TXT", 'A', 600));
+    fat32::DirEntry first{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/DOC.TXT", &first));
+    g_held.assign(1, {first.slot_pos, first.slot_gen});
+
+    EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, "/DOC.TXT", "/DOC.BAK"));
+    EXPECT_TRUE(CreateFilled(v, "/DOC.TMP", 'B', 100));
+    EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, "/DOC.TMP", "/DOC.TXT"));
+    EXPECT_TRUE(fat32::Fat32DeleteAtPath(&v, "/DOC.BAK"));
+    fat32::DirEntry live{};
+    EXPECT_TRUE(fat32::Fat32EntryAtSlot(&v, first.slot_pos, first.slot_gen, &live));
+    EXPECT_EQ(live.size_bytes, 600u);
+    EXPECT_EQ(ByteAtSlot(v, first.slot_pos, first.slot_gen, 599), 'A');
+    EXPECT_EQ(ByteAtPath(v, "/DOC.TXT", 0), 'B');
+
+    fat32::DirEntry second{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/DOC.TXT", &second));
+    g_held.emplace_back(second.slot_pos, second.slot_gen);
+    EXPECT_TRUE(CreateFilled(v, "/DOC.NEW", 'C', 50));
+    EXPECT_TRUE(fat32::Fat32RenameAtPathOverwrite(&v, "/DOC.NEW", "/DOC.TXT"));
+    EXPECT_TRUE(fat32::Fat32EntryAtSlot(&v, second.slot_pos, second.slot_gen, &live));
+    EXPECT_EQ(live.size_bytes, 100u);
+    EXPECT_EQ(ByteAtSlot(v, second.slot_pos, second.slot_gen, 99), 'B');
+    EXPECT_EQ(ByteAtSlot(v, first.slot_pos, first.slot_gen, 0), 'A');
+    EXPECT_EQ(ByteAtPath(v, "/DOC.TXT", 0), 'C');
+
+    const u32 free_before = FreeClusters(v);
+    g_held.clear();
+    fat32::Fat32ReapUnreferenced(&v);
+    EXPECT_EQ(ByteAtSlot(v, first.slot_pos, first.slot_gen, 0), -1);
+    EXPECT_EQ(ByteAtSlot(v, second.slot_pos, second.slot_gen, 0), -1);
+    EXPECT_EQ(FreeClusters(v), free_before + 3); // 600 B (2 clusters) + 100 B
+}
+
+// M6: mixed share modes on one file. Closing the handle that lacks
+// FILE_SHARE_DELETE while a share-delete handle stays open lifts the
+// refusal: DeleteFile / MoveFile then succeed and the open handle keeps the
+// file.
+void TestWin32MixedShareModesOnOneFile()
+{
+    RegisterWin32Probe();
+    fat32::Volume v = MakeVolume(8);
+    EXPECT_TRUE(CreateFilled(v, "/S.BIN", 'S', kSectorBytes));
+    EXPECT_TRUE(CreateFilled(v, "/T.BIN", 'T', kSectorBytes));
+    fat32::DirEntry s{};
+    fat32::DirEntry t{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/S.BIN", &s));
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/T.BIN", &t));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(s.slot_pos, s.slot_gen, kShareReadWrite));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(s.slot_pos, s.slot_gen, kShareAll));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(t.slot_pos, t.slot_gen, kShareAll));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(t.slot_pos, t.slot_gen, kShareReadWrite));
+    EXPECT_TRUE(win32fs::Win32Fat32DeleteChecked(&v, "/S.BIN") == Win32Fat32MutateResult::SharingViolation);
+    EXPECT_TRUE(win32fs::Win32Fat32RenameChecked(&v, "/T.BIN", "/U.BIN") == Win32Fat32MutateResult::SharingViolation);
+
+    win32fs::Win32Fat32HoldRelease(s.slot_pos, s.slot_gen, kShareReadWrite);
+    win32fs::Win32Fat32HoldRelease(t.slot_pos, t.slot_gen, kShareReadWrite);
+    EXPECT_TRUE(win32fs::Win32Fat32DeleteShared(s.slot_pos, s.slot_gen));
+    EXPECT_TRUE(win32fs::Win32Fat32DeleteChecked(&v, "/S.BIN") == Win32Fat32MutateResult::Ok);
+    EXPECT_TRUE(win32fs::Win32Fat32RenameChecked(&v, "/T.BIN", "/U.BIN") == Win32Fat32MutateResult::Ok);
+    EXPECT_EQ(ByteAtPath(v, "/S.BIN", 0), -1);
+    EXPECT_EQ(ByteAtSlot(v, s.slot_pos, s.slot_gen, 0), 'S'); // orphan held by the share-delete handle
+    EXPECT_EQ(ByteAtSlot(v, t.slot_pos, t.slot_gen, 0), 'T'); // followed the move
+    EXPECT_EQ(ByteAtPath(v, "/U.BIN", 0), 'T');
+
+    win32fs::Win32Fat32HoldRelease(s.slot_pos, s.slot_gen, kShareAll);
+    win32fs::Win32Fat32HoldRelease(t.slot_pos, t.slot_gen, kShareAll);
+    fat32::Fat32ReapUnreferenced(&v);
+    EXPECT_EQ(ByteAtSlot(v, s.slot_pos, s.slot_gen, 0), -1);
+    EXPECT_EQ(win32fs::Win32Fat32HoldCount(), 0u);
+}
+
+// DeleteFile / MoveFile vs a concurrent CreateFile(no FILE_SHARE_DELETE).
+// The racing open runs at the first outermost guard boundary (acquire or
+// release) after the share check, i.e. between the check and the unlink if
+// they are not one guard hold. Either the open lands before the check (refusal) or
+// after the mutation (the file is gone, the open fails); it never ends up
+// holding, without FILE_SHARE_DELETE, a file the call deleted / moved.
+const fat32::Volume* g_race_volume = nullptr;
+const char* g_race_path = nullptr;
+unsigned long g_race_spin_mark = 0;
+bool g_race_opened = false;
+fat32::DirEntry g_race_entry{};
+
+void RacingOpenNoShareDelete()
+{
+    if (g_spin_acquires == g_race_spin_mark)
+    {
+        g_outer_boundary_hook = &RacingOpenNoShareDelete; // check not reached yet
+        return;
+    }
+    fat32::DirEntry e{};
+    if (fat32::Fat32LookupPath(g_race_volume, g_race_path, &e) &&
+        win32fs::Win32Fat32HoldAcquire(e.slot_pos, e.slot_gen, kShareReadWrite))
+    {
+        g_race_opened = true;
+        g_race_entry = e;
+    }
+}
+
+void ArmRacingOpen(const fat32::Volume& v, const char* path)
+{
+    g_race_volume = &v;
+    g_race_path = path;
+    g_race_opened = false;
+    g_race_entry = fat32::DirEntry{};
+    g_race_spin_mark = g_spin_acquires;
+    g_outer_boundary_hook = &RacingOpenNoShareDelete;
+}
+
+void TestWin32ShareCheckAndMutationAreAtomic()
+{
+    RegisterWin32Probe();
+    fat32::Volume v = MakeVolume(8);
+    EXPECT_TRUE(CreateFilled(v, "/R.BIN", 'R', kSectorBytes));
+    fat32::DirEntry opened{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/R.BIN", &opened));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(opened.slot_pos, opened.slot_gen, kShareAll));
+
+    ArmRacingOpen(v, "/R.BIN");
+    const Win32Fat32MutateResult del = win32fs::Win32Fat32DeleteChecked(&v, "/R.BIN");
+    g_outer_boundary_hook = nullptr;
+    EXPECT_FALSE(g_race_opened && del == Win32Fat32MutateResult::Ok);
+    if (g_race_opened)
+        win32fs::Win32Fat32HoldRelease(g_race_entry.slot_pos, g_race_entry.slot_gen, kShareReadWrite);
+    win32fs::Win32Fat32HoldRelease(opened.slot_pos, opened.slot_gen, kShareAll);
+    fat32::Fat32ReapUnreferenced(&v);
+
+    EXPECT_TRUE(CreateFilled(v, "/M.BIN", 'M', kSectorBytes));
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/M.BIN", &opened));
+    EXPECT_TRUE(win32fs::Win32Fat32HoldAcquire(opened.slot_pos, opened.slot_gen, kShareAll));
+    ArmRacingOpen(v, "/M.BIN");
+    const Win32Fat32MutateResult mv = win32fs::Win32Fat32RenameChecked(&v, "/M.BIN", "/MM.BIN");
+    g_outer_boundary_hook = nullptr;
+    EXPECT_FALSE(g_race_opened && mv == Win32Fat32MutateResult::Ok);
+    if (g_race_opened)
+        win32fs::Win32Fat32HoldRelease(g_race_entry.slot_pos, g_race_entry.slot_gen, kShareReadWrite);
+    win32fs::Win32Fat32HoldRelease(opened.slot_pos, opened.slot_gen, kShareAll);
+    fat32::Fat32ReapUnreferenced(&v);
+    EXPECT_EQ(win32fs::Win32Fat32HoldCount(), 0u);
+}
+
 } // namespace
 
 int main()
@@ -944,5 +1483,15 @@ int main()
     TestWin32ShareDeleteKeepsOrphanUntilLastClose();
     TestWin32HandleFollowsRename();
     TestWin32HoldRegistryBounded();
+    TestProcessExitWithoutCloseFreesUnlinkedChain();
+    TestNonFat32DescriptionDoesNotHoldFat32File();
+    TestUnmountFreesUnreferencedOrphanChains();
+    TestWriteInPlaceNeverWritesAReusedChain();
+    TestOrphanTableOverflowFreesChain();
+    TestForwardTableOverflowFailsClosed();
+    TestOrphanOverflowReleasesForwardRow();
+    TestAtomicSaveKeepsOpenFileReadable();
+    TestWin32MixedShareModesOnOneFile();
+    TestWin32ShareCheckAndMutationAreAtomic();
     return duetos_host_test::finish_main("fs_fat32_page_cache_identity_wave26");
 }

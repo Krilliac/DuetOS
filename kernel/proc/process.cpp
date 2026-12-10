@@ -1,4 +1,5 @@
 #include "proc/process.h"
+#include "proc/linux_ofd_pool.h"
 
 #include "core/service_exit_observer.h"
 #include "core/service_runtime.h"
@@ -5434,92 +5435,27 @@ inline ::duetos::ipc::KFileKind KindOf(u8 state)
 // from `LinuxFdOpenDescription` which the caller maps to -ENFILE.
 constexpr u32 kOfdPoolCap = 64;
 
-struct OpenFileDescription
-{
-    u32 refcount;     // number of fds (across all processes) pointing here
-    u32 status_flags; // O_* status flags shared by all referencing fds
-    u64 offset;       // shared file offset (read/write cursor)
-    // Authoritative mutable backing metadata for regular files. Descriptor
-    // slots retain compatibility mirrors, but dup/fork siblings observe and
-    // commit these fields through the one shared OFD.
-    u8 regular_flags; // shared subset: kLinuxFdFlagPendingCreate only
-    u8 _regular_pad[3];
-    u32 first_cluster;
-    u32 size;
-    // Backing file identity (LinuxFd::vfs_object / vfs_generation), shared so
-    // a dup/fork sibling observes an identity refresh (FAT32 truncate-to-0).
-    u64 vfs_object;
-    u64 vfs_generation;
-    // Sleepable I/O/position serialization. Never acquire while holding
-    // g_ofd_lock or a Process fd spinlock. A retained receipt pins this OFD
-    // while a caller sleeps on or holds the mutex.
-    sched::Mutex position_lock;
-};
+// Record and pool primitives live in proc/linux_ofd_pool.h (shared with the
+// hosted tests); the pool storage and its lock live here.
+using linux_ofd::OpenFileDescription;
 
 constinit OpenFileDescription g_ofd_pool[kOfdPoolCap] = {};
 sync::SpinLock g_ofd_lock{};
 
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
-// g_ofd_lock.
+// g_ofd_lock. `fat32_volume_tag`: linux_ofd::Fat32VolumeTag of the payload.
 u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
-                   u64 vfs_generation)
+                   u64 vfs_generation, u32 fat32_volume_tag)
 {
-    for (u32 i = 0; i < kOfdPoolCap; ++i)
-    {
-        if (g_ofd_pool[i].refcount == 0)
-        {
-            g_ofd_pool[i].refcount = 1;
-            g_ofd_pool[i].offset = offset;
-            g_ofd_pool[i].status_flags = status_flags;
-            g_ofd_pool[i].regular_flags = static_cast<u8>(regular_flags & Process::kLinuxFdFlagPendingCreate);
-            g_ofd_pool[i].first_cluster = first_cluster;
-            g_ofd_pool[i].size = size;
-            g_ofd_pool[i].vfs_object = vfs_object;
-            g_ofd_pool[i].vfs_generation = vfs_generation;
-            return static_cast<u16>(i + 1);
-        }
-    }
-    return 0;
+    return linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
+                                     vfs_object, vfs_generation, fat32_volume_tag);
 }
 
 // Checked retain for an existing description. Caller holds g_ofd_lock.
 bool OfdRetainLocked(u16 ofd)
 {
-    if (ofd == 0 || ofd > kOfdPoolCap)
-        return false;
-    OpenFileDescription& d = g_ofd_pool[ofd - 1];
-    if (d.refcount == 0 || d.refcount == static_cast<u32>(-1))
-        return false;
-    ++d.refcount;
-    return true;
-}
-
-// Drop one reference; frees (refcount→0) the description on the
-// last close. `ofd` is 1-based; 0 is a no-op. Caller holds
-// g_ofd_lock.
-void OfdReleaseLocked(u16 ofd)
-{
-    if (ofd == 0 || ofd > kOfdPoolCap)
-        return;
-    OpenFileDescription& d = g_ofd_pool[ofd - 1];
-    if (d.refcount == 0)
-    {
-        // Double-release / stale index — refcount asymmetry bug.
-        // Surface once; do not underflow the counter.
-        KLOG_ONCE_WARN_V("proc/linux-fd", "OFD release on zero-refcount slot (1-based idx)", ofd);
-        return;
-    }
-    if (--d.refcount == 0)
-    {
-        d.offset = 0;
-        d.status_flags = 0;
-        d.regular_flags = 0;
-        d.first_cluster = 0;
-        d.size = 0;
-        d.vfs_object = 0;
-        d.vfs_generation = 0;
-    }
+    return linux_ofd::OfdRetainLocked(g_ofd_pool, kOfdPoolCap, ofd);
 }
 
 constexpr u64 kLinuxFdKFileRights =
@@ -5612,24 +5548,18 @@ bool LinuxOfdReferencesIdentity(u64 object, u64 generation)
     if (object == 0)
         return false;
     sync::SpinLockGuard guard(g_ofd_lock);
-    for (u32 i = 0; i < kOfdPoolCap; ++i)
-    {
-        const OpenFileDescription& d = g_ofd_pool[i];
-        if (d.refcount != 0 && d.vfs_object == object && d.vfs_generation == generation)
-            return true;
-    }
-    return false;
+    return linux_ofd::OfdReferencesFat32IdentityLocked(g_ofd_pool, kOfdPoolCap, object, generation);
 }
 
 namespace
 {
 
+// Every fd / receipt / transfer release ends here. No spinlock may be held:
+// the last release of a FAT32 description reaps its volume (see
+// linux_ofd::OfdReleaseAndReap).
 void LinuxFdReleaseOfd(u16 ofd)
 {
-    if (ofd == 0)
-        return;
-    sync::SpinLockGuard guard(g_ofd_lock);
-    OfdReleaseLocked(ofd);
+    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd);
 }
 
 void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Process::LinuxFd* snapshot)
@@ -5767,7 +5697,7 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
                 return false;
             }
             const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size,
-                                           slot.vfs_object, slot.vfs_generation);
+                                           slot.vfs_object, slot.vfs_generation, linux_ofd::Fat32VolumeTag(slot));
             if (ofd != 0)
             {
                 slot.ofd = ofd;
@@ -5884,7 +5814,7 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
     {
         sync::SpinLockGuard guard(g_ofd_lock);
         ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
-                             payload.vfs_object, payload.vfs_generation);
+                             payload.vfs_object, payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
         if (ofd == 0)
             return false;
     }
@@ -7047,7 +6977,7 @@ bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_f
         if (!LinuxFdNextGeneration(lf.generation, &next_generation))
             return false;
         const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size, lf.vfs_object,
-                                       lf.vfs_generation);
+                                       lf.vfs_generation, linux_ofd::Fat32VolumeTag(lf));
         if (ofd == 0)
         {
             ofd_exhausted = true;

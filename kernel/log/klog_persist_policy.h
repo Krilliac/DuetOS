@@ -18,9 +18,14 @@
  *      one record followed by a "previous line repeated N more times" record,
  *      the classic syslog behaviour. Bursts such as 32 back-to-back
  *      "SchedExitTerminal" lines cost one queue slot instead of 32.
- *   2. Count genuine loss. A failed Enqueue adds one to `dropped_lines`; a
- *      failed repeat-summary enqueue adds the repeat count it represented.
- *      Coalesced lines are accounted for, never counted as loss.
+ *   2. Count genuine loss, by cause. An enqueue that found the ring full adds
+ *      one to `dropped_lines`; one that gave up after kClaimAttempts lost
+ *      claims (producer contention; the ring may have had room) adds one to
+ *      `contended_lines`. A failed repeat-summary enqueue adds the repeat count
+ *      it represented to the matching counter. Coalesced lines are accounted
+ *      for, never counted as loss. The consumer reports the two causes with
+ *      different serial signatures ("pending queue full" / "pending queue
+ *      contention"); both are loss and both are fatal in the boot gates.
  *   3. Ring a doorbell once queue depth reaches kDrainHighWater (or on any
  *      drop). The doorbell is a single atomic store: producers can run in an
  *      IRQ, on any CPU, or with the scheduler lock held (the scheduler itself
@@ -37,14 +42,25 @@
  *   line CASes the whole word to its own identity with count 0; the winner
  *   owns the previous run's count and enqueues its summary before its own
  *   line, so every submitted line is either enqueued verbatim, folded into
- *   exactly one reported count, or counted in `dropped_lines` (conservation;
+ *   exactly one reported count, or counted in `dropped_lines` /
+ *   `contended_lines` (conservation;
  *   the hosted test proves it under concurrency). The CAS loop is bounded by
  *   kClaimAttempts; when exhausted the line is enqueued verbatim without
- *   coalescing, so contention never loses a line.
+ *   coalescing, so contention on the coalescing word never loses a line.
  *
  *   Ordering: across CPUs "consecutive" means consecutive in the order the
  *   coalescing word was updated. A summary can land after a line another CPU
- *   enqueued concurrently; the serial log keeps exact ordering and timestamps.
+ *   enqueued concurrently. A summary can also land BEFORE the line it counts:
+ *   a run's owner publishes its line after winning the coalescing CAS, so if
+ *   duplicates arrive and a different line (another CPU, an IRQ on the
+ *   owner's CPU, or the consumer's FlushRepeatSummary) closes the run inside
+ *   that window, the closer enqueues the run's summary ahead of the owner's
+ *   line. The counts stay exact (conservation holds); only the position of
+ *   the summary in the on-disk copy is affected. Making the order strict
+ *   would need the owner to hold the word across its enqueue (other
+ *   producers then could not close the run and would have to publish
+ *   unrelated lines inside it), so it is left as is. The serial log keeps
+ *   exact ordering and timestamps.
  *   Hash collision: two different lines with equal 43-bit hash, area and
  *   length submitted back to back fold together (probability ~2^-43 per
  *   adjacent pair). Only the on-disk copy is affected; serial is untouched.
@@ -69,16 +85,17 @@ static_assert(kDrainHighWater > 0U && kDrainHighWater < kCapacity, "high-water m
 
 struct ProducerState
 {
-    u64 coalesce;       // packed coalescing word, see header comment
-    u64 dropped_lines;  // monotonic count of lines lost to a full ring
-    u32 drain_doorbell; // 1 = a producer asked the worker to drain
+    u64 coalesce;        // packed coalescing word, see header comment
+    u64 dropped_lines;   // monotonic count of lines lost to a full ring
+    u64 contended_lines; // monotonic count of lines lost to claim contention
+    u32 drain_doorbell;  // 1 = a producer asked the worker to drain
 };
 
 enum class SubmitResult : u8
 {
     Enqueued,  // record published to the ring
     Coalesced, // counted as a repeat of the previous line (not lost)
-    Dropped,   // ring full; counted in dropped_lines
+    Dropped,   // lost; counted in dropped_lines (full) or contended_lines
     Rejected,  // invalid arguments; nothing counted
 };
 
@@ -258,14 +275,23 @@ inline u32 FormatRepeatSummary(char* out, u32 cap, u64 repeats)
     return used;
 }
 
+/// Account `lines` lost to a failed enqueue with status `status` (Full or
+/// Contended) and ring the doorbell.
+inline void CountLoss(ProducerState* state, EnqueueStatus status, u64 lines)
+{
+    policy_detail::FetchAddRelaxed(status == EnqueueStatus::Contended ? &state->contended_lines : &state->dropped_lines,
+                                   lines);
+    RequestDrain(state);
+}
+
 /// Enqueue one record, account a drop on failure and ring the doorbell at the
 /// high-water mark. Never blocks.
 inline SubmitResult EnqueueCounted(Ring* ring, ProducerState* state, u32 area_bits, const char* line, u32 line_length)
 {
-    if (!Enqueue(ring, area_bits, line, line_length))
+    const EnqueueStatus status = TryEnqueue(ring, area_bits, line, line_length);
+    if (status != EnqueueStatus::Ok)
     {
-        policy_detail::FetchAddRelaxed(&state->dropped_lines, 1U);
-        RequestDrain(state);
+        CountLoss(state, status, 1U);
         return SubmitResult::Dropped;
     }
     if (Depth(ring) >= kDrainHighWater)
@@ -276,16 +302,16 @@ inline SubmitResult EnqueueCounted(Ring* ring, ProducerState* state, u32 area_bi
 }
 
 /// Publish the repeat summary for a finished run that belonged to area slot
-/// `area_index`. If the ring is full the `repeats` lines it stood for are lost
-/// and are added to dropped_lines.
+/// `area_index`. If it cannot be enqueued the `repeats` lines it stood for are
+/// lost and are added to the counter of the failure's cause.
 inline void EmitRepeatSummary(Ring* ring, ProducerState* state, u32 area_index, u64 repeats)
 {
     char text[64];
     const u32 length = FormatRepeatSummary(text, sizeof(text), repeats);
-    if (!Enqueue(ring, u32{1} << (area_index & 0x1FU), text, length))
+    const EnqueueStatus status = TryEnqueue(ring, u32{1} << (area_index & 0x1FU), text, length);
+    if (status != EnqueueStatus::Ok)
     {
-        policy_detail::FetchAddRelaxed(&state->dropped_lines, repeats);
-        RequestDrain(state);
+        CountLoss(state, status, repeats);
         return;
     }
     if (Depth(ring) >= kDrainHighWater)
@@ -360,12 +386,11 @@ inline bool FlushRepeatSummary(Ring* ring, ProducerState* state)
     return false;
 }
 
-/// Consumer: lines lost since the last call (`*reported` is consumer-owned).
-/// Zero means nothing was genuinely lost; callers must emit the
-/// "pending queue full" signature only for a non-zero result.
-inline u64 TakeNewDrops(ProducerState* state, u64* reported)
+namespace policy_detail
 {
-    const u64 total = policy_detail::LoadAcquire(&state->dropped_lines);
+inline u64 TakeNew(u64* counter, u64* reported)
+{
+    const u64 total = LoadAcquire(counter);
     if (total == *reported)
     {
         return 0U;
@@ -373,6 +398,22 @@ inline u64 TakeNewDrops(ProducerState* state, u64* reported)
     const u64 delta = total - *reported;
     *reported = total;
     return delta;
+}
+} // namespace policy_detail
+
+/// Consumer: lines lost to a FULL ring since the last call (`*reported` is
+/// consumer-owned). Zero means nothing was lost that way; callers must emit
+/// the "pending queue full" signature only for a non-zero result.
+inline u64 TakeNewDrops(ProducerState* state, u64* reported)
+{
+    return policy_detail::TakeNew(&state->dropped_lines, reported);
+}
+
+/// Consumer: lines lost to claim contention since the last call (the ring
+/// was not necessarily full). Reported as "pending queue contention".
+inline u64 TakeNewContentionDrops(ProducerState* state, u64* reported)
+{
+    return policy_detail::TakeNew(&state->contended_lines, reported);
 }
 
 } // namespace duetos::core::klog_pending

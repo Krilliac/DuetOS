@@ -47,8 +47,8 @@ bool KlogPersistFlush();
 bool KlogPersistInstalled();
 
 /// Number of log lines lost from persistence because the bounded producer
-/// queue was full (coalesced repeats are not counted: they are recorded as a
-/// repeat count). The serial and in-memory klog copies remain authoritative.
+/// queue was full or its bounded claim loop gave up under producer contention
+/// (coalesced repeats are not counted: they are recorded as a repeat count). The serial and in-memory klog copies remain authoritative.
 u64 KlogPersistDroppedLines();
 
 /// Boot self-test: emits a known marker, flushes, reads back

@@ -67,3 +67,8 @@ QEMU run proves it), DEFERRED (needs hardware or a missing subsystem), RESOLVED
 | FL-53 | boot | flake: nvme completion timed out 15000 ms under TCG matched qemu_timeout pattern (1/22 rows, boot itself passed 75/0) | NOTED | watch in CI |
 | FL-54 | fs | FAT32 open files broke on rename/unlink (EIO), truncate race could hit replacement file | FIXED | forward/orphan tables, slot-keyed truncate; Win32 share-delete semantics in lane G |
 | FL-55 | ci | fuzz-all: fuzz_fat32 link failed (Fat32TrackResetVolume added by FAT32 tracking; fuzz links read TUs only) | FIXED | host_shim/fat32_track_stub.cpp |
+| FL-56 | review | pre-merge review: FAT32 orphan chains not reaped on exit/cloexec/dup2/fd<3/munmap/unmount (permanent cluster leak) | FIXED | single OFD release path reaps (exit/cloexec/dup2/fd<3/receipts), munmap + writable-unmount reap; host test RED/GREEN |
+| FL-57 | security | pre-existing Fat32WriteInPlace TOCTOU: write through stale snapshot can land in another file after truncate+reuse | FIXED | Fat32WriteInPlace re-resolves slot identity under its own guard, writes live chain within live size |
+| FL-58 | fuzz | fuzz_touchpad hangs on tiny inputs, libFuzzer timeout never fires | FIXED | not a code bug: llvm-symbolizer debuginfod lookup (DEBUGINFOD_URLS from Ubuntu login shell) stalled NEW_FUNC symbolization outside any input; unset in Makefile + fuzz-all.sh (PR #489, rebased into this branch) |
+| FL-59 | ci | aarch64 CI job: every smoke config exit 126 (script committed from Windows as 100644) | FIXED | git update-index --chmod=+x on the 3 new .sh scripts (c673602e) |
+| FL-60 | fs | pre-existing: FAT32 rename-with-overwrite onto an LFN/SFN alias of the source deletes the file | OPEN | alias fix lane |

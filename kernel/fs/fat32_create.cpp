@@ -1175,4 +1175,50 @@ bool Fat32RenameAtPathOverwrite(const Volume* v, const char* src_path, const cha
     return Fat32RenameAtPathImpl(v, src_path, dst_path, true);
 }
 
+namespace
+{
+// Entry of the regular file `path` names, for the guarded operations' veto
+// check (directories and the synthesized root are never offered). Caller
+// holds the volume guard.
+bool LookupRegularLocked(const Volume* v, const char* path, DirEntry* out)
+{
+    return Fat32LookupPath(v, path, out) && (out->attributes & 0x10) == 0 && out->slot_pos != 0;
+}
+} // namespace
+
+Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx)
+{
+    if (v == nullptr || v->read_only || path == nullptr)
+        return Fat32GuardedStatus::Failed;
+    // One hold across lookup, check and unlink (the nested calls re-enter the
+    // guard recursively).
+    Fat32VolumeGuard guard(v);
+    DirEntry e{};
+    if (allow != nullptr && LookupRegularLocked(v, path, &e) && !allow(v, e, ctx))
+        return Fat32GuardedStatus::Vetoed;
+    return Fat32DeleteAtPath(v, path) ? Fat32GuardedStatus::Ok : Fat32GuardedStatus::Failed;
+}
+
+Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src_path, const char* dst_path,
+                                                Fat32MutationAllowFn allow, void* ctx)
+{
+    if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
+        return Fat32GuardedStatus::Failed;
+    Fat32VolumeGuard guard(v);
+    if (allow != nullptr)
+    {
+        DirEntry s{};
+        const bool src_regular = LookupRegularLocked(v, src_path, &s);
+        if (src_regular && !allow(v, s, ctx))
+            return Fat32GuardedStatus::Vetoed;
+        // A replaced destination is unlinked by the rename; the same file
+        // under a case-variant name is not.
+        DirEntry d{};
+        if (LookupRegularLocked(v, dst_path, &d) &&
+            !(src_regular && d.slot_pos == s.slot_pos && d.slot_gen == s.slot_gen) && !allow(v, d, ctx))
+            return Fat32GuardedStatus::Vetoed;
+    }
+    return Fat32RenameAtPathImpl(v, src_path, dst_path, true) ? Fat32GuardedStatus::Ok : Fat32GuardedStatus::Failed;
+}
+
 } // namespace duetos::fs::fat32

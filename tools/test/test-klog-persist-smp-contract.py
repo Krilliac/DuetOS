@@ -103,10 +103,22 @@ class ConsumerContract(unittest.TestCase):
     def test_overflow_signature_only_for_genuine_loss(self) -> None:
         report = function_body(PERSIST, "void ReportPendingDrops(")
         take = report.index("TakeNewDrops")
+        take_contention = report.index("TakeNewContentionDrops")
         guard = report.index("if (lost == 0)")
-        signature = report.index("pending queue full")
+        full_guard = report.index("if (full != 0)")
+        full_signature = report.index("pending queue full")
+        contention_guard = report.index("if (contended != 0)")
+        contention_signature = report.index("pending queue contention")
         self.assertLess(take, guard)
-        self.assertLess(guard, signature)
+        self.assertLess(take_contention, guard)
+        self.assertLess(guard, full_guard)
+        self.assertLess(full_guard, full_signature)
+        self.assertLess(contention_guard, contention_signature)
+        # Each loss cause is counted on its own counter.
+        counted = function_body(POLICY, "inline void CountLoss(")
+        self.assertIn("EnqueueStatus::Contended", counted)
+        self.assertIn("contended_lines", counted)
+        self.assertIn("dropped_lines", counted)
 
     def test_public_flush_reports_gate_contention(self) -> None:
         self.assertIn("bool KlogPersistFlush();", PERSIST_H)
@@ -135,9 +147,9 @@ class GateContract(unittest.TestCase):
         self.assertIn("add_host_test(klog_persist_flood)", HOST_CMAKE)
 
     def test_boot_gates_reject_queue_overflow(self) -> None:
-        marker = "[klog-persist] pending queue full"
-        for source in (PROFILE, BOCHS, CTEST):
-            self.assertIn(marker, source)
+        for marker in ("[klog-persist] pending queue full", "[klog-persist] pending queue contention"):
+            for source in (PROFILE, BOCHS, CTEST):
+                self.assertIn(marker, source)
 
     def test_contract_is_wired_into_hosted_ci(self) -> None:
         self.assertIn("python3 tools/test/test-klog-persist-smp-contract.py", WORKFLOW)

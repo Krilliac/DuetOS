@@ -384,8 +384,12 @@ inline u64 Fat32SlotPosition(const Volume& v, u64 sector_lba, u32 off_in_sec)
 }
 // Drop `v`'s slot table (mount / unmount / format): the next use reseeds the
 // base from the global counter, so the new mount's identities can never
-// equal the old mount's. Caller holds the mount guard + slot guard.
-void Fat32SlotGenerationReset(const Volume* v);
+// equal the old mount's. `unmount` = `v` is the outgoing mount (still fully
+// described): on a writable volume the chains of files unlinked while open
+// that nobody references any more are freed first. False for a fresh mount
+// (its tracking rows, if any, describe another volume's clusters). Caller
+// holds the mount guard + slot guard.
+void Fat32SlotGenerationReset(const Volume* v, bool unmount);
 
 // Refill a Volume's cached root snapshot. Both the read side
 // (Fat32Probe) and the write side (every mutator that touches the

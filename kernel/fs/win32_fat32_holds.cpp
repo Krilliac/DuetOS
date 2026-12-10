@@ -48,13 +48,25 @@ bool DeleteDeniedAt(const fat32::Volume* v, const fat32::DirEntry& e)
     return fat32::Fat32IdentityMatchesWithForwards(v, e.slot_pos, e.slot_gen, &Win32HandleDeniesDelete);
 }
 
-// Directory-entry snapshot of a regular file at `path`, or false (missing,
-// directory, root).
-bool LookupRegular(const fat32::Volume* v, const char* path, fat32::DirEntry* out)
+// Fat32MutationAllowFn for DeleteFile / MoveFile: runs under the volume
+// guard of the guarded delete / rename, so the share check and the mutation
+// are one atomic step with respect to opens, renames and unlinks.
+bool AllowUnlessDeleteDenied(const fat32::Volume* v, const fat32::DirEntry& e, void*)
 {
-    if (!fat32::Fat32LookupPath(v, path, out))
-        return false;
-    return (out->attributes & 0x10) == 0 && out->slot_pos != 0;
+    return !DeleteDeniedAt(v, e);
+}
+
+Win32Fat32MutateResult FromGuarded(fat32::Fat32GuardedStatus st)
+{
+    switch (st)
+    {
+    case fat32::Fat32GuardedStatus::Ok:
+        return Win32Fat32MutateResult::Ok;
+    case fat32::Fat32GuardedStatus::Vetoed:
+        return Win32Fat32MutateResult::SharingViolation;
+    default:
+        return Win32Fat32MutateResult::Failed;
+    }
 }
 
 } // namespace
@@ -131,27 +143,16 @@ Win32Fat32MutateResult Win32Fat32DeleteChecked(const fat32::Volume* v, const cha
 {
     if (v == nullptr || path == nullptr)
         return Win32Fat32MutateResult::Failed;
-    fat32::DirEntry e{};
-    if (LookupRegular(v, path, &e) && DeleteDeniedAt(v, e))
-        return Win32Fat32MutateResult::SharingViolation;
-    return fat32::Fat32DeleteAtPath(v, path) ? Win32Fat32MutateResult::Ok : Win32Fat32MutateResult::Failed;
+    return FromGuarded(fat32::Fat32DeleteAtPathIf(v, path, &AllowUnlessDeleteDenied, nullptr));
 }
 
 Win32Fat32MutateResult Win32Fat32RenameChecked(const fat32::Volume* v, const char* src, const char* dst)
 {
     if (v == nullptr || src == nullptr || dst == nullptr)
         return Win32Fat32MutateResult::Failed;
-    fat32::DirEntry s{};
-    const bool src_regular = LookupRegular(v, src, &s);
-    if (src_regular && DeleteDeniedAt(v, s))
-        return Win32Fat32MutateResult::SharingViolation;
-    // A replaced destination is unlinked by the rename; the same file under a
-    // case-variant name is not.
-    fat32::DirEntry d{};
-    if (LookupRegular(v, dst, &d) && !(src_regular && d.slot_pos == s.slot_pos && d.slot_gen == s.slot_gen) &&
-        DeleteDeniedAt(v, d))
-        return Win32Fat32MutateResult::SharingViolation;
-    return fat32::Fat32RenameAtPathOverwrite(v, src, dst) ? Win32Fat32MutateResult::Ok : Win32Fat32MutateResult::Failed;
+    // The source and a replaced destination are both checked (the same file
+    // under a case-variant name is not a replaced destination).
+    return FromGuarded(fat32::Fat32RenameAtPathOverwriteIf(v, src, dst, &AllowUnlessDeleteDenied, nullptr));
 }
 
 } // namespace duetos::fs

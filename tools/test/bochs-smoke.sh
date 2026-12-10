@@ -91,6 +91,7 @@ forbidden=(
     "FAIL retired kernel32 export unavailable"
     "CurrentCpu LAPIC-resolved a non-kernel GSBASE"
     "[klog-persist] pending queue full"
+    "[klog-persist] pending queue contention"
     # Any kernel selftest failure, from any subsystem. See the same
     # entry in ctest-boot-smoke.sh: ~370 "[<tag>] FAIL" sites across
     # 105 selftests, none of which could fail a boot before this.

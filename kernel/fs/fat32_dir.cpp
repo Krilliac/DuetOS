@@ -98,17 +98,20 @@ u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos)
     return gen;
 }
 
-void Fat32SlotGenerationReset(const Volume* v)
+void Fat32SlotGenerationReset(const Volume* v, bool unmount)
 {
     if (v == nullptr)
         return;
+    // Forwards / orphans name slots of the old mount. On unmount, orphan
+    // chains nobody references any more are freed first (their last holder
+    // went away since the last reap point). A chain still referenced at
+    // unmount (an unlinked file still open) is not freed: its holder may
+    // still be reading it; like a crash, it is left as lost clusters for
+    // fsck.
+    internal_write::Fat32TrackResetVolume(*v, unmount);
     SlotGenTable& t = SlotTableFor(*v);
     t.map.Clear();
     t.base = 0;
-    // Forwards / orphans name slots of the old mount. An orphan's chain is
-    // not freed here (unmount with an unlinked file still open, or a
-    // reformat): like a crash, it is left as lost clusters for fsck.
-    internal_write::Fat32TrackResetVolume(*v);
 }
 
 // Populate `out` with "NAME.EXT\0" given an 11-byte FAT 8.3 name.

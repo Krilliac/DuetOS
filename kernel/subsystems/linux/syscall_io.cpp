@@ -451,6 +451,15 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         fs::fat32::DirEntry entry{};
         entry.first_cluster = live_first_cluster;
         entry.size_bytes = static_cast<u32>(size);
+        if (have_live)
+        {
+            // Identified fd: Fat32WriteInPlace re-resolves the chain under its
+            // own guard hold (the live entry above is from an earlier one; the
+            // copy-in in between can sleep), so a truncate + cluster reuse by
+            // another holder meanwhile can never redirect this write.
+            entry.slot_pos = snapshot.vfs_object;
+            entry.slot_gen = snapshot.vfs_generation;
+        }
         const i64 count = fs::fat32::Fat32WriteInPlace(volume, &entry, offset, kbuf, in_bounds_len);
         if (count < 0)
             return FinishRegularIo(&guard, acquired, kEIO);

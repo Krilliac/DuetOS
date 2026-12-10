@@ -7,5 +7,5 @@
 
 namespace duetos::fs::fat32::internal_write
 {
-void Fat32TrackResetVolume(const Volume&) {}
+void Fat32TrackResetVolume(const Volume&, bool) {}
 } // namespace duetos::fs::fat32::internal_write

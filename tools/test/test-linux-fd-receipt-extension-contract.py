@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_H = ROOT / "kernel" / "proc" / "process.h"
 PROCESS_CPP = ROOT / "kernel" / "proc" / "process.cpp"
+OFD_POOL_H = ROOT / "kernel" / "proc" / "linux_ofd_pool.h"
 
 
 def code_only(source: str) -> str:
@@ -146,17 +147,24 @@ class LinuxFdReceiptExtensionContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.process_h = PROCESS_H.read_text(encoding="utf-8")
         cls.process_cpp = PROCESS_CPP.read_text(encoding="utf-8")
+        cls.ofd_pool_h = OFD_POOL_H.read_text(encoding="utf-8")
 
     def test_shared_ofd_owns_sleep_guard_and_regular_metadata(self) -> None:
-        ofd = type_body(self.process_cpp, r"struct\s+OpenFileDescription")
+        # The description record and its pool primitives live in
+        # proc/linux_ofd_pool.h (shared with hosted tests); process.cpp owns
+        # the pool storage and forwards to them.
+        ofd = type_body(self.ofd_pool_h, r"struct\s+OpenFileDescription")
         self.assertRegex(ofd, r"sched::Mutex\s+position_lock\s*;")
         self.assertRegex(ofd, r"u8\s+regular_flags\s*;")
         self.assertRegex(ofd, r"u32\s+first_cluster\s*;")
         self.assertRegex(ofd, r"u32\s+size\s*;")
-        allocate = function_body(self.process_cpp, r"u16\s+OfdAllocLocked")
+        allocate = function_body(self.ofd_pool_h, r"inline\s+u16\s+OfdAllocLocked")
         self.assertIn("regular_flags & Process::kLinuxFdFlagPendingCreate", allocate)
-        self.assertIn("g_ofd_pool[i].first_cluster = first_cluster", allocate)
-        self.assertIn("g_ofd_pool[i].size = size", allocate)
+        self.assertIn("pool[i].first_cluster = first_cluster", allocate)
+        self.assertIn("pool[i].size = size", allocate)
+        self.assertIn("using linux_ofd::OpenFileDescription;", self.process_cpp)
+        forward = function_body(self.process_cpp, r"u16\s+OfdAllocLocked")
+        self.assertIn("linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap", forward)
 
     def test_guard_drops_spinlock_before_sleep_and_receipt_pins_lifetime(self) -> None:
         enter = function_body(self.process_cpp, r"bool\s+LinuxFdIoGuardEnter")

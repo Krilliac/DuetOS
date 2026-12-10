@@ -882,8 +882,14 @@ void Fat32TrackReapLocked(const Volume& v)
     TrackRecount(t);
 }
 
-void Fat32TrackResetVolume(const Volume& v)
+void Fat32TrackResetVolume(const Volume& v, bool unmount)
 {
+    // Outgoing writable mount: holders that went away since the last reap
+    // point still left their orphan chains allocated; free them now, while
+    // `v` still describes the volume. (Fat32TrackReapLocked skips the free on
+    // a read-only volume.)
+    if (unmount && __atomic_load_n(&TrackFor(v).live, __ATOMIC_RELAXED) != 0)
+        Fat32TrackReapLocked(v);
     TrackTable& t = TrackFor(v);
     for (TrackForward& f : t.fwd)
         f = TrackForward{};
@@ -1379,6 +1385,21 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     internal::Fat32InvalidatePathCache(v);
     if (len == 0)
         return 0;
+    // `*e` is a snapshot taken under an EARLIER guard hold. Between then and
+    // now another holder may have truncated the file (even to 0) and another
+    // file may own its old clusters. For an identified entry, resolve the
+    // file incarnation (slot_pos, slot_gen) again under THIS hold and write
+    // its live chain, bounded by its live size; a file that is gone fails.
+    // Only an entry without a slot identity (slot_pos == 0) trusts the
+    // snapshot.
+    DirEntry live{};
+    if (e->slot_pos != 0)
+    {
+        RecordLoc loc{0, 0, kNoOrphan};
+        if (!Fat32TrackResolve(*v, e->slot_pos, e->slot_gen, &loc) || !Fat32RecordLoad(*v, loc, &live))
+            return -1;
+        e = &live;
+    }
     u64 write_end = 0;
     if (!internal::CheckedWriteEnd(offset, len, e->size_bytes, &write_end))
         return -1; // write would extend the file; not supported in v0

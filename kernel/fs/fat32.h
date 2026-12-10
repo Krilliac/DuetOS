@@ -256,6 +256,14 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
 /// of bytes written (== len on success), or -1 on validation /
 /// I/O error.
 ///
+/// Identity: when `e->slot_pos != 0` the file incarnation (`slot_pos`,
+/// `slot_gen`) is resolved again under the same volume-guard hold as the
+/// write (following renames / orphans like Fat32EntryAtSlot), and its LIVE
+/// first cluster and size are used: a snapshot taken earlier can never
+/// direct the write into clusters a truncate freed and another file now
+/// owns. -1 when the incarnation is gone or the write passes its live size.
+/// An entry without a slot identity (`slot_pos == 0`) is trusted as given.
+///
 /// Implementation:
 ///   - Walks the cluster chain from `first_cluster` to find the
 ///     starting cluster for `offset`.
@@ -437,6 +445,34 @@ void Fat32ReapUnreferenced(const Volume* v);
 /// the volume lock and must not touch FAT32 or sleep. Used by the Win32
 /// share-delete check (fs/win32_fat32_holds.h). Takes the volume lock.
 bool Fat32IdentityMatchesWithForwards(const Volume* v, u64 slot_pos, u64 slot_gen, Fat32IdentityInUseFn pred);
+
+/// Veto hook of the guarded delete / rename below. Runs under the volume's
+/// Fat32VolumeGuard with the resolved entry `e` of a regular file that the
+/// operation would unlink (or move); returning false vetoes the operation and
+/// nothing is modified. It may call Fat32IdentityMatchesWithForwards (the
+/// guard is recursive for the owning task) and take leaf spinlocks; it must
+/// not modify the volume or sleep on anything but the volume lock.
+using Fat32MutationAllowFn = bool (*)(const Volume* v, const DirEntry& e, void* ctx);
+
+/// Outcome of a guarded delete / rename.
+enum class Fat32GuardedStatus : u8
+{
+    Ok,     // checked and applied
+    Vetoed, // `allow` refused an entry: NOTHING was modified
+    Failed, // missing path, bad arguments, I/O error (as the unguarded op)
+};
+
+/// Fat32DeleteAtPath, with the lookup of `path`, the `allow` check of the
+/// regular file it names and the unlink all under ONE hold of the volume
+/// guard: no open / rename / unlink can slip between the check and the
+/// delete. Directories are not offered to `allow`.
+Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx);
+
+/// Fat32RenameAtPathOverwrite under one guard hold with the same contract:
+/// `allow` sees the source (if a regular file) and an existing destination
+/// regular file the rename would replace (unless it is the source itself).
+Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src_path, const char* dst_path,
+                                                Fat32MutationAllowFn allow, void* ctx);
 
 /// Path-resolved write that grows the cluster chain when `offset
 /// + len` exceeds the file's current size. Returns bytes written

@@ -144,14 +144,25 @@ inline void Initialize(Ring* ring)
     ring->dequeue_position = 0;
 }
 
-/// Try to publish one record. Returns false immediately when the queue is full
-/// or the input is invalid. Oversized lines are deterministically truncated to
-/// the same 384-byte ceiling used by klog's line sink.
-inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
+/// Outcome of TryEnqueue.
+enum class EnqueueStatus : u8
+{
+    Ok,        // record published
+    Full,      // every slot holds an unconsumed record
+    Contended, // kClaimAttempts claim attempts lost to other producers / a
+               // stale position; the ring may have had free slots
+    Invalid,   // null ring / line or empty line; nothing attempted
+};
+
+/// Try to publish one record. Never waits: returns Full when the queue is
+/// full and Contended when the bounded claim loop gave up. Oversized lines are
+/// deterministically truncated to the same 384-byte ceiling used by klog's
+/// line sink.
+inline EnqueueStatus TryEnqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
 {
     if (ring == nullptr || line == nullptr || line_length == 0)
     {
-        return false;
+        return EnqueueStatus::Invalid;
     }
 
     u64 position = detail::AtomicLoadRelaxed(&ring->enqueue_position);
@@ -175,14 +186,14 @@ inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length
         }
         if (difference < 0)
         {
-            return false;
+            return EnqueueStatus::Full;
         }
         position = detail::AtomicLoadRelaxed(&ring->enqueue_position);
     }
 
     if (!claimed)
     {
-        return false;
+        return EnqueueStatus::Contended;
     }
 
     const u32 copy_length = line_length < kLineBytes ? line_length : kLineBytes;
@@ -193,7 +204,14 @@ inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length
         slot->record.bytes[i] = line[i];
     }
     detail::AtomicStoreRelease(&slot->sequence, position + 1U);
-    return true;
+    return EnqueueStatus::Ok;
+}
+
+/// TryEnqueue, true iff the record was published (full, contended or invalid:
+/// false).
+inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
+{
+    return TryEnqueue(ring, area_bits, line, line_length) == EnqueueStatus::Ok;
 }
 
 /// Try to consume one record. The payload is copied out before the slot is

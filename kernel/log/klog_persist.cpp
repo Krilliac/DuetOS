@@ -162,6 +162,7 @@ constinit bool g_flush_active = false;
 constinit klog_pending::ProducerState g_producer{};
 // Consumer-owned: only read/written while g_flush_active is held.
 constinit u64 g_reported_pending_drops = 0;
+constinit u64 g_reported_pending_contention = 0;
 // Set once the drain worker task exists (install runs once per boot).
 constinit bool g_drain_worker_started = false;
 
@@ -454,30 +455,46 @@ void AppendPendingRecord(const klog_pending::Record& record)
     }
 }
 
-// Report genuine loss once per drain. Coalesced repeats are not loss and never
-// reach this path. The serial line keeps the "pending queue full" signature the
-// boot smoke gates treat as fatal, so real persistence loss still fails CI; the
-// on-disk KERNEL.LOG gets a matching gap marker so a reader of the file knows
-// lines are missing (the serial copy remains complete).
+// Report genuine loss once per drain, by cause. Coalesced repeats are not loss
+// and never reach this path. A full ring keeps the "pending queue full"
+// signature; lines given up after the bounded claim loop lost to other
+// producers (the ring may have had room) say "pending queue contention". The
+// boot smoke gates treat BOTH signatures as fatal, so real persistence loss
+// still fails CI; the on-disk KERNEL.LOG gets a matching gap marker so a
+// reader of the file knows lines are missing (the serial copy remains
+// complete).
 void ReportPendingDrops()
 {
-    const u64 lost = klog_pending::TakeNewDrops(&g_producer, &g_reported_pending_drops);
+    const u64 full = klog_pending::TakeNewDrops(&g_producer, &g_reported_pending_drops);
+    const u64 contended = klog_pending::TakeNewContentionDrops(&g_producer, &g_reported_pending_contention);
+    const u64 lost = full + contended;
     if (lost == 0)
     {
         return;
     }
     {
         arch::SerialLineGuard guard;
-        arch::SerialWrite("[klog-persist] pending queue full; dropped=");
-        arch::SerialWriteHex(lost);
-        arch::SerialWrite(" total=");
-        arch::SerialWriteHex(g_reported_pending_drops);
-        arch::SerialWrite("\n");
+        if (full != 0)
+        {
+            arch::SerialWrite("[klog-persist] pending queue full; dropped=");
+            arch::SerialWriteHex(full);
+            arch::SerialWrite(" total=");
+            arch::SerialWriteHex(g_reported_pending_drops);
+            arch::SerialWrite("\n");
+        }
+        if (contended != 0)
+        {
+            arch::SerialWrite("[klog-persist] pending queue contention; dropped=");
+            arch::SerialWriteHex(contended);
+            arch::SerialWrite(" total=");
+            arch::SerialWriteHex(g_reported_pending_contention);
+            arch::SerialWrite("\n");
+        }
     }
     klog_pending::Record gap{};
     gap.area_bits = static_cast<u32>(LogArea::General);
     u32 used = 0;
-    constexpr const char kGapPrefix[] = "[klog-persist] persistence queue overflow: ";
+    constexpr const char kGapPrefix[] = "[klog-persist] persistence queue loss: ";
     constexpr const char kGapSuffix[] = " lines missing here (serial log is complete)\n";
     for (u32 i = 0; kGapPrefix[i] != '\0' && used < klog_pending::kLineBytes; ++i)
     {
@@ -624,8 +641,10 @@ bool KlogPersistInstall()
     klog_pending::Initialize(&g_pending_lines);
     __atomic_store_n(&g_producer.coalesce, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_producer.dropped_lines, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_producer.contended_lines, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_producer.drain_doorbell, 0U, __ATOMIC_RELAXED);
     g_reported_pending_drops = 0;
+    g_reported_pending_contention = 0;
 
     InitAreaTable();
 
@@ -689,7 +708,8 @@ bool KlogPersistInstalled()
 
 u64 KlogPersistDroppedLines()
 {
-    return __atomic_load_n(&g_producer.dropped_lines, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_producer.dropped_lines, __ATOMIC_ACQUIRE) +
+           __atomic_load_n(&g_producer.contended_lines, __ATOMIC_ACQUIRE);
 }
 
 void KlogPersistSelfTest()

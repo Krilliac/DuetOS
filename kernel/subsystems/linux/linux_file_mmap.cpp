@@ -206,9 +206,21 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
     }
 }
 
+// The cache calls this with no lock held, once the file object is off its
+// list (teardown after the last munmap / address-space release) or when an
+// open did not consume `opaque`. A FAT32 mapping is a holder of its file
+// (fs/page_cache_identity.h Fat32IdentityHeldByMapping): if it was the last
+// one of a file unlinked (or renamed) while mapped, free the orphan chain /
+// drop the forward now.
 void FileCtxDestroy(void* opaque)
 {
+    const auto* ctx = static_cast<const FileCtx*>(opaque);
+    const bool fat32_holder =
+        ctx != nullptr && ctx->snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && ctx->snap.vfs_object != 0;
+    const u32 volume = fat32_holder ? ctx->snap.vfs_volume : 0;
     mm::KFree(opaque);
+    if (fat32_holder)
+        fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(volume));
 }
 
 constexpr mm::PageCacheFileOps kReadOnlyOps = {&FileCtxRead, nullptr, &FileCtxDestroy};

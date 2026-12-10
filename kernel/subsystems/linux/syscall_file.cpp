@@ -1846,14 +1846,10 @@ i64 DoClose(u64 fd)
     core::LinuxFdDetached detached{};
     if (!core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
         return kEBADF;
-    const bool fat32_file =
-        detached.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && detached.snapshot.vfs_object != 0;
-    const u32 fat32_volume = detached.snapshot.vfs_volume;
+    // Dropping the last reference to a FAT32 description reaps its volume
+    // (the chain of a file unlinked while open is freed) inside the release:
+    // see linux_ofd::OfdReleaseAndReap. No lock is held here.
     core::LinuxFdDetachedRelease(&detached);
-    // Lazy reap: the last description of a file unlinked while open frees
-    // its chain here (no lock held; FAT32 may do I/O).
-    if (fat32_file)
-        fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_volume));
     LinuxPollEventWake();
     return 0;
 }

@@ -270,6 +270,39 @@ void TestOverflowCountsOnlyGenuineLoss()
 
 // 5. Concurrent producers + consumer: every submitted line is either drained
 //    verbatim, folded into exactly one repeat count, or counted as dropped.
+// 5. A line given up after the bounded claim loop (producer contention; the
+// ring has room) is loss reported as contention, never as "queue full".
+void TestContentionIsNotReportedAsFull()
+{
+    Harness h;
+    // A stale slot sequence ahead of the claim position: every claim attempt
+    // takes the positive-difference retry branch (the same synthetic setup as
+    // test_klog_pending_ring's contended case).
+    h.ring->slots[0].sequence = 1;
+    EXPECT_TRUE(kp::TryEnqueue(h.ring.get(), 1U, "x", 1) == kp::EnqueueStatus::Contended);
+    EXPECT_TRUE(SubmitText(h, 1U, "[I] contended line\n") == kp::SubmitResult::Dropped);
+    u64 full_seen = 0;
+    u64 contention_seen = 0;
+    EXPECT_EQ(kp::TakeNewDrops(&h.state, &full_seen), 0ull);
+    EXPECT_EQ(kp::TakeNewContentionDrops(&h.state, &contention_seen), 1ull);
+    EXPECT_EQ(kp::TakeNewContentionDrops(&h.state, &contention_seen), 0ull); // one report per loss
+    EXPECT_TRUE(kp::TakeDrainRequest(&h.state));
+
+    // A genuinely full ring is reported as full, not as contention.
+    Harness f;
+    for (u32 i = 0; i < kp::kCapacity; ++i)
+    {
+        EXPECT_TRUE(SubmitText(f, 1U, Numbered("fill", i)) == kp::SubmitResult::Enqueued);
+    }
+    EXPECT_TRUE(kp::TryEnqueue(f.ring.get(), 1U, "x", 1) == kp::EnqueueStatus::Full);
+    EXPECT_TRUE(SubmitText(f, 1U, "one too many") == kp::SubmitResult::Dropped);
+    full_seen = 0;
+    contention_seen = 0;
+    EXPECT_EQ(kp::TakeNewDrops(&f.state, &full_seen), 1ull);
+    EXPECT_EQ(kp::TakeNewContentionDrops(&f.state, &contention_seen), 0ull);
+    EXPECT_TRUE(kp::TryEnqueue(f.ring.get(), 1U, nullptr, 1) == kp::EnqueueStatus::Invalid);
+}
+
 void TestConcurrentConservation()
 {
     constexpr u32 kProducers = 4;
@@ -344,8 +377,9 @@ void TestConcurrentConservation()
     {
         total += per_area_records[i] + per_area_repeats[i];
     }
-    EXPECT_EQ(total + h.state.dropped_lines, submitted.load());
-    if (h.state.dropped_lines == 0)
+    const u64 lost = h.state.dropped_lines + h.state.contended_lines;
+    EXPECT_EQ(total + lost, submitted.load());
+    if (lost == 0)
     {
         for (u32 p = 0; p < kProducers; ++p)
         {
@@ -368,6 +402,7 @@ int main()
     TestReaperBurstWakesDrainWorker();
     TestIdenticalLinesCoalesce();
     TestOverflowCountsOnlyGenuineLoss();
+    TestContentionIsNotReportedAsFull();
     TestConcurrentConservation();
     return duetos_host_test::finish_main("klog_persist_flood");
 }

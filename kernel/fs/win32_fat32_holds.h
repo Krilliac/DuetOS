@@ -33,10 +33,20 @@
  * context; HeldByHandle runs under a FAT32 volume guard (the probe contract
  * allows a short spinlock-protected scan). No allocation.
  *
- * Residual race (documented, fail-safe): a CreateFile that has resolved its
- * path but not yet published its row is not visible to a concurrent
- * DeleteFile. That handle then either holds an orphan (registered before the
- * delete's probe) or fails closed on I/O, never touching recycled clusters.
+ * ATOMICITY: DeleteFile / MoveFile look the file up, check the share modes
+ * and unlink / move it under ONE hold of the volume guard
+ * (fat32::Fat32DeleteAtPathIf / Fat32RenameAtPathOverwriteIf), so no open,
+ * rename or unlink that goes through the volume lock can slip between the
+ * check and the mutation.
+ *
+ * Residual race (documented, fail-safe): CreateFile resolves its path under
+ * the volume guard but publishes its hold after releasing it. A CreateFile
+ * that resolved the file before a concurrent DeleteFile and publishes after
+ * that DeleteFile's check is not seen by the check, so the delete goes
+ * through even if the new handle lacks FILE_SHARE_DELETE. That handle then
+ * holds an orphan (hold registered before the unlink's holder probe) or
+ * fails closed on I/O (the slot identity is retired), never touching
+ * recycled clusters.
  */
 
 namespace duetos::fs::fat32
