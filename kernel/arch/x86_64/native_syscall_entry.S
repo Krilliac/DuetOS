@@ -83,6 +83,20 @@ native_syscall_entry:
     cld
     call    NativeSyscallEntry
 
+    /* Ring-3 return gate. A 64-bit iretq to a non-canonical RIP raises
+     * #GP at CPL0 after the swapgs below: a kernel crash any user could
+     * trigger (a `syscall` ending at 2^47 leaves RCX = 0x800000000000).
+     * The user VA ceiling (mm/uaccess_bounds.h) keeps the saved RIP
+     * canonical; re-check frame->rip anyway (bits 63..47 must be clear)
+     * so no later frame writer can reopen the hole. rax is free scratch:
+     * the pop sequence reloads it from the frame. The slow path delivers
+     * SIGSEGV or cancels the task and returns only with a canonical RIP;
+     * the stack is aligned exactly as for the dispatcher call. */
+.Lnative_return_gate:
+    mov     rax, [rsp + 136]            /* frame->rip: 15 GPRs + vector + error_code */
+    shr     rax, 47
+    jnz     .Lnative_return_bad_rip
+
     /* Frame->rax now carries the return value (or the syscall is
      * one that never returns and SchedExit was called from inside
      * the dispatcher). Pop the frame and iretq back to user. */
@@ -106,6 +120,11 @@ native_syscall_entry:
     /* Restore user GS right before iretq. */
     swapgs
     iretq
+
+.Lnative_return_bad_rip:
+    mov     rdi, rsp
+    call    UserReturnNonCanonicalRip
+    jmp     .Lnative_return_gate
 
 .size native_syscall_entry, . - native_syscall_entry
 

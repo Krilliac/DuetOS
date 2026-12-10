@@ -86,6 +86,20 @@ linux_syscall_entry:
     cld
     call    LinuxSyscallDispatch
 
+    /* Ring-3 return gate. A 64-bit iretq to a non-canonical RIP raises
+     * #GP at CPL0 after the swapgs below: a kernel crash any user could
+     * trigger (a `syscall` ending at 2^47 leaves RCX = 0x800000000000).
+     * The user VA ceiling (mm/uaccess_bounds.h) keeps the saved RIP
+     * canonical; re-check frame->rip anyway (bits 63..47 must be clear)
+     * so no later frame writer can reopen the hole. rax is free scratch:
+     * the pop sequence reloads it from the frame. The slow path delivers
+     * SIGSEGV or cancels the task and returns only with a canonical RIP;
+     * the stack is aligned exactly as for the dispatcher call. */
+.Llinux_return_gate:
+    mov     rax, [rsp + 136]            /* frame->rip: 15 GPRs + vector + error_code */
+    shr     rax, 47
+    jnz     .Llinux_return_bad_rip
+
     /* If the dispatcher returned (i.e. did NOT call SchedExit
      * or similar), frame->rax now carries the syscall's return
      * value. Pop the TrapFrame back into registers, then iretq. */
@@ -109,6 +123,11 @@ linux_syscall_entry:
     /* Restore user GS right before iretq. */
     swapgs
     iretq
+
+.Llinux_return_bad_rip:
+    mov     rdi, rsp
+    call    UserReturnNonCanonicalRip
+    jmp     .Llinux_return_gate
 
 .size linux_syscall_entry, . - linux_syscall_entry
 

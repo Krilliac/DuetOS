@@ -179,9 +179,11 @@ void TestFiberAndUserBoundsForModes()
 {
     using duetos::mm::IsUserAddressRangeForMode;
 
-    // 64-bit native fibers / mappings allow low canonical addresses, refuse hole/kernel.
+    // 64-bit native fibers / mappings allow low canonical addresses below the
+    // reserved top page, refuse that page, the hole, and the kernel half.
     EXPECT_TRUE(IsUserAddressRangeForMode(0x0000004000001000ULL, 1ULL, false));
-    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFFULL, 1ULL, false));
+    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFEFFFULL, 1ULL, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFFULL, 1ULL, false));
     EXPECT_FALSE(IsUserAddressRangeForMode(0x0000800000000000ULL, 1ULL, false));
     EXPECT_FALSE(IsUserAddressRangeForMode(0xFFFF800000001000ULL, 1ULL, false));
 

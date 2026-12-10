@@ -68,6 +68,7 @@
 #include "mm/kstack.h"
 #include "mm/paging.h"
 #include "mm/poison_alloc.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
@@ -126,6 +127,47 @@ extern "C" [[noreturn]] void IretqFrameWildCallback(void* target)
     arch::SerialWriteHex(reinterpret_cast<u64>(_text_end));
     arch::SerialWrite(")\n");
     core::PanicWithValue("arch/iretq", "iretq frame RIP out of kernel text range", fn);
+}
+
+// Ring-3 return gate slow path. Every return-to-user stub
+// (linux_syscall_entry, native_syscall_entry, nt_syscall_entry and
+// isr_common) checks the iretq frame's RIP before its swapgs: a 64-bit
+// iretq to a non-canonical RIP raises #GP at CPL0 after swapgs, which the
+// kernel-mode fault path treats as a kernel bug and panics on. The user VA
+// ceiling (mm/uaccess_bounds.h) keeps user code from producing such a RIP;
+// this is defense in depth against any later frame->rip writer.
+//
+// Runs on the current task's kernel stack with kernel GS, after the
+// dispatcher and all of its RAII scopes have unwound; no locks held. A
+// Linux-ABI process gets SIGSEGV with SI_KERNEL and si_addr 0 (what Linux
+// reports for a faulting IRET); when the handler frame lands at a canonical
+// RIP this returns and the stub re-checks. Any other case cancels the task
+// here, which does not return for a process-backed task.
+extern "C" void UserReturnNonCanonicalRip(duetos::arch::TrapFrame* frame)
+{
+    using namespace duetos;
+    namespace lx = ::duetos::subsystems::linux::internal;
+    arch::SerialWrite("[arch/iretq] non-canonical ring-3 return RIP refused  rip=");
+    arch::SerialWriteHex(frame->rip);
+    arch::SerialWrite("  vector=");
+    arch::SerialWriteHex(frame->vector);
+    arch::SerialWrite("  task=");
+    arch::SerialWriteHex(sched::CurrentTaskId());
+    arch::SerialWrite("\n");
+    if (lx::LinuxSignalForceFault(frame, lx::kLinuxSigsegv, lx::kLinuxSiKernel, 0) &&
+        mm::IsCanonicalUserReturnRip(frame->rip))
+    {
+        return;
+    }
+    {
+        sched::ScopedTaskCancellationDeferral cancellation_guard;
+        sched::SchedRequestCurrentExit(sched::KillReason::UserFault);
+    }
+    // Reached only when the cancellation could not finalize at this
+    // boundary (no process-backed task, or an internal mutex still held).
+    // Never hand iretq the bad RIP: a canonical null RIP faults in ring 3,
+    // where the pending exit request is honoured.
+    frame->rip = 0;
 }
 
 // Called from __llvm_retpoline_r11 (kernel/arch/x86_64/retpoline_thunks.S)

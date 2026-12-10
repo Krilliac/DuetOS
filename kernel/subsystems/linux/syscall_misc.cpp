@@ -29,6 +29,7 @@
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
@@ -72,7 +73,7 @@ constexpr u64 kArchGetFs = 0x1003;
 constexpr u64 kArchGetGs = 0x1004;
 
 constexpr i64 kFutexEtimedout = -110;
-constexpr u64 kMiscUserHalfMaxExclusive = 0x0000800000000000ULL;
+constexpr u64 kMiscUserHalfMaxExclusive = ::duetos::mm::kUserCanonicalTopExclusive;
 
 void WriteMsr(u32 msr, u64 value)
 {
@@ -1295,7 +1296,7 @@ i64 DoArchPrctl(u64 code, u64 addr)
     // addressing happens before the page walk's U-bit check decides
     // what to do — so the only place to gate is here, BEFORE the MSR
     // write commits.
-    constexpr u64 kUserHalfMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kUserHalfMaxExclusive = ::duetos::mm::kUserCanonicalTopExclusive;
     switch (code)
     {
     case kArchSetFs:

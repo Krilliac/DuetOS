@@ -44,6 +44,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "mm/uaccess_bounds.h"
 
 namespace duetos::mm
 {
@@ -160,7 +161,7 @@ enum class UserStackFault : u8
 inline UserStackRange UserStackPlanAt(u64 top, u64 reserve_bytes, u64 commit_bytes, bool* clamped)
 {
     constexpr u64 kPage = 4096;
-    constexpr u64 kCanonicalUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kCanonicalUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     auto align_up = [](u64 v)
     {
         if (v > ~u64{0} - (kPage - 1))
@@ -233,7 +234,7 @@ inline UserStackRange UserStackPlan(u64 reserve_bytes, u64 commit_bytes, bool* c
 inline bool UserStackRangeIsValid(const UserStackRange& s)
 {
     constexpr u64 kPage = 4096;
-    constexpr u64 kCanonicalUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kCanonicalUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     const u64 fields = s.top | s.reserve_lo | s.commit_lo | s.guard_lo;
     if (s.top == 0 || s.top > kCanonicalUserTopExclusive || (fields & (kPage - 1)) != 0)
     {

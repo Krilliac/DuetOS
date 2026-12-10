@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "mm/uaccess_bounds.h"
 
 /*
  * DuetOS immutable executable load plan, v1.
@@ -66,7 +67,7 @@ inline constexpr u64 kLoadPlanPageSize = 4096;
 inline constexpr u64 kLoadPlanMaxMappedPages = 262144;
 inline constexpr u64 kLoadPlanMaxMappedBytes = kLoadPlanMaxMappedPages * kLoadPlanPageSize;
 inline constexpr u64 kLoadPlanUserMin = kLoadPlanPageSize;
-inline constexpr u64 kLoadPlanUserMax = 0x00007FFFFFFFFFFFULL;
+inline constexpr u64 kLoadPlanUserMax = ::duetos::mm::kUserVaMax;
 inline constexpr u64 kLoadPlanPe32UserMax = 0x00000000FFFFFFFFULL;
 static_assert(kLoadPlanMaxMappedBytes == 1024ULL * 1024 * 1024, "LoadPlan v1 map ceiling changed");
 

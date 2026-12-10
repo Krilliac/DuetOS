@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Contract: the top user page is unmappable and every ring-3 return checks RIP.
+
+WHY
+    A 64-bit `iretq` to a non-canonical RIP raises #GP at CPL0, after the
+    return stub's swapgs. The kernel-mode fault path treats that as a kernel
+    bug and panics. User space used to reach 0x00007FFFFFFFFFFF, so a process
+    could map the last canonical page, put `syscall` (0F 05) at
+    0x7FFFFFFFFFFE, and the stub would iretq to RCX = 0x800000000000: any
+    unprivileged process could crash the machine. `int 0x80`, `int3` or a
+    single-step trap ending at 2^47 do the same through isr_common.
+
+    Two layers close it:
+      1. The last canonical page is never mappable (Linux TASK_SIZE_MAX =
+         2^47 - PAGE_SIZE). mm/uaccess_bounds.h owns the limit, every kernel
+         copy names it, and the AddressSpace mapping chokepoint refuses the
+         page without panicking.
+      2. Every ring-3 return stub re-checks frame->rip (bits 63..47 clear)
+         before swapgs/iretq and hands a bad frame to a C slow path that
+         delivers SIGSEGV or cancels the task.
+
+    This test pins both layers so a re-introduced literal limit, a removed
+    gate, or a panic in place of the refusal fails CI.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+KERNEL = ROOT / "kernel"
+BOUNDS = KERNEL / "mm/uaccess_bounds.h"
+
+# Hex values that spell the old user limit (or its last page / exclusive top).
+FORBIDDEN_VALUES = {
+    0x0000800000000000: "user canonical top (exclusive)",
+    0x00007FFFFFFFFFFF: "user canonical max",
+    0x00007FFFFFFFF000: "top user page / new exclusive ceiling",
+}
+
+# Files that legitimately spell these values for reasons other than the user
+# VA policy. Each entry names why.
+ALLOWED_FILES = {
+    # The single owner of the limits.
+    "kernel/mm/uaccess_bounds.h",
+    # Hardware VA-region classifier (canonical vs non-canonical) and its
+    # self-test vectors; not a mapping policy.
+    "kernel/diag/diag_decode.cpp",
+    # KCFI self-test vector for a non-canonical call target.
+    "kernel/core/livepatch.cpp",
+}
+
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".def", ".S", ".s"}
+
+HEX_RE = re.compile(r"\b0[xX][0-9a-fA-F']+")
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+
+
+def strip_comments(text: str) -> str:
+    # Keep line structure so reported line numbers stay right.
+    text = BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    return LINE_COMMENT_RE.sub("", text)
+
+
+def fn_body(src: str, signature: str) -> str:
+    start = src.index(signature)
+    return src[start : src.index("\n}", start) + 2]
+
+
+def return_path(src: str, call: str, end_marker: str = ".size") -> str:
+    """Code (comments blanked) from the dispatcher call to `end_marker`."""
+    start = src.index(f"call    {call}")
+    return strip_comments(src[start : src.index(end_marker, start)])
+
+
+def first_insn(path: str, mnemonic: str) -> int:
+    match = re.search(rf"^\s*{mnemonic}\s*$", path, re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"no `{mnemonic}` instruction on the return path")
+    return match.start()
+
+
+class LimitHasOneOwner(unittest.TestCase):
+    def test_bounds_header_reserves_the_top_page(self) -> None:
+        text = BOUNDS.read_text(encoding="utf-8")
+        self.assertIn("kUserCanonicalTopExclusive = 0x0000800000000000ULL", text)
+        self.assertIn("kUserVaTopExclusive = kUserCanonicalTopExclusive - 0x1000ULL", text)
+        self.assertIn("kUserVaMax = kUserVaTopExclusive - 1", text)
+        self.assertIn('static_assert(kUserVaTopExclusive == 0x00007FFFFFFFF000ULL', text)
+        self.assertRegex(text, r"return is_pe32 \? kPe32UserMax : kUserVaMax;",
+                         "64-bit user copies and mappings must stop below the reserved top page")
+        self.assertNotIn("kCanonicalUserMax", text,
+                         "the old name described the canonical max, which is no longer the user max")
+
+    def test_no_literal_copy_of_the_limit(self) -> None:
+        offenders: list[str] = []
+        for path in sorted(KERNEL.rglob("*")):
+            if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if rel in ALLOWED_FILES:
+                continue
+            code = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+            for lineno, line in enumerate(code.splitlines(), start=1):
+                for match in HEX_RE.finditer(line):
+                    try:
+                        value = int(match.group(0).replace("'", ""), 16)
+                    except ValueError:
+                        continue
+                    if value in FORBIDDEN_VALUES:
+                        offenders.append(f"{rel}:{lineno}: {match.group(0)} ({FORBIDDEN_VALUES[value]})")
+        self.assertEqual(offenders, [],
+                         "name mm::kUserVaTopExclusive / kUserVaMax / kUserVaLastPage "
+                         "(policy) or kUserCanonical* (hardware) instead:\n" + "\n".join(offenders))
+
+
+class ChokepointRefusesTopPage(unittest.TestCase):
+    SRC = (KERNEL / "mm/address_space.cpp").read_text(encoding="utf-8")
+
+    def test_map_owned_user_page_refuses_without_panic(self) -> None:
+        body = fn_body(self.SRC, "bool MapOwnedUserPage(")
+        canonical = body.index("if (virt > kUserCanonicalMax)")
+        refusal = body.index("if (virt > kUserVaMax)")
+        self.assertLess(canonical, refusal)
+        tail = body[refusal : body.index("}", refusal) + 1]
+        self.assertIn("return false;", tail)
+        self.assertNotIn("Panic", tail, "a missed caller must fail its request, not panic the kernel")
+
+    def test_borrowed_range_refuses_without_panic(self) -> None:
+        body = fn_body(self.SRC, "bool AddressSpaceMapBorrowedRange(")
+        refusal = body.index("if (virt > kUserVaLastPage || last_page_offset > kUserVaLastPage - virt)")
+        tail = body[refusal : body.index("}", refusal) + 1]
+        self.assertIn("return false;", tail)
+        self.assertNotIn("Panic", tail)
+
+    def test_file_mappings_and_fault_fill_use_the_policy_ceiling(self) -> None:
+        self.assertIn("constexpr u64 kUserVaEnd = kUserVaTopExclusive;", self.SRC)
+
+    def test_boot_self_test_pins_the_refusal(self) -> None:
+        body = fn_body(self.SRC, "void AddressSpaceSelfTest()")
+        self.assertIn("AddressSpaceMapUserPage(a, kUserVaTopExclusive,", body)
+        self.assertIn("AddressSpaceMapUserPage(a, kUserVaLastPage,", body)
+        self.assertIn("[mm/as] user-va-ceiling self-test OK", body)
+
+
+class LinuxMmapUsesTheSharedBound(unittest.TestCase):
+    SRC = (KERNEL / "subsystems/linux/syscall_mm.cpp").read_text(encoding="utf-8")
+
+    def test_map_fixed_validates_with_the_mode_bound(self) -> None:
+        self.assertIn("IsUserAddressRangeForMode(base, aligned, p->user_is_pe32)", self.SRC)
+
+    def test_brk_and_mremap_use_the_policy_ceiling(self) -> None:
+        self.assertIn("constexpr u64 kBrkUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;", self.SRC)
+        self.assertIn("constexpr u64 kMremapUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;", self.SRC)
+
+    def test_auto_mmap_cursor_stops_below_the_top_page(self) -> None:
+        proc = (KERNEL / "proc/process.cpp").read_text(encoding="utf-8")
+        body = fn_body(proc, "bool ProcessReserveMmapRange(")
+        self.assertIn("constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;", body)
+
+
+GATE = re.compile(
+    r"mov\s+rax,\s*\[rsp \+ 136\][^\n]*\n\s*shr\s+rax,\s*47\n\s*j(?:nz|z)\s+\S+",
+)
+
+
+class ReturnStubsGateTheRip(unittest.TestCase):
+    STUBS = {
+        "kernel/subsystems/linux/syscall_entry.S": "LinuxSyscallDispatch",
+        "kernel/arch/x86_64/native_syscall_entry.S": "NativeSyscallEntry",
+        "kernel/subsystems/win32/nt_syscall_entry.S": "NtSyscallEntryDispatch",
+    }
+
+    def test_syscall_stubs_check_rip_before_swapgs(self) -> None:
+        for rel, call in self.STUBS.items():
+            with self.subTest(stub=rel):
+                path = return_path((ROOT / rel).read_text(encoding="utf-8"), call)
+                gate = GATE.search(path)
+                self.assertIsNotNone(gate, "return path lost the frame->rip canonical check")
+                self.assertLess(gate.start(), first_insn(path, "swapgs"),
+                                "the check must run on kernel GS, before swapgs")
+                self.assertLess(gate.start(), first_insn(path, "iretq"))
+                self.assertIn("call    UserReturnNonCanonicalRip", path)
+
+    def test_isr_common_checks_ring3_rip_before_swapgs(self) -> None:
+        src = (KERNEL / "arch/x86_64/exceptions.S").read_text(encoding="utf-8")
+        path = return_path(src, "TrapDispatch", ".Liretq_wild:")
+        gate = GATE.search(path)
+        self.assertIsNotNone(gate, "isr_common lost the ring-3 frame->rip canonical check")
+        self.assertLess(gate.start(), first_insn(path, "swapgs"))
+        self.assertLess(gate.start(), first_insn(path, "iretq"))
+        self.assertIn("call    UserReturnNonCanonicalRip", path)
+
+    def test_slow_path_signals_or_cancels_and_never_panics(self) -> None:
+        traps = (KERNEL / "arch/x86_64/traps.cpp").read_text(encoding="utf-8")
+        body = fn_body(traps, 'extern "C" void UserReturnNonCanonicalRip(')
+        self.assertIn("LinuxSignalForceFault(frame, lx::kLinuxSigsegv, lx::kLinuxSiKernel, 0)", body)
+        self.assertIn("mm::IsCanonicalUserReturnRip(frame->rip)", body,
+                      "a handler frame must itself be canonical before returning to the stub")
+        self.assertIn("SchedRequestCurrentExit(sched::KillReason::UserFault)", body)
+        self.assertIn("ScopedTaskCancellationDeferral", body)
+        self.assertNotIn("Panic", body, "a user-reachable condition must never panic")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,6 +38,7 @@
 #include "util/random.h"
 #include "syscall/syscall_names.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "subsystems/linux/linux_syscall_table_generated.h"
 #include "subsystems/linux/syscall.h"
@@ -695,7 +696,7 @@ enum : u64
     kThreadNameInformation = 38,
 };
 
-constexpr u64 kUserCanonicalVaLimit = 0x0000800000000000ULL;
+constexpr u64 kUserCanonicalVaLimit = ::duetos::mm::kUserCanonicalTopExclusive;
 
 // NtSetInformationThread(HANDLE Thread, THREADINFOCLASS Class,
 // PVOID Info, ULONG Length).

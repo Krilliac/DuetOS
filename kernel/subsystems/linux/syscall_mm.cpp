@@ -25,6 +25,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "util/defer.h"
 #include "util/nospec.h"
@@ -244,7 +245,7 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
 // refuses cross-page ranges.
 bool CopyUserRangeOverlapSafe(mm::AddressSpace* as, u64 source, u64 destination, u64 length)
 {
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (length == 0 || source == destination)
         return true;
     if (as == nullptr || source >= kUserMaxExclusive || destination >= kUserMaxExclusive ||
@@ -633,7 +634,7 @@ i64 DoBrk(u64 new_brk)
     // 0xFFFFFFFF80000000 and drive AddressSpaceMapUserPage into
     // PanicAs (kernel DoS via mm/address_space.cpp:315). Real Linux
     // returns the current brk on failure rather than -1.
-    constexpr u64 kBrkUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kBrkUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (new_brk >= kBrkUserMaxExclusive)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "brk: new_brk in kernel half — refused", new_brk);
@@ -750,7 +751,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     // Defense-in-depth: refuse if the requested mapping would extend
     // beyond the active process ABI's user range (4 GiB for PE32 compat,
-    // canonical low half for 64-bit).
+    // canonical low half minus the reserved top page for 64-bit, so
+    // MAP_FIXED at 0x7FFFFFFFF000 gets ENOMEM as on Linux).
     if (aligned == 0 || base == 0 || !mm::IsUserAddressRangeForMode(base, aligned, p->user_is_pe32))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap: span exits user range -> ENOMEM; aligned",
@@ -1094,7 +1096,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     const u64 new_aligned = PageUp(new_len);
     if (old_aligned == 0 || new_aligned == 0)
         return kEINVAL;
-    constexpr u64 kMremapUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kMremapUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (old_addr >= kMremapUserMaxExclusive || old_aligned > (kMremapUserMaxExclusive - old_addr))
         return kEFAULT;
     const u64 old_pages = old_aligned / kPageSize;
@@ -1275,7 +1277,7 @@ i64 DoMincore(u64 addr, u64 len, u64 user_vec)
     const u64 aligned_len = PageUp(len);
     if (aligned_len == 0)
         return kEINVAL;
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (addr >= kUserMaxExclusive || aligned_len > (kUserMaxExclusive - addr))
         return kEFAULT;
     const u64 pages = aligned_len / mm::kPageSize;
@@ -1304,7 +1306,7 @@ i64 DoMincore(u64 addr, u64 len, u64 user_vec)
 i64 DoMlock(u64 addr, u64 len)
 {
     constexpr u64 kPageSize = 4096;
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ull;
+    constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (len == 0)
         return 0;
     if ((addr & (kPageSize - 1)) != 0)

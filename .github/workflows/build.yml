@@ -148,6 +148,7 @@ jobs:
           python3 tools/test/test-smp-ap-handshake.py
           python3 tools/test/test-tlb-shootdown-contract.py
           python3 tools/test/test-user-tlb-reclaim-contract.py
+          python3 tools/test/test-user-va-ceiling-contract.py
           python3 tools/test/test-task-cancellation-contract.py
           python3 tools/test/test-cancellable-wait-contract.py
           python3 tools/test/test-cancellation-smp-oracle-contract.py

@@ -16,6 +16,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/saturating.h"
@@ -293,7 +294,7 @@ bool MapSection(SectionKey key, mm::AddressSpace* target_as, u64 base_va, u32 vi
             active_views != static_cast<u32>(~0U) && DecodeProtection(max_page_protect, &maximum) &&
             ProtectionIsSubset(view, maximum))
         {
-            constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+            constexpr u64 kUserLastPage = ::duetos::mm::kUserVaLastPage;
             const u64 last_page_offset = static_cast<u64>(num_pages - 1) * mm::kPageSize;
             u64 flags = view.pte_flags;
             const bool grants_write = (flags & mm::kPageWritable) != 0;
@@ -360,7 +361,7 @@ bool UnmapSection(SectionKey key, mm::AddressSpace* target_as, u64 base_va)
         if (SnapshotLiveSection(key, &frames, &num_pages, nullptr, nullptr, nullptr, &active_views) &&
             active_views != 0)
         {
-            constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+            constexpr u64 kUserLastPage = ::duetos::mm::kUserVaLastPage;
             const u64 last_page_offset = static_cast<u64>(num_pages - 1) * mm::kPageSize;
             if (base_va <= kUserLastPage && last_page_offset <= kUserLastPage - base_va)
             {

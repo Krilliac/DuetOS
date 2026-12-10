@@ -47,6 +47,7 @@
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "util/string.h"
 #include "sched/sched.h"
@@ -71,7 +72,7 @@ constexpr u64 kCloneParentSettid = 0x00100000;
 constexpr u64 kCloneChildCleartid = 0x00200000;
 constexpr u64 kCloneChildSettid = 0x01000000;
 
-constexpr u64 kUserHalfMaxExclusive = 0x0000800000000000ULL;
+constexpr u64 kUserHalfMaxExclusive = ::duetos::mm::kUserCanonicalTopExclusive;
 
 u64 ReadMsrFsBase()
 {

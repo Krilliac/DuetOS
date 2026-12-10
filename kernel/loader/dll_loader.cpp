@@ -8,6 +8,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 
 namespace duetos::core
 {
@@ -302,7 +303,7 @@ bool ParseHeaders(const u8* file, u64 file_len, DllHeaders& out)
     // Reject DLLs whose preferred ImageBase + SizeOfImage extends out of
     // the canonical user low half. The later ASLR validation repeats this
     // for the final base before any range reservation or map attempt.
-    constexpr u64 kDllUserMax = 0x00007FFFFFFFFFFFULL;
+    constexpr u64 kDllUserMax = ::duetos::mm::kUserVaMax;
     if (out.image_base > kDllUserMax)
         return false;
     if (out.image_size > 0 && (u64(out.image_size) - 1) > (kDllUserMax - out.image_base))
@@ -659,7 +660,7 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
 
     // Re-validate before and after the caller-supplied ASLR shift. A wrapped
     // or sub-page delta must fail here rather than reach a map invariant.
-    constexpr u64 kDllUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kDllUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (as == nullptr || h.image_size == 0 || h.sizeof_headers == 0 || (aslr_delta & kPageMask) != 0 ||
         h.image_base >= kDllUserTopExclusive || aslr_delta > (kDllUserTopExclusive - 1 - h.image_base))
     {
@@ -775,7 +776,7 @@ bool DllUnload(duetos::mm::AddressSpace* as, const DllImage& img)
     }
     else
     {
-        constexpr u64 kDllUserTopExclusive = 0x0000800000000000ULL;
+        constexpr u64 kDllUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
         if (img.base_va >= kDllUserTopExclusive || img.size > kDllUserTopExclusive - img.base_va)
         {
             return false;
