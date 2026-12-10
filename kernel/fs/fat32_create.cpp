@@ -1119,6 +1119,13 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     const bool dst_exists = Fat32LookupPath(v, dst_path, &dst_probe);
     if (dst_exists)
     {
+        // The destination is the source record reached through another path
+        // string (LFN vs 8.3 alias): renaming a file onto itself is a
+        // successful no-op, and must not unlink the source below. Case-only
+        // renames are already no-ops above (FAT lookup is case-insensitive).
+        if (src_entry.slot_pos != 0 && dst_probe.slot_pos == src_entry.slot_pos &&
+            dst_probe.slot_gen == src_entry.slot_gen)
+            return true;
         if (!allow_overwrite)
             return false;
         if ((dst_probe.attributes & 0x10) != 0)

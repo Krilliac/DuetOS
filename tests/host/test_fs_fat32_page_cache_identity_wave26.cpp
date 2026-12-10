@@ -1467,8 +1467,47 @@ void TestWin32ShareCheckAndMutationAreAtomic()
 
 } // namespace
 
+// Renaming a file onto itself is a successful no-op, with or without
+// overwrite: the "existing destination" must never be the source record.
+// This driver does not resolve an LFN file's 8.3 alias by name, so that
+// spelling is only checked to be non-destructive; the path-string variants
+// below do resolve to the same record and used to unlink the source.
+void TestRenameOntoSelfIsNoOp()
+{
+    fat32::Volume v = MakeVolume(32);
+    EXPECT_TRUE(CreateFilled(v, "/LongFileName.txt", 'L', kSectorBytes));
+    fat32::DirEntry orig{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/LongFileName.txt", &orig));
+
+    (void)fat32::Fat32RenameAtPath(&v, "/LongFileName.txt", "/LONGFI~1.TXT");
+    (void)fat32::Fat32RenameAtPathOverwrite(&v, "/LongFileName.txt", "/LONGFI~1.TXT");
+    EXPECT_EQ(ByteAtPath(v, "/LongFileName.txt", 0), static_cast<int>('L'));
+
+    EXPECT_TRUE(fat32::Fat32MkdirAtPath(&v, "/Some Dir"));
+    EXPECT_TRUE(CreateFilled(v, "/Some Dir/Inner Long Name.txt", 'I', kSectorBytes));
+    fat32::DirEntry inner{};
+    EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/Some Dir/Inner Long Name.txt", &inner));
+
+    const char* const same[] = {"/Some Dir//Inner Long Name.txt", "/Some Dir/./Inner Long Name.txt",
+                                "/SOME DIR/inner long name.txt"};
+    for (const char* dst : same)
+    {
+        fat32::DirEntry probe{};
+        if (!fat32::Fat32LookupPath(&v, dst, &probe) || probe.slot_pos != inner.slot_pos)
+            continue; // spelling not resolved by this driver: not the same-entry case
+        EXPECT_TRUE(fat32::Fat32RenameAtPath(&v, "/Some Dir/Inner Long Name.txt", dst));
+        EXPECT_TRUE(fat32::Fat32RenameAtPathOverwrite(&v, "/Some Dir/Inner Long Name.txt", dst));
+        EXPECT_EQ(ByteAtPath(v, "/Some Dir/Inner Long Name.txt", 0), static_cast<int>('I'));
+        fat32::DirEntry after{};
+        EXPECT_TRUE(fat32::Fat32LookupPath(&v, "/Some Dir/Inner Long Name.txt", &after));
+        EXPECT_EQ(after.size_bytes, static_cast<u32>(kSectorBytes));
+        EXPECT_EQ(after.first_cluster, inner.first_cluster);
+    }
+}
+
 int main()
 {
+    TestRenameOntoSelfIsNoOp();
     TestTruncateToZeroThenClusterReuse();
     TestDeleteRecreateSameSlotAndCluster();
     TestEmptyFileGrowsWhileMapped();
