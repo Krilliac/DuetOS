@@ -36,6 +36,14 @@ FUZZ_JOBS="${FUZZ_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 cd "${FUZZ_DIR}" || { echo "fuzz-all: no ${FUZZ_DIR}" >&2; exit 2; }
 
+# llvm-symbolizer (spawned by libFuzzer for every NEW_FUNC line and
+# for crash reports) queries debuginfod when DEBUGINFOD_URLS is set,
+# as Ubuntu login shells do. The lookup stalls the fuzz loop outside
+# any input (seconds to unbounded), so -timeout and -max_total_time
+# never fire and the harness wedges. Symbolization of our own
+# binaries needs no network: drop it for every harness below.
+unset DEBUGINFOD_URLS
+
 echo "== fuzz-all: building every harness =="
 if ! make all >/tmp/fuzz-all-build.log 2>&1; then
     echo "fuzz-all: build FAILED — see /tmp/fuzz-all-build.log" >&2

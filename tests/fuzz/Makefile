@@ -20,6 +20,16 @@
 # libFuzzer is clang-only; pin clang++ and ignore a g++ in the
 # environment. Override on the command line if needed: make CXX=clang++-18
 CXX      := clang++
+
+# libFuzzer symbolizes every newly covered function ("NEW_FUNC[...]")
+# through llvm-symbolizer, which honours DEBUGINFOD_URLS (Ubuntu login
+# shells set it to debuginfod.ubuntu.com) and blocks on a network
+# lookup: measured 23 s per symbolization vs 0.03 s without it, and
+# sometimes unbounded. That stall sits outside any input, so neither
+# -timeout nor -max_total_time can fire and a run-* target hangs.
+# Keep it out of every recipe's environment.
+unexport DEBUGINFOD_URLS
+
 KERNEL   := $(abspath ../../kernel)
 CRYPTO   := $(KERNEL)/crypto
 WIRELESS := $(KERNEL)/net/wireless

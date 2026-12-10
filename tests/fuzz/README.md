@@ -132,6 +132,20 @@ gate — is `make -C tests/fuzz fuzz-all` (or
 tune the budget). Harnesses with a `seeds/gen_<name>_seeds.py`
 get their corpus pre-seeded; the rest start cold.
 
+When running a harness binary directly (not through `make` or
+`fuzz-all.sh`, which both drop it), unset `DEBUGINFOD_URLS` first:
+
+```bash
+env -u DEBUGINFOD_URLS ./build/fuzz_touchpad -max_total_time=60
+```
+
+libFuzzer symbolizes each newly covered function through
+`llvm-symbolizer`, which queries debuginfod when that variable is
+set (Ubuntu login shells point it at debuginfod.ubuntu.com). The
+lookup blocks the fuzz loop outside any input, so neither
+`-timeout` nor `-max_total_time` fires and the run appears hung
+right after a `NEW_FUNC[...]` line.
+
 ## What the fuzzers will and won't catch
 
 **Will catch:**
