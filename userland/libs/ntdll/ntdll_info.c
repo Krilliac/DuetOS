@@ -629,17 +629,20 @@ __declspec(dllexport) NTSTATUS NtSetEaFile(HANDLE FileHandle, void* IoStatusBloc
 /* NtNotifyChangeDirectoryFile — backed by SYS_DIR_NOTIFY (= 157).
  * Synchronous: blocks until the watched directory has at least
  * one change matching CompletionFilter, then writes a single
- * FILE_NOTIFY_INFORMATION record and returns. Real Windows packs
- * many records and supports async via Event / APC; v0 caller
- * loops to drain. Event / ApcRoutine / ApcContext accepted but
- * ignored — sub-GAP. */
+ * FILE_NOTIFY_INFORMATION record and returns (real Windows packs
+ * many records, so a caller loops to drain). Completion is
+ * synchronous, which Windows allows; a non-NULL Event is signalled and
+ * a non-NULL ApcRoutine is queued to the calling thread as
+ * ApcRoutine(ApcContext, IoStatusBlock, 0), delivered at its next
+ * alertable wait, so callers written for the async contract still see
+ * their completion. */
+extern NTSTATUS NtQueueApcThread(HANDLE ThreadHandle, void* ApcRoutine, void* NormalContext, void* SystemArgument1,
+                                 void* SystemArgument2);
+
 __declspec(dllexport) NTSTATUS NtNotifyChangeDirectoryFile(HANDLE FileHandle, HANDLE Event, void* ApcRoutine,
                                                            void* ApcContext, void* IoStatusBlock, void* Buffer,
                                                            ULONG Length, ULONG CompletionFilter, BOOL WatchTree)
 {
-    (void)Event;
-    (void)ApcRoutine;
-    (void)ApcContext;
     if (Buffer == (void*)0 || Length == 0)
         return NTSTATUS_INVALID_PARAMETER;
     long long rv;
@@ -658,6 +661,22 @@ __declspec(dllexport) NTSTATUS NtNotifyChangeDirectoryFile(HANDLE FileHandle, HA
         unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
         iosb[0] = 0;                      /* NTSTATUS_SUCCESS */
         iosb[1] = (unsigned long long)rv; /* bytes written */
+    }
+    if (Event != (HANDLE)0)
+    {
+        long long ev_rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(ev_rv)
+                         : "a"((long long)31 /* SYS_EVENT_SET */), "D"((long long)Event)
+                         : "memory");
+        (void)ev_rv;
+    }
+    if (ApcRoutine != (void*)0)
+    {
+        /* Queue to the calling thread (tid == pid in SYS_GETPID terms). */
+        long long self;
+        __asm__ volatile("int $0x80" : "=a"(self) : "a"((long long)1 /* SYS_GETPID */) : "memory");
+        (void)NtQueueApcThread((HANDLE)self, ApcRoutine, ApcContext, IoStatusBlock, (void*)0);
     }
     return NTSTATUS_SUCCESS;
 }

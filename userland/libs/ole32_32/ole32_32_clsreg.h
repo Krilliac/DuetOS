@@ -6,7 +6,7 @@
  * key spelling, the InprocServer32 value -> DLL base-name reduction,
  * and the fixed-capacity in-process class-object table behind
  * CoRegisterClassObject / CoRevokeClassObject / CoGetClassObject. No
- * syscalls, no globals, no allocation, and — critically — no COM
+ * syscalls, no globals, no allocation, and - critically - no COM
  * method calls: this header only stores and compares the opaque
  * factory pointers it is handed. The DLL (ole32_32.c) owns the single
  * table, its spinlock, and every __stdcall vtable call, so the hosted
@@ -104,7 +104,7 @@ static inline unsigned Ole32FormatGuidA(const Ole32Guid* g, char* out, unsigned 
     return o;
 }
 
-/* "CLSID\{...}\InprocServer32" — the key whose default value names the
+/* "CLSID\{...}\InprocServer32" - the key whose default value names the
  * in-process server DLL. Returns its length (59) or 0 when cap < 60.
  * The kernel registry copes with 128-char dynamic paths, so this is
  * comfortably inside it. */
@@ -127,8 +127,8 @@ static inline unsigned Ole32FormatInprocKey(const Ole32Guid* clsid, char* out, u
 /*
  * Reduce an InprocServer32 default value ("C:\dir\Server.dll",
  * "\"C:\dir\Server.dll\"", or a bare "Server.dll") to the bare file
- * name the DLL loader keys on. The loader resolves by base name — one
- * logical volume, no drive letters — so any directory prefix is
+ * name the DLL loader keys on. The loader resolves by base name - one
+ * logical volume, no drive letters - so any directory prefix is
  * dropped. Returns the name length, or 0 for an empty / over-long
  * result. Never writes past cap.
  */
@@ -193,10 +193,12 @@ static inline int Ole32CookieInUse(const Ole32ClassTable* t, unsigned cookie)
  * CLSCTX_INPROC_SERVER. Re-registering a CLSID whose context overlaps
  * a live registration is CO_E_OBJISREG, as in real COM.
  *
- * GAP: REGCLS_SINGLEUSE is stored but treated as MULTIPLEUSE (the
- * entry is not retired after its first activation), and
- * REGCLS_SUSPENDED registrations are immediately visible — there is no
- * CoResumeClassObjects export in the PE32 ole32 to release them.
+ * `flags` follow REGCLS: the low two bits pick SINGLEUSE (0) /
+ * MULTIPLEUSE (1) / MULTI_SEPARATE (2), and REGCLS_SUSPENDED (4) hides
+ * the registration from Ole32ClassLookup / Ole32ClassActivate until
+ * Ole32ClassResume (CoResumeClassObjects) releases it. A SINGLEUSE
+ * registration is retired by its first Ole32ClassActivate; plain
+ * Ole32ClassLookup is a non-consuming peek and never retires anything.
  */
 static inline int Ole32ClassRegister(Ole32ClassTable* t, const Ole32Guid* clsid, void* factory, unsigned ctx,
                                      unsigned flags, unsigned* cookie_out)
@@ -265,7 +267,9 @@ static inline int Ole32ClassRevoke(Ole32ClassTable* t, unsigned cookie, void** f
 }
 
 /* The factory registered for `clsid` in a context overlapping
- * `req_ctx` (0 means CLSCTX_ALL), or NULL. */
+ * `req_ctx` (0 means CLSCTX_ALL), or NULL. Suspended registrations are
+ * not visible. Non-consuming: use Ole32ClassActivate for a real
+ * CoGetClassObject so SINGLEUSE registrations are retired. */
 static inline void* Ole32ClassLookup(const Ole32ClassTable* t, const Ole32Guid* clsid, unsigned req_ctx)
 {
     if (clsid == 0)
@@ -274,10 +278,276 @@ static inline void* Ole32ClassLookup(const Ole32ClassTable* t, const Ole32Guid* 
         req_ctx = OLE32_CLSCTX_ALL;
     for (unsigned i = 0; i < OLE32_CLASS_MAX; ++i)
     {
-        if (t->e[i].cookie != 0 && (t->e[i].ctx & req_ctx) != 0 && Ole32GuidEq(&t->e[i].clsid, clsid))
+        if (t->e[i].cookie != 0 && (t->e[i].flags & OLE32_REGCLS_SUSPENDED) == 0 && (t->e[i].ctx & req_ctx) != 0 &&
+            Ole32GuidEq(&t->e[i].clsid, clsid))
             return t->e[i].factory;
     }
     return 0;
+}
+
+/* Activation lookup behind CoGetClassObject. Finds the registration the
+ * same way Ole32ClassLookup does and stores its factory in
+ * `*factory_out`. When the registration is SINGLEUSE it is retired in
+ * the same step (the cookie dies, so a later Ole32ClassRevoke of it
+ * reports CLASSNOTREG, as COM does after a single-use class is
+ * consumed) and `*retired_out` is set to 1: the registration-time
+ * reference then belongs to the caller, who hands it to the client or
+ * Releases it outside any lock. Returns OLE32_S_OK, or
+ * OLE32_REGDB_E_CLASSNOTREG when nothing visible matches
+ * (`*factory_out` is then NULL). */
+static inline int Ole32ClassActivate(Ole32ClassTable* t, const Ole32Guid* clsid, unsigned req_ctx, void** factory_out,
+                                     int* retired_out)
+{
+    if (factory_out == 0 || clsid == 0)
+        return OLE32_E_INVALIDARG;
+    *factory_out = 0;
+    if (retired_out != 0)
+        *retired_out = 0;
+    if (req_ctx == 0)
+        req_ctx = OLE32_CLSCTX_ALL;
+    for (unsigned i = 0; i < OLE32_CLASS_MAX; ++i)
+    {
+        Ole32ClassEntry* e = &t->e[i];
+        if (e->cookie == 0 || (e->flags & OLE32_REGCLS_SUSPENDED) != 0 || (e->ctx & req_ctx) == 0 ||
+            !Ole32GuidEq(&e->clsid, clsid))
+            continue;
+        *factory_out = e->factory;
+        if ((e->flags & 0x3u) == OLE32_REGCLS_SINGLEUSE)
+        {
+            e->factory = 0;
+            e->cookie = 0;
+            e->ctx = 0;
+            e->flags = 0;
+            if (retired_out != 0)
+                *retired_out = 1;
+        }
+        return OLE32_S_OK;
+    }
+    return OLE32_REGDB_E_CLASSNOTREG;
+}
+
+/* CoResumeClassObjects: release every REGCLS_SUSPENDED registration so
+ * lookups and activations can see it. Idempotent. */
+static inline int Ole32ClassResume(Ole32ClassTable* t)
+{
+    for (unsigned i = 0; i < OLE32_CLASS_MAX; ++i)
+    {
+        if (t->e[i].cookie != 0)
+            t->e[i].flags &= ~OLE32_REGCLS_SUSPENDED;
+    }
+    return OLE32_S_OK;
+}
+
+/* ------------------------------------------------------------------
+ * In-process server cache (InprocServer32)
+ *
+ * CoGetClassObject resolves an in-proc CLSID once: registry ->
+ * ThreadingModel -> DLL -> DllGetClassObject / DllCanUnloadNow, and
+ * caches the result per CLSID (sharing one module record per DLL), so
+ * later activations skip the registry and the loader. The class
+ * objects themselves are not cached: holding a reference would keep
+ * every server's DllCanUnloadNow at S_FALSE forever.
+ * CoFreeUnusedLibraries asks each cached module's DllCanUnloadNow and
+ * drops the modules that agree. Pure bookkeeping: the export pointers
+ * are stored opaquely and the DLL makes every call outside its lock.
+ * ------------------------------------------------------------------ */
+
+/* ThreadingModel registry values. No value (or an unrecognised one) is
+ * the legacy single-threaded model, as on Windows. */
+#define OLE32_THREADING_SINGLE 0u
+#define OLE32_THREADING_APARTMENT 1u
+#define OLE32_THREADING_FREE 2u
+#define OLE32_THREADING_BOTH 3u
+#define OLE32_THREADING_NEUTRAL 4u
+
+#define OLE32_INPROC_MAX 16
+#define OLE32_INPROC_NAME_MAX 64
+
+static inline int Ole32AsciiIEq(const char* a, const char* b)
+{
+    for (;; ++a, ++b)
+    {
+        char ca = *a;
+        char cb = *b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+        if (ca == '\0')
+            return 1;
+    }
+}
+
+static inline unsigned Ole32ParseThreadingModel(const char* v)
+{
+    if (v == 0)
+        return OLE32_THREADING_SINGLE;
+    if (Ole32AsciiIEq(v, "Apartment"))
+        return OLE32_THREADING_APARTMENT;
+    if (Ole32AsciiIEq(v, "Free"))
+        return OLE32_THREADING_FREE;
+    if (Ole32AsciiIEq(v, "Both"))
+        return OLE32_THREADING_BOTH;
+    if (Ole32AsciiIEq(v, "Neutral"))
+        return OLE32_THREADING_NEUTRAL;
+    return OLE32_THREADING_SINGLE;
+}
+
+typedef struct Ole32InprocModule
+{
+    char name[OLE32_INPROC_NAME_MAX]; /* loader base name; "" == free */
+    unsigned base;                    /* image base VA */
+    void* get_class_object;           /* DllGetClassObject */
+    void* can_unload_now;             /* DllCanUnloadNow, or NULL */
+} Ole32InprocModule;
+
+typedef struct Ole32InprocClass
+{
+    Ole32Guid clsid;
+    unsigned module; /* index + 1 into mod[]; 0 == free slot */
+    unsigned threading;
+} Ole32InprocClass;
+
+/* Zero-initialised == empty. */
+typedef struct Ole32InprocCache
+{
+    Ole32InprocModule mod[OLE32_INPROC_MAX];
+    Ole32InprocClass cls[OLE32_INPROC_MAX];
+    unsigned next_victim;
+} Ole32InprocCache;
+
+/* Cached DllGetClassObject for clsid. Returns 1 on a hit. */
+static inline int Ole32InprocLookup(const Ole32InprocCache* c, const Ole32Guid* clsid, void** gco, unsigned* threading)
+{
+    for (unsigned i = 0; i < OLE32_INPROC_MAX; ++i)
+    {
+        const Ole32InprocClass* e = &c->cls[i];
+        if (e->module == 0 || !Ole32GuidEq(&e->clsid, clsid))
+            continue;
+        *gco = c->mod[e->module - 1u].get_class_object;
+        if (threading != 0)
+            *threading = e->threading;
+        return 1;
+    }
+    return 0;
+}
+
+/* Record clsid -> module. A module already cached under the same name
+ * and base is shared. When the class table is full the next entry in
+ * round-robin order is evicted; when the module table is full nothing
+ * is cached (activation still works, uncached). Returns the module
+ * index or -1. */
+static inline int Ole32InprocInsert(Ole32InprocCache* c, const Ole32Guid* clsid, const char* name, unsigned base,
+                                    void* gco, void* cuo, unsigned threading)
+{
+    if (clsid == 0 || name == 0 || name[0] == '\0' || gco == 0)
+        return -1;
+    unsigned nlen = 0;
+    while (name[nlen] != '\0')
+    {
+        if (++nlen >= OLE32_INPROC_NAME_MAX)
+            return -1;
+    }
+    int m = -1;
+    int free_mod = -1;
+    for (unsigned i = 0; i < OLE32_INPROC_MAX; ++i)
+    {
+        if (c->mod[i].name[0] == '\0')
+        {
+            if (free_mod < 0)
+                free_mod = (int)i;
+            continue;
+        }
+        if (c->mod[i].base == base && Ole32AsciiIEq(c->mod[i].name, name))
+        {
+            m = (int)i;
+            break;
+        }
+    }
+    if (m < 0)
+    {
+        if (free_mod < 0)
+            return -1;
+        m = free_mod;
+        for (unsigned i = 0; i <= nlen; ++i)
+            c->mod[m].name[i] = name[i];
+        c->mod[m].base = base;
+        c->mod[m].get_class_object = gco;
+        c->mod[m].can_unload_now = cuo;
+    }
+    int slot = -1;
+    int free_cls = -1;
+    for (unsigned i = 0; i < OLE32_INPROC_MAX; ++i)
+    {
+        if (c->cls[i].module == 0)
+        {
+            if (free_cls < 0)
+                free_cls = (int)i;
+            continue;
+        }
+        if (Ole32GuidEq(&c->cls[i].clsid, clsid))
+        {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0)
+        slot = free_cls;
+    if (slot < 0)
+    {
+        slot = (int)(c->next_victim % OLE32_INPROC_MAX);
+        c->next_victim = (unsigned)slot + 1u;
+    }
+    Ole32InprocClass* e = &c->cls[slot];
+    e->clsid.Data1 = clsid->Data1;
+    e->clsid.Data2 = clsid->Data2;
+    e->clsid.Data3 = clsid->Data3;
+    for (unsigned i = 0; i < 8; ++i)
+        e->clsid.Data4[i] = clsid->Data4[i];
+    e->module = (unsigned)m + 1u;
+    e->threading = threading;
+    return m;
+}
+
+/* Modules that export DllCanUnloadNow, for CoFreeUnusedLibraries to
+ * poll outside the lock. Returns the count written (<= cap). */
+static inline unsigned Ole32InprocUnloadCandidates(const Ole32InprocCache* c, unsigned* idx, unsigned* base, void** cuo,
+                                                   unsigned cap)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < OLE32_INPROC_MAX && n < cap; ++i)
+    {
+        if (c->mod[i].name[0] == '\0' || c->mod[i].can_unload_now == 0)
+            continue;
+        idx[n] = i;
+        base[n] = c->mod[i].base;
+        cuo[n] = c->mod[i].can_unload_now;
+        ++n;
+    }
+    return n;
+}
+
+/* Forget module `idx` (only while it is still the image at `base`)
+ * and every class cached against it. Returns 1 if it was dropped. */
+static inline int Ole32InprocDropModule(Ole32InprocCache* c, unsigned idx, unsigned base)
+{
+    if (idx >= OLE32_INPROC_MAX || c->mod[idx].name[0] == '\0' || c->mod[idx].base != base)
+        return 0;
+    for (unsigned i = 0; i < OLE32_INPROC_MAX; ++i)
+    {
+        if (c->cls[i].module == idx + 1u)
+        {
+            c->cls[i].module = 0;
+            c->cls[i].threading = 0;
+        }
+    }
+    c->mod[idx].name[0] = '\0';
+    c->mod[idx].base = 0;
+    c->mod[idx].get_class_object = 0;
+    c->mod[idx].can_unload_now = 0;
+    return 1;
 }
 
 #endif /* DUETOS_OLE32_32_CLSREG_H */

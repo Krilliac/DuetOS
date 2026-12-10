@@ -1140,6 +1140,7 @@ i64 MapKpatchErrno(lp::KpatchStatus st, lp::LivePatchStatus lp_st = lp::LivePatc
     case lp::KpatchStatus::BadPayloadHash:
     case lp::KpatchStatus::KcfiRequired:
     case lp::KpatchStatus::KcfiMismatch:
+    case lp::KpatchStatus::TrampolineRejected:
         return kSysErrnoEACCES;
     case lp::KpatchStatus::BundleTooLarge:
     case lp::KpatchStatus::ArenaTooSmall:
@@ -1400,6 +1401,17 @@ i64 SysLivepatchOpExecuteOn(LivepatchSysState* st, LivepatchOp op, SyscallCaller
             return kSysErrnoEFAULT;
         }
 
+        // The trampoline validator only accepts patch sites inside verified
+        // kernel `.text`: re-pin the engine registry's bounds from the
+        // boot-time global bounds (KcfiBootSetKernelTextBounds). Unset global
+        // bounds clear them, and every trampoline is then refused. (The
+        // replacement side is pinned to the staged arena by the apply path.)
+        const kcfi::KcfiKernelTextBounds text_bounds = kcfi::KcfiGetKernelTextBounds();
+        if (!st->kcfi.SetKernelTextBounds(text_bounds.text_start, text_bounds.text_end))
+        {
+            (void)st->kcfi.SetKernelTextBounds(0ULL, 0ULL);
+        }
+
         lp::KpatchApplyOptions opts{};
         opts.trusted_pubkey = st->trusted_pubkey;
         opts.mem_ops = st->config.mem_ops;
@@ -1410,6 +1422,7 @@ i64 SysLivepatchOpExecuteOn(LivepatchSysState* st, LivepatchOp op, SyscallCaller
         opts.kcfi_module_id = st->config.kcfi_module_id;
         opts.kcfi_reg = &st->kcfi;
         opts.symbol_resolver = st->config.symbol_resolver;
+        opts.trampoline_verifier = st->config.trampoline_verifier;
 
         lp::KpatchTransaction tx{};
         const lp::KpatchStatus cst =
@@ -1735,6 +1748,19 @@ bool StSampleQuiescence(void* ctx, u64* out_rips, u32 cap, u32* out_count)
     return true;
 }
 
+/// Self-test trampoline verifier: the fixture target/arena VAs are not real
+/// kernel `.text`, so accept exactly the fixture trampoline (target -> arena)
+/// and refuse anything else. The KCFI validator itself is host-tested.
+kcfi::KcfiTrampolineVerdict StVerifyTrampoline(void*, u64 patch_site_va, u64 target_va, u32 expected_type_hash) noexcept
+{
+    if (patch_site_va != kStLpTargetVa || target_va != kStLpArenaVa ||
+        expected_type_hash != kcfi::KcfiTypeHashString("i32(u64)"))
+    {
+        return kcfi::KcfiTrampolineVerdict::PrologueHashMismatch;
+    }
+    return kcfi::KcfiTrampolineVerdict::Valid;
+}
+
 bool StResolveSym(void*, const char* name, u64* out_va) noexcept
 {
     if (name == nullptr || out_va == nullptr)
@@ -1960,6 +1986,7 @@ DUETOS_SYS_CKPT_LP_NOINLINE const char* RunLivepatchSyscallSelfTest() noexcept
     cfg.kcfi_exec_window_base = 0xFFFFFFFF80300000ULL;
     cfg.kcfi_exec_window_size = 0x00100000ULL;
     cfg.quiescence_sampler = nullptr; // verify fail-closed when sampler absent
+    cfg.trampoline_verifier = lp::KpatchTrampolineVerifier{&StVerifyTrampoline, nullptr};
 
     InitLivepatchStateBody(&g_st_lp_state, &cfg);
     auto cleanup = [&]() noexcept { InitLivepatchStateBody(&g_st_lp_state, nullptr); };
@@ -2408,8 +2435,8 @@ void DoCheckpointOp(arch::TrapFrame* frame)
     }
 
     SyscallCallerAuth auth = BuildCallerAuth(proc);
-    const i64 rc =
-        SysCheckpointOpExecute(static_cast<CheckpointOp>(static_cast<u32>(frame->rdi)), &auth, &req, &kKernelCopyOps);
+    const CheckpointOp op = static_cast<CheckpointOp>(static_cast<u32>(frame->rdi));
+    const i64 rc = SysCheckpointOpExecute(op, &auth, &req, &kKernelCopyOps);
     if (auth.denied_cap != 0u)
     {
         (void)RecordSandboxDenial(static_cast<Cap>(auth.denied_cap));
@@ -2417,6 +2444,20 @@ void DoCheckpointOp(arch::TrapFrame* frame)
 
     if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &req, sizeof(req)))
     {
+        // Copy-back failed after the op ran. A freshly created session's
+        // handle exists only in `req`, so the caller could never reach it and
+        // it would pin a per-PID session slot: undo it so -EFAULT means "no
+        // effect" (same idea as Linux pipe2() not installing fds it could not
+        // report). Save / Remove / Restore effects are durable and observable
+        // through GetSessionInfo (commit_count, NotFound); like Linux syscalls
+        // whose copy_to_user fails after the action, they still report -EFAULT.
+        if (rc == 0 && op == CheckpointOp::CreateSession)
+        {
+            CheckpointOpRequest undo{};
+            undo.slot = req.slot;
+            undo.generation = req.generation;
+            (void)SysCheckpointOpExecute(CheckpointOp::RemoveSession, &auth, &undo, &kKernelCopyOps);
+        }
         frame->rax = static_cast<u64>(kSysErrnoEFAULT);
         return;
     }
@@ -2483,6 +2524,12 @@ void DoLivepatchOp(arch::TrapFrame* frame)
 
     if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &req, sizeof(req)))
     {
+        // -EFAULT here does NOT mean the op had no effect: a committed or
+        // reverted patch is live and is deliberately not unwound because the
+        // result buffer was bad (unpatching live code to report an errno is
+        // riskier than the lost status). Linux likewise returns -EFAULT when
+        // copy_to_user fails after the action; the caller re-reads the truth
+        // with LivepatchOp::QueryStatus.
         frame->rax = static_cast<u64>(kSysErrnoEFAULT);
         return;
     }

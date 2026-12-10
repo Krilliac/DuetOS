@@ -176,11 +176,21 @@ class ServiceBootstrapActivationContract(unittest.TestCase):
             "check_expected && as->regions[found].frame != expected_frame",
             "DetachUserPageByIndexLocked(as, found)",
             "TlbShootdownAddr(as, retired.virt)",
-            "FreeFrame(retired.frame)",
+            "RetireOwnedFrame(retired.frame, retired.pte)",
         ):
             found = unmap_internal.find(token, cursor)
             self.assertGreaterEqual(found, 0, token)
             cursor = found + len(token)
+        # Frames are reference-counted since the waves 3-25 COW-fork lane (a
+        # frame may be shared copy-on-write with a forked child or the page
+        # cache): the retired mapping drops its reference after the TLB
+        # shootdown, and the frame is freed when the last reference goes.
+        retire = ADDRESS_SPACE_SOURCE[
+            ADDRESS_SPACE_SOURCE.index("void RetireOwnedFrame(PhysAddr frame, u64 old_pte)") :
+            ADDRESS_SPACE_SOURCE.index("RetiredUserPage DetachUserPageByIndexLocked")
+        ]
+        self.assertIn("PageRefRelease(frame)", retire)
+        self.assertNotIn("FreeFrame(", unmap_internal)
 
     def test_transferred_frames_unwind_only_through_private_graph_teardown(self) -> None:
         self.assertNotIn("LoadImageRelease", SOURCE)

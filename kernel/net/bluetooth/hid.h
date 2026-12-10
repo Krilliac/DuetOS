@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/bluetooth/hid_report_desc.h"
 #include "net/bluetooth/l2cap.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -42,16 +43,20 @@
  *   - Bounded connection table; register/unregister keyed on the
  *     12-bit ACL connection handle.
  *
- * GAPs (documented limits, not stubs — the happy path works):
- *   - GAP: no GATT service discovery — BtHidRegisterLeKeyboard is
- *     told the HID Report characteristic value handle by the
- *     connection-setup step; v0 has no SDP/GATT crawler.
- *   - GAP: no SMP pairing / link encryption — a production keyboard
- *     bonds first; v0 decodes the post-connection report stream and
- *     trusts the link. Bonding is a separate security slice.
- *   - GAP: non-boot HID report maps (report-descriptor-defined
- *     field layouts) are not parsed; only the 8-byte boot keyboard
- *     report (optionally one Report-ID prefix byte) is accepted.
+ * Report-protocol devices: once a report descriptor is attached
+ * (BtHidAttachReportMap -- from the HOGP Report Map read by
+ * GattClientSession, or the SDP HIDDescriptorList for classic HID),
+ * Input reports are decoded through the generic parser in
+ * hid_report_desc.h: keyboards (incl. NKRO bitmaps) feed the same
+ * boot-report diff path, mice go to the pointer sink and gamepads /
+ * joysticks to the gamepad sink. Reports on handles / IDs the map does
+ * not declare fall back to the 8-byte boot fast path (LE) or are
+ * dropped (classic with a map attached).
+ *
+ * Discovery and security live in sibling modules: gatt.h (HOGP
+ * discovery + Report Map), sdp.h (classic HID descriptor), le_conn.h
+ * (LE links) and smp.h (LE Secure Connections pairing / bonding). This
+ * layer decodes the report stream of a link those modules set up.
  *
  * Threading: BtHidDeliverAcl / register / unregister take the
  * connection-table spinlock and are safe from a transport driver's
@@ -170,8 +175,8 @@ void BtHidInit();
 /// Register a BLE HOGP keyboard once its connection is up. The
 /// connection-setup step supplies the HID Report characteristic
 /// value handle so notifications can be matched. Pass 0 to accept
-/// any 8/9-byte ATT notification on the link (relaxed; see GAP on
-/// GATT discovery). Returns AlreadyExists if the ACL handle is
+/// any 8/9-byte ATT notification on the link (relaxed; GattClientSession
+/// passes the discovered handle). Returns AlreadyExists if the ACL handle is
 /// already registered, OutOfMemory if the table is full.
 ::duetos::core::Result<void> BtHidRegisterLeKeyboard(u16 acl_handle, u16 att_report_handle);
 
@@ -180,9 +185,25 @@ void BtHidInit();
 /// dynamic CID HIDP Input reports arrive on.
 ::duetos::core::Result<void> BtHidRegisterClassicKeyboard(u16 acl_handle, u16 interrupt_cid);
 
-/// Drop a connection (call on HCI Disconnection_Complete).
-/// Idempotent.
+/// Drop a connection (call on HCI Disconnection_Complete). Also drops
+/// the link's input authorization. Idempotent.
 void BtHidUnregister(u16 acl_handle);
+
+/// Input authorization gate. While `require` is true, a link's input
+/// reports (keyboard, pointer, gamepad, on every delivery path) reach
+/// the input subsystem only after BtHidSetLinkAuthorized(handle, true);
+/// anything else is decoded no further and counted in
+/// BtHidUnauthorizedDrops (ATT indications are still confirmed). The
+/// production host (bt_host) enables it before any link exists and
+/// authorizes a link only when its bond is MITM-authenticated or the
+/// user approved the pairing. Off by default for the protocol self-tests.
+void BtHidSetRequireAuthorizedInput(bool require);
+/// Authorize / revoke one ACL handle. Independent of registration (the
+/// host decides trust at pairing time, GATT registers the report later).
+/// Returns false only if the authorization table is full.
+bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized);
+bool BtHidLinkAuthorized(u16 acl_handle);
+u64 BtHidUnauthorizedDrops();
 
 /// Single ingress for the transport driver's ACL IRQ path: hand it
 /// one raw HCI ACL data packet (header + L2CAP fragment). Performs
@@ -233,6 +254,44 @@ bool BtHidUpdateBatteryLevel(u16 acl_handle, u8 level_pct);
 /// Read the last reported HOGP Battery Level (0..100%) for `acl_handle`.
 /// Returns false if not registered or no battery reading has been recorded yet.
 bool BtHidGetBatteryLevel(u16 acl_handle, u8* out_level_pct);
+
+// ---- Report-protocol (report descriptor) decoding ----
+
+inline constexpr u32 kBtHidMaxReportHandles = 8u;
+
+/// Parse `desc[0..len)` (HID report descriptor / HOGP Report Map) and
+/// attach it to the registered connection `acl_handle`. Replaces any
+/// earlier map and clears the handle table. Returns false if the handle
+/// is not registered or the descriptor is rejected by the parser (the
+/// connection then keeps using the boot fast path only). The parse runs
+/// under the connection-table lock; it is bounded by
+/// kHidMaxDescriptorBytes.
+bool BtHidAttachReportMap(u16 acl_handle, const u8* desc, u32 len);
+
+/// LE HOGP: route notifications on ATT value handle `att_handle` as Input
+/// report `report_id` (from the Report Reference descriptor). Returns
+/// false if unregistered, no map attached, or the table is full.
+bool BtHidMapReportHandle(u16 acl_handle, u16 att_handle, u8 report_id);
+
+/// True if a parsed report map is attached to `acl_handle`.
+bool BtHidHasReportMap(u16 acl_handle);
+
+/// Copy the gamepad layout derived from the attached map. Returns false
+/// if the connection has no gamepad / joystick Input report.
+bool BtHidGetGamepadLayout(u16 acl_handle, drivers::input::HidGamepadLayout* out);
+
+/// Pointer sink: one decoded mouse Input report. Called on the delivering
+/// thread AFTER the connection-table lock is released (it may take other
+/// locks / inject into the input layer). nullptr detaches.
+using BtHidPointerSink = void (*)(void* ctx, u16 acl_handle, const HidMouseInput& m);
+void BtHidSetPointerSink(BtHidPointerSink sink, void* ctx);
+
+/// Gamepad sink: one gamepad / joystick Input report, re-prefixed with
+/// its Report ID byte when the map uses IDs (the format
+/// drivers::input::GamepadInjectReport expects). Called after the lock
+/// is released; `report` is valid for the duration of the call.
+using BtHidGamepadSink = void (*)(void* ctx, u16 acl_handle, const u8* report, u32 len);
+void BtHidSetGamepadSink(BtHidGamepadSink sink, void* ctx);
 
 // ---- Pure parse helpers (no state; exposed for the self-test) ----
 

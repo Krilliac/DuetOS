@@ -1,6 +1,7 @@
 #include "env/environment.h"
 
 #include "acpi/acpi.h"
+#include "acpi/acpi_notify.h"
 #include "acpi/acpi_sci.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
@@ -347,6 +348,12 @@ void EmitBanner(const SystemEnvironment& e)
             // `_Qxx` and `_Lxx`/`_Exx` handlers have drained.
             acpi::AcpiSciReenableGpes(sp.gpe0_status, sp.gpe1_status);
         }
+
+        // Deliver device Notify() events the AML above (or any other AML
+        // evaluation since the last pass: _BCM, _PS0, battery/thermal
+        // methods) queued. Process context, no locks held: consumers may
+        // take mutexes and evaluate AML. Bounded per pass.
+        (void)acpi::AcpiNotifyDrain();
 
         // AC / lid / thermal may have moved (the SCI woke us, or
         // the poll period elapsed). Recompose picks it up and

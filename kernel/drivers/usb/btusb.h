@@ -34,18 +34,17 @@
  *     the Command_Complete bring-up answers, tears a HID connection
  *     down on Disconnection_Complete).
  *
- * GAPs (documented limits, not stubs):
- *   - GAP: no connection manager. v0 processes HCI events but does
- *     not yet drive LE scan/connect, SMP pairing/bonding, or GATT
- *     (HOGP) service discovery — so a real BT keyboard cannot
- *     associate on its own and call `BtHidRegisterLeKeyboard`.
- *     That layer is a deliberate separate frontier (the project
- *     defers SMP; see wiki/reference/Design-Decisions.md). Once a
- *     link is up and a keyboard registered, the full
- *     ACL→keystroke path is real and self-tested.
- *   - GAP: no SCO / isochronous path (voice — not a keyboard).
- *   - GAP: the event-endpoint Interval is a fixed 8 ms, not derived
- *     from the descriptor's bInterval (fine for HCI events).
+ * Host stack: a successful probe attaches net/bluetooth/bt_host.h, which
+ * installs the HCI event hook and the (reassembling) L2CAP ingress hook
+ * and drives the LE connection manager, SMP pairing / bonding, GATT
+ * HID-over-GATT discovery, classic SSP and SCO signalling.
+ *
+ * Limits:
+ *   - SCO voice data needs isochronous transfers, which the xHCI driver
+ *     does not provide (see net/bluetooth/sco.h for the precise gap).
+ *   - The event-endpoint Interval is derived from the descriptor's
+ *     bInterval and the slot's speed (xhci::XhciIntervalFromBInterval);
+ *     a fixed 8 ms is only the fallback when either is unknown.
  *
  * Wiring: like `CdcEcmProbe`, `BtusbProbe` is deliberately NOT
  * auto-called at boot. Auto-probing every enumerated device runs
@@ -126,9 +125,22 @@ void BtusbSetAclTxHook(BtusbAclTxHook hook, void* ctx);
 using BtusbAclIngressHook = void (*)(void* ctx, u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len);
 void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx);
 
-/// Deliver one received HCI ACL packet to both `BtHidDeliverAcl` and any
-/// registered L2CAP ingress hook.
+/// Deliver one received HCI ACL packet: to the registered L2CAP ingress
+/// hook (after PB-flag reassembly into complete B-frames, at most
+/// L2CAP header + kL2capMaxMtu bytes) when one is installed, otherwise
+/// to `BtHidDeliverAcl`.
 void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len);
+
+/// HCI event hook: receives every event packet (header + parameters) the
+/// event RX pump drains, after the driver's own bookkeeping. Runs on the
+/// btusb event pump task. nullptr detaches.
+using BtusbHciEventHook = void (*)(void* ctx, const u8* evt, u32 len);
+void BtusbSetHciEventHook(BtusbHciEventHook hook, void* ctx);
+
+/// Send one complete HCI command packet (opcode, length, parameters)
+/// down EP0. Returns false if no controller is online or the packet's
+/// length byte disagrees with `len`. Callers own command flow control.
+bool BtusbSendHciCommand(const u8* cmd, u32 len);
 
 // ---- Wave 23: Real-silicon USB BT vendor table & firmware patch dispatch ----
 

@@ -525,6 +525,9 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         }
     }
     u8* rec = scratch + slot_off + lfn_frag_count * 32;
+    // A new file incarnation takes this slot: give it a fresh generation so
+    // no identity cached for an earlier occupant can match it.
+    (void)Fat32SlotGenerationBump(*v, Fat32SlotPosition(*v, slot_lba, slot_off + lfn_frag_count * 32));
     VZero(rec, 32);
     for (u32 i = 0; i < 11; ++i)
         rec[i] = sfn[i];
@@ -558,7 +561,12 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     return static_cast<i64>(len);
 }
 
-bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
+// Remove `name` from `dir_cluster`. `moving` = the record is being moved by
+// a rename (its chain now belongs to the new record): never free the chain.
+// Otherwise a file still referenced by an open description / mapping becomes
+// an orphan (record removed, chain kept until the last holder is gone; see
+// Fat32TrackDeleteKeepsChain) -- POSIX unlink-while-open semantics.
+bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving = false)
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return false;
@@ -571,9 +579,11 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
         u64 lba;
         u32 off;
         u32 first_cluster;
+        u32 size;
+        u8 attributes;
         bool found;
     };
-    FindCtx fc{name, 0, 0, 0, false};
+    FindCtx fc{name, 0, 0, 0, 0, 0, false};
     WalkDirOnDisk(
         *v, dir_cluster,
         [](u64 lba, u32 off, const u8* raw, const DirEntry& e, void* cx) -> bool
@@ -584,6 +594,8 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
                 c->lba = lba;
                 c->off = off;
                 c->first_cluster = e.first_cluster;
+                c->size = e.size_bytes;
+                c->attributes = e.attributes;
                 c->found = true;
                 (void)raw;
                 return false;
@@ -594,13 +606,25 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
     if (!fc.found)
         return false;
 
+    // Decide the chain's fate while the record still carries its identity:
+    // a referenced file keeps its chain as an orphan.
+    const u64 slot_pos = Fat32SlotPosition(*v, fc.lba, fc.off);
+    const bool keep_chain = moving || Fat32TrackDeleteKeepsChain(*v, slot_pos, Fat32SlotGeneration(*v, slot_pos),
+                                                                 fc.first_cluster, fc.size, fc.attributes);
+
+    // The record in this slot ends here: retire its identity before anything
+    // is released, so even a partial failure below cannot leave a matchable
+    // stale identity (holders of a moved / orphaned file resolve it through
+    // the forward / orphan tables, never through this slot).
+    (void)Fat32SlotGenerationBump(*v, slot_pos);
+
     // Free clusters FIRST — if this fails partway, the dir entry
     // still points at a partially-freed chain, which is bad but
     // the deletion was requested; the operator knows. If we
     // marked the entry deleted first and then the cluster chain
     // free failed, we'd leak clusters from a file that's already
     // invisible. Freeing first minimizes leak risk.
-    if (fc.first_cluster >= 2)
+    if (!keep_chain && fc.first_cluster >= 2)
     {
         if (!FreeClusterChain(*v, fc.first_cluster))
             return false;
@@ -759,6 +783,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
         }
     }
     u8* rec = scratch + slot_off + lfn_frag_count * 32;
+    (void)Fat32SlotGenerationBump(v, Fat32SlotPosition(v, slot_lba, slot_off + lfn_frag_count * 32));
     VZero(rec, 32);
     for (u32 i = 0; i < 11; ++i)
         rec[i] = sfn[i];
@@ -860,6 +885,8 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
     internal::Fat32InvalidatePathCache(v);
+    // Lazy reap point: orphans / forwards whose holders are gone.
+    Fat32TrackReapLocked(*v);
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
@@ -1035,11 +1062,6 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
 
 namespace
 {
-// Bounce buffer cap for v0 rename (copy-then-delete). 4 MiB covers typical
-// real-world config/package/temp-file atomic-rename workflows while staying
-// comfortably inside the kernel heap. Larger files still require streaming.
-constexpr u64 kRenameBounceMax = 4u * 1024u * 1024u;
-
 bool PathIEqualTrimmed(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr)
@@ -1070,6 +1092,12 @@ bool PathIEqualTrimmed(const char* a, const char* b)
     return a[ia] == '\0' && b[ib] == '\0';
 }
 
+// Rename of a regular file = chain-preserving move: plant the destination
+// record on the SAME cluster chain, then remove the source record without
+// freeing the chain. No data is copied (no size cap), and open descriptions
+// / mappings of the file follow it: the move is recorded as a forward from
+// the source record's identity to the new one (Fat32TrackMoved), so
+// Fat32EntryAtSlot keeps resolving the identity they hold.
 bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* dst_path, bool allow_overwrite)
 {
     if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
@@ -1083,8 +1111,6 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         return false;
     if ((src_entry.attributes & 0x10) != 0)
         return false; // refuse directory rename in v0
-    if (src_entry.size_bytes > kRenameBounceMax)
-        return false;
 
     if (PathIEqualTrimmed(src_path, dst_path))
         return true;
@@ -1099,41 +1125,42 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
             return false; // cannot overwrite directory with regular file
     }
 
-    // Read src into the bounce buffer BEFORE mutating dst so a read or OOM
-    // failure cannot destroy an existing destination file.
-    void* bounce = (src_entry.size_bytes != 0) ? mm::KMalloc(static_cast<u64>(src_entry.size_bytes)) : nullptr;
-    if (bounce == nullptr && src_entry.size_bytes != 0)
+    // Resolve both parents before mutating anything.
+    u32 src_parent = 0;
+    char src_base[128];
+    u32 dst_parent = 0;
+    char dst_base[128];
+    if (!ResolveParentDir(*v, src_path, &src_parent, src_base, sizeof(src_base)) ||
+        !ResolveParentDir(*v, dst_path, &dst_parent, dst_base, sizeof(dst_base)))
         return false;
-    if (src_entry.size_bytes != 0)
+
+    // An overwritten destination is unlinked (an orphan if still open).
+    if (dst_exists && !Fat32DeleteAtPath(v, dst_path))
+        return false;
+
+    if (!PlantDirEntry(*v, dst_parent, dst_base, src_entry.first_cluster, src_entry.size_bytes, src_entry.attributes))
+        return false;
+    DirEntry moved{};
+    if (!FindInDirByName(*v, dst_parent, dst_base, &moved))
     {
-        const i64 read_total = Fat32ReadFile(v, &src_entry, bounce, src_entry.size_bytes);
-        if (read_total < 0 || static_cast<u64>(read_total) != src_entry.size_bytes)
-        {
-            mm::KFree(bounce);
-            return false;
-        }
+        // Cannot name the new record: take it back so the chain is never
+        // owned by two records.
+        (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
+        return false;
     }
-
-    if (dst_exists)
+    if (!DeleteInDir(v, src_parent, src_base, /*moving=*/true))
     {
-        if (!Fat32DeleteAtPath(v, dst_path))
-        {
-            if (bounce != nullptr)
-                mm::KFree(bounce);
-            return false;
-        }
+        (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
+        return false;
     }
-
-    // Create the destination with the same content.
-    const i64 written = Fat32CreateAtPath(v, dst_path, bounce, src_entry.size_bytes);
-    if (bounce != nullptr)
-        mm::KFree(bounce);
-    if (written < 0 || static_cast<u64>(written) != src_entry.size_bytes)
-        return false;
-
-    // Destination is good. Delete the source.
-    if (!Fat32DeleteAtPath(v, src_path))
-        return false;
+    Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, moved.slot_pos, moved.slot_gen);
+    if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
+    {
+        Volume* vm = const_cast<Volume*>(v);
+        WalkRootIntoSnapshot(*vm, vm->root_cluster);
+    }
+    internal::Fat32InvalidatePathCache(v);
+    Fat32TrackReapLocked(*v);
     return true;
 }
 } // namespace

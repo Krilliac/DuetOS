@@ -161,7 +161,15 @@ const char* FakeApStateName(FakeApState s)
     CopyBytes(ap->mac, mac, 6);
     ap->channel = channel;
     if (ap->wpa2)
+    {
         duetos::crypto::WpaPmkDerive(ap->passphrase, ap->ssid, ap->ssid_len, ap->pmk);
+        // RSN IE: WPA2-PSK / CCMP-128, RSN capabilities 0.
+        static const u8 kWpa2PskRsnIe[22] = {
+            kIeRsn, 20,   0x01,           0x00, 0x00, 0x0F, 0xAC, kCipherCcmp128, 0x01,    0x00, 0x00,
+            0x0F,   0xAC, kCipherCcmp128, 0x01, 0x00, 0x00, 0x0F, 0xAC,           kAkmPsk, 0x00, 0x00};
+        CopyBytes(ap->rsn_ie, kWpa2PskRsnIe, sizeof(kWpa2PskRsnIe));
+        ap->rsn_ie_len = sizeof(kWpa2PskRsnIe);
+    }
     // Pre-compute a deterministic GTK so the test can compare
     // STA-installed against AP-locked-in.
     for (u32 i = 0; i < 16; ++i)
@@ -176,7 +184,9 @@ u32 FakeApBuildBeacon(FakeAp* ap, u8* out, u32 cap)
 {
     if (ap == nullptr || out == nullptr)
         return 0;
-    const u32 need = 24 + 12 + 2 + ap->ssid_len + 2 + 4 + 2 + 1 + (ap->wpa2 ? 22u : 0u);
+    if (ap->rsn_ie_len > FakeAp::kMaxRsnIeBytes)
+        return 0;
+    const u32 need = 24 + 12 + 2 + ap->ssid_len + 2 + 4 + 2 + 1 + (ap->wpa2 ? ap->rsn_ie_len : 0u);
     if (cap < need)
         return 0;
     const u8 broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -209,29 +219,8 @@ u32 FakeApBuildBeacon(FakeAp* ap, u8* out, u32 cap)
     out[o++] = ap->channel;
     if (ap->wpa2)
     {
-        // RSN IE: WPA2-PSK / CCMP.
-        out[o++] = kIeRsn;
-        out[o++] = 20;
-        out[o++] = 0x01;
-        out[o++] = 0x00;
-        out[o++] = 0x00;
-        out[o++] = 0x0F;
-        out[o++] = 0xAC;
-        out[o++] = kCipherCcmp128;
-        out[o++] = 0x01;
-        out[o++] = 0x00;
-        out[o++] = 0x00;
-        out[o++] = 0x0F;
-        out[o++] = 0xAC;
-        out[o++] = kCipherCcmp128;
-        out[o++] = 0x01;
-        out[o++] = 0x00;
-        out[o++] = 0x00;
-        out[o++] = 0x0F;
-        out[o++] = 0xAC;
-        out[o++] = kAkmPsk;
-        out[o++] = 0x00;
-        out[o++] = 0x00;
+        for (u32 i = 0; i < ap->rsn_ie_len; ++i)
+            out[o++] = ap->rsn_ie[i];
     }
     ++ap->beacons_sent;
     return o;
@@ -333,9 +322,15 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     }
     ++ap->m2_received_ok;
 
-    // Build M3 with GTK KDE padded to 32 bytes and AES-KW wrapped under KEK.
-    u8 m3_keydata[32];
+    // Build M3 KeyData: the AP's RSN element (as in the beacon), then the GTK
+    // KDE, padded to a multiple of 8 and AES-KW wrapped under KEK.
+    if (ap->rsn_ie_len > FakeAp::kMaxRsnIeBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    constexpr u32 kKeyDataMax = FakeAp::kMaxRsnIeBytes + 24u + 8u;
+    u8 m3_keydata[kKeyDataMax];
     u32 kd = 0;
+    for (u32 i = 0; i < ap->rsn_ie_len; ++i)
+        m3_keydata[kd++] = ap->rsn_ie[i];
     m3_keydata[kd++] = 0xDD;
     m3_keydata[kd++] = 22;
     m3_keydata[kd++] = 0x00;
@@ -346,15 +341,18 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     m3_keydata[kd++] = 0x00;
     for (u32 i = 0; i < 16; ++i)
         m3_keydata[kd++] = ap->gtk[i];
-    // 802.11i KeyData pad: 0xDD then zeros to 8-byte boundary (32 bytes).
-    m3_keydata[kd++] = 0xDD;
-    while (kd < 32)
-        m3_keydata[kd++] = 0x00;
+    // 802.11i KeyData pad: 0xDD then zeros to the next 8-byte boundary.
+    if ((kd % 8u) != 0u)
+    {
+        m3_keydata[kd++] = 0xDD;
+        while ((kd % 8u) != 0u)
+            m3_keydata[kd++] = 0x00;
+    }
 
-    u8 wrapped_kd[40];
+    u8 wrapped_kd[kKeyDataMax + 8u];
     duetos::crypto::AesCtx kek_ctx;
     duetos::crypto::AesKeyExpand128(kek_ctx, ap->ptk + kKckBytes);
-    if (!duetos::crypto::AesKeyWrap(kek_ctx, m3_keydata, 32, wrapped_kd))
+    if (!duetos::crypto::AesKeyWrap(kek_ctx, m3_keydata, kd, wrapped_kd))
         return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 
     EapolKeyFrame f{};
@@ -367,7 +365,7 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     CopyBytes(f.replay_counter, ap->replay_counter, 8);
     CopyBytes(f.key_nonce, ap->anonce, 32);
     f.key_data = wrapped_kd;
-    f.key_data_len = sizeof(wrapped_kd);
+    f.key_data_len = static_cast<u16>(kd + 8u);
 
     u32 m3_len = 0;
     auto br = EapolKeyBuild(f, m3_out, m3_cap, &m3_len);

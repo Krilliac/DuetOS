@@ -19,6 +19,7 @@ from drsh_desktop import (  # noqa: E402
     DesktopFrameAssembler,
     MAX_FRAME_PIXELS,
     encode_desktop_open,
+    FRAME_FLAG_PARTIAL,
     encode_key_event,
     encode_mouse_event,
     load_actions,
@@ -29,8 +30,8 @@ from drsh_desktop import (  # noqa: E402
 from drsh_wire import DrshProtocolError  # noqa: E402
 
 
-def frame_start(width: int, height: int, bpp: int = 32) -> bytes:
-    return struct.pack(">BHHBBB", 1, width, height, bpp, 0, 0)
+def frame_start(width: int, height: int, bpp: int = 32, flags: int = 0) -> bytes:
+    return struct.pack(">BHHBBB", 1, width, height, bpp, flags, 0)
 
 
 def tile(x: int, y: int, width: int, height: int, bgra: bytes) -> bytes:
@@ -143,6 +144,59 @@ class DesktopInputTests(unittest.TestCase):
                 load_actions(path)
 
 
+class PartialFrameTests(unittest.TestCase):
+    def _full_2x2(self, assembler: DesktopFrameAssembler, colours: list[bytes]):
+        assembler.feed(frame_start(2, 2))
+        assembler.feed(tile(0, 0, 2, 2, b"".join(colours)))
+        return assembler.feed(b"\x02")
+
+    def test_partial_frame_keeps_uncovered_pixels_from_previous_frame(self) -> None:
+        assembler = DesktopFrameAssembler()
+        a, b, c, d = (bytes([n, n, n, 255]) for n in (1, 2, 3, 4))
+        first = self._full_2x2(assembler, [a, b, c, d])
+        self.assertEqual(first.bgra, a + b + c + d)
+
+        new = bytes([9, 9, 9, 255])
+        self.assertIsNone(assembler.feed(frame_start(2, 2, flags=FRAME_FLAG_PARTIAL)))
+        self.assertIsNone(assembler.feed(tile(1, 1, 1, 1, new)))
+        second = assembler.feed(b"\x02")
+        self.assertEqual(second.bgra, a + b + c + new)
+
+        # An empty partial frame (nothing changed) is valid and a no-op.
+        assembler.feed(frame_start(2, 2, flags=FRAME_FLAG_PARTIAL))
+        self.assertEqual(assembler.feed(b"\x02").bgra, a + b + c + new)
+
+        # A following complete frame still must cover everything.
+        assembler.feed(frame_start(2, 2))
+        assembler.feed(tile(0, 0, 1, 1, new))
+        with self.assertRaises(DrshProtocolError):
+            assembler.feed(b"\x02")
+
+    def test_partial_frame_requires_matching_previous_frame(self) -> None:
+        assembler = DesktopFrameAssembler()
+        with self.assertRaises(DrshProtocolError):
+            assembler.feed(frame_start(2, 2, flags=FRAME_FLAG_PARTIAL))
+        self._full_2x2(assembler, [b"\x00\x00\x00\xff"] * 4)
+        with self.assertRaises(DrshProtocolError):
+            assembler.feed(frame_start(4, 4, flags=FRAME_FLAG_PARTIAL))
+
+    def test_partial_frame_still_rejects_overlapping_tiles(self) -> None:
+        assembler = DesktopFrameAssembler()
+        self._full_2x2(assembler, [b"\x00\x00\x00\xff"] * 4)
+        assembler.feed(frame_start(2, 2, flags=FRAME_FLAG_PARTIAL))
+        assembler.feed(tile(0, 0, 1, 1, b"\x01\x01\x01\xff"))
+        with self.assertRaises(DrshProtocolError):
+            assembler.feed(tile(0, 0, 1, 1, b"\x02\x02\x02\xff"))
+
+    def test_open_payload_opts_in_only_when_requested(self) -> None:
+        self.assertEqual(encode_desktop_open(0, 0), b"\x01")
+        self.assertEqual(encode_desktop_open(256, 192), b"\x01\x01\x00\x00\xc0")
+        self.assertEqual(encode_desktop_open(0, 0, True), b"\x01\x00\x00\x00\x00\x01")
+        self.assertEqual(encode_desktop_open(256, 192, True), b"\x01\x01\x00\x00\xc0\x01")
+        with self.assertRaises(ValueError):
+            encode_desktop_open(0, 192, True)
+
+
 class DesktopServerContractTests(unittest.TestCase):
     def test_every_streamed_frame_starts_with_a_frame_header(self) -> None:
         source = (ROOT / "kernel" / "net" / "drsh" / "drsh_desktop.cpp").read_text(encoding="utf-8")
@@ -150,6 +204,15 @@ class DesktopServerContractTests(unittest.TestCase):
         refresh_loop = service.split("while (true)", 1)[1]
         before_tiles = refresh_loop.split("// ----- Push a full frame", 1)[0]
         self.assertIn("SendFrameStart", before_tiles)
+
+    def test_server_partial_frames_are_gated_on_client_opt_in(self) -> None:
+        source = (ROOT / "kernel" / "net" / "drsh" / "drsh_desktop.cpp").read_text(encoding="utf-8")
+        self.assertIn("kOpenFlagPartialFrames", source)
+        self.assertIn("kFrameFlagPartial", source)
+        self.assertIn("kFullFrameInterval", source)
+        wire = (ROOT / "kernel" / "net" / "drsh" / "drsh_desktop_wire.h").read_text(encoding="utf-8")
+        self.assertIn("kOpenFlagPartialFrames = 0x01", wire)
+        self.assertIn("kFrameFlagPartial = 0x01", wire)
 
     def test_tile_staging_buffer_is_owned_by_each_session(self) -> None:
         source = (ROOT / "kernel" / "net" / "drsh" / "drsh_desktop.cpp").read_text(encoding="utf-8")

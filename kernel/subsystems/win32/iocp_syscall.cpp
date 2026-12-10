@@ -22,9 +22,12 @@
  *   status          ↔ ntstatus (NTSTATUS is 32-bit; high bits drop)
  *   information     ↔ bytes_transferred
  *
- * GAP: a full ring fails the post (-1) instead of the legacy
- * drop-oldest — surface STATUS_TOO_MANY_OPENED_FILES properly when
- * a real workload hits the 32-packet cap.
+ * Ring capacity / full queue: SYS_IOCP_CREATE makes the default
+ * 32-packet ring and SYS_IOCP_SET / SYS_IOCP_POST keep their bare -1 on a
+ * full ring (published ABI). The SYS_WIN32_EXT_OP ops IocpCreateEx (11,
+ * configurable capacity up to ipc::IocpPort::kMaxCapacity) and IocpPostEx
+ * (12) return STATUS_INSUFFICIENT_RESOURCES (kIocpPostQueueFull) for a full
+ * ring, distinct from a bad handle.
  */
 
 #include "subsystems/win32/iocp_syscall.h"
@@ -36,6 +39,7 @@
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "subsystems/win32/apc_syscall.h"
 
 namespace duetos::subsystems::win32
@@ -81,28 +85,59 @@ ipc::IocpPort* LookupPortRef(core::Process* proc, u64 handle, u64 required_right
     return reinterpret_cast<ipc::IocpPort*>(obj);
 }
 
+// Extended-ring packets (ipc::IocpRingChargeFor) of every IOCP reachable
+// from `proc`'s handle table. A port duplicated into several of the
+// process's slots counts once per slot (conservative). Each port is pinned
+// only while its immutable `capacity` is read.
+u64 ProcessIocpRingEntries(core::Process* proc)
+{
+    ipc::HandleSnapshotEntry snap[ipc::kHandleTableCapacity];
+    const u32 live = ipc::HandleTableSnapshot(proc->kobj_handles, snap, ipc::kHandleTableCapacity);
+    const u32 n = (live < ipc::kHandleTableCapacity) ? live : ipc::kHandleTableCapacity;
+    u64 total = 0;
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (snap[i].type != ipc::KObjectType::Iocp)
+            continue;
+        ipc::KObject* obj = ipc::HandleTableLookupRef(proc->kobj_handles, snap[i].handle, ipc::KObjectType::Iocp, 0);
+        if (obj == nullptr)
+            continue; // closed since the snapshot
+        total += ipc::IocpRingChargeFor(ipc::IocpEffectiveCapacity(reinterpret_cast<ipc::IocpPort*>(obj)));
+        ipc::KObjectRelease(obj);
+    }
+    return total;
+}
+
 } // namespace
 
 i64 SysIocpCreate()
 {
-    using ::duetos::core::kCapSpawnThread;
-    core::Process* proc = core::CurrentProcess();
-    if (proc == nullptr)
+    return IocpCreateForProcess(core::CurrentProcess(), 0);
+}
+
+namespace
+{
+
+// Body of IocpCreateForProcess once the caller holds `proc->iocp_ring_lock`
+// (extended rings). `charge` = ipc::IocpRingChargeFor(capacity).
+i64 IocpCreateForProcessLocked(core::Process* proc, u32 capacity, u32 charge)
+{
+    // S6 per-process ring budget: extended rings this process already holds
+    // plus the new one. Atomic with the charge: the port becomes visible in
+    // the handle table (which is what ProcessIocpRingEntries counts) before
+    // the caller drops the lock, and every failure path below releases the
+    // port first -- the reservation is rolled back before any other creator
+    // can sample the table.
+    if (charge != 0 && !ipc::IocpProcessRingAllowed(ProcessIocpRingEntries(proc), charge, ipc::kIocpProcessRingBudget))
     {
+        KLOG_WARN_AV(::duetos::core::LogArea::Win32, "win32/iocp", "create: per-process ring budget exhausted in pid",
+                     proc->pid);
         return -1;
     }
-    // Same cap gate the legacy pool enforced: a completion port is
-    // a cross-thread hand-off primitive, so creating one is tied to
-    // the thread-spawning capability.
-    if (!core::ProcessHasCap(proc, kCapSpawnThread))
-    {
-        core::RecordSandboxDenial(kCapSpawnThread);
-        return -1;
-    }
-    auto create_r = ipc::IocpCreate();
+    auto create_r = ipc::IocpCreateWithCapacity(capacity);
     if (!create_r.has_value())
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::Win32, "win32/iocp", "create OOM in pid", proc->pid);
+        KLOG_WARN_AV(::duetos::core::LogArea::Win32, "win32/iocp", "create failed (OOM / capacity) in pid", proc->pid);
         return -1;
     }
     ipc::IocpPort* port = create_r.value();
@@ -123,6 +158,36 @@ i64 SysIocpCreate()
     }
     KLOG_INFO_AV(::duetos::core::LogArea::Win32, "win32/iocp", "NtCreateIoCompletion OK; handle", handle);
     return static_cast<i64>(handle);
+}
+
+} // namespace
+
+i64 IocpCreateForProcess(core::Process* proc, u32 capacity)
+{
+    using ::duetos::core::kCapSpawnThread;
+    if (proc == nullptr)
+    {
+        return -1;
+    }
+    // Same cap gate the legacy pool enforced: a completion port is
+    // a cross-thread hand-off primitive, so creating one is tied to
+    // the thread-spawning capability.
+    if (!core::ProcessHasCap(proc, kCapSpawnThread))
+    {
+        core::RecordSandboxDenial(kCapSpawnThread);
+        return -1;
+    }
+    // Extended rings are charged against the per-process budget: check +
+    // create + publish under the process's IOCP mutex so concurrent creators
+    // in one process cannot both pass the check. Inline rings are not
+    // charged and skip the serialization.
+    const u32 charge = ipc::IocpRingChargeFor(capacity);
+    if (charge == 0)
+        return IocpCreateForProcessLocked(proc, capacity, 0);
+    sched::MutexLock(&proc->iocp_ring_lock);
+    const i64 result = IocpCreateForProcessLocked(proc, capacity, charge);
+    sched::MutexUnlock(&proc->iocp_ring_lock);
+    return result;
 }
 
 i64 SysIocpSet(u64 handle, u64 completion_key, u64 apc_context, u64 status, u64 information)
@@ -462,6 +527,27 @@ i64 SysIocpClose(u64 handle)
 // caller-fabricated completion with STATUS_SUCCESS. Thin wrapper
 // over IocpTryPost. Returns 0 on success, -1 on bad handle /
 // missing Write right / full or closed port.
+u64 IocpPostExForProcess(core::Process* proc, u64 handle, u64 bytes_transferred, u64 completion_key, u64 overlapped)
+{
+    if (proc == nullptr)
+        return ~u64{0};
+    ipc::IocpPort* port = LookupPortRef(proc, handle, ipc::kHandleRightWrite, "IocpPostEx handle out of range");
+    if (port == nullptr)
+        return ~u64{0};
+    ipc::IocpCompletion c = {};
+    c.overlapped_user_va = overlapped;
+    c.completion_key = completion_key;
+    c.bytes_transferred = bytes_transferred;
+    c.ntstatus = 0;
+    const ipc::IocpPostResult r = ipc::IocpPost(port, c);
+    ipc::KObjectRelease(&port->base);
+    if (r == ipc::IocpPostResult::Posted)
+        return 0;
+    if (r == ipc::IocpPostResult::Full)
+        return kIocpPostQueueFull;
+    return ~u64{0};
+}
+
 i64 SysIocpPost(u64 handle, u64 bytes_transferred, u64 completion_key, u64 overlapped)
 {
     core::Process* proc = core::CurrentProcess();

@@ -105,6 +105,7 @@
 #include "subsystems/win32/waitaddr_syscall.h"
 #include "syscall/syscall_vk.h"
 #include "subsystems/win32/apc_syscall.h"
+#include "subsystems/win32/compat_ext_syscall.h"
 #include "subsystems/win32/named_kobj_syscall.h"
 #include "subsystems/win32/named_pipe_syscall.h"
 #include "subsystems/win32/pipe_syscall.h"
@@ -526,6 +527,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // VM transaction, and syscall-trail guard must unwind before a pending
     // task exit can publish Dead and orphan this kernel stack.
     sched::ScopedTaskCancellationDeferral cancellation_guard;
+    // Charge this syscall's CPU time as system time (utime/stime split).
+    sched::ScopedSyscallServiceAccounting syscall_accounting;
     const u64 num = frame->rax;
     // KPath: bump the per-syscall hit counter before any handler-
     // specific logic runs. Cheap (single bounds check + relaxed
@@ -1560,8 +1563,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // rdx = user buffer, r10 = buffer cap,
         // r8 = user u32* return_length.
         // Implemented classes: 0 (Basic), 4 (Times), 7 (DebugPort),
-        //   9 (Wow64), 20 (HandleCount), 24 (Session), 27 (ImageFileName),
-        //   43 (ImageFileNameWin32). Others return STATUS_NOT_IMPLEMENTED.
+        //   18 (PriorityClass), 20 (HandleCount), 22 (PriorityBoost),
+        //   24 (Session), 26 (Wow64), 27 (ImageFileName),
+        //   29 (BreakOnTermination), 30 (DebugObjectHandle),
+        //   31 (DebugFlags), 43 (ImageFileNameWin32), 75 (Subsystem).
+        // Set-only classes return STATUS_INVALID_INFO_CLASS (as NT does);
+        // other query classes return STATUS_NOT_IMPLEMENTED.
         Process* caller = CurrentProcess();
         if (caller == nullptr)
         {
@@ -1595,13 +1602,28 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         // NT ProcessInformationClass constants.
         constexpr u64 kProcessTimes = 4;
+        constexpr u64 kProcessBasePriority = 5;  // set-only
+        constexpr u64 kProcessRaisePriority = 6; // set-only
         constexpr u64 kProcessDebugPort = 7;
-        constexpr u64 kProcessWow64Information = 9;
+        constexpr u64 kProcessExceptionPort = 8;              // set-only
+        constexpr u64 kProcessAccessToken = 9;                // set-only
+        constexpr u64 kProcessUserModeIopl = 16;              // set-only
+        constexpr u64 kProcessEnableAlignmentFaultFixup = 17; // set-only
+        constexpr u64 kProcessPriorityClass = 18;
         constexpr u64 kProcessHandleCount = 20;
+        constexpr u64 kProcessPriorityBoost = 22;
         constexpr u64 kProcessSessionInformation = 24;
+        constexpr u64 kProcessForegroundInformation = 25; // set-only
+        constexpr u64 kProcessWow64Information = 26;
         constexpr u64 kProcessImageFileName = 27;
+        constexpr u64 kProcessBreakOnTermination = 29;
+        constexpr u64 kProcessDebugObjectHandle = 30;
+        constexpr u64 kProcessDebugFlags = 31;
         constexpr u64 kProcessImageFileNameWin32 = 43;
+        constexpr u64 kProcessSubsystemInformation = 75;
+        constexpr u64 kStatusInvalidInfoClass = 0xC0000003ULL;
         constexpr u64 kStatusInfoLengthMismatch = 0xC0000004ULL;
+        constexpr u64 kStatusPortNotSet = 0xC0000353ULL;
 
         // Helper: copy a kernel-side buffer to user, set *ReturnLength, and
         // write frame->rax. Calling code returns immediately after.
@@ -1716,13 +1738,115 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
         case kProcessWow64Information:
         {
-            // A ULONG_PTR (8 bytes on x64). Non-zero = process is 32-bit (WOW64).
-            // DuetOS only supports native 64-bit processes in v0 (PE32 processes
-            // run in compat mode but are not WOW64 in the NT sense). Return 0.
+            // Class 26 (it was wired to 9 = ProcessAccessToken, which is
+            // set-only on NT). A ULONG_PTR (8 bytes on x64). Non-zero = the
+            // PEB32 address of a WOW64 process. DuetOS only supports native
+            // 64-bit processes through this x64 entry (PE32 processes run in
+            // compat mode but are not WOW64 in the NT sense). Return 0.
             u64 wow = 0;
             WriteInfo(&wow, sizeof(wow));
             return;
         }
+
+        case kProcessPriorityClass:
+        {
+            // PROCESS_PRIORITY_CLASS { BOOLEAN Foreground; UCHAR PriorityClass; }.
+            // PriorityClass uses the NT PROCESS_PRIORITY_CLASS_* numbering
+            // (IDLE=1, NORMAL=2, HIGH=3, REALTIME=4, BELOW_NORMAL=5,
+            // ABOVE_NORMAL=6), translated from the Win32 *_PRIORITY_CLASS
+            // value SetPriorityClass stored. 0 (never set) is NORMAL.
+            struct ProcessPriorityClassInfo
+            {
+                u8 foreground;
+                u8 priority_class;
+            };
+            ProcessPriorityClassInfo info{};
+            info.foreground = 0;
+            switch (__atomic_load_n(&target->win32_priority_class, __ATOMIC_ACQUIRE))
+            {
+            case 0x40u: // IDLE_PRIORITY_CLASS
+                info.priority_class = 1;
+                break;
+            case 0x80u: // HIGH_PRIORITY_CLASS
+                info.priority_class = 3;
+                break;
+            case 0x100u: // REALTIME_PRIORITY_CLASS
+                info.priority_class = 4;
+                break;
+            case 0x4000u: // BELOW_NORMAL_PRIORITY_CLASS
+                info.priority_class = 5;
+                break;
+            case 0x8000u: // ABOVE_NORMAL_PRIORITY_CLASS
+                info.priority_class = 6;
+                break;
+            default: // NORMAL_PRIORITY_CLASS (0x20) or unset
+                info.priority_class = 2;
+                break;
+            }
+            WriteInfo(&info, sizeof(info));
+            return;
+        }
+
+        case kProcessPriorityBoost:
+        {
+            // ULONG DisableBoost. The scheduler has no per-process boost
+            // opt-out, so dynamic boosting is always enabled: 0.
+            u32 disable_boost = 0;
+            WriteInfo(&disable_boost, sizeof(disable_boost));
+            return;
+        }
+
+        case kProcessBreakOnTermination:
+        {
+            // ULONG: non-zero = critical process (its exit bugchecks).
+            // DuetOS has no critical-process marking: 0.
+            u32 critical = 0;
+            WriteInfo(&critical, sizeof(critical));
+            return;
+        }
+
+        case kProcessDebugObjectHandle:
+        {
+            // HANDLE out. No debug-object infrastructure exists (same fact
+            // ProcessDebugPort reports as 0), so NT's no-debugger result:
+            // a NULL handle and STATUS_PORT_NOT_SET.
+            u64 debug_object = 0;
+            if (WriteInfo(&debug_object, sizeof(debug_object)))
+            {
+                frame->rax = kStatusPortNotSet;
+            }
+            return;
+        }
+
+        case kProcessDebugFlags:
+        {
+            // ULONG: NT returns the inverse of EPROCESS.NoDebugInherit,
+            // i.e. 1 when the process is not being debugged. Consistent
+            // with ProcessDebugPort = 0 / no debug object above.
+            u32 debug_flags = 1;
+            WriteInfo(&debug_flags, sizeof(debug_flags));
+            return;
+        }
+
+        case kProcessSubsystemInformation:
+        {
+            // SUBSYSTEM_INFORMATION_TYPE (4-byte enum): Win32 = 0, WSL = 1.
+            // A Linux-ABI process is DuetOS's analogue of a WSL process.
+            u32 subsystem = (target->abi_flavor == kAbiLinux) ? 1u : 0u;
+            WriteInfo(&subsystem, sizeof(subsystem));
+            return;
+        }
+
+        case kProcessBasePriority:
+        case kProcessRaisePriority:
+        case kProcessExceptionPort:
+        case kProcessAccessToken:
+        case kProcessUserModeIopl:
+        case kProcessEnableAlignmentFaultFixup:
+        case kProcessForegroundInformation:
+            // Set-only classes: NtQueryInformationProcess rejects them.
+            frame->rax = kStatusInvalidInfoClass;
+            return;
 
         case kProcessHandleCount:
         {
@@ -1846,7 +1970,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
 
         default:
-            // GAP: remaining ProcessInfoClasses — revisit when callers need them.
+            // Query classes with no kernel state behind them yet (e.g.
+            // QuotaLimits, IoCounters, VmCounters, DefaultHardErrorMode --
+            // kernel32 keeps the error mode in-process -- Cookie,
+            // ImageInformation, CycleTime): STATUS_NOT_IMPLEMENTED so the
+            // caller falls back instead of trusting fabricated zeros.
             frame->rax = kStatusNotImplemented;
             return;
         }
@@ -3134,6 +3262,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_FILE_WRITE:
         subsystems::win32::DoFileWrite(frame);
+        return;
+    case SYS_FILE_READ_AT:
+        subsystems::win32::DoFileReadAt(frame);
+        return;
+    case SYS_FILE_WRITE_AT:
+        subsystems::win32::DoFileWriteAt(frame);
         return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);
@@ -5162,10 +5296,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                  kname[4] == 'm' && kname[5] == 's' && kname[6] == '-'));
             if (is_contract)
             {
-                // GAP: no host implemented behind this contract — the
-                // caller gets NULL, which is a legal Windows answer.
-                // Revisit only when a PE is observed to REQUIRE the
-                // contract's functions rather than probe for them.
+                // No host ships behind this contract: the caller gets
+                // NULL + ERROR_MOD_NOT_FOUND, exactly what Windows
+                // returns for a contract its api-set schema does not
+                // resolve. A host is added to the table above when a
+                // PE is observed to REQUIRE a contract's functions
+                // rather than probe for them.
                 arch::SerialWrite("[dll-load] api-set contract has no host (returning NULL, as Windows does) name=\"");
                 arch::SerialWrite(kname);
                 arch::SerialWrite("\"\n");
@@ -5176,6 +5312,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 arch::SerialWrite(has_subdir ? raw_path : kpath);
                 arch::SerialWrite("\"\n");
             }
+            // LoadLibrary's documented failure contract is NULL with the
+            // thread's last-error set. kernel32's LoadLibrary* returns
+            // this syscall's 0 verbatim and GetLastError reads the Task
+            // slot, so stamp ERROR_MOD_NOT_FOUND here; otherwise a caller
+            // sees a stale (often ERROR_SUCCESS) code for a failed load.
+            constexpr u32 kErrorModNotFound = 126;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorModNotFound);
             frame->rax = 0;
             return;
         }
@@ -6128,6 +6271,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
     case SYS_LIVEPATCH_OP:
         DoLivepatchOp(frame);
+        return;
+    case SYS_WIN32_EXT_OP:
+        subsystems::win32::DoWin32ExtOp(frame);
+        return;
+    case SYS_GDI_EXT:
+        subsystems::win32::DoGdiExt(frame);
         return;
 
     default:

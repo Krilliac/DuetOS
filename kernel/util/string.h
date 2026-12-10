@@ -22,9 +22,15 @@
  * cheap.
  */
 
-extern "C" void* memset(void* dst, int c, duetos::usize n);
-extern "C" void* memmove(void* dst, const void* src, duetos::usize n);
-extern "C" void* memcpy(void* dst, const void* src, duetos::usize n);
+// The length parameter is spelled `decltype(sizeof(0))`, which is size_t by
+// definition on every target, so these declarations match the compiler's
+// built-in ones (GCC -Wbuiltin-declaration-mismatch) and a hosted libc's
+// <cstring> exactly. On LP64 that type is `unsigned long` while duetos::usize
+// is `unsigned long long`; both are 64-bit unsigned, so usize arguments
+// convert without loss or warnings.
+extern "C" void* memset(void* dst, int c, decltype(sizeof(0)) n);
+extern "C" void* memmove(void* dst, const void* src, decltype(sizeof(0)) n);
+extern "C" void* memcpy(void* dst, const void* src, decltype(sizeof(0)) n);
 
 namespace duetos::core
 {

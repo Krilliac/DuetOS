@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -59,7 +60,10 @@ int main()
 {
     // Empty/full/FIFO/reuse behavior, including the exact capacity edge.
     {
-        Ring ring{};
+        // Heap-allocated: the 1024-slot ring is ~400 KiB, too large for a
+        // 1 MiB Windows thread stack.
+        const std::unique_ptr<Ring> ring_owner(new Ring{});
+        Ring& ring = *ring_owner;
         Initialize(&ring);
         Record out{};
         EXPECT_FALSE(Dequeue(&ring, &out));
@@ -100,13 +104,15 @@ int main()
     // positive-difference retry branch deterministically; an unbounded loop
     // would hang this test.
     {
-        Ring producer_contended{};
+        const std::unique_ptr<Ring> producer_contended_owner(new Ring{});
+        Ring& producer_contended = *producer_contended_owner;
         Initialize(&producer_contended);
         producer_contended.slots[0].sequence = 1;
         const Payload payload = MakePayload(0, 0);
         EXPECT_FALSE(Enqueue(&producer_contended, 1, reinterpret_cast<const char*>(&payload), sizeof(payload)));
 
-        Ring consumer_contended{};
+        const std::unique_ptr<Ring> consumer_contended_owner(new Ring{});
+        Ring& consumer_contended = *consumer_contended_owner;
         Initialize(&consumer_contended);
         consumer_contended.slots[0].sequence = 2;
         Record out{};
@@ -116,7 +122,8 @@ int main()
     // Oversized input is bounded to the record payload without reading or
     // publishing beyond the fixed slot.
     {
-        Ring ring{};
+        const std::unique_ptr<Ring> ring_owner(new Ring{});
+        Ring& ring = *ring_owner;
         Initialize(&ring);
         std::array<char, kLineBytes + 17> long_line{};
         for (u32 i = 0; i < long_line.size(); ++i)
@@ -139,7 +146,8 @@ int main()
         constexpr u32 kPerProducer = 4000;
         constexpr u32 kTotal = kProducers * kPerProducer;
 
-        Ring ring{};
+        const std::unique_ptr<Ring> ring_owner(new Ring{});
+        Ring& ring = *ring_owner;
         Initialize(&ring);
         std::vector<std::atomic<u32>> seen(kTotal);
         for (auto& value : seen)

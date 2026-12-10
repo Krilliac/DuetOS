@@ -19,6 +19,7 @@
 #include "subsystems/linux/linux_caps.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_exit_work.h"
 
 #include "proc/process.h"
 #include "util/nospec.h"
@@ -52,6 +53,9 @@ sched::WaitQueue* LinuxPollEventWq();
 i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap);
 
 i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset = 0xFFFFFFFFu);
+
+// Defined in signal_deliver.cpp (declared in signal_deliver.h).
+void LinuxSignalReleaseThread(u64 pid, u64 tid);
 
 namespace
 {
@@ -258,6 +262,11 @@ void LinuxOnThreadExitClearTid()
         }
     }
     sync::SpinLockRelease(g_clear_tid_lock, flags);
+
+    // The exiting thread's own sigaltstack slot dies with it; the process's
+    // fork-inherited entry and sibling slots are untouched.
+    if (proc != nullptr)
+        LinuxSignalReleaseThread(proc->pid, tid);
 
     if (ctid_va != 0 && proc != nullptr && ctid_va < kMiscUserHalfMaxExclusive && (ctid_va & 3u) == 0)
     {
@@ -773,16 +782,28 @@ i64 DoGetrusage(u64 who, u64 user_buf)
     ru.ru_stime_usec = 0;
     for (u64 i = 0; i < 14; ++i)
         ru.ru_pad[i] = 0;
-    if (who_signed == kRusageSelf || who_signed == kRusageThread)
+    // CPU ticks (100 Hz scheduler tick) from the per-task / per-process
+    // utime-stime accounting: SELF = whole process, THREAD = calling task,
+    // CHILDREN = reaped descendants (Linux cutime / cstime).
+    u64 utime_ticks = 0;
+    u64 stime_ticks = 0;
+    if (who_signed == kRusageThread)
     {
-        const core::Process* p = core::CurrentProcess();
-        if (p != nullptr)
-        {
-            const u64 ticks = core::ProcessTicksUsedSnapshot(p);
-            ru.ru_utime_sec = static_cast<i64>(ticks / 100ull);
-            ru.ru_utime_usec = static_cast<i64>((ticks % 100ull) * 10'000ull);
-        }
+        sched::SchedCurrentTaskCpuTicks(&utime_ticks, &stime_ticks);
     }
+    else
+    {
+        core::LinuxCpuTimes cpu{};
+        core::ProcessLinuxCpuTimes(core::CurrentProcess(), &cpu);
+        utime_ticks = who_signed == kRusageChildren ? cpu.cutime_ticks : cpu.utime_ticks;
+        stime_ticks = who_signed == kRusageChildren ? cpu.cstime_ticks : cpu.stime_ticks;
+    }
+    const u64 utime_us = utime_ticks * (sched::kSchedTickNs / 1000ull);
+    const u64 stime_us = stime_ticks * (sched::kSchedTickNs / 1000ull);
+    ru.ru_utime_sec = static_cast<i64>(utime_us / 1'000'000ull);
+    ru.ru_utime_usec = static_cast<i64>(utime_us % 1'000'000ull);
+    ru.ru_stime_sec = static_cast<i64>(stime_us / 1'000'000ull);
+    ru.ru_stime_usec = static_cast<i64>(stime_us % 1'000'000ull);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &ru, sizeof(ru)))
         return kEFAULT;
     return 0;
@@ -812,8 +833,14 @@ i64 SleepPollTimeoutMs(i64 timeout_ms)
         if (cur >= deadline)
             return 0;
         const u64 rem = deadline - cur;
-        const u64 step = rem < 20 ? rem : 20;
+        u64 step = rem < 20 ? rem : 20;
         const u64 observed = LinuxPollEventSequenceSnapshot();
+        if (core::Process* p = core::CurrentProcess(); p != nullptr)
+        {
+            if (LinuxWaitInterrupted(p))
+                return kEINTR;
+            step = LinuxWaitClampTicks(p, deadline, step);
+        }
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
         if (wr == sched::WaitQueueBlockResult::Cancelled)
@@ -940,6 +967,12 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
             const u64 remaining = deadline_tick - now;
             step = remaining < 10 ? remaining : 10;
         }
+        if (core::Process* sp = core::CurrentProcess(); sp != nullptr)
+        {
+            if (LinuxWaitInterrupted(sp))
+                return kEINTR;
+            step = LinuxWaitClampTicks(sp, infinite ? ~u64{0} : deadline_tick, step);
+        }
 
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
@@ -1045,6 +1078,15 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
             step = remaining < 10 ? remaining : 10;
         }
 
+        // Nothing ready: a handled signal (or an expiring timer's) ends the
+        // wait with -EINTR; otherwise block no later than the next real-time
+        // timer deadline.
+        if (p != nullptr)
+        {
+            if (LinuxWaitInterrupted(p))
+                return kEINTR;
+            step = LinuxWaitClampTicks(p, infinite ? ~u64{0} : deadline_tick, step);
+        }
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
         if (wr == sched::WaitQueueBlockResult::Cancelled)
@@ -1310,17 +1352,17 @@ i64 DoUname(u64 user_buf)
     return 0;
 }
 
-// pause(): suspend until a signal arrives. v0 has no signal
-// delivery, so this would block forever. Sleep in big chunks
-// instead of a tight yield loop.
+// pause(): suspend until a signal with a handler is pending (it is then
+// delivered on this syscall's return and pause reports -EINTR, Linux
+// -ERESTARTNOHAND). ITIMER_REAL / POSIX real-time expiries raise their
+// signal while the caller sleeps (LinuxInterruptibleWait).
 i64 DoPause()
 {
-    constexpr u64 kHugeTicks = 1ull << 30; // ~3.4 yrs at 100 Hz
-    for (;;)
-    {
-        sched::SchedSleepTicks(kHugeTicks);
-    }
-    return 0;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINTR;
+    (void)LinuxInterruptibleWait(p, ~u64{0});
+    return kEINTR;
 }
 
 // flock(fd, op): advisory file lock. Real per-fd flag tracking via

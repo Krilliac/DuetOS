@@ -303,6 +303,9 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
                 pending_checksum_set = false;
                 pending_checksum_consistent = true;
                 VZero(pending_long, sizeof(pending_long));
+                // Slot identity, identical to WalkDirChain's for the same record.
+                decoded.slot_pos = Fat32SlotPosition(v, lba, off);
+                decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
                 if (!visit(lba, off, e, decoded, ctx))
                     return true;
             }
@@ -684,6 +687,312 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
     return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Open-file tracking (POSIX rename / unlink semantics for open files).
+//
+// A file incarnation is named by its directory-slot identity (slot_pos,
+// slot_gen; generations are kernel-wide unique, see fs/object_generation.h).
+// Holders (Linux open file descriptions, page-cache files of mappings) keep
+// that identity for their lifetime. Two per-volume tables let it outlive its
+// directory record:
+//   - forwards: a renamed file's record moved (chain-preserving rename), so
+//     the identity a holder keeps maps to the record's new identity. Always
+//     single hop: a later move retargets every forward that points at the
+//     moved record.
+//   - orphans: a file unlinked while referenced. Its record is gone, its
+//     chain is kept, and its first cluster / size / attributes live here
+//     until the last holder is gone (then the chain is freed by the reaper).
+// Holders are discovered through registered probes (Fat32RegisterIdentity-
+// Probe), so a forward / orphan is only created while something references
+// the identity, and is dropped (orphan chain freed) once nothing does.
+// Every table access happens under the volume's Fat32VolumeGuard; `live` is
+// additionally read lock-free as a hint (0 = nothing tracked, skip).
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr u32 kTrackForwardCap = 16;
+constexpr u32 kTrackOrphanCap = 16;
+constexpr u32 kIdentityProbeCap = 4;
+
+struct TrackForward
+{
+    u64 from_pos;
+    u64 from_gen;
+    u64 to_pos;
+    u64 to_gen;
+    bool used;
+};
+
+struct TrackOrphan
+{
+    u64 pos;
+    u64 gen;
+    u32 first_cluster;
+    u32 size;
+    u8 attributes;
+    bool used;
+};
+
+struct TrackTable
+{
+    TrackForward fwd[kTrackForwardCap];
+    TrackOrphan orphan[kTrackOrphanCap];
+    u32 live; // used forwards + orphans; written under the guard, read as a hint
+};
+
+constinit TrackTable g_track[kMaxVolumes] = {};
+constinit Fat32IdentityInUseFn g_identity_probes[kIdentityProbeCap] = {};
+
+TrackTable& TrackFor(const Volume& v)
+{
+    return g_track[VolumeSlotIndex(&v) % kMaxVolumes];
+}
+
+void TrackRecount(TrackTable& t)
+{
+    u32 n = 0;
+    for (const TrackForward& f : t.fwd)
+        n += f.used ? 1u : 0u;
+    for (const TrackOrphan& o : t.orphan)
+        n += o.used ? 1u : 0u;
+    __atomic_store_n(&t.live, n, __ATOMIC_RELAXED);
+}
+
+bool IdentityReferenced(u64 pos, u64 gen)
+{
+    for (u32 i = 0; i < kIdentityProbeCap; ++i)
+    {
+        const Fat32IdentityInUseFn fn = __atomic_load_n(&g_identity_probes[i], __ATOMIC_ACQUIRE);
+        if (fn != nullptr && fn(pos, gen))
+            return true;
+    }
+    return false;
+}
+
+// Is the live incarnation (pos, gen) referenced, directly or through a
+// forward from an identity some holder still keeps?
+bool LiveIncarnationReferenced(const TrackTable& t, u64 pos, u64 gen)
+{
+    if (IdentityReferenced(pos, gen))
+        return true;
+    for (const TrackForward& f : t.fwd)
+    {
+        if (f.used && f.to_pos == pos && f.to_gen == gen && IdentityReferenced(f.from_pos, f.from_gen))
+            return true;
+    }
+    return false;
+}
+
+void DropForwardsTo(TrackTable& t, u64 pos, u64 gen)
+{
+    for (TrackForward& f : t.fwd)
+    {
+        if (f.used && f.to_pos == pos && f.to_gen == gen)
+            f = TrackForward{};
+    }
+}
+
+} // namespace
+
+bool Fat32TrackDeleteKeepsChain(const Volume& v, u64 slot_pos, u64 slot_gen, u32 first_cluster, u32 size, u8 attributes)
+{
+    TrackTable& t = TrackFor(v);
+    if (slot_pos == 0 || !LiveIncarnationReferenced(t, slot_pos, slot_gen))
+    {
+        DropForwardsTo(t, slot_pos, slot_gen);
+        TrackRecount(t);
+        return false;
+    }
+    for (TrackOrphan& o : t.orphan)
+    {
+        if (o.used)
+            continue;
+        o.used = true;
+        o.pos = slot_pos;
+        o.gen = slot_gen;
+        o.first_cluster = first_cluster;
+        o.size = size;
+        o.attributes = attributes;
+        TrackRecount(t);
+        return true;
+    }
+    // No room: the file is deleted outright. Its holders fail closed (EIO),
+    // never reading clusters that may belong to another file next.
+    KLOG_WARN("fs/fat32", "orphan table full: unlinked open file freed immediately (holders get EIO)");
+    DropForwardsTo(t, slot_pos, slot_gen);
+    TrackRecount(t);
+    return false;
+}
+
+void Fat32TrackMoved(const Volume& v, u64 old_pos, u64 old_gen, u64 new_pos, u64 new_gen)
+{
+    TrackTable& t = TrackFor(v);
+    bool have_direct = false;
+    for (TrackForward& f : t.fwd)
+    {
+        if (!f.used)
+            continue;
+        if (f.to_pos == old_pos && f.to_gen == old_gen)
+        {
+            f.to_pos = new_pos;
+            f.to_gen = new_gen;
+        }
+        if (f.from_pos == old_pos && f.from_gen == old_gen)
+            have_direct = true;
+    }
+    if (!have_direct && IdentityReferenced(old_pos, old_gen))
+    {
+        bool placed = false;
+        for (TrackForward& f : t.fwd)
+        {
+            if (f.used)
+                continue;
+            f = TrackForward{old_pos, old_gen, new_pos, new_gen, true};
+            placed = true;
+            break;
+        }
+        if (!placed)
+            KLOG_WARN("fs/fat32", "forward table full: holders of a renamed open file get EIO");
+    }
+    TrackRecount(t);
+}
+
+void Fat32TrackReapLocked(const Volume& v)
+{
+    TrackTable& t = TrackFor(v);
+    for (TrackForward& f : t.fwd)
+    {
+        if (f.used && !IdentityReferenced(f.from_pos, f.from_gen))
+            f = TrackForward{};
+    }
+    for (TrackOrphan& o : t.orphan)
+    {
+        if (!o.used || LiveIncarnationReferenced(t, o.pos, o.gen))
+            continue;
+        // Nothing references the unlinked file any more: its chain goes back
+        // to the free pool now (its slot generation was retired at unlink).
+        if (o.first_cluster >= 2 && !v.read_only)
+            (void)FreeClusterChain(v, o.first_cluster);
+        DropForwardsTo(t, o.pos, o.gen);
+        o = TrackOrphan{};
+    }
+    TrackRecount(t);
+}
+
+void Fat32TrackResetVolume(const Volume& v)
+{
+    TrackTable& t = TrackFor(v);
+    for (TrackForward& f : t.fwd)
+        f = TrackForward{};
+    for (TrackOrphan& o : t.orphan)
+        o = TrackOrphan{};
+    TrackRecount(t);
+}
+
+bool Fat32TrackResolve(const Volume& v, u64 slot_pos, u64 slot_gen, RecordLoc* loc)
+{
+    if (slot_pos == 0 || loc == nullptr || v.bytes_per_sector == 0)
+        return false;
+    u64 pos = slot_pos;
+    u64 gen = slot_gen;
+    TrackTable& t = TrackFor(v);
+    if (__atomic_load_n(&t.live, __ATOMIC_RELAXED) != 0)
+    {
+        for (const TrackForward& f : t.fwd)
+        {
+            if (f.used && f.from_pos == slot_pos && f.from_gen == slot_gen)
+            {
+                pos = f.to_pos;
+                gen = f.to_gen;
+                break;
+            }
+        }
+        for (u32 i = 0; i < kTrackOrphanCap; ++i)
+        {
+            const TrackOrphan& o = t.orphan[i];
+            if (o.used && o.pos == pos && o.gen == gen)
+            {
+                *loc = RecordLoc{0, 0, i};
+                return true;
+            }
+        }
+    }
+    // A live record: its slot must still carry this generation (every
+    // allocation / free of the slot moves it, so a match proves the record
+    // is still this file incarnation).
+    if (Fat32SlotGeneration(v, pos) != gen)
+        return false;
+    *loc = RecordLoc{pos / v.bytes_per_sector, static_cast<u32>(pos % v.bytes_per_sector), kNoOrphan};
+    return true;
+}
+
+bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out)
+{
+    VZero(out, sizeof(*out));
+    if (loc.orphan != kNoOrphan)
+    {
+        const TrackOrphan& o = TrackFor(v).orphan[loc.orphan % kTrackOrphanCap];
+        if (!o.used)
+            return false;
+        out->attributes = o.attributes;
+        out->first_cluster = o.first_cluster;
+        out->size_bytes = o.size;
+        return true;
+    }
+    u8* const scratch = VolumeScratch(&v);
+    if (loc.off + 32u > v.bytes_per_sector ||
+        drivers::storage::BlockDeviceRead(v.block_handle, loc.lba, 1, scratch) != 0)
+        return false;
+    const u8* raw = scratch + loc.off;
+    if (raw[0] == 0x00 || raw[0] == 0xE5 || raw[11] == 0x0F || (raw[11] & 0x08) != 0)
+        return false;
+    FormatShortName(raw, out->name);
+    out->attributes = raw[11];
+    out->first_cluster = static_cast<u32>(LeU16(raw + 26)) | (static_cast<u32>(LeU16(raw + 20)) << 16);
+    out->size_bytes = LeU32(raw + 28);
+    out->mtime_time = LeU16(raw + 22);
+    out->mtime_date = LeU16(raw + 24);
+    return true;
+}
+
+bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32 first_cluster, bool set_size, u32 size)
+{
+    if (loc.orphan != kNoOrphan)
+    {
+        TrackOrphan& o = TrackFor(v).orphan[loc.orphan % kTrackOrphanCap];
+        if (!o.used)
+            return false;
+        if (set_first)
+            o.first_cluster = first_cluster;
+        if (set_size)
+            o.size = size;
+        return true;
+    }
+    u8* const scratch = VolumeScratch(&v);
+    if (loc.off + 32u > v.bytes_per_sector ||
+        drivers::storage::BlockDeviceRead(v.block_handle, loc.lba, 1, scratch) != 0)
+        return false;
+    u8* rec = scratch + loc.off;
+    if (set_first)
+    {
+        rec[26] = static_cast<u8>(first_cluster & 0xFF);
+        rec[27] = static_cast<u8>((first_cluster >> 8) & 0xFF);
+        rec[20] = static_cast<u8>((first_cluster >> 16) & 0xFF);
+        rec[21] = static_cast<u8>((first_cluster >> 24) & 0xFF);
+    }
+    if (set_size)
+    {
+        rec[28] = static_cast<u8>(size & 0xFF);
+        rec[29] = static_cast<u8>((size >> 8) & 0xFF);
+        rec[30] = static_cast<u8>((size >> 16) & 0xFF);
+        rec[31] = static_cast<u8>((size >> 24) & 0xFF);
+    }
+    return drivers::storage::BlockDeviceWrite(v.block_handle, loc.lba, 1, scratch) == 0;
+}
+
 } // namespace internal_write
 
 using namespace internal_write;
@@ -762,24 +1071,35 @@ bool FindEntryLbaInDir(const Volume& v, u32 first_cluster, const char* want, u64
     return true;
 }
 
-// Internal worker used by Fat32AppendInRoot and Fat32AppendAtPath.
-// `dir_cluster` names the directory the entry lives in; the caller
-// has already resolved it.
-i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* buf, u64 len)
+// Is the directory record at sector `lba` inside the root directory's chain?
+// (Its size field feeds the cached root snapshot, which must be refilled.)
+bool RecordInRootDir(const Volume& v, u64 lba)
 {
-    if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
-        return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
-        return -1;
-    if (len == 0)
-        return 0;
-
-    u8* const scratch = VolumeScratch(v);
-    KDBG_2V(Fat32Append, "fs/fat32", "AppendInDir enter", "dir_cluster", dir_cluster, "len", len);
-    DirEntry e_val;
-    if (!FindInDirByName(*v, dir_cluster, name, &e_val))
+    if (lba < v.data_start_sector || v.sectors_per_cluster == 0)
+        return false;
+    const u64 cluster = (lba - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    u32 c = v.root_cluster;
+    for (u32 step = 0; step < 65536 && c >= 2 && c < 0x0FFFFFF8u; ++step)
     {
-        KDBG_S(Fat32Append, "fs/fat32", "AppendInDir target missing", "name", name);
+        if (c == cluster)
+            return true;
+        c = ReadFatEntry(v, c);
+    }
+    return false;
+}
+
+// Append `len` bytes to the file whose record is at `loc` (an on-disk SFN
+// record or an orphan row). Shared by the name-addressed AppendInDir and the
+// identity-addressed Fat32AppendAtSlot. Caller holds the volume guard and has
+// validated the geometry.
+i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
+{
+    u8* const scratch = VolumeScratch(v);
+    KDBG_2V(Fat32Append, "fs/fat32", "AppendAtLoc enter", "lba", loc.lba, "len", len);
+    DirEntry e_val;
+    if (!Fat32RecordLoad(*v, loc, &e_val))
+    {
+        KDBG_V(Fat32Append, "fs/fat32", "AppendAtLoc target missing", loc.lba);
         return -1;
     }
     DirEntry* e = &e_val;
@@ -799,9 +1119,8 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     if (v->sectors_per_cluster > kScratchBytes / 512)
         return -1;
 
-    // Handle zero-size files: allocate a first cluster and patch
-    // the on-disk directory entry's first_cluster field before
-    // the normal append path runs.
+    // Handle zero-size files: allocate a first cluster and patch the
+    // record's first_cluster field before the normal append path runs.
     if (e->first_cluster < 2)
     {
         const u32 first = AllocateFreeCluster(*v);
@@ -812,23 +1131,7 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
             (void)FreeClusterChain(*v, first);
             return -1;
         }
-        u64 flba = 0;
-        u32 foff = 0;
-        if (!FindEntryLbaInDir(*v, dir_cluster, name, &flba, &foff))
-        {
-            FreeClusterChain(*v, first);
-            return -1;
-        }
-        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, scratch) != 0)
-        {
-            FreeClusterChain(*v, first);
-            return -1;
-        }
-        scratch[foff + 26] = static_cast<u8>(first & 0xFF);
-        scratch[foff + 27] = static_cast<u8>((first >> 8) & 0xFF);
-        scratch[foff + 20] = static_cast<u8>((first >> 16) & 0xFF);
-        scratch[foff + 21] = static_cast<u8>((first >> 24) & 0xFF);
-        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, scratch) != 0)
+        if (!Fat32RecordStore(*v, loc, true, first, false, 0))
         {
             FreeClusterChain(*v, first);
             return -1;
@@ -916,44 +1219,61 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         tail_off = 0;
     }
 
-    if (!UpdateEntrySizeInDir(*v, dir_cluster, name, new_size))
+    if (!Fat32RecordStore(*v, loc, false, 0, true, new_size))
     {
-        if (KDBG_ON(Fat32Append))
+        if (KDBG_ON(Fat32Append) && loc.orphan == kNoOrphan &&
+            drivers::storage::BlockDeviceRead(v->block_handle, loc.lba, 1, scratch) == 0)
         {
-            const u64 lba0 = u64(v->data_start_sector) + u64(dir_cluster - 2) * u64(v->sectors_per_cluster);
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba0, 1, scratch) == 0)
+            for (u32 slot = 0; slot < 16; ++slot)
             {
-                for (u32 slot = 0; slot < 16; ++slot)
-                {
-                    KDBG_3V(Fat32Append, "fs/fat32", "dump-slot", "off", slot * 32u, "first",
-                            static_cast<u64>(scratch[slot * 32]), "attr", static_cast<u64>(scratch[slot * 32 + 11]));
-                }
+                KDBG_3V(Fat32Append, "fs/fat32", "dump-slot", "off", slot * 32u, "first",
+                        static_cast<u64>(scratch[slot * 32]), "attr", static_cast<u64>(scratch[slot * 32 + 11]));
             }
         }
         return -1;
     }
+    return static_cast<i64>(written);
+}
 
-    if (dir_cluster == v->root_cluster)
+// Internal worker used by Fat32AppendInRoot and Fat32AppendAtPath.
+// `dir_cluster` names the directory the entry lives in; the caller
+// has already resolved it.
+i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* buf, u64 len)
+{
+    if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    if (len == 0)
+        return 0;
+
+    KDBG_2V(Fat32Append, "fs/fat32", "AppendInDir enter", "dir_cluster", dir_cluster, "len", len);
+    RecordLoc loc{0, 0, kNoOrphan};
+    if (!FindEntryLbaInDir(*v, dir_cluster, name, &loc.lba, &loc.off))
+    {
+        KDBG_S(Fat32Append, "fs/fat32", "AppendInDir target missing", "name", name);
+        return -1;
+    }
+    const i64 rc = AppendAtLoc(v, loc, buf, len);
+    if (rc >= 0 && dir_cluster == v->root_cluster)
     {
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
-
-    return static_cast<i64>(written);
+    return rc;
 }
 
-i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_size)
+// Resize the file whose record is at `loc` to `new_size`: growth appends
+// zeros, shrink frees the tail (to 0: the whole chain, keeping the record,
+// its slot and identity). Caller holds the volume guard and has validated
+// the geometry.
+i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
 {
-    if (v == nullptr || v->read_only || name == nullptr)
-        return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
-        return -1;
     if (new_size > 0xFFFFFFFFu)
         return -1;
 
-    u8* const scratch = VolumeScratch(v);
     DirEntry e_val;
-    if (!FindInDirByName(*v, dir_cluster, name, &e_val))
+    if (!Fat32RecordLoad(*v, loc, &e_val))
         return -1;
     const DirEntry* e = &e_val;
     if (e->attributes & kAttrDirectory)
@@ -972,7 +1292,7 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
         while (remain > 0)
         {
             const u64 chunk = (remain < sizeof(kZeros)) ? remain : sizeof(kZeros);
-            const i64 a = AppendInDir(v, dir_cluster, name, kZeros, chunk);
+            const i64 a = AppendAtLoc(v, loc, kZeros, chunk);
             if (a != static_cast<i64>(chunk))
                 return -1;
             remain -= chunk;
@@ -985,30 +1305,16 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
     {
         if (e->first_cluster >= 2)
         {
+            // The chain goes back to the free pool, but the file keeps its
+            // directory slot and slot generation: its identity is unchanged
+            // (open fds / mappings keep working and see the new size), and a
+            // file that later takes these clusters has another slot or
+            // another slot generation, so it can never alias this one.
             if (!FreeClusterChain(*v, e->first_cluster))
                 return -1;
         }
-        u64 flba = 0;
-        u32 foff = 0;
-        if (!FindEntryLbaInDir(*v, dir_cluster, name, &flba, &foff))
+        if (!Fat32RecordStore(*v, loc, true, 0, true, 0))
             return -1;
-        if (drivers::storage::BlockDeviceRead(v->block_handle, flba, 1, scratch) != 0)
-            return -1;
-        scratch[foff + 20] = 0;
-        scratch[foff + 21] = 0;
-        scratch[foff + 26] = 0;
-        scratch[foff + 27] = 0;
-        scratch[foff + 28] = 0;
-        scratch[foff + 29] = 0;
-        scratch[foff + 30] = 0;
-        scratch[foff + 31] = 0;
-        if (drivers::storage::BlockDeviceWrite(v->block_handle, flba, 1, scratch) != 0)
-            return -1;
-        if (dir_cluster == v->root_cluster)
-        {
-            Volume* vm = const_cast<Volume*>(v);
-            WalkRootIntoSnapshot(*vm, vm->root_cluster);
-        }
         return 0;
     }
 
@@ -1036,14 +1342,29 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
         if (!FreeClusterChain(*v, first_to_free))
             return -1;
     }
-    if (!UpdateEntrySizeInDir(*v, dir_cluster, name, static_cast<u32>(new_size)))
+    if (!Fat32RecordStore(*v, loc, false, 0, true, static_cast<u32>(new_size)))
         return -1;
-    if (dir_cluster == v->root_cluster)
+    return static_cast<i64>(new_size);
+}
+
+i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_size)
+{
+    if (v == nullptr || v->read_only || name == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    if (new_size > 0xFFFFFFFFu)
+        return -1;
+    RecordLoc loc{0, 0, kNoOrphan};
+    if (!FindEntryLbaInDir(*v, dir_cluster, name, &loc.lba, &loc.off))
+        return -1;
+    const i64 rc = TruncateAtLoc(v, loc, new_size);
+    if (rc >= 0 && dir_cluster == v->root_cluster)
     {
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
-    return static_cast<i64>(new_size);
+    return rc;
 }
 
 } // namespace
@@ -1331,6 +1652,151 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
         (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     }
     return rc;
+}
+
+Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64 slot_pos, u64 slot_gen, u64 new_size,
+                                        DirEntry* out_before, DirEntry* out_after)
+{
+    if (v == nullptr || v->read_only || path == nullptr)
+        return Fat32CheckedStatus::IoError;
+    // One hold across check + truncate + read-back. Every nested Fat32* call
+    // below re-enters this guard recursively (same owner), so no other task
+    // can mutate the volume in between.
+    Fat32VolumeGuard guard(v);
+    DirEntry before{};
+    if (!Fat32LookupPath(v, path, &before) || (before.attributes & 0x10) != 0)
+        return Fat32CheckedStatus::Stale;
+    if (slot_pos != 0 && (before.slot_pos != slot_pos || before.slot_gen != slot_gen))
+        return Fat32CheckedStatus::Stale;
+    if (Fat32TruncateAtPath(v, path, new_size) < 0)
+        return Fat32CheckedStatus::IoError;
+    if (out_before != nullptr)
+        *out_before = before;
+    if (out_after != nullptr)
+    {
+        // Truncate keeps the slot and its generation. Re-read the live entry
+        // for the (possibly newly allocated) first cluster; a failed re-read
+        // (I/O) must not turn an applied truncate into an error, so fall back
+        // to the deterministic post-state.
+        DirEntry after{};
+        if (Fat32LookupPath(v, path, &after) && after.slot_pos == before.slot_pos)
+        {
+            *out_after = after;
+        }
+        else
+        {
+            *out_after = before;
+            out_after->size_bytes = static_cast<u32>(new_size);
+            if (new_size == 0)
+                out_after->first_cluster = 0;
+        }
+    }
+    return Fat32CheckedStatus::Ok;
+}
+
+bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn)
+{
+    if (fn == nullptr)
+        return false;
+    for (u32 i = 0; i < kIdentityProbeCap; ++i)
+    {
+        Fat32IdentityInUseFn expected = nullptr;
+        if (__atomic_load_n(&g_identity_probes[i], __ATOMIC_ACQUIRE) == fn)
+            return true;
+        if (__atomic_compare_exchange_n(&g_identity_probes[i], &expected, fn, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return true;
+        if (expected == fn)
+            return true;
+    }
+    return false;
+}
+
+bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out)
+{
+    if (v == nullptr || out == nullptr || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+        return false;
+    Fat32VolumeGuard guard(v);
+    RecordLoc loc{0, 0, kNoOrphan};
+    DirEntry e{};
+    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || !Fat32RecordLoad(*v, loc, &e))
+        return false;
+    e.slot_pos = slot_pos;
+    e.slot_gen = slot_gen;
+    *out = e;
+    return true;
+}
+
+i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* buf, u64 len)
+{
+    if (v == nullptr || v->read_only || buf == nullptr || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    if (len == 0)
+        return 0;
+    Fat32VolumeGuard guard(v);
+    RecordLoc loc{0, 0, kNoOrphan};
+    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+        return -1;
+    internal::Fat32InvalidatePathCache(v);
+    const i64 rc = AppendAtLoc(v, loc, buf, len);
+    if (rc >= 0)
+    {
+        if (loc.orphan == kNoOrphan && RecordInRootDir(*v, loc.lba))
+        {
+            Volume* vm = const_cast<Volume*>(v);
+            WalkRootIntoSnapshot(*vm, vm->root_cluster);
+        }
+        internal::Fat32InvalidatePathCache(v);
+    }
+    return rc;
+}
+
+i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_size)
+{
+    if (v == nullptr || v->read_only || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
+    Fat32VolumeGuard guard(v);
+    RecordLoc loc{0, 0, kNoOrphan};
+    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+        return -1;
+    internal::Fat32InvalidatePathCache(v);
+    const i64 rc = TruncateAtLoc(v, loc, new_size);
+    if (rc >= 0)
+    {
+        if (loc.orphan == kNoOrphan && RecordInRootDir(*v, loc.lba))
+        {
+            Volume* vm = const_cast<Volume*>(v);
+            WalkRootIntoSnapshot(*vm, vm->root_cluster);
+        }
+        internal::Fat32InvalidatePathCache(v);
+        (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    }
+    return rc;
+}
+
+void Fat32ReapUnreferenced(const Volume* v)
+{
+    if (v == nullptr || __atomic_load_n(&TrackFor(*v).live, __ATOMIC_RELAXED) == 0)
+        return;
+    Fat32VolumeGuard guard(v);
+    Fat32TrackReapLocked(*v);
+}
+
+bool Fat32IdentityMatchesWithForwards(const Volume* v, u64 slot_pos, u64 slot_gen, Fat32IdentityInUseFn pred)
+{
+    if (v == nullptr || pred == nullptr || slot_pos == 0)
+        return false;
+    if (pred(slot_pos, slot_gen))
+        return true;
+    if (__atomic_load_n(&TrackFor(*v).live, __ATOMIC_RELAXED) == 0)
+        return false;
+    Fat32VolumeGuard guard(v);
+    for (const TrackForward& f : TrackFor(*v).fwd)
+    {
+        if (f.used && f.to_pos == slot_pos && f.to_gen == slot_gen && pred(f.from_pos, f.from_gen))
+            return true;
+    }
+    return false;
 }
 
 bool Fat32Sync(const Volume* v)

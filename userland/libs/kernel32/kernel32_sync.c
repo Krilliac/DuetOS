@@ -185,18 +185,95 @@ __declspec(dllexport) BOOL HeapDestroy(HANDLE hHeap)
  *
  * An unrecognised class is refused, so a caller probing for a
  * newer class learns the truth instead of getting a blind TRUE. */
-// GAP: both classes are accepted and recorded nowhere — the DuetOS heap has
-// neither an LFH tier nor block-header corruption detection, so
-// HeapEnableTerminationOnCorruption buys no extra safety. Revisit when the
-// kernel heap grows guarded headers.
+//
+// Both classes are recorded per heap (a NULL handle means the process
+// default heap) in the table below and are readable through
+// duetos_heap_info_recorded(). Enforcement is what is missing:
+// GAP: the DuetOS heap has neither an LFH tier nor block-header
+// corruption detection, so a recorded EnableTerminationOnCorruption
+// buys no extra safety, and HeapQueryInformation (kernel32_io.c) does
+// not yet consult duetos_heap_info_recorded().
+#define DUETOS_HEAPINFO_MAX 32
+typedef struct
+{
+    volatile unsigned long long key; /* heap handle; 0 = free slot */
+    volatile DWORD compat;           /* HeapCompatibilityInformation value */
+    volatile DWORD term_on_corrupt;  /* HeapEnableTerminationOnCorruption set */
+} DUETOS_HEAPINFO;
+static DUETOS_HEAPINFO g_heapinfo[DUETOS_HEAPINFO_MAX];
+
+static DUETOS_HEAPINFO* heapinfo_slot(HANDLE h, int create)
+{
+    unsigned long long key = (unsigned long long)(UINT_PTR)h;
+    if (key == 0)
+        key = 0x50000000ULL; /* process default heap sentinel */
+    for (int i = 0; i < DUETOS_HEAPINFO_MAX; ++i)
+        if (g_heapinfo[i].key == key)
+            return &g_heapinfo[i];
+    if (!create)
+        return (DUETOS_HEAPINFO*)0;
+    for (int i = 0; i < DUETOS_HEAPINFO_MAX; ++i)
+    {
+        if (g_heapinfo[i].key == 0 && __sync_bool_compare_and_swap(&g_heapinfo[i].key, 0ULL, key))
+        {
+            g_heapinfo[i].compat = 2; /* LFH: Windows' default report */
+            g_heapinfo[i].term_on_corrupt = 0;
+            return &g_heapinfo[i];
+        }
+    }
+    return (DUETOS_HEAPINFO*)0;
+}
+
+/* Read back what HeapSetInformation recorded for `heap`. Returns 1 and
+ * fills the outputs when the heap has a record, else 0. */
+int duetos_heap_info_recorded(HANDLE heap, DWORD* compat, DWORD* term_on_corrupt)
+{
+    DUETOS_HEAPINFO* s = heapinfo_slot(heap, 0);
+    if (s == (DUETOS_HEAPINFO*)0)
+        return 0;
+    if (compat != (DWORD*)0)
+        *compat = s->compat;
+    if (term_on_corrupt != (DWORD*)0)
+        *term_on_corrupt = s->term_on_corrupt;
+    return 1;
+}
+
 __declspec(dllexport) BOOL HeapSetInformation(HANDLE HeapHandle, int HeapInformationClass, void* HeapInformation,
                                               SIZE_T HeapInformationLength)
 {
-    (void)HeapHandle;
-    (void)HeapInformation;
-    (void)HeapInformationLength;
-    if (HeapInformationClass == 0 || HeapInformationClass == 1)
+    if (HeapInformationClass == 0 /* HeapCompatibilityInformation */)
+    {
+        if (HeapInformation == (void*)0 || HeapInformationLength < sizeof(DWORD))
+        {
+            SetLastError(24 /* ERROR_BAD_LENGTH */);
+            return 0;
+        }
+        const DWORD v = *(const DWORD*)HeapInformation;
+        if (v > 2)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        DUETOS_HEAPINFO* s = heapinfo_slot(HeapHandle, 1);
+        if (s == (DUETOS_HEAPINFO*)0)
+        {
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        s->compat = v;
         return 1;
+    }
+    if (HeapInformationClass == 1 /* HeapEnableTerminationOnCorruption */)
+    {
+        DUETOS_HEAPINFO* s = heapinfo_slot(HeapHandle, 1);
+        if (s == (DUETOS_HEAPINFO*)0)
+        {
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        s->term_on_corrupt = 1;
+        return 1;
+    }
     SetLastError(87 /* ERROR_INVALID_PARAMETER */);
     return 0;
 }
@@ -1599,11 +1676,16 @@ __declspec(dllexport) void WakeAllConditionVariable(void* cv)
  * 0xc0000005 the second time its run-once-initialised singleton was
  * fetched (caller does `mov 0x8(%rax),%rax` on the returned context).
  *
- * GAP: INIT_ONCE_ASYNC is folded onto the synchronous path — revisit
- * if a real caller needs genuine pending async init.
+ * INIT_ONCE_ASYNC: any number of threads may be "pending" at once and
+ * none of them blocks. State 3 marks "async initialisation in flight";
+ * the first InitOnceComplete moves it to done (or back to 0 on
+ * INIT_ONCE_INIT_FAILED) and a later InitOnceComplete from a losing
+ * thread fails with ERROR_GEN_FAILURE, as documented. Sync and async
+ * callers must not be mixed on one INIT_ONCE, per the Win32 contract.
  * ------------------------------------------------------------------ */
 
 #define INIT_ONCE_CHECK_ONLY 0x1u
+#define INIT_ONCE_ASYNC 0x2u
 #define INIT_ONCE_INIT_FAILED 0x4u
 #define INIT_ONCE_STATE_MASK 0x3ull
 
@@ -1629,6 +1711,21 @@ __declspec(dllexport) BOOL InitOnceBeginInitialize(void* InitOnce, unsigned long
         {
             /* Not finished and caller only wants a peek. */
             return 0;
+        }
+        if (dwFlags & INIT_ONCE_ASYNC)
+        {
+            /* Async: never wait. Every caller that finds it unfinished
+             * is told to run the initialiser; the first Complete wins. */
+            if (state == 0)
+            {
+                unsigned long long expected = 0ull;
+                if (!__atomic_compare_exchange_n(slot, &expected, 3ull, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                    continue; /* lost the race - re-evaluate */
+            }
+            *fPending = 1;
+            if (lpContext != (void**)0)
+                *lpContext = (void*)0;
+            return 1;
         }
         if (state == 0)
         {
@@ -1656,7 +1753,21 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
     if (InitOnce == (void*)0)
         return 0;
     volatile unsigned long long* slot = (volatile unsigned long long*)InitOnce;
-    if (dwFlags & INIT_ONCE_INIT_FAILED)
+    if (dwFlags & INIT_ONCE_ASYNC)
+    {
+        /* Only the first completer wins; the slot must still be in the
+         * async-pending state (3). A loser, or a completer on an
+         * un-begun/finished once, gets ERROR_GEN_FAILURE. */
+        unsigned long long expected = 3ull;
+        const unsigned long long next =
+            (dwFlags & INIT_ONCE_INIT_FAILED) ? 0ull : (((unsigned long long)lpContext & ~INIT_ONCE_STATE_MASK) | 2ull);
+        if (!__atomic_compare_exchange_n(slot, &expected, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        {
+            SetLastError(31 /* ERROR_GEN_FAILURE */);
+            return 0;
+        }
+    }
+    else if (dwFlags & INIT_ONCE_INIT_FAILED)
     {
         __atomic_store_n(slot, 0ull, __ATOMIC_SEQ_CST); /* let another thread retry */
     }
@@ -2247,10 +2358,52 @@ __declspec(dllexport) BOOL UnregisterWaitEx(HANDLE WaitHandle, HANDLE Completion
     return 1;
 }
 
+/* SignalObjectAndWait -- SYS_WIN32_EXT_OP op 10 (SignalAndWait) does
+ * both halves in one kernel call when both handles are mutex / event /
+ * semaphore objects: both are validated before anything is signalled,
+ * and a manual-reset event's pulse that lands between the signal and
+ * the block still releases the waiter (the NT atomicity contract).
+ * Alertable waits keep the two-step path so queued APCs are drained by
+ * WaitForSingleObjectEx, as are wait targets the kernel op does not
+ * cover (thread / process handles). */
 __declspec(dllexport) DWORD SignalObjectAndWait(HANDLE hObjectToSignal, HANDLE hObjectToWaitOn, DWORD dwMilliseconds,
                                                 BOOL bAlertable)
 {
-    (void)SetEvent(hObjectToSignal);
+    const unsigned long long sig = (unsigned long long)hObjectToSignal;
+    const unsigned sig_tag = (unsigned)sig & 0xFFFu;
+    const int sig_is_mutex = sig_tag > 0x200u && sig_tag < 0x240u;
+    const int sig_is_sem = sig_tag > 0x500u && sig_tag < 0x540u;
+    if (!bAlertable)
+    {
+        register long long r10 __asm__("r10") = (long long)dwMilliseconds;
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                           "D"((long long)10), "S"((long long)sig), "d"((long long)(unsigned long long)hObjectToWaitOn),
+                           "r"(r10)
+                         : "memory");
+        if (rv == 0 || rv == 0x80 || rv == 0x102)
+            return (DWORD)rv;
+        if (rv == 0x12A)
+        {
+            /* The signal half failed (not the mutex owner / semaphore
+             * at its maximum); Win32 then waits on nothing. */
+            SetLastError(sig_is_mutex ? 288u /* ERROR_NOT_OWNER */ : 298u /* ERROR_TOO_MANY_POSTS */);
+            return 0xFFFFFFFFu; /* WAIT_FAILED */
+        }
+        /* rv == -1: a handle outside the kobject bands (or invalid);
+         * the two-step path below reports invalid handles itself. */
+    }
+    BOOL signalled;
+    if (sig_is_mutex)
+        signalled = ReleaseMutex(hObjectToSignal);
+    else if (sig_is_sem)
+        signalled = ReleaseSemaphore(hObjectToSignal, 1, (long*)0);
+    else
+        signalled = SetEvent(hObjectToSignal);
+    if (!signalled)
+        return 0xFFFFFFFFu; /* WAIT_FAILED; the release / set call set the error */
     return WaitForSingleObjectEx(hObjectToWaitOn, dwMilliseconds, bAlertable);
 }
 

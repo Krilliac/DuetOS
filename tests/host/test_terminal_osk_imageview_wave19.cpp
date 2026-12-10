@@ -664,6 +664,43 @@ void TestImageViewPngUnification()
     EXPECT_FALSE(ImageViewProbePngHeader(huge_ihdr, static_cast<u32>(sizeof(huge_ihdr))).ok);
 }
 
+// Runs the exact PNG + JPEG sub-checks the boot self-test runs
+// (`ImageViewSelfTest` -> `ImageViewCodecSelfCheck`). Regression: the boot
+// self-test still demanded that the progressive (SOF2) fixture be rejected
+// after the JPEG decoder gained progressive support, so every x86 boot logged
+// "[imageview-selftest] FAIL" while the hosted tests stayed green.
+void TestImageViewCodecSelfCheckMatchesBoot()
+{
+    static u8 scratch[kImageViewCodecSelfCheckScratchBytes];
+    const u32 fail = ImageViewCodecSelfCheck(scratch, static_cast<u32>(sizeof(scratch)));
+    if (fail != 0u)
+    {
+        std::fprintf(stderr, "ImageViewCodecSelfCheck fail mask=0x%08x\n", fail);
+    }
+    EXPECT_EQ(fail, 0u);
+    EXPECT_EQ(ImageViewCodecSelfCheck(scratch, 64u), kIvCodecFailBadScratch);
+    EXPECT_EQ(ImageViewCodecSelfCheck(nullptr, static_cast<u32>(sizeof(scratch))), kIvCodecFailBadScratch);
+
+    // The real ImageView JPEG helper decodes the progressive fixture to a
+    // solid (121,60,200) 8x8 image (Pillow reference, +/-12).
+    u8 jscratch[kImageViewCodecSelfCheckScratchBytes];
+    u32 px[64] = {};
+    u32 w = 0u;
+    u32 h = 0u;
+#include "web/jpeg_fixtures.inc"
+    static_cast<void>(kJpegColor420);
+    static_cast<void>(kJpegGray);
+    static_cast<void>(kJpegColor422);
+    EXPECT_TRUE(ImageViewDecodeJpegToBgra(kJpegProgressive, static_cast<u32>(sizeof(kJpegProgressive)), 64u, 64u,
+                                          jscratch, static_cast<u32>(sizeof(jscratch)), px, 64u, &w, &h));
+    EXPECT_EQ(w, 8u);
+    EXPECT_EQ(h, 8u);
+    const u32 r = (px[63] >> 16u) & 0xFFu;
+    const u32 g = (px[63] >> 8u) & 0xFFu;
+    const u32 b = px[63] & 0xFFu;
+    EXPECT_TRUE(r + 12u >= 121u && r <= 133u && g + 12u >= 60u && g <= 72u && b + 12u >= 200u && b <= 212u);
+}
+
 } // namespace
 
 int main()
@@ -673,5 +710,6 @@ int main()
     TestOskGeometryAndExhaustiveHitTest();
     TestOskStateMachineAndModifiers();
     TestImageViewPngUnification();
+    TestImageViewCodecSelfCheckMatchesBoot();
     return duetos_host_test::finish_main("terminal_osk_imageview_wave19");
 }

@@ -30,6 +30,7 @@ namespace
 constinit BootIntegrity g_state = BootIntegrity::NoTpm;
 constinit u8 g_digest[wire::kSha256DigestSize] = {};
 constinit bool g_have_digest = false;
+constinit TpmSealedBaselineOutcome g_sealed_outcome = TpmSealedBaselineOutcome::NotChecked;
 
 /// PCR 10 carries the kernel's identity, PCR 11 its configuration. The
 /// split matters: it lets an operator see WHICH of the two changed by
@@ -46,13 +47,16 @@ constinit bool g_have_digest = false;
 constexpr u32 kPcrKernelIdentity = 10;
 constexpr u32 kPcrKernelCmdline = 11;
 
-/// Longest command line we will measure. A longer one is measured up
-/// to this bound and the truncation is logged — silently measuring a
-/// prefix would make the tripwire miss a tail-appended argument.
-constexpr u32 kMaxCmdlineBytes = 1024;
+/// Hard bound on the command-line bytes scanned for the measurement (a
+/// runaway / unterminated buffer must not walk off). Far above any real
+/// command line; a longer one is NOT measured (boot integrity is reported
+/// NotMeasured) rather than measured as a prefix, which would let a
+/// tail-appended argument slip past the tripwire.
+constexpr u32 kMaxCmdlineScanBytes = 64u * 1024u;
 
-/// The token that carries the pinned baseline. It is excluded from the
-/// measurement — see `CopyCmdlineForMeasurement`.
+/// The key of the baseline tokens. Only a pinned digest is excluded from
+/// the measurement; `seal` / `require` are measured as the `require`
+/// policy -- see `HashCmdlineForMeasurement`.
 constexpr char kBaselineKey[] = "tpm.baseline=";
 constexpr u32 kBaselineKeyLength = sizeof(kBaselineKey) - 1;
 
@@ -76,52 +80,175 @@ bool TokenStartsWithBaselineKey(const char* token, const char* end)
     return true;
 }
 
-/// Copy `cmdline` into `out`, dropping the `tpm.baseline=` token.
-///
-/// Without this the tripwire could never report a match: PCR 9 measures
-/// the command line, so pinning the baseline ON the command line would
-/// change the very digest being pinned. Excluding the token makes the
-/// measurement stable across the act of pinning it.
-///
-/// GAP (closed in Wave 25): the cmdline `tpm.baseline=` token shares storage
-/// with the command line it measures, so an attacker with boot-config write
-/// access can alter tokens and re-pin a raw digest. Callers requiring isolated
-/// verification MUST use `TpmSealGoldenBaseline` + `TpmVerifySealedBaseline`
-/// (with `TpmReplayEventLogToPcr`), which authenticates the manifest with
-/// HMAC-SHA256 keyed by TPM-sealed key material + hardware `TPM2_PolicyPCR`.
-u32 CopyCmdlineForMeasurement(const char* cmdline, char* out, u32 capacity)
+/// What a `tpm.baseline=` token asks for, by its value.
+enum class BaselineToken : u8
 {
-    if (cmdline == nullptr || capacity == 0)
-    {
-        if (capacity != 0)
-            out[0] = '\0';
-        return 0;
-    }
+    NotBaseline, // some other token: measured verbatim
+    Digest,      // `tpm.baseline=<64 hex digits>`: the pin itself, excluded
+    Seal,        // `tpm.baseline=seal`: provisioning request, measured as Require
+    Require,     // `tpm.baseline=require`: measured (canonical form)
+    Other,       // any other value: measured verbatim (fail closed)
+};
 
-    u32 written = 0;
+bool ValueEquals(const char* v, const char* end, const char* want)
+{
+    const char* p = v;
+    for (; p < end && *want != '\0'; ++p, ++want)
+    {
+        if (*p != *want)
+            return false;
+    }
+    return p == end && *want == '\0';
+}
+
+bool IsHexDigitChar(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+BaselineToken ClassifyBaselineToken(const char* token, const char* end)
+{
+    if (!TokenStartsWithBaselineKey(token, end))
+        return BaselineToken::NotBaseline;
+    const char* v = token + kBaselineKeyLength;
+    if (ValueEquals(v, end, "seal"))
+        return BaselineToken::Seal;
+    if (ValueEquals(v, end, "require"))
+        return BaselineToken::Require;
+    if (static_cast<u32>(end - v) == wire::kSha256DigestSize * 2u)
+    {
+        bool hex = true;
+        for (const char* c = v; c < end && hex; ++c)
+            hex = IsHexDigitChar(*c);
+        if (hex)
+            return BaselineToken::Digest;
+    }
+    return BaselineToken::Other;
+}
+
+/// The first `tpm.baseline=<64 hex digits>` pin on the command line,
+/// decoded into `out`. Other `tpm.baseline=` tokens (seal / require) may
+/// stand anywhere around it. `*malformed` is set when a `tpm.baseline=`
+/// value is neither a digest nor seal / require: such a value is never
+/// treated as a pin (a short hex string would leave the comparison
+/// buffer partly unwritten) and is measured verbatim.
+bool FindPinnedDigest(const char* cmdline, u8 out[wire::kSha256DigestSize], bool* malformed)
+{
+    *malformed = false;
+    if (cmdline == nullptr)
+        return false;
+    bool found = false;
     const char* p = cmdline;
-    while (*p != '\0' && written + 1 < capacity)
+    while (*p != '\0')
     {
         while (*p == ' ' || *p == '\t')
             ++p;
         if (*p == '\0')
             break;
-
         const char* token = p;
         while (*p != '\0' && *p != ' ' && *p != '\t')
             ++p;
-
-        if (TokenStartsWithBaselineKey(token, p))
-            continue;
-
-        if (written != 0 && written + 1 < capacity)
-            out[written++] = ' ';
-        for (const char* t = token; t < p && written + 1 < capacity; ++t)
-            out[written++] = *t;
+        const BaselineToken kind = ClassifyBaselineToken(token, p);
+        if (kind == BaselineToken::Other)
+            *malformed = true;
+        if (kind == BaselineToken::Digest && !found)
+            found = ::duetos::core::HexDecode(token + kBaselineKeyLength, wire::kSha256DigestSize * 2u, out,
+                                              wire::kSha256DigestSize);
     }
+    return found;
+}
 
-    out[written] = '\0';
-    return written;
+/// Canonical form of the sealed-baseline policy in the measurement.
+constexpr char kMeasuredRequire[] = "tpm.baseline=require";
+
+/// SHA-256 of `cmdline` in its PCR 11 measured form, excluding only what
+/// cannot be measured. False (and `out` zeroed) when the line is longer than
+/// `kMaxCmdlineScanBytes`: the caller must then report NotMeasured.
+///
+/// `tpm.baseline=<digest>` is dropped: PCR 11 feeds the composite, so
+/// pinning the composite ON the command line would change the very
+/// digest being pinned; excluding the token makes the measurement stable
+/// across the act of pinning it.
+///
+/// `tpm.baseline=require` is MEASURED: it is the policy that turns a
+/// deleted TPMBASE.DAT into a failure, so removing it must change PCR 11
+/// (and with it the composite and the sealed PCR set) rather than
+/// silently downgrading the check. `tpm.baseline=seal` -- present only
+/// on the provisioning boot -- is measured as if it were `require`, so
+/// the PCRs sealed by `seal` are the PCRs of the `require` boots that
+/// follow it. Both are measured position-independently: they are removed
+/// where they stand and, if either was present, one canonical
+/// `tpm.baseline=require` is appended. Any other `tpm.baseline=` value
+/// is measured verbatim.
+///
+/// The cmdline `tpm.baseline=` token shares storage with the command line it
+/// measures, so an attacker with boot-config write access can re-pin a raw
+/// digest. The sealed baseline (tpm_baseline_store.h, applied through
+/// `TpmApplySealedBaselineOutcome`) is the isolated check.
+bool HashCmdlineForMeasurement(const char* cmdline, u8 out[wire::kSha256DigestSize])
+{
+    // Streams the measured form token by token into SHA-256: the whole
+    // stripped command line is hashed with no intermediate buffer, so its
+    // length is not capped by a stack array (the old 1024-byte copy measured
+    // only a prefix of a longer line). The measured byte string is: the kept
+    // tokens joined by single spaces, then " tpm.baseline=require" (or that
+    // token alone) when a seal / require token was present.
+    crypto::Sha256Ctx ctx;
+    crypto::Sha256Init(ctx);
+    bool first = true;
+    bool require = false;
+    auto emit = [&](const char* t, const char* end)
+    {
+        if (!first)
+        {
+            const u8 space = ' ';
+            crypto::Sha256Update(ctx, &space, 1);
+        }
+        crypto::Sha256Update(ctx, reinterpret_cast<const u8*>(t), static_cast<u32>(end - t));
+        first = false;
+    };
+    if (cmdline != nullptr)
+    {
+        // Index-based scan: never forms a pointer past the string's end.
+        u32 i = 0;
+        while (i < kMaxCmdlineScanBytes && cmdline[i] != '\0')
+        {
+            while (i < kMaxCmdlineScanBytes && (cmdline[i] == ' ' || cmdline[i] == '\t'))
+                ++i;
+            if (i == kMaxCmdlineScanBytes || cmdline[i] == '\0')
+                break;
+
+            const u32 token = i;
+            while (i < kMaxCmdlineScanBytes && cmdline[i] != '\0' && cmdline[i] != ' ' && cmdline[i] != '\t')
+                ++i;
+
+            switch (ClassifyBaselineToken(cmdline + token, cmdline + i))
+            {
+            case BaselineToken::Digest:
+                continue;
+            case BaselineToken::Seal:
+            case BaselineToken::Require:
+                require = true;
+                continue;
+            case BaselineToken::NotBaseline:
+            case BaselineToken::Other:
+            default:
+                emit(cmdline + token, cmdline + i);
+                break;
+            }
+        }
+        if (i == kMaxCmdlineScanBytes)
+        {
+            // Longer than the scan bound: refuse to measure a prefix.
+            crypto::Sha256Final(ctx, out);
+            crypto::VolatileZero(out, wire::kSha256DigestSize);
+            return false;
+        }
+    }
+    if (require)
+        emit(kMeasuredRequire, kMeasuredRequire + sizeof(kMeasuredRequire) - 1);
+    crypto::Sha256Final(ctx, out);
+    return true;
 }
 
 /// Extend one PCR with SHA-256 over `data`.
@@ -129,6 +256,12 @@ bool MeasureInto(u32 pcr_index, const u8* data, u32 length)
 {
     u8 digest[wire::kSha256DigestSize];
     crypto::Sha256Hash(data, length, digest);
+    return TpmPcrExtend(pcr_index, digest).has_value();
+}
+
+/// Extend one PCR with an already computed SHA-256 measurement.
+bool MeasureDigestInto(u32 pcr_index, const u8 digest[wire::kSha256DigestSize])
+{
     return TpmPcrExtend(pcr_index, digest).has_value();
 }
 
@@ -212,6 +345,20 @@ void WriteBe64Local(u8* p, u64 v)
 {
     WriteBe32Local(p + 0u, static_cast<u32>((v >> 32u) & 0xFFFFFFFFULL));
     WriteBe32Local(p + 4u, static_cast<u32>(v & 0xFFFFFFFFULL));
+}
+
+/// Reset `bank` to platform-reset PCR values: all-0xFF for the DRTM PCRs
+/// 17-22, all-zero for every other PCR, no events replayed.
+void ResetReplayBank(TpmPcrBankSnapshot* bank)
+{
+    crypto::VolatileZero(bank, sizeof(*bank));
+    for (u32 p = kTpmDrtmPcrFirst; p <= kTpmDrtmPcrLast; ++p)
+    {
+        for (u32 b = 0u; b < kTpmMeasureDigestBytes; ++b)
+        {
+            bank->values[p][b] = 0xFFu;
+        }
+    }
 }
 
 void ExtendPcrValue(u8 pcr_value[kTpmMeasureDigestBytes], const u8 measurement[kTpmMeasureDigestBytes])
@@ -358,14 +505,17 @@ void TpmMeasureBoot(const char* cmdline)
         return;
     }
 
-    // 2. Kernel command line, minus the baseline token itself.
-    char line[kMaxCmdlineBytes];
-    const u32 line_length = CopyCmdlineForMeasurement(cmdline, line, static_cast<u32>(sizeof(line)));
-    if (line_length + 1 == static_cast<u32>(sizeof(line)))
+    // 2. Kernel command line, minus a pinned baseline digest (the
+    //    seal / require policy IS measured).
+    u8 cmdline_digest[wire::kSha256DigestSize];
+    if (!HashCmdlineForMeasurement(cmdline, cmdline_digest))
     {
-        KLOG_WARN_V("drivers/tpm", "command line truncated for measurement at", kMaxCmdlineBytes);
+        g_state = BootIntegrity::NotMeasured;
+        KLOG_WARN_V("drivers/tpm", "command line longer than the measurement scan bound", kMaxCmdlineScanBytes);
+        arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (cmdline too long)\n");
+        return;
     }
-    if (!MeasureInto(kPcrKernelCmdline, reinterpret_cast<const u8*>(line), line_length))
+    if (!MeasureDigestInto(kPcrKernelCmdline, cmdline_digest))
     {
         g_state = BootIntegrity::NotMeasured;
         arch::SerialWrite("[tpm-measure] boot-integrity=not-measured (cmdline extend failed)\n");
@@ -384,12 +534,16 @@ void TpmMeasureBoot(const char* cmdline)
     g_have_digest = true;
 
     // 4. Compare against the pinned baseline, if the operator gave one.
-    char baseline_text[wire::kSha256DigestSize * 2 + 2];
-    u8 baseline[wire::kSha256DigestSize];
-    const bool have_baseline =
-        ::duetos::core::CmdlineGet(cmdline, "tpm.baseline", baseline_text, static_cast<u32>(sizeof(baseline_text))) &&
-        ::duetos::core::HexDecode(baseline_text, StringLength(baseline_text, static_cast<u32>(sizeof(baseline_text))),
-                                  baseline, static_cast<u32>(sizeof(baseline)));
+    //    Only a full 64-hex-digit token is a pin, wherever it stands
+    //    relative to tpm.baseline=require / seal.
+    u8 baseline[wire::kSha256DigestSize] = {};
+    bool malformed_pin = false;
+    const bool have_baseline = FindPinnedDigest(cmdline, baseline, &malformed_pin);
+    if (malformed_pin)
+    {
+        KLOG_WARN("drivers/tpm", "tpm.baseline= value is not a 64-hex-digit digest, seal or require: ignored as a "
+                                 "pin and measured as written");
+    }
 
     if (!have_baseline)
     {
@@ -419,6 +573,79 @@ void TpmMeasureBoot(const char* cmdline)
     arch::SerialWrite("[tpm-measure] boot-integrity=CHANGED digest=");
     SerialWriteDigest(g_digest);
     arch::SerialWrite("\n");
+}
+
+const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome)
+{
+    switch (outcome)
+    {
+    case TpmSealedBaselineOutcome::NotChecked:
+        return "not-checked";
+    case TpmSealedBaselineOutcome::NoStore:
+        return "no-store";
+    case TpmSealedBaselineOutcome::Verified:
+        return "verified";
+    case TpmSealedBaselineOutcome::Provisioned:
+        return "provisioned";
+    case TpmSealedBaselineOutcome::Mismatch:
+        return "MISMATCH";
+    case TpmSealedBaselineOutcome::StoreCorrupt:
+        return "STORE-CORRUPT";
+    case TpmSealedBaselineOutcome::Error:
+        return "error";
+    case TpmSealedBaselineOutcome::StoreMissing:
+        return "STORE-MISSING";
+    }
+    return "<unknown>";
+}
+
+void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome)
+{
+    g_sealed_outcome = outcome;
+    if (g_state == BootIntegrity::NoTpm)
+    {
+        return;
+    }
+    switch (outcome)
+    {
+    case TpmSealedBaselineOutcome::Verified:
+        if (g_state != BootIntegrity::Changed)
+        {
+            g_state = BootIntegrity::Match;
+        }
+        arch::SerialWrite("[tpm-measure] sealed-baseline=verified\n");
+        return;
+    case TpmSealedBaselineOutcome::Mismatch:
+    case TpmSealedBaselineOutcome::StoreCorrupt:
+    case TpmSealedBaselineOutcome::StoreMissing:
+    case TpmSealedBaselineOutcome::Error:
+        g_state = BootIntegrity::Changed;
+        KLOG_WARN("drivers/tpm", "measured boot: sealed baseline check FAILED");
+        arch::SerialWrite("[tpm-measure] boot-integrity=CHANGED sealed-baseline=");
+        arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
+        arch::SerialWrite("\n");
+        return;
+    case TpmSealedBaselineOutcome::NoStore:
+        // Cannot tell "never provisioned" from "TPMBASE.DAT deleted" without a
+        // TPM NV anchor (GAP, tpm_measure.h): say so instead of staying quiet.
+        KLOG_WARN("drivers/tpm", "measured boot: NO sealed baseline; verdict stays UNPINNED (deletion of "
+                                 "TPMBASE.DAT is undetectable unless booted with tpm.baseline=require)");
+        arch::SerialWrite("[tpm-measure] sealed-baseline=no-store boot-integrity stays UNPINNED: a deleted\n");
+        arch::SerialWrite("[tpm-measure]   TPMBASE.DAT is undetectable here; provisioned machines must boot\n");
+        arch::SerialWrite("[tpm-measure]   with tpm.baseline=require\n");
+        return;
+    case TpmSealedBaselineOutcome::NotChecked:
+    case TpmSealedBaselineOutcome::Provisioned:
+        arch::SerialWrite("[tpm-measure] sealed-baseline=");
+        arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
+        arch::SerialWrite("\n");
+        return;
+    }
+}
+
+TpmSealedBaselineOutcome TpmSealedBaselineLastOutcome()
+{
+    return g_sealed_outcome;
 }
 
 const char* TpmReplayStatusName(TpmReplayStatus status)
@@ -471,13 +698,18 @@ const char* TpmBaselineVerifyStatusName(TpmBaselineVerifyStatus status)
 
 TpmReplayStatus TpmReplayEventLogToPcr(const TpmEventLogEntry* entries, u32 entry_count, u32 expected_entry_count,
                                        TpmPcrBankSnapshot* out_bank, const u8 (*hardware_pcrs)[kTpmMeasureDigestBytes],
-                                       u32 verify_pcr_mask)
+                                       u32 verify_pcr_mask, u8 pcr0_startup_locality)
 {
     if (out_bank == nullptr)
     {
         return TpmReplayStatus::InvalidArgument;
     }
-    crypto::VolatileZero(out_bank, sizeof(*out_bank));
+    ResetReplayBank(out_bank);
+    if (pcr0_startup_locality > 4u)
+    {
+        return TpmReplayStatus::InvalidArgument;
+    }
+    out_bank->values[0][kTpmMeasureDigestBytes - 1u] = pcr0_startup_locality;
 
     if ((verify_pcr_mask >> kTpmMeasurePcrCount) != 0u)
     {
@@ -538,7 +770,7 @@ TpmReplayStatus TpmReplaySerializedEventLogToPcr(const u8* buf, u32 len, TpmPcrB
     {
         return TpmReplayStatus::InvalidArgument;
     }
-    crypto::VolatileZero(out_bank, sizeof(*out_bank));
+    ResetReplayBank(out_bank);
 
     if (buf == nullptr)
     {
@@ -774,22 +1006,28 @@ void TpmMeasureSelfTest()
     // baseline token, or pinning a baseline would change the digest
     // being pinned and a match could never happen. This is the property
     // that makes the tripwire usable at all, so it gets a guard.
-    char without[128];
-    char with[128];
-    const u32 n1 =
-        CopyCmdlineForMeasurement("loglevel=debug selftests=full", without, static_cast<u32>(sizeof(without)));
-    const u32 n2 =
-        CopyCmdlineForMeasurement("loglevel=debug tpm.baseline=00112233445566778899aabbccddeeff selftests=full", with,
-                                  static_cast<u32>(sizeof(with)));
-    KASSERT(n1 == n2, "drivers/tpm", "baseline token is excluded from the measured cmdline");
-    for (u32 i = 0; i < n1; ++i)
-        KASSERT(without[i] == with[i], "drivers/tpm", "measured cmdline is stable across pinning");
+    u8 without[wire::kSha256DigestSize];
+    u8 with[wire::kSha256DigestSize];
+    KASSERT(HashCmdlineForMeasurement("loglevel=debug selftests=full", without), "drivers/tpm", "cmdline measured");
+    KASSERT(HashCmdlineForMeasurement(
+                "loglevel=debug tpm.baseline=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff "
+                "selftests=full",
+                with),
+            "drivers/tpm", "cmdline measured");
+    KASSERT(DigestsEqual(without, with), "drivers/tpm", "measured cmdline is stable across pinning");
 
     // ...but a real configuration change must still move it.
-    char changed[128];
-    const u32 n3 =
-        CopyCmdlineForMeasurement("loglevel=debug selftests=full evil=1", changed, static_cast<u32>(sizeof(changed)));
-    KASSERT(n3 != n1, "drivers/tpm", "an added token still changes the measured cmdline");
+    u8 changed[wire::kSha256DigestSize];
+    KASSERT(HashCmdlineForMeasurement("loglevel=debug selftests=full evil=1", changed), "drivers/tpm",
+            "cmdline measured");
+    KASSERT(!DigestsEqual(changed, without), "drivers/tpm", "an added token still changes the measured cmdline");
+
+    // ...and so must the sealed-baseline policy: dropping
+    // tpm.baseline=require may not be invisible to the measurement.
+    u8 required[wire::kSha256DigestSize];
+    KASSERT(HashCmdlineForMeasurement("loglevel=debug tpm.baseline=require selftests=full", required), "drivers/tpm",
+            "cmdline measured");
+    KASSERT(!DigestsEqual(required, without), "drivers/tpm", "tpm.baseline=require is measured");
 
     // The baseline decoder must reject malformed operator input rather
     // than decode it into something that silently never matches.

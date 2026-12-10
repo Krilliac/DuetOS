@@ -30,10 +30,14 @@ bool ParseStrictInt(const char* s, i32& out);
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val);
 
 /// Apply a whole declaration list (in order; later wins) onto `cs`.
-void ApplyDeclList(ComputedStyle& cs, const Declaration* d);
+/// A CSS-wide keyword value (`inherit` / `initial` / `unset`) copies the
+/// property's field(s) from `parent` (nullptr == the initial style, i.e. the
+/// root element) or from the initial style instead of being parsed.
+void ApplyDeclList(ComputedStyle& cs, const Declaration* d, const ComputedStyle* parent = nullptr);
 
 /// Apply only normal (`importantPass == false`) or `!important`
 /// (`importantPass == true`) declarations from `d` onto `cs`.
-void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass);
+void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass,
+                           const ComputedStyle* parent = nullptr);
 
 } // namespace duetos::web

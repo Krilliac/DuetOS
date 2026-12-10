@@ -238,6 +238,10 @@ extern "C"
     /// (kStatusDirNotEmpty) or a missing path (kStatusNotFound).
     u32 duetfs_unlink_path(const Device* dev, const u8* path, usize path_max);
 
+    /// Hard-link count of `node_id` into `*out_link_count` (0 for an unused
+    /// node). `out_link_count` must be non-null.
+    u32 duetfs_node_link_count(const Device* dev, u32 node_id, u32* out_link_count);
+
     /// Set a file's logical size to `new_size`, growing or shrinking
     /// the underlying extent as needed. Grow allocates additional
     /// blocks; shrink does NOT free extent blocks (free-on-shrink

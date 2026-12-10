@@ -147,8 +147,10 @@ void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceB
 bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volatile bool* stop_requested);
 
 // drsh_desktop.cpp — service the desktop channel.
+// `open_flags` are the desktop_wire::kOpenFlag* capability bits the client
+// advertised in ChannelOpen (0 = legacy client: complete frames only).
 bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
-                           volatile bool* stop_requested);
+                           volatile bool* stop_requested, u8 open_flags = 0);
 
 // drsh_server.cpp — accept loop, handshake invocation, channel demux.
 // Spawned as a kernel task by DrshServerStart. Returns when the

@@ -1023,6 +1023,9 @@ static int test_dx_raster_depth_stencil_blend_and_sampling()
     const float src_w[4] = {1.0f, 0.0f, 1.0f, 1.0f};
     if (test_blend_op(DXR_BLEND_OP_ADD, DXR_BLEND_BLEND_FACTOR, DXR_BLEND_ZERO, 0x05u, dst1, src_w, bf, 127, 191, 127))
         return 1;
+    // Explicit write_mask 0: no color writes at all (stencil/depth-only pre-pass); dst stays (64,191,127).
+    if (test_blend_op(DXR_BLEND_OP_ADD, DXR_BLEND_ONE, DXR_BLEND_ZERO, 0x00u, dst1, src_w, nullptr, 64, 191, 127))
+        return 1;
 
     d11call::release(dss1);
     d11call::release(dss2);

@@ -455,7 +455,9 @@ bool MscUasBuildRead16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_b
                        usize out_cap, usize* out_wire_len, u16* out_tag);
 
 /// Enqueue a SCSI WRITE(16) Command IU into `queue` and encode wire bytes.
-/// Strictly refuses (returns false, zero tag allocated) when `no_disk_write` is true.
+/// Strictly refuses (returns false, zero tag allocated) when `no_disk_write` is true
+/// OR `core::BootNoDiskWrite()` is active; the boot policy is queried internally so
+/// a caller passing `false` cannot fail open.
 bool MscUasBuildWrite16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size,
                         bool no_disk_write, u8* out_wire, usize out_cap, usize* out_wire_len, u16* out_tag);
 

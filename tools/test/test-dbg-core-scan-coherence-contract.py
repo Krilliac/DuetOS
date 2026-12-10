@@ -158,7 +158,19 @@ class DbgCoreScanCoherenceContractTests(unittest.TestCase):
             "ledger_valid = false",
             "ScanSpan(page",
         )
-        self.assertNotIn("AddressSpaceReadUserMemory", self.scan_bytes)
+        # The page-straddle pass (waves 3-25 kernel-misc GAP lane: needles that
+        # cross a page boundary) may read ONLY the bounded spill window after
+        # the next page's start, and only through the transactional copy
+        # AddressSpaceReadUserMemory (CopyUserMemoryTransaction) -- never a
+        # whole-region read and never a raw frame / PhysToVirt access.
+        self.assertEqual(1, self.scan_bytes.count("AddressSpaceReadUserMemory"))
+        ordered(
+            self,
+            self.scan_bytes,
+            "ScanSpan(page",
+            "nlen <= kStraddleNeedleMax",
+            "AddressSpaceReadUserMemory(as, base + sizeof(page), window + spill, spill)",
+        )
         self.assertNotIn("AddressSpaceLookupUserFrame", self.scan_bytes)
         self.assertNotIn("PhysToVirt", self.scan_bytes)
         self.assertNotIn("as->regions", self.scan_bytes)

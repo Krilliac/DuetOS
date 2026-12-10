@@ -57,6 +57,27 @@ enum class Ast : u8
              //   str/strLen = catch binding name (null => no binding)
     Throw,   // a=argument expression
     Program, // top-level: children[] = statements
+
+    // ---- ES2015+ additions (appended so earlier tags keep their values) ----
+    Seq,         // comma operator: kids[] evaluated in order, value of the last
+    Spread,      // `...a` inside an array literal / call args / object literal;
+                 //   as a function parameter it is the rest parameter (a = Ident)
+    Hole,        // array-literal elision `[a, , b]` (evaluates to undefined)
+    SuperCall,   // `super(args)` in a derived constructor: kids[] = args
+    Class,       // class decl/expr: str = name (nullable), a = heritage (nullable),
+                 //   b = constructor Function node, kids[] = ClassMember nodes,
+                 //   boolVal = declaration (binds str in the enclosing scope)
+    ClassMember, // str/strLen = static key, a = computed key expr (nullable),
+                 //   b = Function (method/get/set) or field initializer (nullable),
+                 //   declKind: 0 method, 1 getter, 2 setter, 3 field; boolVal = static
+    TemplateObj, // tagged-template strings object: keys[] = cooked chunks,
+                 //   kids[] = StringLit raw chunks (same count)
+    ForOf,       // for (<decl> name of a) d   -- str = binding, declKind 0/1/2 or
+    ForIn,       //   3 = assign to an existing binding; a = iterable/object, d = body
+    Labeled,     // str = label, a = labelled (non-loop) statement
+    ArrayPat,    // parser-internal destructuring patterns (lowered before the
+    ObjectPat,   //   interpreter sees them; never evaluated)
+    Delete,      // delete a  (a = Member / Index / other)
 };
 
 // Operator tag shared by Unary/Binary/Logical/Assign.
@@ -94,6 +115,10 @@ enum class Op : u8
     AssignMul,
     AssignDiv,
     AssignMod,
+    // ES2015+ additions
+    In,         // binary `in`
+    Instanceof, // binary `instanceof`
+    Void,       // unary `void`
 };
 
 struct AstNode
@@ -132,9 +157,35 @@ struct AstNode
     u32* keyLens;
     AstNode** keyExprs;
 
-    // VarDecl flavour: 0 var, 1 let, 2 const
+    // VarDecl flavour: 0 var, 1 let, 2 const. Function: 3 = method /
+    // getter / setter (not constructible). Block: see boolVal.
     u8 declKind;
+
+    // Loop label (For / While / ForOf / ForIn) for labelled
+    // break/continue; Break/Continue carry their target label in str.
+    const char* label;
+    u32 labelLen;
+
+    // ArrayPat / ObjectPat: per-element default initializer (nullable).
+    AstNode** defaults;
+
+    // Block: boolVal == true marks a scope-less statement list (a
+    // multi-declarator `let a, b` or a lowered destructuring declaration)
+    // whose bindings land in the ENCLOSING scope.
+    // Member / Index: boolVal == true marks a `super.x` / `super[x]` ref
+    // (method calls through it keep the current `this`).
+    // ObjectLit: boolVal == true when a CoverInitializedName (`{a = 1}`)
+    // was parsed; evaluating it as a value is a SyntaxError.
+    // ObjectLit entry kinds live in `entryKinds` (kObjEntry*).
+    u8* entryKinds;
 };
+
+// ObjectLit per-entry kind (AstNode::entryKinds; null array == all plain).
+inline constexpr u8 kObjEntryValue = 0;
+inline constexpr u8 kObjEntryGetter = 1;
+inline constexpr u8 kObjEntrySetter = 2;
+inline constexpr u8 kObjEntrySpread = 3;
+inline constexpr u8 kObjEntryProto = 4; // `__proto__: v` sets [[Prototype]]
 
 // Parse a token stream into a Program node. On error, returns nullptr
 // and fills *errMsg/*errLine.

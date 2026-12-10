@@ -749,6 +749,12 @@ namespace duetos::subsystems::linux
 void LinuxSchedOnTaskExit(u64 tid)
 {
     internal::LinuxSchedOnTaskExitImpl(tid);
+    // Linux discards a dead thread's private pending set (tgkill /
+    // SIGEV_THREAD_ID instances) with the thread. Runs on the exiting task
+    // itself (SchedExitTerminal / the Linux exit path), so CurrentProcess()
+    // is the owning Process; the call takes only the sigqueue leaf lock.
+    core::ProcessLinuxSignalReleaseThread(core::CurrentProcess(), tid);
+    internal::LinuxTimerOnThreadExit(core::CurrentProcess(), tid);
 }
 
 void LinuxSchedResetRtStateForTest()

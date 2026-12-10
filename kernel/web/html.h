@@ -36,8 +36,10 @@
  *
  * GAP (deliberately out of scope — revisit if fuller spec conformance is
  * needed):
- *   - The adoption-agency formatting-element algorithm and the full HTML5
- *     insertion-mode state machine (beyond table recovery + foster-parenting).
+ *   - The full HTML5 insertion-mode state machine (beyond table recovery +
+ *     foster-parenting). The adoption agency algorithm (13.2.6.4.7) and the
+ *     list of active formatting elements (markers, Noah's Ark, reconstruct)
+ *     ARE implemented; html/head/body are not synthesised.
  *   - SVG / MathML foreign-content namespaces.
  *   - Character-encoding sniffing: input is assumed UTF-8 / ASCII;
  *     bytes >= 0x80 pass through untouched.

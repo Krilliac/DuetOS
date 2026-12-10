@@ -19,6 +19,7 @@ typedef unsigned long NTSTATUS;
 #define ERROR_ACCESS_DENIED 5UL
 #define ERROR_INVALID_HANDLE 6UL
 #define ERROR_GEN_FAILURE 31UL
+#define ERROR_SHARING_VIOLATION 32UL
 #define ERROR_FILE_EXISTS 80UL
 #define ERROR_INVALID_PARAMETER 87UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL
@@ -707,16 +708,29 @@ __declspec(dllexport) HANDLE CreateIoCompletionPort(HANDLE fileHandle, HANDLE ex
     {
         if (fileHandle != (HANDLE)0 && kernel32_is_file_handle(fh_raw))
         {
-            int target = win32_iocp_lookup_binding(fileHandle);
-            if (target < 0)
+            /* Win32: a file handle is associated with one completion port
+             * once; a second association fails with ERROR_INVALID_PARAMETER
+             * and keeps the first. Kernel file handles are generation-tagged,
+             * so a closed handle's value is not reissued to another file. */
+            if (win32_iocp_lookup_binding(fileHandle) >= 0)
             {
-                for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+                if (created_here)
                 {
-                    if (!g_iocp_bindings[i].in_use)
-                    {
-                        target = i;
-                        break;
-                    }
+                    if (kernel32_is_kernel_iocp_handle((unsigned long long)(UINT_PTR)iocp))
+                        (void)kernel32_iocp_close_kernel(iocp);
+                    else
+                        g_iocp[(int)((unsigned long long)(UINT_PTR)iocp - 0x8000ULL)].in_use = 0;
+                }
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return (HANDLE)0;
+            }
+            int target = -1;
+            for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+            {
+                if (!g_iocp_bindings[i].in_use)
+                {
+                    target = i;
+                    break;
                 }
             }
             if (target >= 0)
@@ -993,6 +1007,24 @@ static unsigned long long win32_overlapped_offset(const void* ov)
     __builtin_memcpy(&lo, p + OVERLAPPED_OFF_OFFSET_LO, sizeof(lo));
     __builtin_memcpy(&hi, p + OVERLAPPED_OFF_OFFSET_HI, sizeof(hi));
     return ((unsigned long long)hi << 32) | lo;
+}
+
+/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
+ * at `off` that neither uses nor moves the handle cursor. The offset
+ * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
+ * callers can also produce. Returns the byte count or a negative value. */
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    long long rv;
+    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
+    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
+                       "r"(r8_hi)
+                     : "memory");
+    return rv;
 }
 
 static void win32_overlapped_complete(void* ov, unsigned long long status, unsigned long long bytes)
@@ -1973,14 +2005,25 @@ __declspec(dllexport) BOOL HeapWalk(HANDLE heap, void* entry)
     return 0;
 }
 
+extern int duetos_heap_info_recorded(HANDLE heap, DWORD* compat, DWORD* term_on_corrupt);
+
 __declspec(dllexport) BOOL HeapQueryInformation(HANDLE heap, int info_class, void* info, SIZE_T len, SIZE_T* ret_len)
 {
-    (void)heap;
-    if (info_class == 0 /* HeapCompatibilityInformation */ && info != (void*)0 && len >= sizeof(DWORD))
+    if (info_class == 0 /* HeapCompatibilityInformation */)
     {
-        *(DWORD*)info = 2; /* LFH */
+        /* A value recorded by HeapSetInformation wins; an untouched
+         * heap reports 2 (LFH), the Windows default for new heaps. */
+        DWORD compat = 2;
+        DWORD term = 0;
+        (void)duetos_heap_info_recorded(heap, &compat, &term);
         if (ret_len != (SIZE_T*)0)
             *ret_len = sizeof(DWORD);
+        if (info == (void*)0 || len < sizeof(DWORD))
+        {
+            SetLastError(122 /* ERROR_INSUFFICIENT_BUFFER */);
+            return 0;
+        }
+        *(DWORD*)info = compat;
         return 1;
     }
     SetLastError(87);
@@ -2086,19 +2129,37 @@ __declspec(dllexport) BOOL QueryThreadCycleTime(HANDLE t, unsigned long long* cy
     return 1;
 }
 
-/* GetFileTime — return canned epoch (Jan 1 2026). */
+/* SYS_WIN32_EXT_OP (240) ops 2 / 3: three u64 FILETIMEs {creation,
+ * access, write} against the kernel per-file timestamp overlay
+ * (kernel/fs/file_times.h). Shared by GetFileTime, SetFileTime (in
+ * kernel32_fs.c) and GetFileInformationByHandle. Returns 1 on success. */
+int kernel32_file_times_op(unsigned long long op, HANDLE f, unsigned long long times[3])
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                       "D"((long long)op), "S"((long long)(unsigned long long)f), "d"((long long)times)
+                     : "memory");
+    return rv == 0;
+}
+
+/* GetFileTime - the kernel answers with the stored overlay times, else
+ * the backend's own write time (FAT32), else a boot-stable default. */
 __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, void* write)
 {
-    (void)f;
-    /* FILETIME = 100ns intervals since 1601-01-01.
-     * 2026-01-01 ≈ 13369248000000000. */
-    unsigned long long t = 13369248000000000ULL;
+    unsigned long long t[3] = {0, 0, 0};
+    if (!kernel32_is_file_handle_raw((unsigned long long)f) || !kernel32_file_times_op(2 /* FileGetTimes */, f, t))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     if (create != (void*)0)
-        *(unsigned long long*)create = t;
+        *(unsigned long long*)create = t[0];
     if (access != (void*)0)
-        *(unsigned long long*)access = t;
+        *(unsigned long long*)access = t[1];
     if (write != (void*)0)
-        *(unsigned long long*)write = t;
+        *(unsigned long long*)write = t[2];
     return 1;
 }
 
@@ -2121,13 +2182,17 @@ __declspec(dllexport) BOOL GetFileInformationByHandle(HANDLE f, void* info)
     for (int i = 0; i < 52; ++i)
         b[i] = 0;
     *(DWORD*)(b + 0) = 0x80; /* FILE_ATTRIBUTE_NORMAL */
-    /* 2026-01-01T00:00:00Z FILETIME (0x01DC7AD0A8000000ULL). */
-    *(DWORD*)(b + 4) = 0xA8000000u;
-    *(DWORD*)(b + 8) = 0x01DC7AD0u;
-    *(DWORD*)(b + 12) = 0xA8000000u;
-    *(DWORD*)(b + 16) = 0x01DC7AD0u;
-    *(DWORD*)(b + 20) = 0xA8000000u;
-    *(DWORD*)(b + 24) = 0x01DC7AD0u;
+    /* Creation / access / write FILETIMEs from the kernel; a handle the
+     * kernel cannot time (pipe, pseudo-handle) keeps the fixed
+     * 2026-01-01T00:00:00Z stamp (0x01DC7AD0A8000000ULL). */
+    unsigned long long t[3] = {0x01DC7AD0A8000000ULL, 0x01DC7AD0A8000000ULL, 0x01DC7AD0A8000000ULL};
+    if (kernel32_is_file_handle_raw((unsigned long long)f))
+        (void)kernel32_file_times_op(2 /* FileGetTimes */, f, t);
+    for (int i = 0; i < 3; ++i)
+    {
+        *(DWORD*)(b + 4 + 8 * i) = (DWORD)(t[i] & 0xFFFFFFFFu);
+        *(DWORD*)(b + 8 + 8 * i) = (DWORD)(t[i] >> 32);
+    }
     *(DWORD*)(b + 28) = 0xCAFEBABE; /* volSerial */
     *(DWORD*)(b + 32) = (DWORD)((unsigned long long)size >> 32);
     *(DWORD*)(b + 36) = (DWORD)((unsigned long long)size & 0xFFFFFFFFu);
@@ -3161,20 +3226,14 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
      * surfaces the result. */
     if (kernel32_is_file_handle(h_raw))
     {
-        if (lpOverlapped != (void*)0)
-        {
-            const unsigned long long ov_off = win32_overlapped_offset(lpOverlapped);
-            if (ov_off != 0xFFFFFFFFFFFFFFFFULL)
-            {
-                long long seek_rv;
-                __asm__ volatile("int $0x80"
-                                 : "=a"(seek_rv)
-                                 : "a"((long long)23),                                              /* SYS_FILE_SEEK */
-                                   "D"((long long)h_raw), "S"((long long)ov_off), "d"((long long)0) /* SEEK_SET */
-                                 : "memory");
-                (void)seek_rv;
-            }
-        }
+        /* OVERLAPPED.Offset is read once, up front. ~0 is
+         * FILE_WRITE_TO_END_OF_FILE, not a position: cursor write. Any
+         * other offset goes through the positional SYS_FILE_WRITE_AT,
+         * which leaves the shared cursor alone, so concurrent overlapped
+         * writes on one handle never land at each other's offsets. */
+        const unsigned long long ov_off =
+            lpOverlapped != (void*)0 ? win32_overlapped_offset(lpOverlapped) : 0xFFFFFFFFFFFFFFFFULL;
+        const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
         const unsigned char* src_bytes = (const unsigned char*)buf;
         DWORD total_written = 0;
         int ok = 1;
@@ -3182,11 +3241,20 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         {
             DWORD chunk = n - total_written;
             long long rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rv)
-                             : "a"((long long)43), /* SYS_FILE_WRITE */
-                               "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)), "d"((long long)chunk)
-                             : "memory");
+            if (positional)
+            {
+                rv = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */, h_raw, src_bytes + total_written, chunk,
+                                        ov_off + total_written);
+            }
+            else
+            {
+                __asm__ volatile("int $0x80"
+                                 : "=a"(rv)
+                                 : "a"((long long)43), /* SYS_FILE_WRITE */
+                                   "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)),
+                                   "d"((long long)chunk)
+                                 : "memory");
+            }
             if (rv < 0 || (unsigned long long)rv == ~0ULL)
             {
                 if (total_written == 0)
@@ -3408,7 +3476,19 @@ static int win32_probe_is_directory(const char* path, int path_len)
     return (attrs & 0x10u) != 0u; /* FILE_ATTRIBUTE_DIRECTORY */
 }
 
-static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive)
+/* SYS_FILE_OPEN rsi bit 31: rdx carries dwDesiredAccess, which the
+ * kernel stores as the handle's granted-access mask and checks on every
+ * read / write / truncate / SetFileTime (kernel/fs/win32_file_access.h).
+ * rsi bit 30: r10 carries dwShareMode; a FAT32 file opened without
+ * FILE_SHARE_DELETE then refuses DeleteFile / MoveFile from anyone with a
+ * sharing violation until the handle closes. */
+#define WIN32_FILE_OPEN_ACCESS_PRESENT 0x80000000ULL
+#define WIN32_FILE_OPEN_SHARE_MODE_PRESENT 0x40000000ULL
+#define WIN32_FILE_OPEN_FLAGS (WIN32_FILE_OPEN_ACCESS_PRESENT | WIN32_FILE_OPEN_SHARE_MODE_PRESENT)
+#define WIN32_STATUS_SHARING_VIOLATION 0xC0000043ULL
+
+static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive,
+                                           DWORD desired_access, DWORD share_mode)
 {
     if (path_len == 0)
     {
@@ -3446,10 +3526,12 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
      * existing target and the create-or-open variants can report it. */
     if (disposition >= 1UL && disposition <= 5UL)
     {
+        register long long open_share __asm__("r10") = (long long)(unsigned long long)share_mode;
         __asm__ volatile("int $0x80"
                          : "=a"(opened)
                          : "a"((long long)20), /* SYS_FILE_OPEN */
-                           "D"((long long)path), "S"((long long)path_len)
+                           "D"((long long)path), "S"((long long)((unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS)),
+                           "d"((long long)(unsigned long long)desired_access), "r"(open_share)
                          : "memory");
         if (opened != -1)
         {
@@ -3458,10 +3540,13 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         else if (disk_len > 0)
         {
+            register long long disk_share __asm__("r10") = (long long)(unsigned long long)share_mode;
             __asm__ volatile("int $0x80"
                              : "=a"(opened)
                              : "a"((long long)20), /* SYS_FILE_OPEN */
-                               "D"((long long)disk_path), "S"((long long)disk_len)
+                               "D"((long long)disk_path),
+                               "S"((long long)((unsigned long long)disk_len | WIN32_FILE_OPEN_FLAGS)),
+                               "d"((long long)(unsigned long long)desired_access), "r"(disk_share)
                              : "memory");
         }
         if (disposition == 1UL && opened != -1) /* CREATE_NEW */
@@ -3517,7 +3602,9 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
                          : "memory");
         if (unlink_status != 0)
         {
-            SetLastError(ERROR_ACCESS_DENIED);
+            /* Another handle holds the file without FILE_SHARE_DELETE. */
+            SetLastError((unsigned long long)unlink_status == WIN32_STATUS_SHARING_VIOLATION ? ERROR_SHARING_VIOLATION
+                                                                                             : ERROR_ACCESS_DENIED);
             return (HANDLE)(long long)-1;
         }
     }
@@ -3593,7 +3680,6 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    (void)dwShareMode;
     (void)lpSecurityAttributes;
     (void)dwFlagsAndAttributes;
     (void)hTemplateFile;
@@ -3611,7 +3697,7 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return (HANDLE)(long long)-1;
     }
-    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive);
+    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive, dwDesiredAccess, dwShareMode);
     if (h != (HANDLE)(long long)-1)
         file_meta_record(h, dwDesiredAccess);
     return h;
@@ -3717,20 +3803,13 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
      * lpOverlapped for kernel file handles — seek to
      * OVERLAPPED.Offset, read, stamp Internal/InternalHigh, and
      * post a completion packet if the file is IOCP-bound. */
-    if (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
-    {
-        const unsigned long long ov_off = win32_overlapped_offset(lpOverlapped);
-        if (ov_off != 0xFFFFFFFFFFFFFFFFULL)
-        {
-            long long seek_rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(seek_rv)
-                             : "a"((long long)23),                                              /* SYS_FILE_SEEK */
-                               "D"((long long)h_raw), "S"((long long)ov_off), "d"((long long)0) /* SEEK_SET */
-                             : "memory");
-            (void)seek_rv;
-        }
-    }
+    /* OVERLAPPED.Offset is read once, up front; the read then goes
+     * through the positional SYS_FILE_READ_AT, which neither uses nor
+     * moves the shared cursor (no seek + read race between threads). */
+    const unsigned long long ov_off = (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
+                                          ? win32_overlapped_offset(lpOverlapped)
+                                          : 0xFFFFFFFFFFFFFFFFULL;
+    const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
     int ok = 1;
     DWORD bytes = 0;
     if (kernel32_is_file_handle(h_raw))
@@ -3741,11 +3820,20 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         {
             DWORD chunk = count - total_read;
             long long rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rv)
-                             : "a"((long long)21), /* SYS_FILE_READ */
-                               "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)), "d"((long long)chunk)
-                             : "memory");
+            if (positional)
+            {
+                rv = win32_file_xfer_at(242 /* SYS_FILE_READ_AT */, h_raw, dst_bytes + total_read, chunk,
+                                        ov_off + total_read);
+            }
+            else
+            {
+                __asm__ volatile("int $0x80"
+                                 : "=a"(rv)
+                                 : "a"((long long)21), /* SYS_FILE_READ */
+                                   "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)),
+                                   "d"((long long)chunk)
+                                 : "memory");
+            }
             if (rv < 0)
             {
                 if (total_read == 0)

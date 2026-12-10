@@ -630,6 +630,14 @@ struct AhciNcqTracker
     /// is at least `timeout_ms`. Latches `error_log_pending = true` whenever any
     /// slot times out (SATA NCQ requires port stop + recovery after timeout).
     /// Returns the bitmask of timed-out slots.
+    ///
+    /// Ownership contract: a timed-out tag is dropped from `active_mask` here,
+    /// but the HBA still owns it (PxSACT/PxCI bit set, PRDT/data buffer may
+    /// still be DMA'd) until the port command engine is stopped (PxCMD.ST=0 and
+    /// PxCMD.CR observed 0, AHCI 1.3.1 sec 6.2.2). The `error_log_pending` fence
+    /// blocks tag reuse until `ClearErrorLog` / `AbortAll`; callers MUST stop the
+    /// engine before calling either of those, and before releasing or reusing
+    /// any DMA buffer or command-table slot belonging to the returned tags.
     u32 AbortTimedOut(u64 now_ms, u64 timeout_ms)
     {
         if (timeout_ms == 0u || active_mask == 0u)

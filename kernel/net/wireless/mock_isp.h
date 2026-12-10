@@ -65,6 +65,12 @@ struct MockSaeAp
     bool tamper_confirm_mac;
     bool tamper_m1_pmkid;
     bool reject_assoc;
+    // WPA3 transition mode: the beacon (and M3) RSN element lists AKMs PSK
+    // and SAE with MFPC set and MFPR clear, instead of SAE-only MFPR|MFPC.
+    bool transition_mode;
+    // Put an RSN element in M3 that differs from the beacon's (the other
+    // variant of the two above): the STA must abort the 4-way handshake.
+    bool tamper_m3_rsn_ie;
 
     // Live per-station handshake state.
     SaeContext sae;
@@ -104,6 +110,7 @@ struct MockSaeAp
     u32 m4_mic_fail;
     u32 keys_installed;
     u32 disconnect_calls;
+    u16 last_disconnect_reason;
 };
 
 /// Initialize a live in-memory WPA3-SAE mock AP peer.
@@ -117,7 +124,9 @@ void MockSaeApReset(MockSaeAp* ap);
 void MockSaeApWipe(MockSaeAp* ap);
 
 /// Build a wire-format 802.11 Beacon advertising this AP's SSID, channel, and
-/// WPA3-SAE RSN IE (CCMP-128, AKM 00-0F-AC:8, MFPR|MFPC). Returns bytes written.
+/// WPA3-SAE RSN IE (CCMP-128, AKM 00-0F-AC:8, MFPR|MFPC; with
+/// `transition_mode`, AKMs 00-0F-AC:2 + 00-0F-AC:8 and MFPC only). Returns
+/// bytes written.
 u32 MockSaeApBuildBeacon(MockSaeAp* ap, u8* out, u32 cap);
 
 /// Attach `ap` as the backing driver on `wdev->ops` (`Scan`, `SendMgmtFrame`,

@@ -845,7 +845,6 @@ struct m32_lconv
 
 static char g_m32_dot[] = ".";
 static char g_m32_empty[] = "";
-static char g_m32_c_locale[] = "C";
 
 static struct m32_lconv g_m32_lconv = {
     g_m32_dot,   g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty,
@@ -862,11 +861,29 @@ __declspec(dllexport) struct m32_lconv* localeconv(void)
     return &g_m32_lconv;
 }
 
+/* Locale model: the only locale with data in this CRT is "C" (ASCII
+ * ctype, "." decimal point, no grouping). setlocale accepts "C", "POSIX"
+ * and "" (the user-default locale, which is "C" here) for LC_ALL (0) and
+ * each category LC_COLLATE..LC_TIME (1..5); any other name, or a
+ * category outside 0..5, fails with NULL instead of pretending to
+ * switch. A NULL locale queries the current name, which is always "C". */
+static int m32_locale_is_c(const char* s)
+{
+    if (s[0] == 0)
+        return 1;
+    if (s[0] == 'C' && s[1] == 0)
+        return 1;
+    return s[0] == 'P' && s[1] == 'O' && s[2] == 'S' && s[3] == 'I' && s[4] == 'X' && s[5] == 0;
+}
+
 __declspec(dllexport) char* setlocale(int category, const char* locale)
 {
-    (void)category;
-    (void)locale;
-    return g_m32_c_locale;
+    static char c_locale[] = "C";
+    if (category < 0 || category > 5)
+        return (char*)0;
+    if (!locale)
+        return c_locale;
+    return m32_locale_is_c(locale) ? c_locale : (char*)0;
 }
 
 __declspec(dllexport) char* getenv(const char* name)

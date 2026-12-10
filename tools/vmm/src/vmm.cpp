@@ -29,6 +29,24 @@ constexpr uint32_t kBspApicId = 0;
 
 // Singleton pointer — set in Vmm ctor, cleared in dtor.
 Vmm* g_activeVmm = nullptr;
+
+// Re-deliver a guest-originated #BP (an int3 the debugger did not
+// plant) through the guest's own IDT, as QEMU/KVM re-inject a #BP
+// that is not one of gdb's breakpoints. WHP reports the #BP exit with
+// RIP already past the 0xCC (trap semantics; see
+// GdbServer::OnException), so an exception-type pending event pushes
+// exactly the return RIP a native int3 would, and the guest handler's
+// iretq resumes after the int3. Delivered on the next run of vCPU 0.
+void InjectGuestBreakpoint(Partition& part)
+{
+    const WHV_REGISTER_NAME n = WHvRegisterPendingEvent;
+    WHV_REGISTER_VALUE v = {};
+    v.ExceptionEvent.EventPending = 1;
+    v.ExceptionEvent.EventType = WHvX64PendingEventException;
+    v.ExceptionEvent.DeliverErrorCode = 0;
+    v.ExceptionEvent.Vector = 3; // #BP
+    part.SetRegisters(0, &n, 1, &v);
+}
 } // namespace
 
 // static
@@ -689,18 +707,22 @@ int Vmm::Run()
                 haltSpins = 0;
                 break;
             }
-            // GAP: a #BP not in m_bps is a guest-originated int3
-            // (the kernel's traps self-test, or any in-kernel KBP
-            // probe). With a host debugger attached the host owns
-            // #BP, so these surface to the client as a one-shot
-            // SIGTRAP instead of reaching the kernel handler;
-            // pressing Continue in VS skips past the int3. (Before
-            // the OnException rewind-fix in gdb_server.cpp these
-            // looped forever — boot halted at "[traps] self-test".)
-            // Full re-injection into the guest so the kernel #BP
-            // handler runs needs the WHP pending-event path —
-            // revisit when probe-coverage under gdb matters.
+            // A #BP not in m_bps is a guest-originated int3 (the
+            // kernel's traps self-test, or any in-kernel KBP probe).
+            // With a debugger attached the VMM intercepts every #BP,
+            // so such an int3 would otherwise never reach the kernel
+            // handler. OnException rewinds RIP by one iff rip-1 is a
+            // planted breakpoint, so an unchanged RIP identifies the
+            // guest's own int3. It still surfaces to the client as a
+            // one-shot SIGTRAP (unchanged debugger UX), AND is queued
+            // as a pending #BP so the kernel handler runs when the
+            // client resumes (continue, step, or detach alike).
+            const uint64_t exitRip = exit.VpContext.Rip;
             const int sig = m_gdb->OnException(0, et);
+            if (et == 3 && m_part.GetRip(0) == exitRip)
+            {
+                InjectGuestBreakpoint(m_part);
+            }
             const GdbServer::Resume r = m_gdb->ServeStopped(sig);
             ApplyResume(r); // Detach drops m_gdb and free-runs
             haltSpins = 0;

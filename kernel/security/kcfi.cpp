@@ -5,7 +5,14 @@
 #include <intrin.h>
 #endif
 #else
+#include "core/init.h"
 #include "sync/spinlock.h"
+#include "util/result.h"
+
+// Linker-script bounds of the kernel image `.text` (kernel/arch/x86_64/linker.ld),
+// linked at the higher-half VMA and mapped readable for the kernel's lifetime.
+extern "C" duetos::u8 _text_start[];
+extern "C" duetos::u8 _text_end[];
 #endif
 
 namespace duetos::security::kcfi
@@ -103,6 +110,75 @@ constexpr bool IsRel32InRange(u64 patch_site_va, u64 target_va) noexcept
     return (next_rip - target_va) <= 0x80000000ULL;
 }
 
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+struct HostImageText
+{
+    u64 start;
+    u64 end;
+    KcfiHostTextReader reader;
+    void* ctx;
+};
+
+constinit HostImageText g_host_image_text = {};
+
+struct HostPrologueOverride
+{
+    bool active;
+    bool enforced;
+};
+
+constinit HostPrologueOverride g_host_prologue_override = {};
+#endif
+
+/// Kernel image `.text` span `[out_start, out_end)`. False when unavailable
+/// (host build with no injected image).
+bool ImageTextSpan(u64& out_start, u64& out_end) noexcept
+{
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+    if (g_host_image_text.reader == nullptr || g_host_image_text.end <= g_host_image_text.start)
+    {
+        return false;
+    }
+    out_start = g_host_image_text.start;
+    out_end = g_host_image_text.end;
+    return true;
+#else
+    out_start = static_cast<u64>(reinterpret_cast<uptr>(_text_start));
+    out_end = static_cast<u64>(reinterpret_cast<uptr>(_text_end));
+    return out_end > out_start;
+#endif
+}
+
+/// True when `[lo, lo + len)` is non-empty and contained in `[outer_start, outer_end)`.
+/// Overflow-free: never computes `lo + len`.
+constexpr bool SpanWithin(u64 lo, u64 len, u64 outer_start, u64 outer_end) noexcept
+{
+    if (len == 0ULL || outer_end <= outer_start || lo < outer_start || lo >= outer_end)
+    {
+        return false;
+    }
+    return len <= (outer_end - lo);
+}
+
+/// Copy `len` bytes at `va` out of the registered livepatch arena's backing.
+/// Bounded by the arena span itself, so a bad `va` can never turn this into
+/// an arbitrary kernel read. False when no arena is registered or the range
+/// is not wholly inside it.
+bool ReadLivepatchArena(const KcfiLivepatchArena& arena, u64 va, u8* out, u32 len) noexcept
+{
+    if (out == nullptr || arena.backing == nullptr || arena.size == 0ULL ||
+        !SpanWithin(va, static_cast<u64>(len), arena.base_va, arena.base_va + arena.size))
+    {
+        return false;
+    }
+    const u64 off = va - arena.base_va;
+    for (u32 i = 0u; i < len; ++i)
+    {
+        out[i] = arena.backing[off + i];
+    }
+    return true;
+}
+
 KcfiTrampolineVerdict RecordTrampolineRejection(KcfiTrampolineRejectionStats& st,
                                                 KcfiTrampolineVerdict verdict) noexcept
 {
@@ -132,6 +208,9 @@ KcfiTrampolineVerdict RecordTrampolineRejection(KcfiTrampolineRejectionStats& st
         break;
     case KcfiTrampolineVerdict::PrologueUnreadable:
         ++st.unreadable_prologue_rejections;
+        break;
+    case KcfiTrampolineVerdict::OutsideLivepatchArena:
+        ++st.outside_arena_rejections;
         break;
     case KcfiTrampolineVerdict::Valid:
         break;
@@ -289,6 +368,8 @@ const char* KcfiTrampolineVerdictName(KcfiTrampolineVerdict verdict) noexcept
         return "InvalidRel32Displacement";
     case KcfiTrampolineVerdict::PrologueUnreadable:
         return "PrologueUnreadable";
+    case KcfiTrampolineVerdict::OutsideLivepatchArena:
+        return "OutsideLivepatchArena";
     }
     return "Unknown";
 }
@@ -330,6 +411,7 @@ void KcfiRegistry::Reset(KcfiMode initial_mode) noexcept
     stats = KcfiStats{};
     trampoline_stats = KcfiTrampolineRejectionStats{};
     kernel_text_bounds = KcfiKernelTextBounds{};
+    livepatch_arena = KcfiLivepatchArena{};
     exec_window_base = 0ULL;
     exec_window_size = 0ULL;
     violation_head = 0u;
@@ -398,6 +480,14 @@ bool KcfiRegistry::SetKernelTextBounds(u64 text_start, u64 text_end) noexcept
     {
         return false;
     }
+    // The verifier reads prologue bytes inside these bounds, so they must lie
+    // within the real kernel image `.text`.
+    u64 img_start = 0ULL;
+    u64 img_end = 0ULL;
+    if (!ImageTextSpan(img_start, img_end) || !SpanWithin(text_start, text_end - text_start, img_start, img_end))
+    {
+        return false;
+    }
     kernel_text_bounds.text_start = text_start;
     kernel_text_bounds.text_end = text_end;
     return true;
@@ -406,6 +496,34 @@ bool KcfiRegistry::SetKernelTextBounds(u64 text_start, u64 text_end) noexcept
 KcfiKernelTextBounds KcfiRegistry::KernelTextBounds() const noexcept
 {
     return kernel_text_bounds;
+}
+
+bool KcfiRegistry::SetLivepatchArena(u64 base_va, u64 size_bytes, const u8* backing) noexcept
+{
+    if (base_va == 0ULL && size_bytes == 0ULL && backing == nullptr)
+    {
+        livepatch_arena = KcfiLivepatchArena{};
+        return true;
+    }
+    if (base_va == 0ULL || size_bytes == 0ULL || backing == nullptr || !KcfiIsCanonicalVa(base_va) ||
+        base_va > (~0ULL - size_bytes))
+    {
+        return false;
+    }
+    const u64 last_byte = base_va + size_bytes - 1ULL;
+    if (!KcfiIsCanonicalVa(last_byte) || (base_va >> 47u) != (last_byte >> 47u))
+    {
+        return false;
+    }
+    livepatch_arena.base_va = base_va;
+    livepatch_arena.size = size_bytes;
+    livepatch_arena.backing = backing;
+    return true;
+}
+
+KcfiLivepatchArena KcfiRegistry::LivepatchArena() const noexcept
+{
+    return livepatch_arena;
 }
 
 bool KcfiRegistry::RegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable) noexcept
@@ -571,8 +689,8 @@ KcfiVerdict KcfiRegistry::CheckCall(u64 target_va, u32 expected_type_hash, u64 c
     return blocked ? raw : KcfiVerdict::Allowed;
 }
 
-KcfiTrampolineVerdict KcfiRegistry::VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
-                                                              const u8* target_prologue_4bytes) noexcept
+KcfiTrampolineVerdict KcfiRegistry::VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va,
+                                                              u32 expected_type_hash) noexcept
 {
     ++trampoline_stats.total_checks;
 
@@ -582,17 +700,32 @@ KcfiTrampolineVerdict KcfiRegistry::VerifyLivepatchTrampoline(u64 patch_site_va,
         return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::NonCanonicalTarget);
     }
 
-    // Verified executable kernel `.text` bounds must be configured and must cover
-    // both the 4-byte KCFI prologue at `[target_va - 4, target_va)` and `target_va`.
-    if (kernel_text_bounds.text_end <= kernel_text_bounds.text_start ||
-        (kernel_text_bounds.text_end - kernel_text_bounds.text_start) < static_cast<u64>(kKcfiPrologueHashBytes))
+    // The 5-byte `E9 rel32` patch site `[patch_site_va, patch_site_va + 5)`
+    // must lie inside configured, verified kernel `.text`.
+    const u64 text_start = kernel_text_bounds.text_start;
+    const u64 text_end = kernel_text_bounds.text_end;
+    if (text_end <= text_start || !SpanWithin(patch_site_va, kKcfiTrampolineJmpBytes, text_start, text_end))
     {
         return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideKernelText);
     }
-    if (target_va < kernel_text_bounds.text_start + static_cast<u64>(kKcfiPrologueHashBytes) ||
-        target_va >= kernel_text_bounds.text_end)
+
+    // The replacement must be staged patch code: `target_va` (and, when the
+    // prologue hash is compared, the 4 bytes before it) inside the registered
+    // livepatch arena. An unregistered arena refuses everything.
+    const bool check_prologue = KcfiPrologueHashEnforced();
+    const KcfiLivepatchArena arena = livepatch_arena;
+    if (arena.backing == nullptr || arena.size == 0ULL)
     {
-        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideKernelText);
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideLivepatchArena);
+    }
+    const u64 arena_end = arena.base_va + arena.size; // non-wrapping: SetLivepatchArena
+    if (target_va < arena.base_va || target_va >= arena_end)
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideLivepatchArena);
+    }
+    if (check_prologue && (target_va - arena.base_va) < static_cast<u64>(kKcfiPrologueHashBytes))
+    {
+        return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::OutsideLivepatchArena);
     }
 
     if (!IsRel32InRange(patch_site_va, target_va))
@@ -613,12 +746,27 @@ KcfiTrampolineVerdict KcfiRegistry::VerifyLivepatchTrampoline(u64 patch_site_va,
     {
         return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::TypeHashMismatch);
     }
-    if (target_prologue_4bytes == nullptr)
+
+    if (!check_prologue)
+    {
+        // Kernel built without KCFI: no function carries a `target - 4` type
+        // hash, so that single comparison is skipped (and counted). Every
+        // other check above still applied.
+        ++trampoline_stats.accepted_without_prologue_hash;
+        ++trampoline_stats.accepted;
+        return KcfiTrampolineVerdict::Valid;
+    }
+
+    // Read the prologue ourselves from the bounds-checked arena backing;
+    // never trust a caller-supplied copy (it could describe other bytes).
+    u8 prologue[kKcfiPrologueHashBytes] = {};
+    if (!ReadLivepatchArena(arena, target_va - static_cast<u64>(kKcfiPrologueHashBytes), prologue,
+                            kKcfiPrologueHashBytes))
     {
         return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::PrologueUnreadable);
     }
 
-    const u32 prologue_hash = KcfiDecodePrologueHash(target_prologue_4bytes);
+    const u32 prologue_hash = KcfiDecodePrologueHash(prologue);
     if (!KcfiConstTimeTypeHashEqual(expected_type_hash, prologue_hash))
     {
         return RecordTrampolineRejection(trampoline_stats, KcfiTrampolineVerdict::PrologueHashMismatch);
@@ -707,6 +855,34 @@ KcfiKernelTextBounds KcfiGetKernelTextBounds() noexcept
     return g_kcfi_registry.KernelTextBounds();
 }
 
+bool KcfiSetLivepatchArena(u64 base_va, u64 size_bytes, const u8* backing) noexcept
+{
+    KcfiLockGuard guard(g_kcfi_lock);
+    return g_kcfi_registry.SetLivepatchArena(base_va, size_bytes, backing);
+}
+
+bool KcfiPrologueHashEnforced() noexcept
+{
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+    if (g_host_prologue_override.active)
+    {
+        return g_host_prologue_override.enforced;
+    }
+#endif
+    return kKcfiBuiltWithPrologues;
+}
+
+bool KcfiBootSetKernelTextBounds() noexcept
+{
+    u64 img_start = 0ULL;
+    u64 img_end = 0ULL;
+    if (!ImageTextSpan(img_start, img_end))
+    {
+        return false;
+    }
+    return KcfiSetKernelTextBounds(img_start, img_end);
+}
+
 bool KcfiRegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable) noexcept
 {
     KcfiLockGuard guard(g_kcfi_lock);
@@ -737,13 +913,27 @@ KcfiVerdict KcfiCheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va, 
     return g_kcfi_registry.CheckCall(target_va, expected_type_hash, caller_va, out_raw_verdict);
 }
 
-KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
-                                                    const u8* target_prologue_4bytes) noexcept
+KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash) noexcept
 {
     KcfiLockGuard guard(g_kcfi_lock);
-    return g_kcfi_registry.VerifyLivepatchTrampoline(patch_site_va, target_va, expected_type_hash,
-                                                     target_prologue_4bytes);
+    return g_kcfi_registry.VerifyLivepatchTrampoline(patch_site_va, target_va, expected_type_hash);
 }
+
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+void KcfiHostTestSetImageText(u64 image_text_start, u64 image_text_end, KcfiHostTextReader reader, void* ctx) noexcept
+{
+    g_host_image_text.start = image_text_start;
+    g_host_image_text.end = image_text_end;
+    g_host_image_text.reader = reader;
+    g_host_image_text.ctx = ctx;
+}
+
+void KcfiHostTestOverridePrologueHash(bool override_active, bool enforced) noexcept
+{
+    g_host_prologue_override.active = override_active;
+    g_host_prologue_override.enforced = override_active && enforced;
+}
+#endif
 
 KcfiStats KcfiGetStats() noexcept
 {
@@ -1106,5 +1296,25 @@ bool KasanGetLastFault(KasanFaultRecord* out) noexcept
     KcfiLockGuard guard(g_kasan_lock);
     return g_kasan_window.LastFault(out);
 }
+
+#if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
+namespace
+{
+/// Boot wiring for the livepatch trampoline validator: pin the verified
+/// kernel `.text` bounds once, as soon as the higher-half image mapping and
+/// the initcall registry exist. A failure leaves the bounds unset, which makes
+/// every livepatch trampoline fail closed (OutsideKernelText).
+::duetos::core::Result<void> KcfiTextBoundsInitcall()
+{
+    if (!KcfiBootSetKernelTextBounds())
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+    return {};
+}
+} // namespace
+
+KERNEL_INITCALL(Paging, "security/kcfi.text-bounds", KcfiTextBoundsInitcall)
+#endif
 
 } // namespace duetos::security::kcfi

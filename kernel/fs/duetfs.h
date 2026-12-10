@@ -520,4 +520,43 @@ void SeedBootRootLayout(const Device& dev, const char* release_banner);
 /// for any other handle, wraps the kernel block-device.
 Device DeviceForMountHandle(u32 block_handle);
 
+// ---------------------------------------------------------------
+// Node generations (page-cache / fd identity).
+//
+// The crate reuses node ids (`alloc_node` takes the lowest unused id), so a
+// node id alone does not name one file: an fd, Win32 handle or page-cache
+// object kept for a deleted file would otherwise read / write / see the
+// cached bytes of whatever file reuses the id. The kernel keeps an in-memory
+// generation per (mount handle, node id): 0 for a node never freed since
+// boot, then a kernel-wide unique value (fs/object_generation.h) each time
+// the node is freed. Identities record the generation at open and every
+// by-node-id access checks it is still current.
+//
+// Every production unlink / overwriting rename of a mounted DuetFS volume
+// goes through the *Tracked wrappers below. They retire the victim node only
+// when the operation removes its LAST hard link (duetfs_node_link_count <= 1,
+// i.e. the crate frees the node and the id becomes reusable), and BEFORE the
+// crate frees it (a failed unlink just leaves it retired). Removing one of
+// several links changes nothing: the node and every fd / mapping of it
+// through its other names keep working. If the link count cannot be read or
+// the generation cannot be recorded (OOM) the operation is refused instead
+// of freeing an id whose stale identities would stay current.
+//
+// Thread-safe (the wrappers serialize on one sleepable mutex, the table on
+// another); task context only. A duetfs_link() racing the last-link unlink
+// can leave a still-linked node retired (its holders see EIO: fail closed).
+// ---------------------------------------------------------------
+
+/// Current generation of `node_id` on mount `mount_handle`.
+u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id);
+
+/// `duetfs_unlink_path` that first retires the unlinked node's identity.
+u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max);
+
+/// `duetfs_rename` that first retires the identity of an existing
+/// destination node (which an overwriting rename frees). The renamed node
+/// keeps its id and generation: identities follow the file.
+u32 DuetFsRenameTracked(const Device* dev, u32 mount_handle, const u8* old_path, usize old_max, const u8* new_path,
+                        usize new_max);
+
 } // namespace duetos::fs::duetfs

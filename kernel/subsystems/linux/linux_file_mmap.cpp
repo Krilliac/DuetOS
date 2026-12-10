@@ -1,0 +1,301 @@
+/*
+ * DuetOS — Linux ABI glue between file descriptors and the mm page cache.
+ * See linux_file_mmap.h.
+ *
+ * Ownership: each PageCacheFileOpen() call hands the cache one KMalloc'd
+ * FileCtx; the cache destroys it (FileCtxDestroy) exactly once. FileCtx is
+ * immutable after construction, so the callbacks may run concurrently from
+ * different faulting tasks (the backends serialize their own I/O). The
+ * ctx names the file; its size comes live from the cache (`file_size`) and,
+ * for FAT32, from a per-call directory lookup -- the first open's snapshot
+ * is reused for every later mapping of the same identity.
+ */
+
+#include "subsystems/linux/linux_file_mmap.h"
+
+#include "subsystems/linux/syscall_internal.h"
+
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
+#include "fs/fat32.h"
+#include "fs/file_route.h"
+#include "fs/mount.h"
+#include "fs/page_cache_identity.h"
+#include "fs/tmpfs.h"
+#include "log/klog.h"
+#include "mm/address_space.h"
+#include "mm/kheap.h"
+#include "mm/page_cache.h"
+#include "util/string.h"
+
+namespace duetos::subsystems::linux::internal
+{
+
+namespace
+{
+
+constexpr u32 kOAccmodeMask = 0x3;
+constexpr u32 kORdonly = 0;
+constexpr u32 kOWronly = 1;
+constexpr u32 kORdwr = 2;
+
+struct FileCtx
+{
+    core::Process::LinuxFd snap; // backing description only (ofd/kf cleared)
+};
+
+bool BackingIsPageCached(u8 backing)
+{
+    return fs::PageCacheBackingIsCached(backing);
+}
+
+bool BackingIsWritable(const core::Process::LinuxFd& snap)
+{
+    switch (snap.vfs_backing)
+    {
+    case core::Process::kLinuxFdBackingFat32:
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(snap.vfs_volume);
+        return v != nullptr && !fs::fat32::Fat32VolumeIsReadOnly(v);
+    }
+    case core::Process::kLinuxFdBackingRamVol:
+        return !fs::routing::IsKernelPrivateRamVolPath(snap.path);
+    case core::Process::kLinuxFdBackingDuetFs:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Identity rules live in fs/page_cache_identity.h (shared with the Win32
+// write / truncate paths so both keep the same cached pages coherent).
+mm::PageCacheFileIdentity IdentityOf(const core::Process::LinuxFd& snap)
+{
+    return fs::PageCacheIdentityFor(fs::BackingIdentityOfFd(snap), snap.path);
+}
+
+bool DuetFsDevice(const core::Process::LinuxFd& snap, fs::duetfs::Device* out)
+{
+    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+    if (dev.read == nullptr)
+    {
+        const char* sub = nullptr;
+        const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
+        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
+            return false;
+        dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        if (dev.read == nullptr)
+            return false;
+    }
+    *out = dev;
+    return true;
+}
+
+// FAT32 has no inode: the size and cluster chain live in the directory
+// entry, which changes under the mapping (write(2) growth from any process,
+// truncate, O_TRUNC re-create). Resolve the live entry on every call so a
+// fill or writeback never trusts the mmap-time snapshot. The file is named by
+// its directory slot + slot generation (fat32::DirEntry::slot_pos /
+// slot_gen) and resolved by that identity (fat32::Fat32EntryAtSlot): a file
+// renamed, or unlinked while mapped, still resolves (forward / orphan
+// tables); a file that is gone yields false -- the caller must not touch
+// clusters that may belong to another file now. A file truncated (even to 0)
+// or grown since keeps its identity, so its mapping follows the live chain.
+// The cache's live size bounds the result.
+bool LiveFat32Entry(const FileCtx* ctx, const fs::fat32::Volume* v, u64 file_size, fs::fat32::DirEntry* out)
+{
+    fs::fat32::DirEntry live{};
+    if (ctx->snap.vfs_object != 0)
+    {
+        // By identity (direct record read, no path walk): the mapping keeps
+        // following the file across a rename or an unlink while mapped.
+        if (!fs::fat32::Fat32EntryAtSlot(v, ctx->snap.vfs_object, ctx->snap.vfs_generation, &live))
+            return false;
+    }
+    else
+    {
+        if (!fs::fat32::Fat32LookupPath(v, ctx->snap.path, &live))
+            return false;
+        if (ctx->snap.first_cluster != 0 && live.first_cluster != ctx->snap.first_cluster)
+            return false; // legacy payload without a slot identity
+    }
+    if (live.size_bytes > file_size)
+        live.size_bytes = (file_size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(file_size);
+    *out = live;
+    return true;
+}
+
+i64 FileCtxRead(void* opaque, u64 offset, void* dst, u64 len, u64 file_size)
+{
+    const auto* ctx = static_cast<const FileCtx*>(opaque);
+    if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(ctx->snap.vfs_volume);
+        if (v == nullptr)
+            return kEIO;
+        fs::fat32::DirEntry entry{};
+        if (!LiveFat32Entry(ctx, v, file_size, &entry))
+            return 0; // no longer this file: zero-fill, never read foreign clusters
+        const i64 got = fs::fat32::Fat32ReadAt(v, &entry, offset, dst, len);
+        return (got < 0) ? kEIO : got;
+    }
+    // Every other page-cached backend re-resolves its live inode / node /
+    // path on each read (the snapshot names the file, not its size); the
+    // cache already bounded `len` by `file_size`. The process pointer is
+    // only needed by ramfs / procfs, never cached.
+    return LinuxReadRegularVfsBytes(nullptr, ctx->snap, offset, dst, len);
+}
+
+i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_size)
+{
+    const auto* ctx = static_cast<const FileCtx*>(opaque);
+    const core::Process::LinuxFd& snap = ctx->snap;
+    switch (snap.vfs_backing)
+    {
+    case core::Process::kLinuxFdBackingFat32:
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(snap.vfs_volume);
+        if (v == nullptr)
+            return kEIO;
+        if (fs::fat32::Fat32VolumeIsReadOnly(v))
+            return kEROFS;
+        // In-place only (a mapping never extends the file), bounded by the
+        // file's LIVE size: write(2) may have grown it since the mmap, a
+        // truncate may have shrunk it. Bytes past it report a short write.
+        fs::fat32::DirEntry entry{};
+        if (!LiveFat32Entry(ctx, v, file_size, &entry))
+            return kEIO; // renamed / deleted / replaced: never write foreign clusters
+        if (offset >= entry.size_bytes)
+            return 0;
+        const u64 in_bounds = (entry.size_bytes - offset < len) ? (entry.size_bytes - offset) : len;
+        const i64 wrote = fs::fat32::Fat32WriteInPlace(v, &entry, offset, src, in_bounds);
+        return (wrote < 0) ? kEIO : wrote;
+    }
+    case core::Process::kLinuxFdBackingRamVol:
+    {
+        if (fs::routing::IsKernelPrivateRamVolPath(snap.path))
+            return kEACCES;
+        // Never extend the file past the cache's live size (a truncate since
+        // the page was dirtied must not be undone by its writeback).
+        if (offset >= file_size)
+            return 0;
+        if (len > file_size - offset)
+            len = file_size - offset;
+        const i64 wrote = fs::RamVolWrite(snap.path, offset, src, len);
+        return (wrote < 0) ? kEIO : wrote;
+    }
+    case core::Process::kLinuxFdBackingDuetFs:
+    {
+        fs::duetfs::Device dev{};
+        if (!DuetFsDevice(snap, &dev) || offset > 0xFFFFFFFFull)
+            return kEIO;
+        if (offset >= file_size)
+            return 0;
+        if (len > file_size - offset)
+            len = file_size - offset;
+        // A retired node id may belong to another file now: never write it.
+        if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
+            return kEIO;
+        usize written = 0;
+        const u32 st = fs::duetfs::duetfs_write_at(&dev, snap.first_cluster, static_cast<u32>(offset), src,
+                                                   static_cast<usize>(len), &written);
+        return (st == fs::duetfs::kStatusOk) ? static_cast<i64>(written) : kEIO;
+    }
+    default:
+        return kEROFS;
+    }
+}
+
+void FileCtxDestroy(void* opaque)
+{
+    mm::KFree(opaque);
+}
+
+constexpr mm::PageCacheFileOps kReadOnlyOps = {&FileCtxRead, nullptr, &FileCtxDestroy};
+constexpr mm::PageCacheFileOps kWritableOps = {&FileCtxRead, &FileCtxWrite, &FileCtxDestroy};
+
+u64 LiveSize(const core::Process::LinuxFd& snap)
+{
+    u64 size = snap.size;
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        u64 live = size;
+        bool is_dir = false;
+        bool sealed = false;
+        if (fs::RamVolStat(snap.path, &live, &is_dir, &sealed))
+            size = live;
+    }
+    return size;
+}
+
+} // namespace
+
+i64 LinuxMmapFilePageCached(core::Process* p, const core::Process::LinuxFd& snap, u32 status_flags, u64 base,
+                            u64 aligned, u64 pte_flags, u64 off, bool is_shared)
+{
+    if (p == nullptr || p->as == nullptr || !BackingIsPageCached(snap.vfs_backing))
+        return kFileMmapNotPageCached;
+    if (snap.vfs_backing == core::Process::kLinuxFdBackingRamVol && fs::routing::IsKernelPrivateRamVolPath(snap.path))
+        return kEACCES;
+
+    // POSIX: every mapping needs a readable fd; a shared writable mapping
+    // needs a read-write fd plus the filesystem write capability.
+    const u32 accmode = status_flags & kOAccmodeMask;
+    if (accmode == kOWronly)
+        return kEACCES;
+    const bool shared_write = is_shared && (pte_flags & mm::kPageWritable) != 0;
+    const bool writable_backing = BackingIsWritable(snap);
+    if (shared_write)
+    {
+        if (accmode == kORdonly || !writable_backing)
+            return kEACCES;
+        if (!core::ProcessHasCap(p, core::kCapFsWrite))
+        {
+            core::RecordSandboxDenial(core::kCapFsWrite);
+            return kEACCES;
+        }
+    }
+
+    auto* ctx = static_cast<FileCtx*>(mm::KMalloc(sizeof(FileCtx)));
+    if (ctx == nullptr)
+        return kENOMEM;
+    ctx->snap = snap;
+    ctx->snap.ofd = 0;
+    ctx->snap.kf_handle = 0;
+    ctx->snap.offset = 0;
+    const mm::PageCacheFileIdentity id = IdentityOf(ctx->snap);
+    // The cache owns ctx from here on, on every path.
+    mm::PageCacheFile* file =
+        mm::PageCacheFileOpen(id, LiveSize(snap), writable_backing ? &kWritableOps : &kReadOnlyOps, ctx);
+    if (file == nullptr)
+        return kENOMEM;
+
+    // Whether a later mprotect(PROT_WRITE) may make this shared mapping
+    // writable: the same test POSIX applies at mmap (read-write fd, write
+    // capability, writable backend). Probed without recording a denial --
+    // the mapping itself did not ask for write.
+    const bool may_write =
+        is_shared && accmode == kORdwr && writable_backing && core::ProcessHasCap(p, core::kCapFsWrite);
+    const bool ok =
+        mm::AddressSpaceMapFileRange(p->as, base, base + aligned, file, off >> 12, pte_flags, is_shared, may_write);
+    // The VMA took its own reference on success.
+    mm::PageCacheFileRelease(file);
+    if (!ok)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap file: page-cache VMA refused; base", base);
+        return kENOMEM;
+    }
+    return static_cast<i64>(base);
+}
+
+void LinuxPageCacheNoteWrite(const core::Process::LinuxFd& snap, u64 offset, const void* buf, u64 len)
+{
+    fs::PageCacheNoteBackingWrite(fs::BackingIdentityOfFd(snap), snap.path, offset, buf, len);
+}
+
+void LinuxPageCacheNoteTruncate(const core::Process::LinuxFd& snap, u64 new_size)
+{
+    fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOfFd(snap), snap.path, new_size);
+}
+
+} // namespace duetos::subsystems::linux::internal

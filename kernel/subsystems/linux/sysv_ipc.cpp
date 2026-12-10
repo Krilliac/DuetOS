@@ -692,6 +692,15 @@ i64 DoShmdt(u64 shmaddr)
     if (!ShmAttachClaimByBase(p, shmaddr, &claim))
         return -22;
 
+    // shmdt unmaps the attachment, so a sealed (mseal(2)) range refuses it
+    // exactly as munmap does.
+    if (LinuxIsRangeSealed(p->pid, claim.published.base_va, static_cast<u64>(claim.published.page_count) * kPage))
+    {
+        const bool restored = ShmAttachRestore(p, claim);
+        KASSERT(restored, "linux/shm", "sealed detach row could not be restored");
+        return -1; // -EPERM
+    }
+
     SysvIpcDecodedId decoded{};
     if (!SysvIpcDecodeId(claim.published.shmid, SysvIpcIdFamily::SharedMemory, &decoded))
     {

@@ -63,6 +63,7 @@
 #include "proc/job.h"
 #include "proc/process.h"
 #include "proc/user_stack.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "diag/recovery.h"
 #include "cpu/critical.h"
 #include "cpu/percpu.h"
@@ -321,6 +322,18 @@ struct Task
     // how SchedIdleTicks() can report system-wide idle fraction.
     u64 ticks_run;
     u64 schedin_tick;
+    // User/system split of `ticks_run` for process-backed tasks (Linux
+    // utime/stime, CLOCK_THREAD_CPUTIME_ID). A tick is "system" while the
+    // task is inside a syscall service scope (`syscall_service_depth` > 0,
+    // maintained by ScopedSyscallServiceAccounting on the owning task only).
+    // Written by the owning CPU's tick handler; read with relaxed atomics.
+    u64 utime_ticks;
+    u64 stime_ticks;
+    u32 syscall_service_depth;
+    // Exit-to-user work bits (kTaskUserWork*): set by this CPU's timer tick
+    // for the task it interrupted, consumed (atomic exchange) by the task's
+    // own next return to ring 3. Atomic access only.
+    u32 user_work_pending;
 
     // Win32 LastError slot. Windows stores this in the TEB at
     // offset 0x68 and every thread gets an independent value. We
@@ -3593,6 +3606,10 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->zombie_queued = false;
     t->ticks_run = 0;
     t->schedin_tick = 0;
+    t->utime_ticks = 0;
+    t->stime_ticks = 0;
+    t->syscall_service_depth = 0;
+    t->user_work_pending = 0;
     t->win32_last_error = 0; // ERROR_SUCCESS, per-thread Win32 slot
     t->fs_base = 0;
     t->user_gs_base_override = 0;
@@ -5337,12 +5354,43 @@ bool TakeNeedResched()
 // (g_ticks), the sleep-list drain, cyclic timers, RCU, the heartbeat,
 // the NMI-watchdog pet — stays on the BSP's full OnTimerTick and is
 // deliberately NOT duplicated here.
+// Charge one tick of CPU time to a process-backed task and its Process
+// (Linux utime/stime). IRQ context on the task's own CPU: the Task fields
+// have that CPU as their only writer; Process totals are shared by sibling
+// threads on other CPUs, hence relaxed atomic adds. Two loads, two adds,
+// no locks, no branches beyond the null/kind checks.
+static inline void ChargeTaskCpuTick(Task* cur)
+{
+    if (cur->process == nullptr)
+        return;
+    const bool system = __atomic_load_n(&cur->syscall_service_depth, __ATOMIC_RELAXED) != 0;
+    if (system)
+    {
+        __atomic_store_n(&cur->stime_ticks, cur->stime_ticks + 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cur->process->linux_cpu_stime_ticks, 1, __ATOMIC_RELAXED);
+    }
+    else
+    {
+        __atomic_store_n(&cur->utime_ticks, cur->utime_ticks + 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cur->process->linux_cpu_utime_ticks, 1, __ATOMIC_RELAXED);
+    }
+    // Interval / POSIX CPU and real timers: flag the interrupted task so its
+    // next return to ring 3 (this IRQ's own return when it interrupted user
+    // mode, else the syscall return) raises and delivers the signal. Lock-free
+    // summary compare; a non-Linux process or no armed timer costs one load.
+    if (::duetos::subsystems::linux::internal::LinuxTimerTickDue(cur->process, cur->id,
+                                                                 __atomic_load_n(&cur->utime_ticks, __ATOMIC_RELAXED),
+                                                                 __atomic_load_n(&cur->stime_ticks, __ATOMIC_RELAXED)))
+        __atomic_fetch_or(&cur->user_work_pending, kTaskUserWorkTimers, __ATOMIC_RELAXED);
+}
+
 void OnApTimerTick()
 {
     Task* cur = Current();
     if (cur != nullptr)
     {
         ++cur->ticks_run;
+        ChargeTaskCpuTick(cur);
         ++g_total_ticks;
         const bool cur_idle = (cur->priority == TaskPriority::Idle);
         if (cur_idle)
@@ -5464,10 +5512,11 @@ void OnTimerTick(u64 now_ticks)
     // the CPU when the timer fired. Idle tasks charge normally — the
     // idle share of boot is the system-wide "how busy is the OS?"
     // signal. No additional work in the hot path: one load + one
-    // store per tick.
+    // store per tick (plus the user/system split for process tasks).
     if (cur != nullptr)
     {
         ++cur->ticks_run;
+        ChargeTaskCpuTick(cur);
         ++g_total_ticks;
         const bool cur_idle = (cur->priority == TaskPriority::Idle);
         if (cur_idle)
@@ -5727,6 +5776,12 @@ Task* CurrentTask()
         return nullptr;
     }
     return Current();
+}
+
+bool CurrentTaskOwnsInternalMutex()
+{
+    const Task* self = CurrentTask();
+    return self != nullptr && __atomic_load_n(&self->owned_internal_mutex_count, __ATOMIC_RELAXED) != 0;
 }
 
 u64 CurrentTaskId()
@@ -9060,6 +9115,95 @@ core::Process* SchedFindProcessByTidRetained(u64 target_tid)
     return hit->process;
 }
 
+ScopedSyscallServiceAccounting::ScopedSyscallServiceAccounting() : task_(Current())
+{
+    if (task_ == nullptr || task_->process == nullptr)
+    {
+        task_ = nullptr;
+        return;
+    }
+    // Only the owning task writes its depth; the tick handler on the same
+    // CPU reads it, so a relaxed atomic store is sufficient.
+    __atomic_store_n(&task_->syscall_service_depth, task_->syscall_service_depth + 1, __ATOMIC_RELAXED);
+}
+
+ScopedSyscallServiceAccounting::~ScopedSyscallServiceAccounting()
+{
+    if (task_ != nullptr && task_->syscall_service_depth != 0)
+    {
+        __atomic_store_n(&task_->syscall_service_depth, task_->syscall_service_depth - 1, __ATOMIC_RELAXED);
+    }
+}
+
+u32 SchedCurrentTaskTakeUserWork()
+{
+    Task* t = cpu::BspInstalled() ? Current() : nullptr;
+    if (t == nullptr)
+        return 0;
+    return __atomic_exchange_n(&t->user_work_pending, 0u, __ATOMIC_ACQ_REL);
+}
+
+void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out)
+{
+    const Task* t = cpu::BspInstalled() ? Current() : nullptr;
+    if (utime_out != nullptr)
+        *utime_out = t != nullptr ? __atomic_load_n(&t->utime_ticks, __ATOMIC_RELAXED) : 0;
+    if (stime_out != nullptr)
+        *stime_out = t != nullptr ? __atomic_load_n(&t->stime_ticks, __ATOMIC_RELAXED) : 0;
+}
+
+void SchedKickCpusRunningProcess(const core::Process* process)
+{
+    if (process == nullptr || !cpu::BspInstalled())
+    {
+        return;
+    }
+    u32 mask = 0;
+    {
+        // The reaper never frees a Task that is still some CPU's
+        // current_task, and it decides that under g_sched_lock, so each Task
+        // read here stays live while the lock is held.
+        sync::SpinLockGuard guard(g_sched_lock);
+        const u32 limit = arch::SmpCpuIdLimit();
+        for (u32 cpu_id = 0; cpu_id < limit && cpu_id < 32u; ++cpu_id)
+        {
+            const cpu::PerCpu* peer = arch::SmpGetPercpu(cpu_id);
+            const Task* t = peer != nullptr ? peer->current_task : nullptr;
+            if (t != nullptr && t->process == process)
+            {
+                mask |= (u32{1} << cpu_id);
+            }
+        }
+    }
+    // Outside the lock; SmpSendReschedIpi skips the calling CPU itself.
+    for (u32 cpu_id = 0; mask != 0; ++cpu_id, mask >>= 1)
+    {
+        if ((mask & 1u) != 0)
+        {
+            arch::SmpSendReschedIpi(cpu_id);
+        }
+    }
+}
+
+bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out)
+{
+    if (!cpu::BspInstalled())
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    const Task* hit = FindTaskByTidLocked(target_tid);
+    if (hit == nullptr || hit->state == TaskState::Dead || hit->process == nullptr)
+    {
+        return false;
+    }
+    if (utime_out != nullptr)
+        *utime_out = __atomic_load_n(&hit->utime_ticks, __ATOMIC_RELAXED);
+    if (stime_out != nullptr)
+        *stime_out = __atomic_load_n(&hit->stime_ticks, __ATOMIC_RELAXED);
+    return true;
+}
+
 bool SchedThreadExistsByTid(u64 target_tid)
 {
     if (!cpu::BspInstalled())
@@ -9308,31 +9452,99 @@ bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority)
 
     sync::SpinLockGuard guard(g_sched_lock);
     Task* target = FindTaskByTidLocked(tid);
-    if (target == nullptr || target->state == TaskState::Dead || target->priority == TaskPriority::Idle)
+    if (target == nullptr || target->state == TaskState::Dead || target->priority == TaskPriority::Idle ||
+        target->no_requeue)
         return false;
 
+    const u8 prev_band_plus1 = __atomic_load_n(&target->linux_policy_band_plus1, __ATOMIC_ACQUIRE);
+    const bool prev_rt_no_decay = __atomic_load_n(&target->linux_rt_no_decay, __ATOMIC_ACQUIRE);
     __atomic_store_n(&target->linux_policy_band_plus1, band_plus1, __ATOMIC_RELEASE);
     __atomic_store_n(&target->linux_rt_no_decay, rt_no_decay, __ATOMIC_RELEASE);
+
+    // On-CPU task (Running here or on a peer, or mid-block but not yet
+    // switched out): its owning CPU mutates `mlfq` / `band` lock-free in
+    // MlfqChargeRunningTick, so this CPU must not touch them. Publishing the
+    // atomics is sufficient: the next tick's MlfqChargeRunningTick re-reads
+    // SchedBandForTask (which decodes linux_policy_band_plus1), snaps the base
+    // band via SyncBaseBand, rewrites `band`, and flags a reschedule; the
+    // re-enqueue in RunqueuePushOn re-syncs as well. Kick the owning CPU so
+    // that happens promptly instead of at the next natural tick.
+    if (target->state == TaskState::Running || __atomic_load_n(&target->on_cpu, __ATOMIC_ACQUIRE) != 0)
+    {
+        cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+        if (self_cpu != nullptr && self_cpu->current_task == target)
+        {
+            NeedResched() = true;
+        }
+        else
+        {
+            const u32 limit = arch::SmpCpuIdLimit();
+            for (u32 i = 0; i < limit; ++i)
+            {
+                cpu::PerCpu* peer = arch::SmpGetPercpu(i);
+                if (peer != nullptr && peer != self_cpu && peer->current_task == target)
+                {
+                    arch::SmpSendReschedIpi(peer->cpu_id);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Blocked / Sleeping / suspended: off every CPU and off every runqueue, so
+    // `mlfq` / `band` are only written under g_sched_lock (held here). The wake
+    // path (MlfqBoostOnVoluntaryWakeLocked / RunqueuePushOn) re-syncs anyway.
     if (target->state != TaskState::Ready)
     {
         (void)mlfq::SyncBaseBand(target->mlfq, SchedBandForTask(target));
         if (target->pi_owned_head != nullptr)
             TaskPiBoostStore(target, ComputeTaskPiBoostBandLocked(target));
         target->band = TaskDispatchBand(target);
-        if (target == Current())
-            NeedResched() = true;
+        return true;
     }
-    else
+
+    // Ready: the task sits on exactly one CPU's runqueue in list band
+    // `target->band`. Every runqueue mutation holds g_sched_lock (held here),
+    // so the task cannot be popped concurrently; re-band it and move it to the
+    // matching list under that CPU's runq lock (g_sched_lock -> runq lock
+    // order, taken inside RepositionReadyTaskOnRunqueueLocked). This covers
+    // every band including 0 and any queue depth, unlike the bounded aging
+    // sweep. On a lookup failure (runqueue invariant broken) roll everything
+    // back and fail closed rather than report success for a policy that was
+    // not applied.
+    const mlfq::MlfqState saved_mlfq = target->mlfq;
+    const u8 saved_pi_boost = TaskPiBoostLoad(target);
+    const u8 old_band = target->band;
+    if (mlfq::SyncBaseBand(target->mlfq, SchedBandForTask(target)))
+        mlfq::OnEnqueued(target->mlfq, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+    if (target->pi_owned_head != nullptr)
+        TaskPiBoostStore(target, ComputeTaskPiBoostBandLocked(target));
+    const u8 new_band = TaskDispatchBand(target);
+    if (new_band == old_band)
+        return true;
+
+    cpu::PerCpu* home = RepositionReadyTaskOnRunqueueLocked(target, old_band, new_band);
+    if (home == nullptr)
     {
-        const u32 lim = arch::SmpCpuIdLimit();
-        const u64 now_tick = __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED);
-        for (u32 cpu_id = 0; cpu_id < lim; ++cpu_id)
+        target->mlfq = saved_mlfq;
+        TaskPiBoostStore(target, saved_pi_boost);
+        __atomic_store_n(&target->linux_policy_band_plus1, prev_band_plus1, __ATOMIC_RELEASE);
+        __atomic_store_n(&target->linux_rt_no_decay, prev_rt_no_decay, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (mlfq::Outranks(new_band, old_band))
+    {
+        // Promoted: preempt the home CPU if the task now outranks what it runs.
+        cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+        const Task* home_cur = home->current_task;
+        if (home_cur == nullptr || home_cur->priority == TaskPriority::Idle ||
+            mlfq::Outranks(new_band, TaskDispatchBand(home_cur)))
         {
-            cpu::PerCpu* pcpu = arch::SmpGetPercpu(cpu_id);
-            if (pcpu == nullptr)
-                continue;
-            sync::SpinLockGuard rq(RunqLockFor(pcpu));
-            (void)AgeRunqueueBandsOn(pcpu, now_tick);
+            if (self_cpu == home)
+                self_cpu->need_resched = true;
+            else
+                arch::SmpSendReschedIpi(home->cpu_id);
         }
     }
     return true;

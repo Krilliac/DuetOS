@@ -455,6 +455,11 @@ static inline unsigned user32_32_cursor_get_state(const User32CursorState* st)
 
 #ifndef DUETOS_WAVE25_HOST_TEST
 
+#include "../kernel32_32/kernel32_32_paths.h"
+#include "user32_32_image.h"
+#include "user32_32_msg_pure.h"
+#include "user32_32_nls.h"
+
 static User32DirtyTable s_dirty_table;
 static User32CursorState s_cursor_state = {USER32_32_IDC_ARROW};
 
@@ -659,11 +664,80 @@ __declspec(dllexport) HDC __stdcall GetWindowDC(HWND h)
     return GetDC(h);
 }
 
+/* gdi32!GdiDuetResetDcClip, found by name in the loaded gdi32.dll's
+ * export table (user32 does not import gdi32). NULL while gdi32 is
+ * not loaded in the process: no clip region can have been selected
+ * then, so there is nothing to reset. */
+typedef BOOL(__stdcall* user32_reset_clip_fn)(HDC);
+
+static unsigned user32_pe_rd32(const unsigned char* p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static user32_reset_clip_fn user32_find_reset_clip(void)
+{
+    static const char kDll[] = "gdi32.dll";
+    static const char kName[] = "GdiDuetResetDcClip";
+    const unsigned char* base = (const unsigned char*)(unsigned long)(unsigned)duet_syscall2(
+        172 /* SYS_DLL_BASE_BY_NAME */, (unsigned)(unsigned long)kDll, 9u);
+    if (!base || base[0] != 'M' || base[1] != 'Z')
+        return (user32_reset_clip_fn)0;
+    const unsigned lfa = user32_pe_rd32(base + 0x3Cu);
+    if (lfa < 0x40u || lfa > 0x1000u)
+        return (user32_reset_clip_fn)0;
+    const unsigned char* opt = base + lfa + 24u;
+    if (((unsigned)opt[0] | ((unsigned)opt[1] << 8)) != 0x10Bu) /* PE32 */
+        return (user32_reset_clip_fn)0;
+    const unsigned exp_rva = user32_pe_rd32(opt + 96u);
+    if (!exp_rva)
+        return (user32_reset_clip_fn)0;
+    const unsigned char* exp = base + exp_rva;
+    const unsigned num = user32_pe_rd32(exp + 24u);
+    const unsigned fns = user32_pe_rd32(exp + 28u);
+    const unsigned nms = user32_pe_rd32(exp + 32u);
+    const unsigned ord = user32_pe_rd32(exp + 36u);
+    for (unsigned i = 0u; i < num && i < 4096u; ++i)
+    {
+        const unsigned nr = user32_pe_rd32(base + nms + i * 4u);
+        if (!nr)
+            continue;
+        const char* a = (const char*)(base + nr);
+        const char* b = kName;
+        while (*a && *a == *b)
+        {
+            ++a;
+            ++b;
+        }
+        if (*a == '\0' && *b == '\0')
+        {
+            const unsigned char* op = base + ord + i * 2u;
+            const unsigned fr = user32_pe_rd32(base + fns + ((unsigned)op[0] | ((unsigned)op[1] << 8)) * 4u);
+            return fr ? (user32_reset_clip_fn)(unsigned long)(base + fr) : (user32_reset_clip_fn)0;
+        }
+    }
+    return (user32_reset_clip_fn)0;
+}
+
+/* Drop the clip region a paint selected into a window DC, so it does
+ * not leak into the next GetDC / BeginPaint of the same window. */
+static void user32_reset_dc_clip(HDC dc)
+{
+    static user32_reset_clip_fn s_reset_clip;
+    if (!dc)
+        return;
+    if (!s_reset_clip)
+        s_reset_clip = user32_find_reset_clip();
+    if (s_reset_clip)
+        (void)s_reset_clip(dc);
+}
+
 __declspec(dllexport) INT __stdcall ReleaseDC(HWND h, HDC dc)
 {
-    /* Window DCs are pure handle arithmetic — nothing to release. */
+    /* Window DCs are pure handle arithmetic; the only per-DC state to
+     * release is the clip region gdi32 keeps for it. */
     (void)h;
-    (void)dc;
+    user32_reset_dc_clip(dc);
     return 1;
 }
 
@@ -703,8 +777,9 @@ __declspec(dllexport) BOOL __stdcall EndPaint(HWND h, const void* ps)
 {
     /* BeginPaint already validated; the display list the paint
      * recorded is replayed by the compositor on its own schedule. */
-    (void)h;
     (void)ps;
+    if (h)
+        user32_reset_dc_clip((HDC)(unsigned long)((unsigned)(unsigned long)h | DUET32_GDI_HDC_TAG));
     return 1;
 }
 
@@ -905,22 +980,175 @@ __declspec(dllexport) HCURSOR __stdcall GetCursor(void)
 }
 
 /* ------------------------------------------------------------------
- * Timers
+ * Registry access for the desktop-preference store
+ * (../user32/user32_spi_store.h, driven from user32_32_dlg.c).
  * ------------------------------------------------------------------ */
+
+#define USER32_32_SYS_REGISTRY 130
+
+int user32_32_registry_call(unsigned op, unsigned a1, unsigned a2, unsigned a3, unsigned a4, unsigned a5)
+{
+    return duet_syscall6(USER32_32_SYS_REGISTRY, op, a1, a2, a3, a4, a5);
+}
+
+/* ------------------------------------------------------------------
+ * Timers
+ *
+ * The kernel timer ticker posts WM_TIMER (wParam = timer id, lParam =
+ * 0) to the window's queue. Win32 additionally lets SetTimer name a
+ * TIMERPROC: such a timer's WM_TIMER carries the callback in lParam
+ * and DispatchMessage calls it INSTEAD of the window procedure. The
+ * kernel knows nothing about callbacks, so the association lives in
+ * s_timer_procs: the pump stamps lParam as a message is dequeued
+ * (user32_timer_stamp) and DispatchMessage honours it
+ * (user32_timer_dispatch).
+ *
+ * Thread affinity: SetTimer / KillTimer may be called from any thread
+ * of the process; the table is guarded by s_timer_lock, which is
+ * never held across a callback.
+ * ------------------------------------------------------------------ */
+
+#define SYS_PERF_COUNTER 13
+#define USER32_32_USER_TIMER_MINIMUM 10u
+
+typedef void(__stdcall* USER32_32_TIMERPROC)(HWND hwnd, UINT msg, UINT id, DWORD time);
+
+static User32TimerProcTable s_timer_procs;
+static volatile unsigned int s_timer_lock;
+
+static void user32_timer_lock(void)
+{
+    while (__sync_lock_test_and_set(&s_timer_lock, 1u) != 0u)
+    {
+    }
+}
+
+static void user32_timer_unlock(void)
+{
+    __sync_lock_release(&s_timer_lock);
+}
+
+static unsigned user32_timer_proc_of(HWND h, UINT id)
+{
+    unsigned proc;
+    user32_timer_lock();
+    proc = user32_32_timer_proc_lookup(&s_timer_procs, (unsigned)(unsigned long)h, id);
+    user32_timer_unlock();
+    return proc;
+}
+
+static int user32_timer_proc_record(HWND h, UINT id, unsigned proc)
+{
+    int ok;
+    user32_timer_lock();
+    ok = user32_32_timer_proc_set(&s_timer_procs, (unsigned)(unsigned long)h, id, proc);
+    user32_timer_unlock();
+    return ok;
+}
+
+/* Callback-table key for THREAD timers (SetTimer(NULL, ...)). The
+ * table reserves hwnd 0 for "free slot", and no real HWND reaches this
+ * value (public HWNDs keep bits 24..31 clear), so it cannot alias a
+ * window's timer. */
+#define USER32_32_THREAD_TIMER_KEY ((HWND)(unsigned long)0xFFFFFFFFu)
+
+static HWND user32_timer_key(HWND h)
+{
+    return h ? h : USER32_32_THREAD_TIMER_KEY;
+}
+
+/* Thread timer: SYS_WIN32_EXT_OP op 6 arms a kernel timer that posts
+ * WM_TIMER (hwnd NULL, wParam = id) to the CALLING thread's queue. An
+ * id naming an existing thread timer of this process re-arms it; any
+ * other id is ignored and the kernel picks a fresh one, which is what
+ * Win32 returns. Only the creating thread pumps that queue and it is
+ * inside this call, so recording the TIMERPROC after arming cannot
+ * lose a tick to an unstamped dispatch. */
+static UINT user32_thread_timer_set(UINT id, UINT interval_ms, unsigned new_proc)
+{
+    const UINT rv = (UINT)duet_syscall3(SYS_WIN32_EXT_OP, USER32_EXT_THREAD_TIMER_SET, id, interval_ms);
+    if (rv == 0)
+        return 0;
+    if (!user32_timer_proc_record(USER32_32_THREAD_TIMER_KEY, rv, new_proc))
+    {
+        /* Callback table full: refuse rather than misroute. */
+        (void)duet_syscall2(SYS_WIN32_EXT_OP, USER32_EXT_THREAD_TIMER_KILL, rv);
+        return 0;
+    }
+    return rv;
+}
 
 __declspec(dllexport) UINT __stdcall SetTimer(HWND h, UINT id, UINT interval_ms, void* proc)
 {
-    /* GAP: a non-null TIMERPROC is ignored — WM_TIMER is posted to
-     * the window queue and the pump dispatches it through the
-     * WNDPROC instead. Revisit if a PE is seen relying on the
-     * callback form. */
-    (void)proc;
-    return (UINT)duet_syscall3(SYS_WIN_TIMER_SET, (unsigned)(unsigned long)h, id, interval_ms);
+    const unsigned new_proc = (unsigned)(unsigned long)proc;
+    unsigned old_proc;
+    UINT rv;
+
+    /* Win32 raises an interval below USER_TIMER_MINIMUM to it. */
+    if (interval_ms < USER32_32_USER_TIMER_MINIMUM)
+        interval_ms = USER32_32_USER_TIMER_MINIMUM;
+    if (!h)
+        return user32_thread_timer_set(id, interval_ms, new_proc);
+
+    /* Record the callback before arming, so a tick can never be
+     * dequeued ahead of its TIMERPROC. Re-arming an existing id
+     * replaces its callback; a NULL proc turns the timer back into a
+     * plain WM_TIMER-to-WNDPROC timer. */
+    old_proc = user32_timer_proc_of(h, id);
+    if (!user32_timer_proc_record(h, id, new_proc))
+        return 0; /* callback table full: refuse rather than misroute */
+    rv = (UINT)duet_syscall3(SYS_WIN_TIMER_SET, (unsigned)(unsigned long)h, id, interval_ms);
+    if (rv == 0)
+        (void)user32_timer_proc_record(h, id, old_proc);
+    return rv;
 }
 
 __declspec(dllexport) BOOL __stdcall KillTimer(HWND h, UINT id)
 {
-    return duet_syscall2(SYS_WIN_TIMER_KILL, (unsigned)(unsigned long)h, id) ? 1 : 0;
+    const BOOL killed = h ? (duet_syscall2(SYS_WIN_TIMER_KILL, (unsigned)(unsigned long)h, id) ? 1 : 0)
+                          : (duet_syscall2(SYS_WIN32_EXT_OP, USER32_EXT_THREAD_TIMER_KILL, id) ? 1 : 0);
+    (void)user32_timer_proc_record(user32_timer_key(h), id, 0u);
+    return killed;
+}
+
+/* Called by the pump on every dequeued message: give a kernel-posted
+ * WM_TIMER the lParam Win32 documents (the TIMERPROC, or 0). A
+ * message that already carries an lParam was posted by the
+ * application and is left alone. */
+void user32_timer_stamp(struct user32_msg32* msg)
+{
+    if (!msg || msg->message != USER32_32_WM_TIMER || msg->lParam != 0)
+        return;
+    msg->lParam = (LPARAM)user32_timer_proc_of(user32_timer_key(msg->hwnd), (UINT)msg->wParam);
+}
+
+/* Called by DispatchMessage. Returns 1 when the message was a
+ * WM_TIMER for a timer armed with a TIMERPROC and the callback ran;
+ * 0 means "deliver to the window procedure as usual". The lParam must
+ * match the callback on record -- a pointer that merely arrived in a
+ * posted WM_TIMER is never called. */
+int user32_timer_dispatch(const struct user32_msg32* msg)
+{
+    unsigned proc;
+    if (!msg || msg->message != USER32_32_WM_TIMER || msg->lParam == 0)
+        return 0;
+    proc = user32_timer_proc_of(user32_timer_key(msg->hwnd), (UINT)msg->wParam);
+    if (proc == 0u || proc != (unsigned)msg->lParam)
+        return 0;
+    /* dwTime is GetTickCount(): the 100 Hz scheduler tick in ms,
+     * exactly as kernel32_32 computes it. */
+    ((USER32_32_TIMERPROC)(unsigned long)proc)(msg->hwnd, USER32_32_WM_TIMER, (UINT)msg->wParam,
+                                               (DWORD)((unsigned)duet_syscall0(SYS_PERF_COUNTER) * 10u));
+    return 1;
+}
+
+/* A destroyed window's timers die with it; drop their callbacks so a
+ * recycled HWND cannot inherit them. */
+void user32_timer_on_destroy(HWND hwnd)
+{
+    user32_timer_lock();
+    (void)user32_32_timer_proc_clear_window(&s_timer_procs, (unsigned)(unsigned long)hwnd);
+    user32_timer_unlock();
 }
 
 /* ------------------------------------------------------------------
@@ -1123,7 +1351,127 @@ static int user32_32_res_key_usable(const DUET_RES_KEY* key)
     return key->id != 0u && key->id <= 0xFFFFu;
 }
 
-static HICON __stdcall user32_32_load_icon_impl(HINSTANCE inst, const DUET_RES_KEY* name)
+/* --- Shared image plumbing ---
+ *
+ * Ownership: every buffer below comes from the process heap
+ * (SYS_HEAP_ALLOC) and is freed before the function that allocated it
+ * returns; the only thing that outlives a call is the kernel object
+ * behind the returned handle. Threading: all of it is reentrant; the
+ * one piece of shared state (the LR_SHARED cache) has its own lock. */
+
+#define SYS_HEAP_ALLOC 11
+#define SYS_HEAP_FREE 12
+#define SYS_FILE_OPEN 20
+#define SYS_FILE_READ 21
+#define SYS_FILE_CLOSE 22
+#define SYS_FILE_FSTAT 24
+
+#define USER32_32_SM_CXICON 11
+#define USER32_32_SM_CYICON 12
+#define USER32_32_SM_CXCURSOR 13
+#define USER32_32_SM_CYCURSOR 14
+
+/* Largest cursor the compositor registers through
+ * SYS_GDI_CREATE_CURSOR_RGBA from this DLL. */
+#define USER32_32_CURSOR_MAX_DIM 64u
+
+/* Largest image file LR_LOADFROMFILE reads: a full-size 32-bpp
+ * surface (USER32_32_MAX_SURFACE_PIXELS) plus headers and palette. */
+#define USER32_32_IMAGE_FILE_MAX (USER32_32_MAX_SURFACE_PIXELS * 4u + 0x10000u)
+
+static unsigned char* user32_32_heap_alloc(unsigned bytes)
+{
+    if (bytes == 0u)
+        return (unsigned char*)0;
+    return (unsigned char*)(unsigned long)(unsigned)duet_syscall1(SYS_HEAP_ALLOC, bytes);
+}
+
+static void user32_32_heap_free(void* p)
+{
+    if (p)
+        (void)duet_syscall1(SYS_HEAP_FREE, (unsigned)(unsigned long)p);
+}
+
+/* Create a kernel GDI bitmap and fill it from `w * h` top-down BGRA
+ * pixels. SYS_GDI_SET_DIBITS takes a NEGATIVE height for a top-down
+ * source and a byte count covering the whole image; a refused upload
+ * releases the bitmap rather than handing back a blank one. */
+static HANDLE user32_32_upload_bgra(unsigned w, unsigned h, const unsigned char* bgra)
+{
+    int bmp_h;
+    if (w == 0u || h == 0u || (unsigned long long)w * h > USER32_32_MAX_SURFACE_PIXELS)
+        return (HANDLE)0;
+    bmp_h = duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, 0, w, h);
+    if (bmp_h == 0)
+        return (HANDLE)0;
+    if (duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)bmp_h, (unsigned)(unsigned long)bgra, w, (unsigned)(-(int)h), 32,
+                      w * h * 4u) == 0)
+    {
+        (void)duet_syscall1(SYS_GDI_DELETE_OBJECT, (unsigned)bmp_h);
+        return (HANDLE)0;
+    }
+    return (HANDLE)(unsigned long)(unsigned)bmp_h;
+}
+
+/* Upload a decoded image, stretched to `out_w x out_h` when a size
+ * was requested (0 on either axis keeps that axis as decoded). */
+static HANDLE user32_32_deliver_bgra(const unsigned char* bgra, unsigned w, unsigned h, unsigned out_w, unsigned out_h)
+{
+    const unsigned dw = out_w ? out_w : w;
+    const unsigned dh = out_h ? out_h : h;
+    unsigned char* scaled;
+    HANDLE res;
+
+    if (dw == w && dh == h)
+        return user32_32_upload_bgra(w, h, bgra);
+    if ((unsigned long long)dw * dh > USER32_32_MAX_SURFACE_PIXELS)
+        return (HANDLE)0;
+    scaled = user32_32_heap_alloc(dw * dh * 4u);
+    if (!scaled)
+        return (HANDLE)0;
+    res = user32_32_bgra_scale(bgra, w, h, scaled, dw, dh) ? user32_32_upload_bgra(dw, dh, scaled) : (HANDLE)0;
+    user32_32_heap_free(scaled);
+    return res;
+}
+
+/* Register `cw x ch` BGRA pixels as a custom cursor, stretched to the
+ * requested size (hot spot scaled with it) when one was given and the
+ * compositor can take it. Returns 0 on failure. */
+static HCURSOR user32_32_register_cursor(const unsigned char* bgra, unsigned cw, unsigned ch, unsigned x_hot,
+                                         unsigned y_hot, unsigned out_w, unsigned out_h)
+{
+    const unsigned dw = out_w ? out_w : cw;
+    const unsigned dh = out_h ? out_h : ch;
+    unsigned char* scaled = (unsigned char*)0;
+    int result;
+
+    if (cw == 0u || ch == 0u || cw > USER32_32_CURSOR_MAX_DIM || ch > USER32_32_CURSOR_MAX_DIM)
+        return (HCURSOR)0;
+    if ((dw != cw || dh != ch) && dw <= USER32_32_CURSOR_MAX_DIM && dh <= USER32_32_CURSOR_MAX_DIM)
+    {
+        scaled = user32_32_heap_alloc(dw * dh * 4u);
+        if (!scaled || !user32_32_bgra_scale(bgra, cw, ch, scaled, dw, dh))
+        {
+            user32_32_heap_free(scaled);
+            return (HCURSOR)0;
+        }
+        x_hot = (x_hot * dw) / cw;
+        y_hot = (y_hot * dh) / ch;
+        bgra = scaled;
+        cw = dw;
+        ch = dh;
+    }
+    result = duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, (unsigned)(unsigned long)bgra, cw | (ch << 16),
+                           (x_hot & 0xFFu) | ((y_hot & 0xFFu) << 8));
+    user32_32_heap_free(scaled);
+    return (result > 0) ? (HCURSOR)(unsigned long)(unsigned)result : (HCURSOR)0;
+}
+
+/* `pick_w x pick_h` selects the group member; `out_w x out_h` is the
+ * size to deliver (0 = the member's own size). Failure returns the
+ * system-icon sentinel, as LoadIcon always has. */
+static HICON __stdcall user32_32_load_icon_impl(HINSTANCE inst, const DUET_RES_KEY* name, unsigned pick_w,
+                                                unsigned pick_h, unsigned out_w, unsigned out_h)
 {
     if (inst == (HINSTANCE)0)
         return (HICON)1; /* system icon sentinel */
@@ -1136,37 +1484,29 @@ static HICON __stdcall user32_32_load_icon_impl(HINSTANCE inst, const DUET_RES_K
         const void* base = (const void*)inst;
         int found = 0;
         if (duet_res_init(base, &view) &&
-            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, pick_w, pick_h, &icon_id, &iw, &ih))
             found = 1;
         else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
-                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, pick_w, pick_h, &icon_id, &iw, &ih))
             found = 1;
         if (!found)
             return (HICON)1;
-        if (iw == 0 || ih == 0 || iw > 64 || ih > 64)
+        if (iw == 0 || ih == 0 || iw > USER32_32_ICON_MAX_DIM || ih > USER32_32_ICON_MAX_DIM)
             return (HICON)1;
         {
-            unsigned char* bgra =
-                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 64u * 64u * 4u);
+            unsigned char* bgra = user32_32_heap_alloc(iw * ih * 4u);
+            HANDLE bmp;
             if (!bgra)
                 return (HICON)1;
-            if (!duet_res_decode_icon(&view, DUET_RES_TYPE_ICON, icon_id, iw, ih, bgra, 64 * 64, (unsigned int*)0,
+            if (!duet_res_decode_icon(&view, DUET_RES_TYPE_ICON, icon_id, iw, ih, bgra, iw * ih, (unsigned int*)0,
                                       (unsigned int*)0))
             {
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
+                user32_32_heap_free(bgra);
                 return (HICON)1;
             }
-            {
-                int bmp_h = duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, 0, iw, ih);
-                if (bmp_h == 0)
-                {
-                    (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                    return (HICON)1;
-                }
-                duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)bmp_h, (unsigned)(unsigned long)bgra, iw, ih, 32, iw * 4);
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                return (HICON)(unsigned long)bmp_h;
-            }
+            bmp = user32_32_deliver_bgra(bgra, iw, ih, out_w, out_h);
+            user32_32_heap_free(bgra);
+            return bmp ? (HICON)bmp : (HICON)1;
         }
     }
 }
@@ -1175,16 +1515,19 @@ __declspec(dllexport) HICON __stdcall LoadIconA(HINSTANCE inst, const char* name
 {
     wchar_t16 wide[USER32_32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_32_res_key_from_ansi(name, wide, USER32_32_RES_NAME_MAX + 1u);
-    return user32_32_load_icon_impl(inst, &key);
+    return user32_32_load_icon_impl(inst, &key, 32u, 32u, 0u, 0u);
 }
 
 __declspec(dllexport) HICON __stdcall LoadIconW(HINSTANCE inst, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_32_res_key_from_wide(name);
-    return user32_32_load_icon_impl(inst, &key);
+    return user32_32_load_icon_impl(inst, &key, 32u, 32u, 0u, 0u);
 }
 
-static HCURSOR __stdcall user32_32_load_cursor_impl(HINSTANCE inst, const DUET_RES_KEY* name)
+/* Same size contract as user32_32_load_icon_impl. Failure returns
+ * IDC_ARROW, as LoadCursor always has. */
+static HCURSOR __stdcall user32_32_load_cursor_impl(HINSTANCE inst, const DUET_RES_KEY* name, unsigned pick_w,
+                                                    unsigned pick_h, unsigned out_w, unsigned out_h)
 {
     /* A string name has no system shape, so it falls back to IDC_ARROW. */
     if (inst == (HINSTANCE)0)
@@ -1202,35 +1545,26 @@ static HCURSOR __stdcall user32_32_load_cursor_impl(HINSTANCE inst, const DUET_R
         const void* base = (const void*)inst;
         int found = 0;
         if (duet_res_init(base, &view) &&
-            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, pick_w, pick_h, &cursor_id, &cw, &ch))
             found = 1;
         else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
-                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, pick_w, pick_h, &cursor_id, &cw, &ch))
             found = 1;
         if (!found)
             return (HCURSOR)IDC_ARROW_32;
-        if (cw == 0 || ch == 0 || cw > 64 || ch > 64)
+        if (cw == 0 || ch == 0 || cw > USER32_32_CURSOR_MAX_DIM || ch > USER32_32_CURSOR_MAX_DIM)
             return (HCURSOR)IDC_ARROW_32;
         {
-            unsigned char* bgra =
-                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 64u * 64u * 4u);
+            unsigned char* bgra = user32_32_heap_alloc(cw * ch * 4u);
             unsigned int x_hot = 0, y_hot = 0;
+            HCURSOR result = (HCURSOR)0;
             if (!bgra)
                 return (HCURSOR)IDC_ARROW_32;
-            if (!duet_res_decode_icon(&view, DUET_RES_TYPE_CURSOR, cursor_id, cw, ch, bgra, 64 * 64, &x_hot, &y_hot))
-            {
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                return (HCURSOR)IDC_ARROW_32;
-            }
-            {
-                unsigned packed_dim = cw | (ch << 16);
-                unsigned packed_hot = (x_hot & 0xFF) | ((y_hot & 0xFF) << 8);
-                int result =
-                    duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, (unsigned)(unsigned long)bgra, packed_dim, packed_hot);
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                if (result > 0)
-                    return (HCURSOR)(unsigned long)result;
-            }
+            if (duet_res_decode_icon(&view, DUET_RES_TYPE_CURSOR, cursor_id, cw, ch, bgra, cw * ch, &x_hot, &y_hot))
+                result = user32_32_register_cursor(bgra, cw, ch, x_hot, y_hot, out_w, out_h);
+            user32_32_heap_free(bgra);
+            if (result)
+                return result;
         }
     }
     return (HCURSOR)IDC_ARROW_32;
@@ -1240,87 +1574,153 @@ __declspec(dllexport) HCURSOR __stdcall LoadCursorA(HINSTANCE inst, const char* 
 {
     wchar_t16 wide[USER32_32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_32_res_key_from_ansi(name, wide, USER32_32_RES_NAME_MAX + 1u);
-    return user32_32_load_cursor_impl(inst, &key);
+    return user32_32_load_cursor_impl(inst, &key, 32u, 32u, 0u, 0u);
 }
 
 __declspec(dllexport) HCURSOR __stdcall LoadCursorW(HINSTANCE inst, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_32_res_key_from_wide(name);
-    return user32_32_load_cursor_impl(inst, &key);
+    return user32_32_load_cursor_impl(inst, &key, 32u, 32u, 0u, 0u);
 }
 
-/* LoadImage — unified loader for IMAGE_ICON, IMAGE_CURSOR, IMAGE_BITMAP. */
-#define IMAGE_BITMAP_32 0
-#define IMAGE_ICON_32 1
-#define IMAGE_CURSOR_32 2
-
-/* LoadBitmap — decode RT_BITMAP (a packed DIB with no BITMAPFILEHEADER)
- * from the module's .rsrc into BGRA and create a GDI bitmap via the same
- * SYS_GDI_CREATE_COMPAT_BITMAP + SET_DIBITS pair user32_32_load_icon_impl
- * uses. NULL on any failure: Win32 has no system-bitmap fallback the way
- * LoadIcon/LoadCursor have system shapes, so failing closed with NULL is
- * the documented contract. See userland/libs/user32/user32.c for the
- * matching 64-bit impl. */
-static HANDLE __stdcall user32_32_load_bitmap_impl(HINSTANCE inst, const DUET_RES_KEY* name)
+/* Decode a DIB (an RT_BITMAP body or a .bmp file) into a GDI bitmap,
+ * stretched to `out_w x out_h` when a size was requested (0 keeps
+ * that axis at the DIB's own size). The decode buffer is sized to the
+ * image, so the only ceiling is the kernel's per-surface pixel limit
+ * (USER32_32_MAX_SURFACE_PIXELS) -- an image above it could not be
+ * uploaded and fails with NULL, as does heap exhaustion. */
+static HANDLE user32_32_bitmap_from_dib(const User32DibView* dib, unsigned out_w, unsigned out_h)
 {
+    const unsigned dw = out_w ? out_w : dib->width;
+    const unsigned dh = out_h ? out_h : dib->height;
+    unsigned char* buf;
+    HANDLE res = (HANDLE)0;
+
+    if (dw == 0u || dh == 0u || (unsigned long long)dw * dh > USER32_32_MAX_SURFACE_PIXELS)
+        return (HANDLE)0;
+    /* One allocation: the output image, then one decoded source row
+     * (dib->width is bounded by DUET_RES_BITMAP_MAX_DIM). */
+    buf = user32_32_heap_alloc((dw * dh + dib->width) * 4u);
+    if (!buf)
+        return (HANDLE)0;
+    if (user32_32_dib_render(dib, buf + dw * dh * 4u, buf, dw, dh))
+        res = user32_32_upload_bgra(dw, dh, buf);
+    user32_32_heap_free(buf);
+    return res;
+}
+
+/* LoadBitmap -- decode RT_BITMAP (a packed DIB with no
+ * BITMAPFILEHEADER) from the module's .rsrc and create a GDI bitmap.
+ * NULL on any failure: Win32 has no system-bitmap fallback the way
+ * LoadIcon/LoadCursor have system shapes, so failing closed with NULL
+ * is the documented contract. See userland/libs/user32/user32.c for
+ * the matching 64-bit impl. */
+static HANDLE __stdcall user32_32_load_bitmap_impl(HINSTANCE inst, const DUET_RES_KEY* name, unsigned out_w,
+                                                   unsigned out_h)
+{
+    DUET_RES_VIEW view;
+    User32DibView dib;
+    const unsigned char* body = (const unsigned char*)0;
+    unsigned int header_bytes = 0;
+    const void* base = (const void*)inst;
+    int found = 0;
+
     if (inst == (HINSTANCE)0)
         return (HANDLE)0; /* no module -> no .rsrc to decode */
     if (!user32_32_res_key_usable(name))
         return (HANDLE)0;
-    {
-        DUET_RES_VIEW view;
-        unsigned int bw = 0, bh = 0, bpp = 0;
-        const void* base = (const void*)inst;
-        int found = 0;
-        if (duet_res_init(base, &view) && duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
-            found = 1;
-        else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
-                 duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
-            found = 1;
-        if (!found)
-            return (HANDLE)0;
-        /* GAP: bitmaps larger than 128x128 rejected (bounded 64 KiB
-         * heap decode buffer) — revisit when a caller ships bigger art. */
-        if (bw == 0 || bh == 0 || bw > 128 || bh > 128)
-            return (HANDLE)0;
-        {
-            unsigned char* bgra =
-                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 128u * 128u * 4u);
-            if (!bgra)
-                return (HANDLE)0;
-            if (!duet_res_decode_bitmap_key(&view, name, bgra, 128 * 128, (unsigned int*)0, (unsigned int*)0))
-            {
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                return (HANDLE)0;
-            }
-            /* Create a GDI bitmap and upload the decoded pixels — the
-             * same two syscalls user32_32_load_icon_impl uses. */
-            {
-                int bmp_h = duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, 0, bw, bh);
-                if (bmp_h == 0)
-                {
-                    (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                    return (HANDLE)0;
-                }
-                duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)bmp_h, (unsigned)(unsigned long)bgra, bw, bh, 32, bw * 4);
-                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
-                return (HANDLE)(unsigned long)bmp_h;
-            }
-        }
-    }
+    if (duet_res_init(base, &view) && duet_res_bitmap_locate(&view, name, &body, &header_bytes, &dib.width, &dib.height,
+                                                             &dib.top_down, &dib.bpp, &dib.palette_entries))
+        found = 1;
+    else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+             duet_res_bitmap_locate(&view, name, &body, &header_bytes, &dib.width, &dib.height, &dib.top_down, &dib.bpp,
+                                    &dib.palette_entries))
+        found = 1;
+    if (!found)
+        return (HANDLE)0;
+    dib.palette = body + header_bytes;
+    dib.pixels = dib.palette + dib.palette_entries * 4u;
+    return user32_32_bitmap_from_dib(&dib, out_w, out_h);
 }
 
 __declspec(dllexport) HANDLE __stdcall LoadBitmapA(HINSTANCE inst, const char* name)
 {
     wchar_t16 wide[USER32_32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_32_res_key_from_ansi(name, wide, USER32_32_RES_NAME_MAX + 1u);
-    return user32_32_load_bitmap_impl(inst, &key);
+    return user32_32_load_bitmap_impl(inst, &key, 0u, 0u);
 }
 __declspec(dllexport) HANDLE __stdcall LoadBitmapW(HINSTANCE inst, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_32_res_key_from_wide(name);
-    return user32_32_load_bitmap_impl(inst, &key);
+    return user32_32_load_bitmap_impl(inst, &key, 0u, 0u);
 }
+
+/* --- LR_SHARED cache + icon / cursor lifetime --- */
+
+static User32LrSharedTable s_lr_shared;
+static volatile unsigned int s_lr_lock;
+
+static void user32_32_lr_lock(void)
+{
+    while (__sync_lock_test_and_set(&s_lr_lock, 1u) != 0u)
+    {
+    }
+}
+
+static void user32_32_lr_unlock(void)
+{
+    __sync_lock_release(&s_lr_lock);
+}
+
+static int user32_32_lr_is_shared(unsigned type, unsigned handle)
+{
+    int owned;
+    user32_32_lr_lock();
+    owned = user32_32_lr_shared_owns(&s_lr_shared, type, handle);
+    user32_32_lr_unlock();
+    return owned;
+}
+
+/* DestroyIcon frees real kernel GDI bitmap handles allocated by LoadIcon
+ * (kGdiTagBitmap = 0x02000000). Shared/system icon sentinels (<= 0xFFFF)
+ * own no kernel object and succeed as a documented no-op, and so does
+ * an icon loaded with LR_SHARED: the system owns it, and freeing it
+ * would leave the cache handing out a dead handle. */
+__declspec(dllexport) BOOL __stdcall DestroyIcon(HICON icon)
+{
+    const unsigned v = (unsigned)(unsigned long)icon;
+    if (v == 0u)
+        return 0;
+    if (user32_32_lr_is_shared(USER32_32_IMAGE_ICON, v))
+        return 1;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
+    if (v <= 0xFFFFu)
+        return 1;
+    return 0;
+}
+
+/* DestroyCursor frees GDI bitmap handles (kGdiTagBitmap = 0x02000000),
+ * treats shared/system cursor sentinels (32512..0xFFFF) and LR_SHARED
+ * cursors as Win32 no-ops, and unregisters custom cursor slots
+ * (256..32511) via SYS_GDI_CREATE_CURSOR_RGBA destroy mode
+ * (0, 0, custom_id). */
+__declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
+{
+    const unsigned v = (unsigned)(unsigned long)cursor;
+    if (v == 0u)
+        return 0;
+    if (user32_32_lr_is_shared(USER32_32_IMAGE_CURSOR, v))
+        return 1;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
+    if (v >= 32512u && v <= 0xFFFFu)
+        return 1;
+    if (v >= 256u && v < 32512u)
+        return duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, 0u, 0u, v) ? 1 : 0;
+    return 0;
+}
+
 /* Accelerator tables are copied into process-owned slots rather than retaining
  * a raw pointer into the module's .rsrc mapping.  That both makes handles
  * independently verifiable and prevents a later FreeLibrary from leaving a
@@ -1508,32 +1908,208 @@ __declspec(dllexport) INT __stdcall TranslateAcceleratorW(HWND hwnd, HANDLE acce
     return user32_translate_accelerator(hwnd, accel, (const struct user32_msg32*)msg);
 }
 
+/* --- LoadImage: sizes, LR_SHARED, LR_LOADFROMFILE --- */
+
+/* 1 when `handle` names a kernel object LoadImage created, as opposed
+ * to a system sentinel (the (HICON)1 icon fallback, an IDC_* shape).
+ * Only real objects are worth sharing. */
+static int user32_32_image_handle_is_object(unsigned type, unsigned handle)
+{
+    if (type == USER32_32_IMAGE_CURSOR)
+        return handle >= 256u && handle < 32512u;
+    return handle > 0xFFFFu;
+}
+
+static unsigned user32_32_metric_or_32(int index)
+{
+    const INT v = GetSystemMetrics(index);
+    return (v > 0) ? (unsigned)v : 32u;
+}
+
+/* Resolve the size LoadImage must deliver (0 = the image's own). */
+static void user32_32_lr_size(unsigned type, int cx, int cy, unsigned flags, unsigned* out_w, unsigned* out_h)
+{
+    unsigned def_w = 0u, def_h = 0u;
+    if ((flags & USER32_32_LR_DEFAULTSIZE) != 0u)
+    {
+        if (type == USER32_32_IMAGE_ICON)
+        {
+            def_w = user32_32_metric_or_32(USER32_32_SM_CXICON);
+            def_h = user32_32_metric_or_32(USER32_32_SM_CYICON);
+        }
+        else if (type == USER32_32_IMAGE_CURSOR)
+        {
+            def_w = user32_32_metric_or_32(USER32_32_SM_CXCURSOR);
+            def_h = user32_32_metric_or_32(USER32_32_SM_CYCURSOR);
+        }
+    }
+    *out_w = user32_32_lr_axis(type, cx, flags, def_w);
+    *out_h = user32_32_lr_axis(type, cy, flags, def_h);
+}
+
+static HANDLE user32_32_load_image_res(HINSTANCE inst, const DUET_RES_KEY* key, unsigned type, int cx, int cy,
+                                       unsigned flags)
+{
+    unsigned out_w, out_h;
+    HANDLE res;
+    const unsigned module = (unsigned)(unsigned long)inst;
+
+    if (type != USER32_32_IMAGE_BITMAP && type != USER32_32_IMAGE_ICON && type != USER32_32_IMAGE_CURSOR)
+        return (HANDLE)0;
+    user32_32_lr_size(type, cx, cy, flags, &out_w, &out_h);
+
+    if ((flags & USER32_32_LR_SHARED) != 0u)
+    {
+        unsigned shared;
+        user32_32_lr_lock();
+        shared = user32_32_lr_shared_find(&s_lr_shared, module, type, out_w, out_h, key);
+        user32_32_lr_unlock();
+        if (shared != 0u)
+            return (HANDLE)(unsigned long)shared;
+    }
+
+    /* With no size requested the group member closest to the classic
+     * 32x32 is taken at its own size, as LoadIcon / LoadCursor do. */
+    if (type == USER32_32_IMAGE_ICON)
+        res = (HANDLE)user32_32_load_icon_impl(inst, key, out_w ? out_w : 32u, out_h ? out_h : 32u, out_w, out_h);
+    else if (type == USER32_32_IMAGE_CURSOR)
+        res = (HANDLE)user32_32_load_cursor_impl(inst, key, out_w ? out_w : 32u, out_h ? out_h : 32u, out_w, out_h);
+    else
+        res = user32_32_load_bitmap_impl(inst, key, out_w, out_h);
+
+    if ((flags & USER32_32_LR_SHARED) != 0u && user32_32_image_handle_is_object(type, (unsigned)(unsigned long)res))
+    {
+        user32_32_lr_lock();
+        (void)user32_32_lr_shared_insert(&s_lr_shared, module, type, out_w, out_h, key, (unsigned)(unsigned long)res);
+        user32_32_lr_unlock();
+    }
+    return res;
+}
+
+/* Read a whole file into a heap buffer the caller frees with
+ * user32_32_heap_free. `path` is a Win32 path; it is narrowed to the
+ * kernel's form with the same transform kernel32_32's CreateFileA
+ * uses, so both DLLs open the same file for the same name. NULL on a
+ * missing / unreadable / empty / oversized file. */
+static unsigned char* user32_32_read_file(const char* path, unsigned* out_size)
+{
+    char kpath[260];
+    unsigned long long size64 = 0ull;
+    unsigned char* buf;
+    unsigned total = 0u;
+    int fd;
+    const int len = Duet32NormalizePathA(path, kpath, (int)sizeof(kpath));
+
+    if (len == 0)
+        return (unsigned char*)0;
+    fd = duet_syscall2(SYS_FILE_OPEN, (unsigned)(unsigned long)kpath, (unsigned)len);
+    if (fd == -1)
+        return (unsigned char*)0;
+    if (duet_syscall2(SYS_FILE_FSTAT, (unsigned)fd, (unsigned)(unsigned long)&size64) != 0 || size64 == 0ull ||
+        size64 > (unsigned long long)USER32_32_IMAGE_FILE_MAX)
+    {
+        (void)duet_syscall1(SYS_FILE_CLOSE, (unsigned)fd);
+        return (unsigned char*)0;
+    }
+    buf = user32_32_heap_alloc((unsigned)size64);
+    while (buf && total < (unsigned)size64)
+    {
+        const int got = duet_syscall3(SYS_FILE_READ, (unsigned)fd, (unsigned)(unsigned long)(buf + total),
+                                      (unsigned)size64 - total);
+        if (got <= 0)
+            break;
+        total += (unsigned)got;
+    }
+    (void)duet_syscall1(SYS_FILE_CLOSE, (unsigned)fd);
+    if (!buf || total != (unsigned)size64)
+    {
+        user32_32_heap_free(buf);
+        return (unsigned char*)0;
+    }
+    *out_size = total;
+    return buf;
+}
+
+/* LR_LOADFROMFILE: `path` names a .bmp (IMAGE_BITMAP), .ico
+ * (IMAGE_ICON) or .cur (IMAGE_CURSOR) file. Uncompressed 1/4/8/24/32
+ * bpp images only -- an RLE bitmap or a PNG-compressed icon entry
+ * fails with NULL, the same refusal the `.rsrc` decoders make.
+ * LR_SHARED is not applied to file images (Win32 documents the flag
+ * as unsuitable for them), so each call yields its own handle. */
+static HANDLE user32_32_load_image_file(const char* path, unsigned type, int cx, int cy, unsigned flags)
+{
+    unsigned out_w, out_h;
+    unsigned size = 0u;
+    unsigned char* file;
+    HANDLE res = (HANDLE)0;
+
+    if (type != USER32_32_IMAGE_BITMAP && type != USER32_32_IMAGE_ICON && type != USER32_32_IMAGE_CURSOR)
+        return (HANDLE)0;
+    if (user32_32_res_is_int((const void*)path))
+        return (HANDLE)0; /* a MAKEINTRESOURCE ordinal is not a path */
+    file = user32_32_read_file(path, &size);
+    if (!file)
+        return (HANDLE)0;
+    user32_32_lr_size(type, cx, cy, flags, &out_w, &out_h);
+
+    if (type == USER32_32_IMAGE_BITMAP)
+    {
+        User32DibView dib;
+        if (user32_32_bmp_file_view(file, size, &dib))
+            res = user32_32_bitmap_from_dib(&dib, out_w, out_h);
+    }
+    else
+    {
+        User32IcoImage img;
+        const int want_cursor = (type == USER32_32_IMAGE_CURSOR);
+        if (user32_32_ico_file_pick(file, size, want_cursor, out_w ? out_w : 32u, out_h ? out_h : 32u, &img))
+        {
+            unsigned char* bgra = user32_32_heap_alloc(img.width * img.height * 4u);
+            if (bgra &&
+                user32_32_icon_dib_decode(img.dib, img.dib_size, img.width, img.height, bgra, img.width * img.height))
+            {
+                if (want_cursor)
+                    res = (HANDLE)user32_32_register_cursor(bgra, img.width, img.height, img.x_hot, img.y_hot, out_w,
+                                                            out_h);
+                else
+                    res = user32_32_deliver_bgra(bgra, img.width, img.height, out_w, out_h);
+            }
+            user32_32_heap_free(bgra);
+        }
+    }
+    user32_32_heap_free(file);
+    return res;
+}
+
 __declspec(dllexport) HANDLE __stdcall LoadImageA(HINSTANCE inst, const char* name, unsigned type, int w, int h,
                                                   unsigned flags)
 {
-    (void)w;
-    (void)h;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (type == IMAGE_ICON_32)
-        return (HANDLE)LoadIconA(inst, name);
-    if (type == IMAGE_CURSOR_32)
-        return (HANDLE)LoadCursorA(inst, name);
-    return (HANDLE)LoadBitmapA(inst, name);
+    wchar_t16 wide[USER32_32_RES_NAME_MAX + 1u];
+    if ((flags & USER32_32_LR_LOADFROMFILE) != 0u)
+        return user32_32_load_image_file(name, type, w, h, flags);
+    {
+        const DUET_RES_KEY key = user32_32_res_key_from_ansi(name, wide, USER32_32_RES_NAME_MAX + 1u);
+        return user32_32_load_image_res(inst, &key, type, w, h, flags);
+    }
 }
 
 __declspec(dllexport) HANDLE __stdcall LoadImageW(HINSTANCE inst, const wchar_t16* name, unsigned type, int w, int h,
                                                   unsigned flags)
 {
-    (void)w;
-    (void)h;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (type == IMAGE_ICON_32)
-        return (HANDLE)LoadIconW(inst, name);
-    if (type == IMAGE_CURSOR_32)
-        return (HANDLE)LoadCursorW(inst, name);
-    return (HANDLE)LoadBitmapW(inst, name);
+    if ((flags & USER32_32_LR_LOADFROMFILE) != 0u)
+    {
+        char narrow[260];
+        if (user32_32_res_is_int((const void*)name))
+            return (HANDLE)0;
+        /* Same narrowing kernel32_32's CreateFileW applies. */
+        if (Duet32WideToAscii((const unsigned short*)name, narrow, (int)sizeof(narrow)) == 0)
+            return (HANDLE)0;
+        return user32_32_load_image_file(narrow, type, w, h, flags);
+    }
+    {
+        const DUET_RES_KEY key = user32_32_res_key_from_wide(name);
+        return user32_32_load_image_res(inst, &key, type, w, h, flags);
+    }
 }
 
 /* ------------------------------------------------------------------
@@ -1594,9 +2170,12 @@ __declspec(dllexport) INT __stdcall LoadStringW(HINSTANCE inst, UINT id, wchar_t
     return i;
 }
 
-/* GAP: narrowing is Latin-1 truncation, not a codepage conversion — a
- * code unit above 0xFF becomes '?'. Revisit when the NLS layer grows a
- * shared WideCharToMultiByte. */
+/* Narrowing is a real conversion to the ANSI code page (Windows-1252,
+ * what kernel32_32's GetACP reports): U+20AC becomes 0x80, U+2019
+ * becomes 0x92 and so on, and a code unit 1252 cannot encode becomes
+ * the default character '?' -- WideCharToMultiByte(CP_ACP) with
+ * WC_NO_BEST_FIT_CHARS. 1252 is single-byte, so the count returned is
+ * both bytes and characters. */
 __declspec(dllexport) INT __stdcall LoadStringA(HINSTANCE inst, UINT id, char* buf, INT len)
 {
     const unsigned short* chars;
@@ -1609,7 +2188,7 @@ __declspec(dllexport) INT __stdcall LoadStringA(HINSTANCE inst, UINT id, char* b
         return 0;
 
     for (i = 0; i < len - 1 && (unsigned int)i < chars_len; ++i)
-        buf[i] = (chars[i] < 0x100u) ? (char)(unsigned char)chars[i] : '?';
+        buf[i] = user32_32_wide_to_acp_char(chars[i]);
     buf[i] = 0;
     return i;
 }

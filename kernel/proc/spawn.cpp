@@ -46,6 +46,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/vdso_vvar.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/win32/heap.h"
@@ -122,6 +123,7 @@
 #include "generated_psapi_dll.h"
 #include "generated_riched32_dll.h"
 #include "generated_rpcrt4_dll.h"
+#include "generated_rpcrt4_32_dll.h"
 #include "generated_secur32_dll.h"
 #include "generated_setupapi_dll.h"
 #include "generated_shcore_dll.h"
@@ -447,12 +449,40 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
     for (u64 i = 0; i < sizeof(kBinLinuxVdsoBytes); ++i)
         dst[i] = kBinLinuxVdsoBytes[i];
 
+    // vvar data page one page below the image (vdso.S reads it at
+    // __ehdr_start - 4096): the kernel-global seqlocked clock page,
+    // shared read-only + NX. If it is unavailable a private zero page
+    // (mode 0 = "use the syscall") keeps every vDSO entry correct.
+    const u64 vvar_va = base_va - kPageSize;
+    constexpr u64 kVvarFlags = kPagePresent | kPageUser | kPageNoExecute;
+    bool vvar_mapped = AddressSpaceMapSharedUserFrame(as, vvar_va, VvarFrame(), kVvarFlags);
+    if (!vvar_mapped)
+    {
+        auto zero_r = AllocateFrame();
+        if (zero_r)
+        {
+            auto* z = static_cast<u8*>(PhysToVirt(zero_r.value()));
+            for (u64 i = 0; i < kPageSize; ++i)
+                z[i] = 0;
+            vvar_mapped = AddressSpaceMapUserPage(as, vvar_va, zero_r.value(), kVvarFlags);
+            if (!vvar_mapped)
+                FreeFrame(zero_r.value());
+        }
+    }
+    if (!vvar_mapped)
+    {
+        FreeFrame(frame);
+        KLOG_WARN_AV(::duetos::core::LogArea::Loader, "proc/spawn", "vDSO vvar map refused", vvar_va);
+        return false;
+    }
+
     // R-X user mapping. No write — the blob is read-only at
     // runtime. No kPageGlobal — per-process mapping.
     const u64 flags = kPagePresent | kPageUser;
     if (!AddressSpaceMapUserPage(as, base_va, frame, flags))
     {
         FreeFrame(frame);
+        (void)AddressSpaceUnmapUserPage(as, vvar_va);
         KLOG_WARN_AV(::duetos::core::LogArea::Loader, "proc/spawn", "vDSO map refused", base_va);
         return false;
     }
@@ -635,6 +665,10 @@ bool PopulateLinuxInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, con
     spec.interp_base = r.interp_base;
     spec.main_entry_va = r.main_entry_va;
     spec.clktck = 100;
+    // Callers map the vDSO (MapLinuxVdso) before building the stack; only
+    // advertise it when the image page is really there.
+    if ((mm::AddressSpaceProbePteRaw(as, kLinuxVdsoBaseVa) & mm::kPagePresent) != 0)
+        spec.sysinfo_ehdr = kLinuxVdsoBaseVa;
     spec.execfn = exec_path;
     spec.argv = argv;
     spec.argc = argc;
@@ -1122,7 +1156,7 @@ const PreloadEntry kPreloadTable[] = {
 };
 const u64 kPreloadTableCount = sizeof(kPreloadTable) / sizeof(kPreloadTable[0]);
 
-// 32-bit (PE32) preload set — 21 companion DLLs, each mapped at
+// 32-bit (PE32) preload set — the companion DLLs, each mapped at
 // the same ImageBase it was built with (low 4 GiB).
 const PreloadEntry kPreloadTablePe32[] = {
     {"kernel32.dll", fs::generated::kBinKernel32_32DllBytes, fs::generated::kBinKernel32_32DllBytes_len,
@@ -1171,6 +1205,10 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"wininet.dll", fs::generated::kBinWininet_32DllBytes, fs::generated::kBinWininet_32DllBytes_len,
      /*essential=*/true},
+    // DCOM transport for ole32.dll (string bindings, NDR, ncacn_ip_tcp).
+    // Loaded on demand like any import; not essential for non-COM images.
+    {"rpcrt4.dll", fs::generated::kBinRpcrt4_32DllBytes, fs::generated::kBinRpcrt4_32DllBytes_len,
+     /*essential=*/false},
     // Clean-room offline Steamworks shim (PE32). Same `steam_shim=1` policy
     // as PE64 `steam_api64.dll` above.
     {"steam_api.dll", fs::generated::kBinSteamApi_32DllBytes, fs::generated::kBinSteamApi_32DllBytes_len,

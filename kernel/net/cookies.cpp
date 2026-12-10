@@ -1124,8 +1124,12 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // File format: one cookie per line, fields tab-separated:
 //   name\tvalue\tdomain\tpath\texpiry_unix\tsecure\thost_only\thttp_only
 //
-// GAP (disk round-trip): Load/Save only run when a FAT32 volume is
-// mounted. The boot self-test exercises the in-memory jar only.
+// Load/Save are no-ops when no FAT32 volume is mounted. The text format
+// itself lives in SerializeJarLocked / DeserializeJarLocked, which the
+// boot self-test round-trips through a memory buffer ("persist-*" phases);
+// the FAT32 calls around them are covered by the hosted cookie tests
+// against a mock volume, not at boot (the self-test must not touch the
+// user's COOKIES.TXT).
 
 static constexpr const char kCookieFilePath[] = "COOKIES.TXT";
 
@@ -1177,6 +1181,50 @@ static void AppendCh(char* buf, duetos::u32* pos, duetos::u32 cap, char c)
 
 } // namespace
 
+// Serialize every live jar entry into buf[0..cap) in the COOKIES.TXT line
+// format and return the byte count (output is clipped at cap; AppendStr /
+// AppendCh never write past it). Entries carrying a tab / newline / other
+// forbidden byte are skipped so they cannot shift columns on reload.
+// Caller holds g_jar_lock.
+static duetos::u32 SerializeJarLocked(char* buf, duetos::u32 cap)
+{
+    duetos::u32 pos = 0;
+    for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
+    {
+        const CookieEntry& e = g_jar[i];
+        if (e.m_slot_seq == 0)
+        {
+            continue;
+        }
+        if (HasForbiddenCookieChars(e.m_name, /*forbid_space=*/true) ||
+            HasForbiddenCookieChars(e.m_value, /*forbid_space=*/false) ||
+            HasForbiddenCookieChars(e.m_domain, /*forbid_space=*/true) ||
+            HasForbiddenCookieChars(e.m_path, /*forbid_space=*/false))
+        {
+            continue;
+        }
+        AppendStr(buf, &pos, cap, e.m_name);
+        AppendCh(buf, &pos, cap, '\t');
+        AppendStr(buf, &pos, cap, e.m_value);
+        AppendCh(buf, &pos, cap, '\t');
+        AppendStr(buf, &pos, cap, e.m_domain);
+        AppendCh(buf, &pos, cap, '\t');
+        AppendStr(buf, &pos, cap, e.m_path);
+        AppendCh(buf, &pos, cap, '\t');
+        AppendI64(buf, &pos, cap, e.m_expiry_unix);
+        AppendCh(buf, &pos, cap, '\t');
+        AppendCh(buf, &pos, cap, e.m_secure ? '1' : '0');
+        AppendCh(buf, &pos, cap, '\t');
+        AppendCh(buf, &pos, cap, e.m_host_only ? '1' : '0');
+        AppendCh(buf, &pos, cap, '\t');
+        AppendCh(buf, &pos, cap, e.m_http_only ? '1' : '0');
+        AppendCh(buf, &pos, cap, '\t');
+        AppendCh(buf, &pos, cap, static_cast<char>('0' + static_cast<duetos::u8>(e.m_same_site)));
+        AppendCh(buf, &pos, cap, '\n');
+    }
+    return pos;
+}
+
 void CookieJarSave()
 {
     namespace fat = fs::fat32;
@@ -1197,39 +1245,7 @@ void CookieJarSave()
     duetos::u32 pos = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
-        for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
-        {
-            const CookieEntry& e = g_jar[i];
-            if (e.m_slot_seq == 0)
-            {
-                continue;
-            }
-            if (HasForbiddenCookieChars(e.m_name, /*forbid_space=*/true) ||
-                HasForbiddenCookieChars(e.m_value, /*forbid_space=*/false) ||
-                HasForbiddenCookieChars(e.m_domain, /*forbid_space=*/true) ||
-                HasForbiddenCookieChars(e.m_path, /*forbid_space=*/false))
-            {
-                continue;
-            }
-            AppendStr(buf, &pos, kBufSize, e.m_name);
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendStr(buf, &pos, kBufSize, e.m_value);
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendStr(buf, &pos, kBufSize, e.m_domain);
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendStr(buf, &pos, kBufSize, e.m_path);
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendI64(buf, &pos, kBufSize, e.m_expiry_unix);
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendCh(buf, &pos, kBufSize, e.m_secure ? '1' : '0');
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendCh(buf, &pos, kBufSize, e.m_host_only ? '1' : '0');
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendCh(buf, &pos, kBufSize, e.m_http_only ? '1' : '0');
-            AppendCh(buf, &pos, kBufSize, '\t');
-            AppendCh(buf, &pos, kBufSize, static_cast<char>('0' + static_cast<duetos::u8>(e.m_same_site)));
-            AppendCh(buf, &pos, kBufSize, '\n');
-        }
+        pos = SerializeJarLocked(buf, kBufSize);
         sync::SpinLockRelease(g_jar_lock, flags);
     }
 
@@ -1244,40 +1260,13 @@ void CookieJarSave()
     KLOG_DEBUG_S("net/cookies", "jar saved", "path", kCookieFilePath);
 }
 
-void CookieJarLoad()
+// Replace the jar with the entries parsed from buf[0..nn) (COOKIES.TXT
+// line format). Every line is validated field by field; a malformed or
+// policy-violating line is dropped, never partially applied. Caller holds
+// g_jar_lock.
+static void DeserializeJarLocked(const char* buf, duetos::u32 nn)
 {
-    namespace fat = fs::fat32;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        return;
-    }
-
-    fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, kCookieFilePath, &e) || (e.attributes & 0x10) != 0)
-    {
-        return;
-    }
-
-    constexpr duetos::u32 kBufSize = 160 * 1024;
-    char* buf = static_cast<char*>(mm::KMalloc(kBufSize));
-    if (buf == nullptr)
-    {
-        return;
-    }
-
-    const duetos::u64 readcap = (e.size_bytes < kBufSize) ? e.size_bytes : kBufSize;
-    const duetos::i64 n = fat::Fat32ReadFile(v, &e, buf, readcap);
-    if (n <= 0)
-    {
-        mm::KFree(buf);
-        return;
-    }
-
-    const auto nn = static_cast<duetos::u32>(n);
     duetos::u32 line_start = 0;
-
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
     JarClear();
 
     for (duetos::u32 i = 0; i <= nn; ++i)
@@ -1386,7 +1375,43 @@ void CookieJarLoad()
         }
         line_start = i + 1;
     }
-    sync::SpinLockRelease(g_jar_lock, flags);
+}
+
+void CookieJarLoad()
+{
+    namespace fat = fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+    {
+        return;
+    }
+
+    fat::DirEntry e;
+    if (!fat::Fat32LookupPath(v, kCookieFilePath, &e) || (e.attributes & 0x10) != 0)
+    {
+        return;
+    }
+
+    constexpr duetos::u32 kBufSize = 160 * 1024;
+    char* buf = static_cast<char*>(mm::KMalloc(kBufSize));
+    if (buf == nullptr)
+    {
+        return;
+    }
+
+    const duetos::u64 readcap = (e.size_bytes < kBufSize) ? e.size_bytes : kBufSize;
+    const duetos::i64 n = fat::Fat32ReadFile(v, &e, buf, readcap);
+    if (n <= 0)
+    {
+        mm::KFree(buf);
+        return;
+    }
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        DeserializeJarLocked(buf, static_cast<duetos::u32>(n));
+        sync::SpinLockRelease(g_jar_lock, flags);
+    }
 
     mm::KFree(buf);
     KLOG_DEBUG_S("net/cookies", "jar loaded", "path", kCookieFilePath);
@@ -1639,6 +1664,74 @@ void CookieSelfTest()
     if (!contains(out, "ss_strict=1") || !contains(out, "ss_lax=2") || !contains(out, "ss_none=3"))
     {
         STFAIL("samesite-same-site");
+    }
+
+    // Persistence round-trip through memory: the exact serializer / parser
+    // CookieJarSave / CookieJarLoad use, without the FAT32 calls (so the
+    // user's COOKIES.TXT is never touched at boot).
+    JarClear();
+    CookieSetFromHeader("example.com", "/", "rt_a=1; Path=/; Max-Age=3600", kNow, true);
+    CookieSetFromHeader("example.com", "/", "rt_b=two words; Secure; HttpOnly; SameSite=Strict; Path=/app", kNow, true);
+    CookieSetFromHeader("www.example.com", "/", "rt_c=3; Domain=example.com; Path=/", kNow, true);
+    static char persist_buf[4096];
+    duetos::u32 persist_len = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        persist_len = SerializeJarLocked(persist_buf, static_cast<duetos::u32>(sizeof(persist_buf)));
+        sync::SpinLockRelease(g_jar_lock, flags);
+    }
+    JarClear();
+    if (persist_len == 0 || persist_len >= sizeof(persist_buf) || get("example.com", "/app", true) != 0)
+    {
+        STFAIL("persist-serialize");
+    }
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        DeserializeJarLocked(persist_buf, persist_len);
+        sync::SpinLockRelease(g_jar_lock, flags);
+    }
+    // All three come back with name, value (spaces intact), path and domain scope.
+    get("example.com", "/app", true);
+    if (!contains(out, "rt_a=1") || !contains(out, "rt_b=two words") || !contains(out, "rt_c=3"))
+    {
+        STFAIL("persist-roundtrip");
+    }
+    // Secure and Path survived: rt_b is withheld over plain HTTP and outside /app.
+    get("example.com", "/app", false);
+    if (contains(out, "rt_b=") || !contains(out, "rt_a=1"))
+    {
+        STFAIL("persist-secure-flag");
+    }
+    get("example.com", "/", true);
+    if (contains(out, "rt_b="))
+    {
+        STFAIL("persist-path");
+    }
+    // host_only survived: rt_a (host-only) is not sent to a subdomain, rt_c (Domain=) is.
+    get("sub.example.com", "/", true);
+    if (contains(out, "rt_a=") || !contains(out, "rt_c=3"))
+    {
+        STFAIL("persist-host-only");
+    }
+    // Expiry survived: past Max-Age rt_a is gone, the session cookie rt_c stays.
+    CookieBuildHeader("example.com", "/", true, kNow + 7200, out, 512);
+    if (contains(out, "rt_a=") || !contains(out, "rt_c=3"))
+    {
+        STFAIL("persist-expiry");
+    }
+    // A malformed file replaces the jar with nothing: short lines, a
+    // non-0/1 flag, and a 10-field line (injected tab) are all dropped.
+    {
+        static const char kBadFile[] = "only\tthree\tfields\n"
+                                       "n\tv\texample.com\t/\t0\t2\t1\t0\t1\n"
+                                       "n\tv\texample.com\t/\t0\t0\t1\t0\t1\textra\n";
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        DeserializeJarLocked(kBadFile, static_cast<duetos::u32>(sizeof(kBadFile) - 1));
+        sync::SpinLockRelease(g_jar_lock, flags);
+    }
+    if (get("example.com", "/", true) != 0)
+    {
+        STFAIL("persist-malformed-rejected");
     }
 
 #undef STFAIL

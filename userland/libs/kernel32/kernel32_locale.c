@@ -1784,9 +1784,10 @@ __declspec(dllexport) unsigned short SetThreadUILanguage(unsigned short LangId)
 /* GetProductInfo — the Windows *edition* selector. Win32 requires
  * FALSE + PRODUCT_UNDEFINED when the caller asks about a newer OS
  * than the one running, which we honour. */
-// GAP: DuetOS has no edition concept — we answer PRODUCT_PROFESSIONAL, the
-// edition consistent with the version GetVersionExW already reports, so a
-// feature gated on "not Home / not Server" sees the same answer everywhere.
+// DuetOS ships a single SKU, so its edition is a fixed fact rather than a
+// lookup: PRODUCT_PROFESSIONAL, the edition consistent with the version
+// GetVersionExW already reports, so a feature gated on "not Home / not
+// Server" sees the same answer everywhere.
 __declspec(dllexport) BOOL GetProductInfo(DWORD dwOSMajor, DWORD dwOSMinor, DWORD dwSpMajor, DWORD dwSpMinor,
                                           DWORD* pdwReturnedProductType)
 {

@@ -727,7 +727,9 @@ void TestSecurityAndFidelityRegressions()
     CHECK_JS("let a = []; a[0] = a; let r = ''; try { JSON.stringify(a); } catch (e) { r = e.name; } r;", "TypeError");
     CHECK_JS("let o = {}; o.self = o; let r = ''; try { JSON.stringify(o); } catch (e) { r = e.name; } r;",
              "TypeError");
-    CHECK_JS("let s = '['.repeat(200) + ']'.repeat(200); typeof JSON.parse(s);", "undefined");
+    CHECK_JS(
+        "let s = '['.repeat(200) + ']'.repeat(200); let r = ''; try { JSON.parse(s); } catch (e) { r = e.name; } r;",
+        "RangeError");
 
     // S1-B7b: Passing native functions as Array HOF callbacks.
     CHECK_JS("[1, -2, 3, -4].map(Math.abs).join(',');", "1,2,3,4");

@@ -238,6 +238,16 @@ enum SyscallNumber : u64
     // failure (cap missing, path out of jail, not a file, no free
     // slot, bad user pointer).
     // Gated on kCapFsRead — same gate as SYS_READ / SYS_STAT.
+    // Granted access (fs/win32_file_access.h): when rsi bit 31 is set,
+    // rdx = Win32 dwDesiredAccess, normalized into the handle's mask;
+    // reads need FILE_READ_DATA, writes / truncation FILE_WRITE_DATA or
+    // FILE_APPEND_DATA, SetFileTime FILE_WRITE_ATTRIBUTES. Without the
+    // bit (legacy callers; rdx is not read) the handle gets read and
+    // write data, as before. Share mode: when rsi bit 30 is set, r10 =
+    // Win32 dwShareMode, stored with the handle; a FAT32 file held by a
+    // handle without FILE_SHARE_DELETE makes SYS_FILE_UNLINK /
+    // SYS_FILE_RENAME fail with STATUS_SHARING_VIOLATION. Without the bit
+    // the handle shares everything.
     //
     // The handle stays valid until SYS_FILE_CLOSE; reads via
     // SYS_FILE_READ advance a per-handle cursor that starts at 0.
@@ -1827,6 +1837,10 @@ enum SyscallNumber : u64
     //   r8  = open_only (1 = OpenMutex/Event/Semaphore semantics —
     //         fail with -ENOENT if no existing entry; 0 = create on
     //         miss)
+    //   rdi = 3 is the split-count semaphore form for PE32 callers
+    //         (whose r10 high half is always zero): r10 = initial
+    //         count, r9 = maximum count (non-zero, >= initial). It
+    //         names the same object kind as type 2.
     // Returns: handle (with kWin32{Mutex,Event,Semaphore}Base
     // bias added) on success, (u64)-1 on bad params / OOM /
     // open-only-miss.
@@ -1851,14 +1865,16 @@ enum SyscallNumber : u64
     // owned by the TARGET task's process: we resolve the target tid
     // to its Process via SchedFindTaskByTid, then push a slot onto
     // that process's `apc_slots[]` table. Cross-process delivery
-    // is GAP — same-process is the only contract today.
+    // additionally requires kCapDebug: rdi may then be a foreign
+    // thread handle from SYS_THREAD_OPEN or a raw foreign TID, and
+    // pfn is a VA in the TARGET process.
     //   rdi = u64 target_tid          // 0 / -2 / current tid = self
     //   rsi = u64 pfn                  // user-mode PAPCFUNC VA
     //   rdx = u64 data                 // NormalContext (1st pfn arg)
     //   r10 = u64 arg1                 // SystemArgument1 (2nd pfn arg)
     //   r8  = u64 arg2                 // SystemArgument2 (3rd pfn arg)
     // Returns 0 on success, (u64)-1 on table-full / cross-process
-    // / unknown tid. Cap-gated on kCapSpawnThread (the same gate
+    // without kCapDebug / unknown tid. Cap-gated on kCapSpawnThread (the same gate
     // that lets the caller create a thread it could otherwise
     // QueueUserAPC against). Single-arg callers (legacy
     // QueueUserAPC) leave r10/r8 zeroed; the kernel stores them
@@ -2496,6 +2512,49 @@ enum SyscallNumber : u64
     //   rdx = u64 request byte size (must equal sizeof(LivepatchOpRequest))
     // Returns 0 on success, or a negative errno on failure.
     SYS_LIVEPATCH_OP = 239,
+
+    // SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32
+    // compatibility ops (subsystems/win32/compat_ext_syscall.h).
+    //   rdi = u64 op (kWin32Ext*: 1 FileSeek64, 2 FileGetTimes,
+    //         3 FileSetTimes, 4 WinOwner, 5 WinGetText,
+    //         6 ThreadTimerSet, 7 ThreadTimerKill, 8 KbdLayout,
+    //         9 ThreadAlive, 10 SignalAndWait)
+    //   rsi / rdx / r10 = op-specific (see the header)
+    // Returns an op-specific value; u64(-1) (or 0 where the op says
+    // so) on a bad argument, faulting user pointer or denied cap.
+    // Usable from PE32: every 64-bit quantity travels through memory.
+    SYS_WIN32_EXT_OP = 240,
+
+    // SYS_GDI_EXT - register-multiplexed window GDI display-list ops
+    // (subsystems/win32/gdi_ext_abi.h).
+    //   rdi = u64 op (kGdiExtOp*: 1 SetClip, 2 FillShape, 3 Stroke,
+    //         4 BlitRop, 5 Text, 6 GetPixel)
+    //   rsi = HWND (memory-DC handles are rejected)
+    //   rdx = user pointer to the op's GdiExt* argument block
+    //   r10 = byte size of that block (must equal sizeof the struct)
+    // Returns 1 on success and 0 on failure; GetPixel returns the
+    // COLORREF or 0xFFFFFFFF. Usable from PE32: every pointer in an
+    // argument block is a u64 field.
+    SYS_GDI_EXT = 241,
+
+    // SYS_FILE_READ_AT - positional ReadFile (OVERLAPPED.Offset).
+    //   rdi = opaque Win32 file handle (as SYS_FILE_READ)
+    //   rsi = user destination buffer
+    //   rdx = byte count cap (at most 4096 per call)
+    //   r10 = file offset bits 0..31, r8 = file offset bits 32..63
+    //         (both registers' upper halves must be zero, so a PE32
+    //         caller can pass the full 64-bit offset)
+    // Returns the bytes copied (0 at or past EOF) or u64(-1). Reads at
+    // the offset without using or moving the handle cursor; pipes fail.
+    SYS_FILE_READ_AT = 242,
+
+    // SYS_FILE_WRITE_AT - positional WriteFile (OVERLAPPED.Offset).
+    //   rdi / rsi / rdx / r10 / r8 as SYS_FILE_READ_AT (rsi = source)
+    // Returns the bytes written or u64(-1). The offset may equal but not
+    // exceed the current file size (no holes); the write may grow the
+    // file. The handle cursor is neither used nor moved; pipes fail.
+    // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
+    SYS_FILE_WRITE_AT = 243,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

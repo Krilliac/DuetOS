@@ -20,6 +20,14 @@
  *     HID-over-GATT Service (0x1812 / Report 0x2A4D / Boot Keyboard 0x2A22),
  *     subscribes to notifications, reads battery level, and auto-binds the
  *     discovered HOGP keyboard straight into `BtHidRegisterLeKeyboard(...)`.
+ *   - HID-over-GATT: Report Reference descriptors (0x2908) map each HID
+ *     Report characteristic to its Report ID / type; the Report Map
+ *     (0x2A4B) is read with Read + Read Blob and handed to the HID layer's
+ *     generic report-descriptor parser (BtHidAttachReportMap), so
+ *     report-protocol keyboards, mice and gamepads decode, not only the
+ *     8-byte boot keyboard report. Every Input report is subscribed.
+ *   - Generic ReadCharacteristic (long values) / WriteCharacteristic once
+ *     discovery is Ready.
  *
  * Context: freestanding kernel-safe (zero heap, no exceptions, no floats).
  */
@@ -43,6 +51,8 @@ inline constexpr u8 kAttOpReadByTypeReq = 0x08u;
 inline constexpr u8 kAttOpReadByTypeRsp = 0x09u;
 inline constexpr u8 kAttOpReadReq = 0x0Au;
 inline constexpr u8 kAttOpReadRsp = 0x0Bu;
+inline constexpr u8 kAttOpReadBlobReq = 0x0Cu;
+inline constexpr u8 kAttOpReadBlobRsp = 0x0Du;
 inline constexpr u8 kAttOpReadByGroupTypeReq = 0x10u;
 inline constexpr u8 kAttOpReadByGroupTypeRsp = 0x11u;
 inline constexpr u8 kAttOpWriteReq = 0x12u;
@@ -58,10 +68,13 @@ inline constexpr u8 kAttErrReadNotPermitted = 0x02u;
 inline constexpr u8 kAttErrWriteNotPermitted = 0x03u;
 inline constexpr u8 kAttErrInvalidPdu = 0x04u;
 inline constexpr u8 kAttErrRequestNotSupported = 0x06u;
+inline constexpr u8 kAttErrInsufficientAuthentication = 0x05u;
 inline constexpr u8 kAttErrInvalidOffset = 0x07u;
 inline constexpr u8 kAttErrAttributeNotFound = 0x0Au;
+inline constexpr u8 kAttErrAttributeNotLong = 0x0Bu;
 inline constexpr u8 kAttErrInvalidAttrValueLen = 0x0Du;
 inline constexpr u8 kAttErrUnlikelyError = 0x0Eu;
+inline constexpr u8 kAttErrInsufficientEncryption = 0x0Fu;
 inline constexpr u8 kAttErrUnsupportedGroupType = 0x10u;
 
 // FIND_INFORMATION_RSP formats (§3.4.3.2)
@@ -254,6 +267,13 @@ bool AttDecodeReadReq(const u8* pdu, u32 len, u16* out_handle);
 bool AttEncodeReadRsp(const u8* value, u16 value_len, u8* out, u32 out_cap, u32* out_len);
 bool AttDecodeReadRsp(const u8* pdu, u32 len, const u8** out_value, u16* out_value_len);
 
+/// READ_BLOB_REQ {0x0C, handle, value offset}. Long reads (HOGP Report
+/// Map, any value longer than ATT_MTU - 1) continue with this request.
+bool AttEncodeReadBlobReq(u16 handle, u16 offset, u8* out, u32 out_cap, u32* out_len);
+bool AttDecodeReadBlobReq(const u8* pdu, u32 len, u16* out_handle, u16* out_offset);
+bool AttEncodeReadBlobRsp(const u8* value, u16 value_len, u8* out, u32 out_cap, u32* out_len);
+bool AttDecodeReadBlobRsp(const u8* pdu, u32 len, const u8** out_value, u16* out_value_len);
+
 bool AttEncodeWriteReq(u16 handle, const u8* value, u16 value_len, u8* out, u32 out_cap, u32* out_len);
 bool AttDecodeWriteReq(const u8* pdu, u32 len, AttHandleValue* out);
 
@@ -336,6 +356,15 @@ class GattServerTable
 
 inline constexpr u32 kGattMaxDiscoveredServices = 12u;
 inline constexpr u32 kGattMaxDiscoveredChars = 24u;
+/// Longest value the client reads with Read + Read Blob. 512 is the ATT
+/// attribute value ceiling (Vol 3 Part F section 3.2.9) and therefore
+/// also bounds the HOGP Report Map.
+inline constexpr u32 kGattMaxLongValue = 512u;
+
+// HID Report Reference report types (HOGP 1.0 section 2.6.3).
+inline constexpr u8 kGattHidReportInput = 0x01u;
+inline constexpr u8 kGattHidReportOutput = 0x02u;
+inline constexpr u8 kGattHidReportFeature = 0x03u;
 
 enum class GattClientState : u8
 {
@@ -344,6 +373,8 @@ enum class GattClientState : u8
     DiscoverPrimaryServices,
     DiscoverCharacteristics,
     DiscoverDescriptors,
+    ReadReportRefs, // HOGP: Report Reference descriptor per HID Report
+    ReadReportMap,  // HOGP: Report Map (Read + Read Blob)
     SubscribeCccds,
     ReadBattery,
     Ready,
@@ -366,7 +397,18 @@ struct GattDiscoveredChar
     u8 service_index;
     u16 cccd_handle;
     GattUuid uuid;
+    u16 report_ref_handle; // 0x2908 descriptor (HID Report only)
+    bool has_report_ref;
+    u8 report_id;   // from the Report Reference value
+    u8 report_type; // kGattHidReport*
 };
+
+/// Completion of a ReadCharacteristic: `att_error` 0 on success (value
+/// valid for the duration of the call), else the ATT error code (or
+/// kAttErrUnlikelyError for a local failure such as an over-long value).
+using GattReadCallback = void (*)(void* ctx, u16 handle, u8 att_error, const u8* value, u32 len);
+/// Completion of a WriteCharacteristic with response.
+using GattWriteCallback = void (*)(void* ctx, u16 handle, u8 att_error);
 
 using GattTxCallback = bool (*)(void* ctx, u16 acl_handle, const u8* att_pdu, u32 pdu_len);
 
@@ -401,14 +443,48 @@ class GattClientSession
     u16 BatteryValueHandle() const { return battery_value_handle_; }
     u16 BatteryCccdHandle() const { return battery_cccd_handle_; }
 
+    /// Read a characteristic value of any length up to kGattMaxLongValue
+    /// (Read, then Read Blob while each chunk fills ATT_MTU - 1). Only in
+    /// the Ready state with no other request outstanding.
+    bool ReadCharacteristic(u16 handle, GattReadCallback cb, void* ctx);
+    /// Write a value: Write Request (with_response, completion via `cb`)
+    /// or Write Command (no response, `cb` ignored). Ready state only;
+    /// `len` must fit in ATT_MTU - 3.
+    bool WriteCharacteristic(u16 handle, const u8* value, u16 len, bool with_response, GattWriteCallback cb, void* ctx);
+    bool RequestPending() const { return op_ != PendingOp::None; }
+
     bool HasHidService() const { return hid_service_found_; }
+    /// HOGP Report Map bytes read during discovery (0 length if absent or
+    /// unreadable).
+    const u8* HidReportMap() const { return report_map_; }
+    u32 HidReportMapLen() const { return report_map_len_; }
+    /// True if `value_handle` is a subscribed HID Report / Boot Keyboard
+    /// Input characteristic whose notifications feed the HID layer.
+    bool IsHidInputHandle(u16 value_handle) const;
     u16 HidBootKeyboardHandle() const { return hid_boot_kbd_handle_; }
     u16 HidReportHandle() const { return hid_report_handle_; }
     u16 HidBoundHandle() const { return hid_bound_handle_; }
     bool HidAutoBound() const { return hid_auto_bound_; }
 
   private:
+    enum class PendingOp : u8
+    {
+        None = 0,
+        Read,
+        Write,
+    };
+
     bool SendPdu(const u8* pdu, u32 len);
+    bool BeginLongRead(u16 handle);
+    /// Append one Read/Read Blob response chunk; returns 1 = more to read
+    /// (request sent), 0 = complete, -1 = failed (overflow / send error).
+    int ContinueLongRead(const u8* chunk, u16 chunk_len);
+    bool AdvanceToNextReportRef();
+    bool StartReportMapRead();
+    bool HandleReadyPdu(const u8* pdu, u32 pdu_len);
+    void BindHidReports();
+    bool IsHidReportChar(const GattDiscoveredChar& c) const;
+    bool IsHidInputReportChar(const GattDiscoveredChar& c) const;
     bool HandlePrimaryServicesRsp(const u8* pdu, u32 pdu_len);
     bool HandleCharacteristicsRsp(const u8* pdu, u32 pdu_len);
     bool HandleDescriptorsRsp(const u8* pdu, u32 pdu_len);
@@ -451,6 +527,20 @@ class GattClientSession
     u16 hid_report_cccd_ = 0u;
     u16 hid_bound_handle_ = 0u;
     bool hid_auto_bound_ = false;
+    bool hid_map_bound_ = false;
+
+    // Long-read engine (Report Map and ReadCharacteristic).
+    u16 long_handle_ = 0u;
+    u32 long_len_ = 0u;
+    u8 long_buf_[kGattMaxLongValue] = {};
+    u32 report_map_len_ = 0u;
+    u8 report_map_[kGattMaxLongValue] = {};
+
+    PendingOp op_ = PendingOp::None;
+    u16 op_handle_ = 0u;
+    GattReadCallback read_cb_ = nullptr;
+    GattWriteCallback write_cb_ = nullptr;
+    void* op_ctx_ = nullptr;
 };
 
 } // namespace duetos::net::bluetooth

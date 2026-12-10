@@ -1080,7 +1080,7 @@ bool DecodePng(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
 // JPEG decode path wired to DuetOS's freestanding `kernel/web/jpeg` decoder.
 // Caps both file size and decoder arena bytes so a malformed SOF0 header can
 // never exhaust kernel heap or overflow pixel/stride math.
-constexpr u32 kJpegMaxFileBytes = 4u * 1024u * 1024u;
+constexpr u32 kJpegMaxFileBytes = kImageViewJpegMaxFileBytes;
 constexpr u64 kJpegMaxArenaBytes = 16u * 1024u * 1024u;
 
 bool DecodeJpeg(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const char* name, u32 cw, u32 ch)
@@ -1123,15 +1123,15 @@ bool DecodeJpeg(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const 
     }
 
     duetos::web::JpegHeaderInfo hdr{};
-    if (!duetos::web::JpegProbeHeader(file_buf, file_len, &hdr) || !hdr.ok || !hdr.baseline)
+    if (!duetos::web::JpegProbeHeader(file_buf, file_len, &hdr) || !hdr.ok || !hdr.supported)
     {
         mm::KFree(file_alloc);
-        StatusSet("unsupported JPEG (need 8-bit Baseline SOF0, 1/3 comp): ");
+        StatusSet("unsupported JPEG (need 8-bit baseline or progressive, 1/3 comp): ");
         StatusAppendStr(name);
         return false;
     }
 
-    const u64 arena_bytes = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components);
+    const u64 arena_bytes = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components, hdr.progressive);
     if (arena_bytes == 0u || arena_bytes > kJpegMaxArenaBytes)
     {
         mm::KFree(file_alloc);
@@ -1536,74 +1536,6 @@ void ImageViewClose()
     ZoomReset();
 }
 
-bool ImageViewDecodeJpegToBgra(const duetos::u8* data, duetos::u32 len, duetos::u32 max_w, duetos::u32 max_h,
-                               duetos::u8* scratch, duetos::u32 scratch_cap, duetos::u32* out_pixels,
-                               duetos::u32 out_pixel_cap, duetos::u32* out_w, duetos::u32* out_h,
-                               duetos::u32* src_w_out, duetos::u32* src_h_out)
-{
-    if (out_w != nullptr)
-        *out_w = 0u;
-    if (out_h != nullptr)
-        *out_h = 0u;
-    if (src_w_out != nullptr)
-        *src_w_out = 0u;
-    if (src_h_out != nullptr)
-        *src_h_out = 0u;
-    if (data == nullptr || scratch == nullptr || out_pixels == nullptr || out_w == nullptr || out_h == nullptr)
-        return false;
-    if (len < 4u || len > kJpegMaxFileBytes || max_w == 0u || max_h == 0u)
-        return false;
-    if (!duetos::web::JpegHasMagic(data, len))
-        return false;
-
-    duetos::web::JpegHeaderInfo hdr{};
-    if (!duetos::web::JpegProbeHeader(data, len, &hdr) || !hdr.ok || !hdr.baseline)
-        return false;
-
-    const u64 need_arena = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components);
-    if (need_arena == 0u || need_arena > scratch_cap)
-        return false;
-
-    u32 dst_w = 0u;
-    u32 dst_h = 0u;
-    FitThumbnail(hdr.width, hdr.height, max_w, max_h, &dst_w, &dst_h);
-    const u64 dst_pixels = duetos::util::SatMul(static_cast<u64>(dst_w), static_cast<u64>(dst_h));
-    if (dst_w == 0u || dst_h == 0u || dst_pixels == 0xFFFFFFFFFFFFFFFFull || dst_pixels > out_pixel_cap)
-        return false;
-
-    duetos::web::PngArena arena(scratch, scratch_cap);
-    duetos::web::JpegImage img{};
-    if (!duetos::web::JpegDecode(data, len, arena, &img))
-        return false;
-    if (img.pixels == nullptr || img.width != hdr.width || img.height != hdr.height)
-        return false;
-
-    // Nearest-neighbour downsample RGBA8888 -> framebuffer 0x00RRGGBB (little-endian BGRA).
-    for (u32 dy = 0u; dy < dst_h; ++dy)
-    {
-        const u32 sy = static_cast<u32>((static_cast<u64>(dy) * img.height) / dst_h);
-        u32* drow = out_pixels + static_cast<u64>(dy) * dst_w;
-        const u64 srow_off = static_cast<u64>(sy) * img.width;
-        for (u32 dx = 0u; dx < dst_w; ++dx)
-        {
-            const u32 sx = static_cast<u32>((static_cast<u64>(dx) * img.width) / dst_w);
-            const u8* px = img.pixels + (srow_off + sx) * 4u;
-            const u32 r = px[0];
-            const u32 g = px[1];
-            const u32 b = px[2];
-            drow[dx] = b | (g << 8u) | (r << 16u);
-        }
-    }
-
-    *out_w = dst_w;
-    *out_h = dst_h;
-    if (src_w_out != nullptr)
-        *src_w_out = img.width;
-    if (src_h_out != nullptr)
-        *src_h_out = img.height;
-    return true;
-}
-
 void ImageViewOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
     if (dz == 0)
@@ -1805,105 +1737,30 @@ void ImageViewSelfTest()
     if (fw != 4 || fh != 4)
         pass = false;
 
-    // JPEG decode + display buffer selftest exercising the real `web/jpeg`
-    // path wired into ImageView (magic check, baseline 4:2:0 color + gray
-    // decode to BGRA/0x00RRGGBB, aspect-fit downscale, and rejection of
-    // progressive SOF2 / bad magic / truncated / oversize dimensions).
+    // Pure PNG + JPEG decode sub-checks shared with the host test suite
+    // (`ImageViewCodecSelfCheck` in imageview.h) so the boot self-test and
+    // the hosted test can never drift apart. The returned mask names the
+    // failing sub-checks (`kIvCodecFail*`). The scratch arena is shared with
+    // the display-path check below (boot-time, single-threaded).
+    static u8 s_codec_scratch[kImageViewCodecSelfCheckScratchBytes];
+    {
+        const u32 codec_fail = ImageViewCodecSelfCheck(s_codec_scratch, static_cast<u32>(sizeof(s_codec_scratch)));
+        if (codec_fail != 0u)
+        {
+            pass = false;
+            SerialWrite("[image] codec sub-check fail mask=");
+            arch::SerialWriteHex(codec_fail);
+            SerialWrite("\n");
+        }
+    }
+
+    // ImageView display path: live thumbnail kheap alloc + JPEG decode into
+    // the window buffer + KFree cleanup.
     {
 #include "web/jpeg_fixtures.inc"
-        static u8 s_jpeg_scratch[16u * 1024u];
-        u32 px[16u * 16u] = {};
-        u32 jw = 0u;
-        u32 jh = 0u;
-        u32 sw = 0u;
-        u32 sh = 0u;
-
-        // 16x16 color 4:2:0 fixture at 1:1 into 64x64 viewport.
-        if (!ImageViewDecodeJpegToBgra(kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)), 64u, 64u, s_jpeg_scratch,
-                                       static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                       static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh, &sw, &sh) ||
-            jw != 16u || jh != 16u || sw != 16u || sh != 16u)
-        {
-            pass = false;
-        }
-        else
-        {
-            // Verify channel layout (0x00RRGGBB): (15,0) is red-heavy, (0,15) is green-heavy, (15,15) is bright.
-            const u32 p15_0 = px[0u * 16u + 15u];
-            const u32 p0_15 = px[15u * 16u + 0u];
-            const u32 p15_15 = px[15u * 16u + 15u];
-            const u32 r15_0 = (p15_0 >> 16u) & 0xFFu;
-            const u32 g15_0 = (p15_0 >> 8u) & 0xFFu;
-            const u32 r0_15 = (p0_15 >> 16u) & 0xFFu;
-            const u32 g0_15 = (p0_15 >> 8u) & 0xFFu;
-            const u32 r15_15 = (p15_15 >> 16u) & 0xFFu;
-            const u32 g15_15 = (p15_15 >> 8u) & 0xFFu;
-            const u32 b15_15 = p15_15 & 0xFFu;
-            if (r15_0 < 180u || g15_0 > 40u || r0_15 > 40u || g0_15 < 180u || r15_15 < 200u || g15_15 < 200u ||
-                b15_15 < 200u)
-            {
-                pass = false;
-            }
-        }
-
-        // Aspect-fit downscale: 16x16 color JPEG into 8x8 rect -> 8x8.
-        if (!ImageViewDecodeJpegToBgra(kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)), 8u, 8u, s_jpeg_scratch,
-                                       static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                       static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh) ||
-            jw != 8u || jh != 8u)
-        {
-            pass = false;
-        }
-
-        // 8x8 grayscale JPEG.
-        if (!ImageViewDecodeJpegToBgra(kJpegGray, static_cast<u32>(sizeof(kJpegGray)), 64u, 64u, s_jpeg_scratch,
-                                       static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                       static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh) ||
-            jw != 8u || jh != 8u)
-        {
-            pass = false;
-        }
-
-        // 16x8 color 4:2:2 JPEG.
-        if (!ImageViewDecodeJpegToBgra(kJpegColor422, static_cast<u32>(sizeof(kJpegColor422)), 64u, 64u, s_jpeg_scratch,
-                                       static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                       static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh) ||
-            jw != 16u || jh != 8u)
-        {
-            pass = false;
-        }
-
-        // Hostile rejections: progressive SOF2, truncated scan, bad magic, and
-        // oversize SOF0 dimensions (65535x65535) must all fail closed.
-        if (ImageViewDecodeJpegToBgra(kJpegProgressive, static_cast<u32>(sizeof(kJpegProgressive)), 64u, 64u,
-                                      s_jpeg_scratch, static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                      static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh))
-        {
-            pass = false;
-        }
-        if (ImageViewDecodeJpegToBgra(kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)) - 30u, 64u, 64u,
-                                      s_jpeg_scratch, static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                      static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh))
-        {
-            pass = false;
-        }
-        const u8 bad_magic[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-        if (ImageViewDecodeJpegToBgra(bad_magic, static_cast<u32>(sizeof(bad_magic)), 64u, 64u, s_jpeg_scratch,
-                                      static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                      static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh))
-        {
-            pass = false;
-        }
-        const u8 oversize_sof0[] = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0xFF,
-                                    0xFF, 0xFF, 0xFF, 0x01, 0x01, 0x11, 0x00};
-        if (ImageViewDecodeJpegToBgra(oversize_sof0, static_cast<u32>(sizeof(oversize_sof0)), 64u, 64u, s_jpeg_scratch,
-                                      static_cast<u32>(sizeof(s_jpeg_scratch)), px,
-                                      static_cast<u32>(sizeof(px) / sizeof(px[0])), &jw, &jh))
-        {
-            pass = false;
-        }
-
-        // Exercise live thumbnail kheap alloc + KFree cleanup path.
+        static_cast<void>(kJpegGray);
+        static_cast<void>(kJpegColor422);
+        static_cast<void>(kJpegProgressive);
         u32* saved_pixels = g_state.pixels;
         const u32 saved_dw = g_state.disp_w;
         const u32 saved_dh = g_state.disp_h;
@@ -1917,8 +1774,8 @@ void ImageViewSelfTest()
         if (AllocThumbnail(16u, 16u))
         {
             const bool disp_ok = ImageViewDecodeJpegToBgra(
-                kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)), 16u, 16u, s_jpeg_scratch,
-                static_cast<u32>(sizeof(s_jpeg_scratch)), g_state.pixels, 16u * 16u, &g_state.disp_w, &g_state.disp_h);
+                kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)), 16u, 16u, s_codec_scratch,
+                static_cast<u32>(sizeof(s_codec_scratch)), g_state.pixels, 16u * 16u, &g_state.disp_w, &g_state.disp_h);
             if (!disp_ok || g_state.disp_w != 16u || g_state.disp_h != 16u)
                 pass = false;
             FreePixels();
@@ -1934,121 +1791,6 @@ void ImageViewSelfTest()
         g_state.disp_h = saved_dh;
         g_state.alloc_w = saved_aw;
         g_state.alloc_h = saved_ah;
-    }
-
-    // PNG unification selftest exercising `kernel/web/png.h` through
-    // `ImageViewDecodePngToBgra`: palette + tRNS alpha-compositing over kBg,
-    // grayscale (4-bit & 8-bit), grayscale+alpha, 8x8 Adam7 interlaced twin
-    // equivalence, aspect-fit downscale, and hostile rejection (corrupt CRC,
-    // truncated payload, undersized arena).
-    {
-        // 2x2 Palette (colour-type 3) + tRNS:
-        //   (0,0)=red a=0x10, (1,0)=green a=0x80, (0,1)=blue a=0xFF, (1,1)=green a=0x80
-        static constexpr u8 kPng2x2PalTrns[] = {
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x03, 0x00, 0x00, 0x00, 0x45, 0x68, 0xFD,
-            0x16, 0x00, 0x00, 0x00, 0x09, 0x50, 0x4C, 0x54, 0x45, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
-            0x00, 0xFF, 0x2D, 0x4A, 0xCD, 0x8A, 0x00, 0x00, 0x00, 0x02, 0x74, 0x52, 0x4E, 0x53, 0x10, 0x80,
-            0xD1, 0xE9, 0x5C, 0x49, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x06,
-            0x00, 0xF9, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x0F, 0x00, 0x05, 0x18, 0x6A, 0x22,
-            0x49, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        };
-        // 4x1 Grayscale 4-bit (colour-type 0, bd=4): 0x00, 0x55, 0xAA, 0xFF
-        static constexpr u8 kPng4x1Gray4[] = {
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
-            0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x19, 0xA7, 0xBD, 0x10, 0x00,
-            0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x5D, 0x0F, 0x00, 0x00, 0xBC, 0x00,
-            0xB5, 0x11, 0xE5, 0xF5, 0x7B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        };
-        // 8x8 Grayscale non-interlaced vs 7-pass Adam7 interlaced twin.
-        static constexpr u8 kPng8x8GrayLin[] = {
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
-            0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0xE1, 0x64, 0xE1, 0x57, 0x00, 0x00, 0x00,
-            0x50, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x10, 0x50, 0x30, 0x70, 0x08, 0x48, 0x28, 0x60, 0x60,
-            0x12, 0x52, 0x32, 0x72, 0x0A, 0x4A, 0x2A, 0x62, 0x60, 0x11, 0x51, 0x31, 0x71, 0x09, 0x49, 0x29, 0x61, 0x60,
-            0x13, 0x53, 0x33, 0x73, 0x0B, 0x4B, 0x2B, 0x63, 0xE0, 0x90, 0xD0, 0xB0, 0xF0, 0x88, 0xC8, 0xA8, 0x60, 0xE0,
-            0x92, 0xD2, 0xB2, 0xF2, 0x8A, 0xCA, 0xAA, 0x62, 0xE0, 0x91, 0xD1, 0xB1, 0xF1, 0x89, 0xC9, 0xA9, 0x61, 0xE0,
-            0x93, 0xD3, 0xB3, 0xF3, 0x8B, 0xCB, 0xAB, 0x03, 0x00, 0x0A, 0xC6, 0x0F, 0xC1, 0x4F, 0x90, 0x62, 0x55, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        };
-        static constexpr u8 kPng8x8GrayAdam7[] = {
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
-            0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x08, 0x00, 0x00, 0x00, 0x01, 0x96, 0x63, 0xD1, 0xC1, 0x00, 0x00, 0x00,
-            0x57, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x60, 0x70, 0x60, 0xE0, 0xF0, 0x60, 0x50, 0x48, 0x60,
-            0xD0, 0xC8, 0x60, 0x60, 0x51, 0x71, 0x49, 0x61, 0xE0, 0xD1, 0xF1, 0xC9, 0x61, 0x10, 0x30, 0x08, 0x28, 0x60,
-            0x10, 0x31, 0x09, 0x29, 0x61, 0x90, 0xB0, 0x88, 0xA8, 0x60, 0x90, 0xB1, 0x89, 0xA9, 0x61, 0x60, 0x12, 0x52,
-            0x32, 0x72, 0x0A, 0x4A, 0x2A, 0x62, 0x60, 0x13, 0x53, 0x33, 0x73, 0x0B, 0x4B, 0x2B, 0x63, 0xE0, 0x92, 0xD2,
-            0xB2, 0xF2, 0x8A, 0xCA, 0xAA, 0x62, 0xE0, 0x93, 0xD3, 0xB3, 0xF3, 0x8B, 0xCB, 0xAB, 0x03, 0x00, 0x21, 0x7D,
-            0x0F, 0xC1, 0x2E, 0x23, 0x6A, 0x98, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        };
-
-        static u8 s_png_scratch[4096];
-        u32 px_a[64] = {};
-        u32 px_b[64] = {};
-        u32 pw = 0u;
-        u32 ph = 0u;
-
-        // Palette + tRNS composited over kBg.
-        if (!ImageViewDecodePngToBgra(kPng2x2PalTrns, static_cast<u32>(sizeof(kPng2x2PalTrns)), 32u, 32u, s_png_scratch,
-                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph, nullptr, nullptr,
-                                      kBg) ||
-            pw != 2u || ph != 2u || px_a[0] != ImageViewCompositeRgbaOverRgb(0xFFu, 0x00u, 0x00u, 0x10u, kBg) ||
-            px_a[1] != ImageViewCompositeRgbaOverRgb(0x00u, 0xFFu, 0x00u, 0x80u, kBg) || px_a[2] != 0x000000FFu)
-        {
-            pass = false;
-        }
-
-        // 4-bit grayscale scaling.
-        if (!ImageViewDecodePngToBgra(kPng4x1Gray4, static_cast<u32>(sizeof(kPng4x1Gray4)), 32u, 32u, s_png_scratch,
-                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph, nullptr, nullptr,
-                                      kBg) ||
-            pw != 4u || ph != 1u || px_a[0] != 0x00000000u || px_a[1] != 0x00555555u || px_a[2] != 0x00AAAAAAu ||
-            px_a[3] != 0x00FFFFFFu)
-        {
-            pass = false;
-        }
-
-        // 8x8 Adam7 interlaced twin must match linear pixel-for-pixel.
-        if (!ImageViewDecodePngToBgra(kPng8x8GrayLin, static_cast<u32>(sizeof(kPng8x8GrayLin)), 32u, 32u, s_png_scratch,
-                                      static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph) ||
-            pw != 8u || ph != 8u ||
-            !ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 32u, 32u,
-                                      s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_b, 64u, &pw, &ph) ||
-            pw != 8u || ph != 8u)
-        {
-            pass = false;
-        }
-        else
-        {
-            for (u32 i = 0u; i < 64u; ++i)
-            {
-                if (px_a[i] != px_b[i])
-                {
-                    pass = false;
-                    break;
-                }
-            }
-        }
-
-        // Aspect-fit downscale (8x8 -> 4x4).
-        if (!ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 4u, 4u,
-                                      s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph) ||
-            pw != 4u || ph != 4u)
-        {
-            pass = false;
-        }
-
-        // Hostile rejections: truncated payload + undersized scratch arena.
-        if (ImageViewDecodePngToBgra(kPng2x2PalTrns, static_cast<u32>(sizeof(kPng2x2PalTrns)) - 16u, 32u, 32u,
-                                     s_png_scratch, static_cast<u32>(sizeof(s_png_scratch)), px_a, 64u, &pw, &ph))
-        {
-            pass = false;
-        }
-        if (ImageViewDecodePngToBgra(kPng8x8GrayAdam7, static_cast<u32>(sizeof(kPng8x8GrayAdam7)), 32u, 32u,
-                                     s_png_scratch, 64u, px_a, 64u, &pw, &ph))
-        {
-            pass = false;
-        }
     }
 
     // Pass D: drive a synthetic click on the NEXT toolbar

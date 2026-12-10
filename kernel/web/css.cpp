@@ -542,6 +542,29 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
     {
         return false;
     }
+    // :is()/:where() — every holder needs at least one matching argument.
+    for (const SimpleSelector* grp = sel->isGroups; grp != nullptr; grp = grp->notNext)
+    {
+        bool anyMatched = false;
+        for (const SimpleSelector* alt = grp->anyOf; alt != nullptr; alt = alt->notNext)
+        {
+            if (b.steps == 0)
+            {
+                return false;
+            }
+            --b.steps;
+            if (MatchesCompound(alt, el, b, depth + 1) &&
+                MatchFrom(alt, el, nullptr, Combinator::Descendant, b, depth + 1))
+            {
+                anyMatched = true;
+                break;
+            }
+        }
+        if (!anyMatched)
+        {
+            return false;
+        }
+    }
     // :not(selector-list) — the element must NOT match any negated complex
     // selector in the list.
     for (const SimpleSelector* neg = sel->negations; neg != nullptr; neg = neg->notNext)
@@ -821,8 +844,8 @@ struct MatchEntry
     u64 key;
 };
 
-void CascadeInto(ComputedStyle& cs, const StyleSheet& sheet, const Node* el, const Declaration* inlineDecls,
-                 MatchEntry* scratch, u32 scratchCap)
+void CascadeInto(ComputedStyle& cs, const ComputedStyle& parent, const StyleSheet& sheet, const Node* el,
+                 const Declaration* inlineDecls, MatchEntry* scratch, u32 scratchCap)
 {
     u32 nMatched = 0;
     for (const Rule* r = sheet.rules; r != nullptr; r = r->next)
@@ -859,21 +882,33 @@ void CascadeInto(ComputedStyle& cs, const StyleSheet& sheet, const Node* el, con
     // Pass 1: normal declarations (UA -> Author -> Inline).
     for (u32 i = 0; i < nMatched; ++i)
     {
-        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/false);
+        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/false, &parent);
     }
     if (inlineDecls != nullptr)
     {
-        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/false);
+        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/false, &parent);
     }
 
-    // Pass 2: !important declarations (UA !important -> Author !important -> Inline !important).
-    for (u32 i = 0; i < nMatched; ++i)
+    // Pass 2: !important declarations. CSS Cascade 4 section 6.1 reverses the
+    // origin order for important declarations: author !important (sheet rules
+    // by specificity/order, then inline) is overridden by UA !important.
+    // `scratch` is sorted ascending with every UA rule before every author rule.
+    u32 firstAuthor = 0;
+    while (firstAuthor < nMatched && scratch[firstAuthor].rule->userAgent)
     {
-        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/true);
+        ++firstAuthor;
+    }
+    for (u32 i = firstAuthor; i < nMatched; ++i)
+    {
+        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/true, &parent);
     }
     if (inlineDecls != nullptr)
     {
-        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/true);
+        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/true, &parent);
+    }
+    for (u32 i = 0; i < firstAuthor; ++i)
+    {
+        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/true, &parent);
     }
 }
 
@@ -922,7 +957,7 @@ void StyleSubtree(const Node* root, const ComputedStyle& rootInitial, const Styl
         {
             inl = ParseInlineStyle(inlineStyle, static_cast<u32>(duetos::core::StrLen(inlineStyle)), arena);
         }
-        CascadeInto(cs, sheet, child, inl, scratch, scratchCap);
+        CascadeInto(cs, *parentStyle, sheet, child, inl, scratch, scratchCap);
 
         u32 slot = map.count;
         map.keys[slot] = child;

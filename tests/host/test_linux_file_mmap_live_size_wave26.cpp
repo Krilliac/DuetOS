@@ -1,0 +1,318 @@
+// Hosted ASan + UBSan tests for the page-cache backend callbacks of
+// kernel/subsystems/linux/linux_file_mmap.cpp (FileCtxRead / FileCtxWrite,
+// compiled verbatim via host_kernel_function against fake FAT32 / RamVol /
+// DuetFS backends). Review K2: a FAT32 mapping must read and write back the
+// bytes of the file as it is NOW -- grown by write(2) after the mmap,
+// truncated, or replaced -- never clamp to the size snapshotted at mmap,
+// and never touch clusters that no longer belong to the mapped file.
+
+#include "host_test_helper.h"
+
+#include "fs/duetfs/include/duetfs.h"
+#include "fs/fat32.h"
+#include "proc/process.h"
+
+#include <cstring>
+#include <vector>
+
+using namespace duetos;
+
+namespace
+{
+struct FakeFat
+{
+    fs::fat32::Volume vol{};
+    bool read_only = false;
+    // The on-disk file: chain head + live directory-entry size + bytes.
+    u32 first_cluster = 7;
+    u32 dir_size = 0;
+    bool path_exists = true;
+    // Slot identity of the file incarnation (Fat32EntryAtSlot); resolvable
+    // while `identity_live` (also after a rename / unlink-while-open).
+    u64 slot_pos = 0x1234;
+    u64 slot_gen = 7;
+    bool identity_live = true;
+    std::vector<u8> data;
+    u32 last_read_entry_size = 0;
+    u32 last_write_entry_size = 0;
+};
+FakeFat g_fat;
+
+struct FakeRamVol
+{
+    std::vector<u8> data;
+};
+FakeRamVol g_ramvol;
+} // namespace
+
+namespace duetos::fs::fat32
+{
+const Volume* Fat32Volume(u32 index)
+{
+    return index == 0 ? &g_fat.vol : nullptr;
+}
+bool Fat32VolumeIsReadOnly(const Volume*)
+{
+    return g_fat.read_only;
+}
+bool Fat32LookupPath(const Volume*, const char*, DirEntry* out)
+{
+    if (!g_fat.path_exists)
+        return false;
+    *out = DirEntry{};
+    out->first_cluster = g_fat.first_cluster;
+    out->size_bytes = g_fat.dir_size;
+    return true;
+}
+bool Fat32EntryAtSlot(const Volume*, u64 slot_pos, u64 slot_gen, DirEntry* out)
+{
+    if (!g_fat.identity_live || slot_pos != g_fat.slot_pos || slot_gen != g_fat.slot_gen)
+        return false;
+    *out = DirEntry{};
+    out->first_cluster = g_fat.first_cluster;
+    out->size_bytes = g_fat.dir_size;
+    out->slot_pos = slot_pos;
+    out->slot_gen = slot_gen;
+    return true;
+}
+i64 Fat32ReadAt(const Volume*, const DirEntry* e, u64 offset, void* out, u64 len)
+{
+    g_fat.last_read_entry_size = e->size_bytes;
+    if (e->first_cluster != g_fat.first_cluster)
+        return -1;
+    if (offset >= e->size_bytes)
+        return 0;
+    const u64 n = (e->size_bytes - offset < len) ? (e->size_bytes - offset) : len;
+    std::memcpy(out, g_fat.data.data() + offset, n);
+    return static_cast<i64>(n);
+}
+i64 Fat32WriteInPlace(const Volume*, const DirEntry* e, u64 offset, const void* buf, u64 len)
+{
+    g_fat.last_write_entry_size = e->size_bytes;
+    if (e->first_cluster != g_fat.first_cluster || offset + len > e->size_bytes)
+        return -1;
+    std::memcpy(g_fat.data.data() + offset, buf, len);
+    return static_cast<i64>(len);
+}
+} // namespace duetos::fs::fat32
+
+namespace duetos::fs::duetfs
+{
+extern "C" u32 duetfs_write_at(const Device*, u32, u32, const void*, usize, usize* out_written)
+{
+    if (out_written != nullptr)
+        *out_written = 0;
+    return 1; // not kStatusOk: DuetFS writes are not exercised here
+}
+// Node generation of a DuetFS node id (fs/duetfs.h); every node is at its
+// first incarnation here.
+u64 DuetFsNodeGeneration(u32, u32)
+{
+    return 0;
+}
+} // namespace duetos::fs::duetfs
+
+namespace duetos::fs
+{
+i64 RamVolWrite(const char*, u64 offset, const void* buf, u64 len)
+{
+    if (g_ramvol.data.size() < offset + len)
+        g_ramvol.data.resize(offset + len);
+    std::memcpy(g_ramvol.data.data() + offset, buf, len);
+    return static_cast<i64>(len);
+}
+namespace routing
+{
+bool IsKernelPrivateRamVolPathFake(const char*)
+{
+    return false;
+}
+} // namespace routing
+} // namespace duetos::fs
+
+namespace duetos::subsystems::linux::internal
+{
+
+constexpr i64 kEIO = -5;
+constexpr i64 kEACCES = -13;
+constexpr i64 kEROFS = -30;
+
+i64 LinuxReadRegularVfsBytes(core::Process*, const core::Process::LinuxFd&, u64, void*, u64)
+{
+    return 0;
+}
+
+namespace
+{
+// `fs::` as seen by the extracted callbacks: the real fs namespace, with the
+// RamVol private-path probe (an inline in fs/file_route.h the fixture does
+// not include) redirected to the fake above.
+namespace fs
+{
+using namespace ::duetos::fs;
+namespace routing
+{
+inline bool IsKernelPrivateRamVolPath(const char* p)
+{
+    return ::duetos::fs::routing::IsKernelPrivateRamVolPathFake(p);
+}
+} // namespace routing
+namespace fat32 = ::duetos::fs::fat32;
+namespace duetfs = ::duetos::fs::duetfs;
+} // namespace fs
+
+struct FileCtx
+{
+    core::Process::LinuxFd snap;
+};
+
+bool DuetFsDevice(const core::Process::LinuxFd&, ::duetos::fs::duetfs::Device*)
+{
+    return false;
+}
+
+#include "lfm_live_fat32_entry.inc"
+#include "lfm_file_ctx_read.inc"
+#include "lfm_file_ctx_write.inc"
+
+} // namespace
+
+} // namespace duetos::subsystems::linux::internal
+
+namespace
+{
+
+using duetos::subsystems::linux::internal::FileCtx;
+using duetos::subsystems::linux::internal::FileCtxRead;
+using duetos::subsystems::linux::internal::FileCtxWrite;
+
+// Adaptive calls: the callbacks gained the cache's live file size.
+template <typename C> i64 Read(C* ctx, u64 off, void* dst, u64 len, u64 live)
+{
+    if constexpr (requires { FileCtxRead(ctx, off, dst, len, live); })
+        return FileCtxRead(ctx, off, dst, len, live);
+    else
+        return FileCtxRead(ctx, off, dst, len);
+}
+
+template <typename C> i64 Write(C* ctx, u64 off, const void* src, u64 len, u64 live)
+{
+    if constexpr (requires { FileCtxWrite(ctx, off, src, len, live); })
+        return FileCtxWrite(ctx, off, src, len, live);
+    else
+        return FileCtxWrite(ctx, off, src, len);
+}
+
+FileCtx MakeFatCtx(u32 mmap_time_size)
+{
+    FileCtx ctx{};
+    ctx.snap.vfs_backing = core::Process::kLinuxFdBackingFat32;
+    ctx.snap.vfs_volume = 0;
+    ctx.snap.first_cluster = g_fat.first_cluster;
+    ctx.snap.size = mmap_time_size;
+    std::strncpy(ctx.snap.path, "SUB/FILE.BIN", sizeof(ctx.snap.path) - 1);
+    return ctx;
+}
+
+void TestFat32ReadSeesGrowthAfterMmap()
+{
+    g_fat = FakeFat{};
+    g_fat.data.assign(8192, 0x44);
+    g_fat.dir_size = 4096;
+    FileCtx ctx = MakeFatCtx(4096); // mmap time: one page
+    // write(2) grew the file to two pages since.
+    g_fat.dir_size = 8192;
+    u8 page[4096] = {};
+    const i64 got = Read(&ctx, 4096, page, 4096, 8192);
+    EXPECT_EQ(got, 4096);
+    EXPECT_EQ(page[0], 0x44u);
+    EXPECT_EQ(page[4095], 0x44u);
+}
+
+void TestFat32WritebackPastMmapSize()
+{
+    g_fat = FakeFat{};
+    g_fat.data.assign(8192, 0x00);
+    g_fat.dir_size = 4096;
+    FileCtx ctx = MakeFatCtx(4096);
+    g_fat.dir_size = 8192; // grown by write(2)
+    u8 page[4096];
+    std::memset(page, 0x77, sizeof(page));
+    EXPECT_EQ(Write(&ctx, 4096, page, 4096, 8192), 4096);
+    EXPECT_EQ(g_fat.data[4096], 0x77u);
+    EXPECT_EQ(g_fat.data[8191], 0x77u);
+}
+
+void TestFat32TruncatedOrReplacedFileIsNotTouched()
+{
+    g_fat = FakeFat{};
+    g_fat.data.assign(8192, 0x55);
+    g_fat.dir_size = 8192;
+    FileCtx ctx = MakeFatCtx(8192);
+    // Truncated to 100 bytes since the mmap: a stale dirty page must not
+    // write past the live end.
+    g_fat.dir_size = 100;
+    u8 page[4096];
+    std::memset(page, 0x66, sizeof(page));
+    const i64 wrote = Write(&ctx, 0, page, 4096, 8192);
+    EXPECT_EQ(wrote, 100);
+    EXPECT_EQ(g_fat.data[100], 0x55u);
+    // Re-created under the same path with another cluster chain (O_TRUNC /
+    // delete + create): the old mapping must not read or write it.
+    g_fat.dir_size = 8192;
+    g_fat.first_cluster = 99;
+    u8 rd[4096];
+    std::memset(rd, 0xEE, sizeof(rd));
+    EXPECT_EQ(Read(&ctx, 0, rd, 4096, 8192), 0);
+    EXPECT_TRUE(Write(&ctx, 0, page, 4096, 8192) < 0);
+}
+
+// Review cycle 3 F2: a mapping keyed by the file's slot identity keeps
+// reading / writing the file after it was renamed away from (or unlinked
+// at) its mmap-time path, and fails closed once the incarnation is gone.
+void TestFat32MappingFollowsFileByIdentity()
+{
+    g_fat = FakeFat{};
+    g_fat.data.assign(4096, 0x3C);
+    g_fat.dir_size = 4096;
+    FileCtx ctx = MakeFatCtx(4096);
+    ctx.snap.vfs_object = g_fat.slot_pos;
+    ctx.snap.vfs_generation = g_fat.slot_gen;
+    g_fat.path_exists = false; // renamed / unlinked while mapped
+    u8 page[4096] = {};
+    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), 4096);
+    EXPECT_EQ(page[0], 0x3Cu);
+    u8 dirty[4096];
+    std::memset(dirty, 0x5A, sizeof(dirty));
+    EXPECT_EQ(Write(&ctx, 0, dirty, 4096, 4096), 4096);
+    EXPECT_EQ(g_fat.data[4095], 0x5Au);
+    g_fat.identity_live = false; // last holder gone, chain freed
+    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), 0);
+    EXPECT_TRUE(Write(&ctx, 0, dirty, 4096, 4096) < 0);
+}
+
+void TestRamVolWritebackNeverRegrowsTruncatedFile()
+{
+    g_ramvol = FakeRamVol{};
+    FileCtx ctx{};
+    ctx.snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    std::strncpy(ctx.snap.path, "/tmp/x", sizeof(ctx.snap.path) - 1);
+    u8 page[4096];
+    std::memset(page, 0x12, sizeof(page));
+    // The cache's live size is 10 bytes (truncated after the page dirtied).
+    const i64 wrote = Write(&ctx, 0, page, 4096, 10);
+    EXPECT_EQ(wrote, 10);
+    EXPECT_EQ(g_ramvol.data.size(), 10u);
+}
+
+} // namespace
+
+int main()
+{
+    TestFat32ReadSeesGrowthAfterMmap();
+    TestFat32WritebackPastMmapSize();
+    TestFat32TruncatedOrReplacedFileIsNotTouched();
+    TestRamVolWritebackNeverRegrowsTruncatedFile();
+    TestFat32MappingFollowsFileByIdentity();
+    return duetos_host_test::finish_main("linux_file_mmap_live_size_wave26");
+}

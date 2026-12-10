@@ -70,10 +70,14 @@
  *     itself. Poll mode loses nothing — without an IRQ there is
  *     no wakeup to parallelise around.
  *
- * GAP: config-change interrupts are not consumed (the device's
- * MSI-X config vector stays parked at NO_VECTOR), so a runtime
- * capacity resize goes unnoticed — revisit if a hot-resize
- * workload appears. A request that times out abandons its slot;
+ * Config change (virtio 1.0 §5.2.6 capacity resize): when the queue
+ * MSI-X bind succeeds, MSI-X table entry 1 is bound to
+ * VirtioBlkConfigIrqHandler and routed via common_cfg msix_config
+ * (VirtioBindConfigMsix). The ISR re-reads `capacity` under the
+ * config_generation protocol and publishes a grow/shrink through
+ * BlockDeviceUpdateCapacity (IRQ-safe). GAP: polling mode (no MSI-X)
+ * and devices whose MSI-X table has a single entry still miss runtime
+ * resizes. A request that times out abandons its slot;
  * the slot is quarantined until the device's late completion
  * arrives (ClaimSlot then reclaims it) so a stalled device
  * degrades capacity instead of corrupting a successor request.
@@ -226,7 +230,7 @@ struct DeviceState
     u8 irq_vector;        // bound MSI-X IDT vector; 0 = polling mode
     u8 num_slots;         // usable slots: min(kBlkSlots, queue_size / 3)
     bool irq_path_logged; // one-shot "irq-completion path active" sentinel
-    u8 _pad[1];
+    u8 config_vector;     // bound config-change MSI-X IDT vector; 0 = none
 
     VirtioPciLayout layout;
     VirtioQueue q;
@@ -248,6 +252,10 @@ struct DeviceState
     // Completions recovered by WaitForSlot's chunk-wakeup sweep when an
     // MSI-X interrupt edge was coalesced or missed under KVM/SMP load.
     u64 chunk_recoveries;
+    // Config-change interrupts seen / capacity resizes published to the
+    // block layer (relaxed atomics, written by the config ISR).
+    u64 config_changes;
+    u64 capacity_updates;
 
     ReqSlot slots[kBlkSlots];
 
@@ -317,6 +325,33 @@ u32 DrainCompletedSlots(DeviceState* dev, bool from_irq)
 void VirtioBlkIrqHandler()
 {
     (void)DrainCompletedSlots(&g_blk, /*from_irq=*/true);
+}
+
+// Config-change MSI-X handler (virtio 1.0 §5.2.6). IRQ context, same
+// rules as VirtioBlkIrqHandler (no EOI, no logging). Work: a bounded
+// generation-checked MMIO re-read of `capacity` plus the IRQ-safe block
+// registry update. A device that has not finished registering
+// (block_handle still invalid) or is being detached is ignored.
+void VirtioBlkConfigIrqHandler()
+{
+    if (!__atomic_load_n(&g_blk.up, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_fetch_add(&g_blk.config_changes, 1u, __ATOMIC_RELAXED);
+    const u32 handle = __atomic_load_n(&g_blk.block_handle, __ATOMIC_ACQUIRE);
+    if (handle == duetos::drivers::storage::kBlockHandleInvalid)
+        return;
+    u64 reread = 0;
+    if (!VirtioReadDeviceCfg64(&g_blk.layout, /*offset=*/0u, &reread))
+        return;
+    const u64 registered = __atomic_load_n(&g_blk.sector_count, __ATOMIC_ACQUIRE);
+    const auto change = virtio_irq_contract::EvaluateCapacityChange(registered, reread);
+    if (change != virtio_irq_contract::CapacityChange::Grew && change != virtio_irq_contract::CapacityChange::Shrank)
+        return;
+    if (duetos::drivers::storage::BlockDeviceUpdateCapacity(handle, reread))
+    {
+        __atomic_store_n(&g_blk.sector_count, reread, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_blk.capacity_updates, 1u, __ATOMIC_RELAXED);
+    }
 }
 
 // Claim a free request slot, blocking (bounded) when all are in
@@ -697,6 +732,11 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
         duetos::arch::IrqInstall(g_blk.irq_vector, nullptr);
         g_blk.irq_vector = 0u;
     }
+    if (g_blk.config_vector != 0u)
+    {
+        duetos::arch::IrqInstall(g_blk.config_vector, nullptr);
+        g_blk.config_vector = 0u;
+    }
     duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);
     duetos::sched::WaitQueueWakeAll(&g_blk.slot_free_wait);
 
@@ -805,11 +845,22 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     // the driver works either way, IRQ mode just stops burning the
     // CPU and unlocks real request parallelism.
     VirtioQueue* const queues[1] = {&g_blk.q};
+    // The config ISR must not touch a stale handle before registration.
+    __atomic_store_n(&g_blk.block_handle, duetos::drivers::storage::kBlockHandleInvalid, __ATOMIC_RELEASE);
     const u8 irq_vector = VirtioBindQueuesMsix(&layout, queues, 1, VirtioBlkIrqHandler);
+    u8 config_vector = 0;
     if (irq_vector != 0)
     {
         KLOG_INFO_V("drivers/virtio/blk", "MSI-X bound; IRQ-driven completion armed, vector",
                     static_cast<u64>(irq_vector));
+        // Config-change vector on entry 1; routed after the queues
+        // because VirtioQueueMsixVectorSet re-parks msix_config.
+        config_vector = VirtioBindConfigMsix(&layout, virtio_irq_contract::kConfigMsixEntry, VirtioBlkConfigIrqHandler);
+        if (config_vector != 0)
+            KLOG_INFO_V("drivers/virtio/blk", "config-change MSI-X armed (capacity resize), vector",
+                        static_cast<u64>(config_vector));
+        else
+            KLOG_INFO("drivers/virtio/blk", "config-change MSI-X unavailable; runtime resize not observed");
     }
     else
     {
@@ -840,6 +891,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     g_blk.read_only = ((want & kBlkFeatureRo) != 0);
     g_blk.discard = ((want & kBlkFeatureDiscard) != 0);
     g_blk.irq_vector = irq_vector;
+    g_blk.config_vector = config_vector;
     g_blk.num_slots = num_slots;
     __atomic_store_n(&g_blk.attached, true, __ATOMIC_RELEASE);
     __atomic_store_n(&g_blk.up, true, __ATOMIC_RELEASE);
@@ -858,7 +910,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
         __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
         return false;
     }
-    g_blk.block_handle = h;
+    __atomic_store_n(&g_blk.block_handle, h, __ATOMIC_RELEASE);
 
     KLOG_INFO_2V("drivers/virtio/blk", "attached as block device", "sectors", capacity, "sector-size",
                  static_cast<u64>(sector_size));

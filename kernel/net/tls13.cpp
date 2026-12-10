@@ -944,6 +944,15 @@ u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8
                             u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
                             const Transcript* prefix_transcript, u8* dst, u32 cap)
 {
+    return Tls13BuildClientHelloOpts(client_random, session_id, session_id_len, x25519_public, hostname, cookie,
+                                     cookie_len, ticket, ticket_age_ms, prefix_transcript, false, dst, cap);
+}
+
+u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname, const u8* cookie,
+                              u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
+                              const Transcript* prefix_transcript, bool offer_status_request, u8* dst, u32 cap)
+{
     if (client_random == nullptr || x25519_public == nullptr || dst == nullptr)
         return 0;
     if (session_id_len != 0 && (session_id == nullptr || session_id_len > kTls13MaxSessionIdBytes))
@@ -1031,6 +1040,19 @@ u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8
         w.U16(static_cast<u16>(2u + cookie_len));
         w.U16(cookie_len);
         w.Bytes(cookie, cookie_len);
+    }
+
+    if (offer_status_request)
+    {
+        // RFC 6066 sec. 8 status_request (0x0005): ocsp(1), empty responder_id_list,
+        // empty request_extensions. Shared by the TLS 1.3 (CertificateEntry
+        // staple, RFC 8446 sec. 4.4.2.1) and TLS 1.2 (CertificateStatus) paths.
+        // Placed before pre_shared_key, which MUST stay last.
+        w.U16(0x0005);
+        w.U16(5);
+        w.U8(1);
+        w.U16(0);
+        w.U16(0);
     }
 
     constexpr u32 kBindersWireBytes = 2u + 1u + kTls13HashBytes;
@@ -1172,7 +1194,7 @@ u32 Tls13BuildClientHello0Rtt(const u8 client_random[kClientRandomBytes], const 
     }
     if (offer_status_request)
     {
-        // RFC 6066 §8 status_request (0x0005): ocsp(1), empty responder_id_list, empty request_extensions.
+        // RFC 6066 sec. 8 status_request (0x0005): ocsp(1), empty responder_id_list, empty request_extensions.
         w.U16(kExtStatusRequest);
         w.U16(5);
         w.U8(1);
@@ -1687,10 +1709,12 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         u8 pub[kTls13X25519Bytes];
         crypto::X25519Base(pub, c->x25519_private);
         const Tls13ResumptionTicket* psk_ptr = c->psk_offered ? &c->psk_ticket : nullptr;
-        const u32 ch2_len =
-            Tls13BuildClientHelloEx(c->client_random, c->session_id, c->session_id_len, pub, c->hostname,
-                                    c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr, c->hrr_cookie_len, psk_ptr,
-                                    c->psk_ticket_age_ms, &c->transcript, out + off + 5, cap - off - 5);
+        // RFC 8446 sec. 4.1.2: ClientHello2 repeats ClientHello1's extensions, so
+        // a status_request offered in CH1 is offered again here.
+        const u32 ch2_len = Tls13BuildClientHelloOpts(c->client_random, c->session_id, c->session_id_len, pub,
+                                                      c->hostname, c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr,
+                                                      c->hrr_cookie_len, psk_ptr, c->psk_ticket_age_ms, &c->transcript,
+                                                      c->status_request_offered, out + off + 5, cap - off - 5);
         Wipe(pub, sizeof(pub));
         if (ch2_len == 0 || ch2_len > kTls13MaxPlaintext)
         {
@@ -2248,12 +2272,21 @@ u32 Tls13ClientStartWithPsk(Tls13Client* c, const u8 client_random[kClientRandom
                             const Tls13ResumptionTicket* ticket, u32 ticket_age_ms, Tls13CertVerifyFn verify,
                             void* verify_ctx, u8* ch_msg, u32 cap)
 {
+    return Tls13ClientStartWithOptions(c, client_random, session_id, session_id_len, x25519_private, hostname, ticket,
+                                       ticket_age_ms, false, verify, verify_ctx, ch_msg, cap);
+}
+
+u32 Tls13ClientStartWithOptions(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
+                                u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
+                                const Tls13ResumptionTicket* ticket, u32 ticket_age_ms, bool offer_status_request,
+                                Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg, u32 cap)
+{
     if (c == nullptr || x25519_private == nullptr || ch_msg == nullptr)
         return 0;
     u8 pub[kTls13X25519Bytes];
     crypto::X25519Base(pub, x25519_private);
-    const u32 n = Tls13BuildClientHelloEx(client_random, session_id, session_id_len, pub, hostname, nullptr, 0, ticket,
-                                          ticket_age_ms, nullptr, ch_msg, cap);
+    const u32 n = Tls13BuildClientHelloOpts(client_random, session_id, session_id_len, pub, hostname, nullptr, 0,
+                                            ticket, ticket_age_ms, nullptr, offer_status_request, ch_msg, cap);
     Wipe(pub, sizeof(pub));
     if (n == 0)
         return 0;

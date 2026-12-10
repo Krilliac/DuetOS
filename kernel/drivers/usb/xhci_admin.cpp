@@ -70,6 +70,25 @@ u32 XhciEnumerateDevices(u8* out, u32 max)
     return n;
 }
 
+u8 XhciSlotSpeed(u8 slot_id)
+{
+    if (slot_id == 0)
+        return 0;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const DeviceState& d = g_devices[i];
+        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
+            continue;
+        return d.speed;
+    }
+    return 0;
+}
+
+u32 XhciIntervalFromBInterval(u8 speed, u8 bInterval)
+{
+    return HidXhciInterval(speed, bInterval);
+}
+
 u32 XhciCount()
 {
     return g_controller_count;

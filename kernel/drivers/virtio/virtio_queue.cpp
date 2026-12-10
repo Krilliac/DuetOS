@@ -26,6 +26,7 @@ constexpr u64 kCcQueueDesc = 0x20;
 constexpr u64 kCcQueueDriver = 0x28;
 constexpr u64 kCcQueueDevice = 0x30;
 constexpr u64 kCcDeviceStatus = 0x14;
+constexpr u64 kCcConfigGeneration = 0x15; // u8, bumped by the device on every config change
 
 // 64-bit writes must split into two 32-bit stores (virtio 1.0
 // §4.1.3.1; the common_cfg is 4-byte aligned, not 8-byte).
@@ -162,10 +163,9 @@ bool VirtioQueueMsixVectorSet(VirtioPciLayout* L, VirtioQueue* q, u16 msix_entry
     // Must run after VirtioQueueSetup and BEFORE VirtioMarkDriverOk
     // so the device latches the route before any I/O is possible.
     //
-    // The config-change vector is explicitly parked at NO_VECTOR:
-    // no DuetOS virtio driver consumes config-change interrupts
-    // yet, and parking it (the reset default, restated) keeps that
-    // contract visible here rather than implicit.
+    // The config-change vector is parked at NO_VECTOR here (the
+    // reset default, restated); a driver that consumes config-change
+    // interrupts routes it afterwards with VirtioBindConfigMsix.
     Write16(L->common_cfg, kCcMsixConfig, kVirtioMsiNoVector);
     Write16(L->common_cfg, kCcQueueSelect, q->queue_index);
     Write16(L->common_cfg, kCcQueueMsixVector, msix_entry);
@@ -210,6 +210,67 @@ u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queu
     if (decision.release_idt_vector)
         duetos::arch::IrqInstall(bound_vec, nullptr);
     return decision.active_vector;
+}
+
+bool VirtioConfigMsixVectorSet(VirtioPciLayout* L, u16 msix_entry)
+{
+    if (L == nullptr || L->common_cfg == nullptr)
+        return false;
+    Write16(L->common_cfg, kCcMsixConfig, msix_entry);
+    const u16 readback = Read16(L->common_cfg, kCcMsixConfig);
+    if (msix_entry == kVirtioMsiNoVector)
+        return readback == kVirtioMsiNoVector;
+    return readback == msix_entry;
+}
+
+u8 VirtioBindConfigMsix(VirtioPciLayout* L, u16 msix_entry, void (*handler)())
+{
+    if (L == nullptr || !L->present || L->common_cfg == nullptr || handler == nullptr ||
+        msix_entry == kVirtioMsiNoVector)
+        return 0;
+    auto bind = pci::PciMsixBindSimple(L->addr, msix_entry, handler, /*out_route=*/nullptr);
+    if (!bind.has_value())
+        return 0;
+    const u8 vec = bind.value();
+    if (!VirtioConfigMsixVectorSet(L, msix_entry))
+    {
+        (void)VirtioConfigMsixVectorSet(L, kVirtioMsiNoVector);
+        duetos::arch::IrqInstall(vec, nullptr);
+        return 0;
+    }
+    return vec;
+}
+
+namespace
+{
+struct DeviceCfgCtx
+{
+    volatile u8* common_cfg;
+    volatile u8* device_cfg;
+};
+
+u8 DeviceCfgGeneration(void* raw)
+{
+    const auto* c = static_cast<const DeviceCfgCtx*>(raw);
+    return *reinterpret_cast<volatile u8*>(c->common_cfg + kCcConfigGeneration);
+}
+
+u32 DeviceCfgRead32(void* raw, u32 offset)
+{
+    const auto* c = static_cast<const DeviceCfgCtx*>(raw);
+    return *reinterpret_cast<volatile u32*>(c->device_cfg + offset);
+}
+} // namespace
+
+bool VirtioReadDeviceCfg64(const VirtioPciLayout* L, u32 offset, u64* out)
+{
+    if (L == nullptr || L->common_cfg == nullptr || L->device_cfg == nullptr || out == nullptr || (offset & 3u) != 0u ||
+        L->device_cfg_length < 8u || offset > L->device_cfg_length - 8u)
+        return false;
+    DeviceCfgCtx ctx{L->common_cfg, L->device_cfg};
+    const virtio_irq_contract::ConfigReadOps ops{&DeviceCfgGeneration, &DeviceCfgRead32, &ctx};
+    return virtio_irq_contract::ReadConfigU64Stable(ops, offset, virtio_irq_contract::kConfigGenerationMaxAttempts,
+                                                    out);
 }
 
 void VirtioMarkDriverOk(VirtioPciLayout* L)

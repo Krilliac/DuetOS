@@ -20,6 +20,7 @@
 
 #include "acpi/acpi.h"
 #include "acpi/acpi_fadt_resolve.h"
+#include "acpi/acpi_notify.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
@@ -688,8 +689,106 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st);
 bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& st, const u8* caller, u32 caller_len,
                   u32& pos, AmlValue& out);
 
-// A store destination. NullName / unsupported → kDiscard (store is a
-// no-op, evaluation continues — documented GAP for store-to-Name).
+// Mutable overlay for Name objects. The parsed namespace is read-only AML,
+// so `Store(value, NameObject)` is recorded here, keyed by the canonical
+// absolute path, and consulted ahead of the static initializer on every Name
+// read. Only Integer values are held (composite values live in a per-call
+// arena that dies with the evaluation). Bounded: when the table is full the
+// store is dropped with a one-shot-per-event warning and the Name keeps its
+// previous value.
+constexpr u32 kNameOverlayCap = 32u;
+struct NameOverlaySlot
+{
+    char path[64];
+    u64 value;
+    bool used;
+};
+constinit NameOverlaySlot g_name_overlay[kNameOverlayCap] = {};
+constinit volatile u32 g_name_overlay_lock = 0u;
+constinit u32 g_name_overlay_dropped = 0u;
+
+class NameOverlayGuard
+{
+  public:
+    NameOverlayGuard()
+#if !defined(DUETOS_HOST_TEST)
+        : m_critical()
+#endif
+    {
+        while (__atomic_exchange_n(&g_name_overlay_lock, 1u, __ATOMIC_ACQUIRE) != 0u)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            asm volatile("pause" ::: "memory");
+#endif
+        }
+    }
+    ~NameOverlayGuard() { __atomic_store_n(&g_name_overlay_lock, 0u, __ATOMIC_RELEASE); }
+    NameOverlayGuard(const NameOverlayGuard&) = delete;
+    NameOverlayGuard& operator=(const NameOverlayGuard&) = delete;
+
+  private:
+#if !defined(DUETOS_HOST_TEST)
+    cpu::CriticalGuard m_critical;
+#endif
+};
+
+bool NameOverlayPathEq(const char* a, const char* b)
+{
+    u32 i = 0;
+    for (; i < 64u; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+        if (a[i] == '\0')
+            return true;
+    }
+    return true;
+}
+
+bool NameOverlayGet(const char* path, u64& out)
+{
+    NameOverlayGuard g;
+    for (u32 i = 0; i < kNameOverlayCap; ++i)
+    {
+        if (g_name_overlay[i].used && NameOverlayPathEq(g_name_overlay[i].path, path))
+        {
+            out = g_name_overlay[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns false when the table is full (store dropped).
+bool NameOverlaySet(const char* path, u64 value)
+{
+    NameOverlayGuard g;
+    NameOverlaySlot* free_slot = nullptr;
+    for (u32 i = 0; i < kNameOverlayCap; ++i)
+    {
+        NameOverlaySlot& sl = g_name_overlay[i];
+        if (sl.used && NameOverlayPathEq(sl.path, path))
+        {
+            sl.value = value;
+            return true;
+        }
+        if (!sl.used && free_slot == nullptr)
+            free_slot = &sl;
+    }
+    if (free_slot == nullptr)
+    {
+        ++g_name_overlay_dropped;
+        return false;
+    }
+    StrCopy(free_slot->path, path, sizeof(free_slot->path));
+    free_slot->value = value;
+    free_slot->used = true;
+    return true;
+}
+
+// A store destination. NullName / unsupported -> Discard (store is a
+// no-op, evaluation continues). A Name object is written to the overlay
+// above (Integer values only; other value types are dropped).
 struct Target
 {
     enum class Kind : u8
@@ -697,10 +796,12 @@ struct Target
         Discard,
         Local,
         Arg,
-        Field
+        Field,
+        Name
     } kind = Kind::Discard;
     u8 index = 0;
     const AmlFieldInfo* field = nullptr;
+    char name_path[64] = {};
 };
 
 bool ReadTarget(const u8* p, u32 len, u32& pos, EvalState& st, Target& tgt)
@@ -746,10 +847,16 @@ bool ReadTarget(const u8* p, u32 len, u32& pos, EvalState& st, Target& tgt)
             tgt.field = fi;
             return true;
         }
+        if (const AmlNamespaceEntry* ne = AmlNamespaceFind(abs); ne != nullptr && ne->kind == AmlObjectKind::Name)
+        {
+            tgt.kind = Target::Kind::Name;
+            StrCopy(tgt.name_path, abs, sizeof(tgt.name_path));
+            return true;
+        }
         if (nr.root || nr.caret || StrLen(abs) <= 1)
             break;
     }
-    tgt.kind = Target::Kind::Discard; // store-to-Name: accept + drop (GAP)
+    tgt.kind = Target::Kind::Discard; // unresolved / Method / device: accept + drop
     return true;
 }
 
@@ -772,6 +879,13 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
         break;
     case Target::Kind::Field:
         FieldWrite(tgt.field, AsInteger(v), &st.arena, st.region_eval_depth);
+        break;
+    case Target::Kind::Name:
+        if (v.type == AmlType::Integer || v.type == AmlType::Buffer)
+        {
+            if (!NameOverlaySet(tgt.name_path, AsInteger(v)))
+                KLOG_WARN("acpi/aml", "Store to Name dropped: Name overlay table full");
+        }
         break;
     case Target::Kind::Discard:
     default:
@@ -803,6 +917,12 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
                 return InvokeMethod(abs, e, st, p, len, pos, out);
             // Name: decode its value via a one-shot mini-eval of the
             // DataRefObject sitting at the recorded aml_offset.
+            u64 overlaid = 0;
+            if (NameOverlayGet(abs, overlaid))
+            {
+                out = AmlValue::Int(overlaid);
+                return true;
+            }
             const u8* body = nullptr;
             u32 blen = 0;
             u8 dummy = 0;
@@ -823,6 +943,29 @@ bool ResolveNameValue(const NameRef& nr, EvalState& st, const u8* p, u32 len, u3
     }
     out = AmlValue{}; // unresolved → Uninit (caller decides)
     return true;
+}
+
+// Resolve a Notify() SuperName to the canonical path of an existing
+// namespace object (any kind: Device, ThermalZone, Processor, ...), using
+// the same upward scope search as ResolveNameValue. Never evaluates the
+// object (a Method name must not be invoked by Notify). False when the
+// name resolves to nothing.
+bool ResolveNotifyTarget(const NameRef& nr, const EvalState& st, char* out, u32 cap)
+{
+    char abs[64];
+    for (u32 trim = 0;; ++trim)
+    {
+        if (!ResolveAbsolute(st.scope, nr, trim, abs, sizeof(abs)))
+            break;
+        if (AmlNamespaceFind(abs) != nullptr)
+        {
+            StrCopy(out, abs, cap);
+            return true;
+        }
+        if (nr.root || nr.caret || StrLen(abs) <= 1)
+            break;
+    }
+    return false;
 }
 
 bool ReadIntArg(const u8* p, u32 len, u32& pos, EvalState& st, u64& v)
@@ -1469,10 +1612,35 @@ bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
         if (op == 0x86) // Notify(Object, Value)
         {
             ++pos;
-            AmlValue o, v;
-            EvalTermArg(p, len, pos, st, o);
-            EvalTermArg(p, len, pos, st, v);
-            continue; // v0: no Notify sink wired (GAP — EC slice adds one)
+            // NotifyObject is a SuperName. A NameString is resolved to its
+            // canonical path without evaluating it; Local/Arg/RefOf object
+            // references are not modelled by this interpreter, so they are
+            // parsed (to keep `pos` in sync) and the notify is dropped.
+            char target[kAcpiNotifyPathCap] = {};
+            bool have_target = false;
+            if (pos < len && IsNameStart(p[pos]))
+            {
+                NameRef nr;
+                u32 c = 0;
+                if (!ReadNameRef(p + pos, len - pos, &nr, &c))
+                    return false;
+                pos += c;
+                have_target = ResolveNotifyTarget(nr, st, target, sizeof(target));
+            }
+            else
+            {
+                AmlValue o;
+                if (!EvalTermArg(p, len, pos, st, o))
+                    return false;
+            }
+            u64 value = 0;
+            if (!ReadIntArg(p, len, pos, st, value))
+                return false;
+            // Bounded, lock-free enqueue; delivery happens later in process
+            // context (AcpiNotifyDrain), never re-entering the caller's locks.
+            if (have_target)
+                (void)AcpiNotifyEnqueue(target, static_cast<u32>(value & 0xFFFFFFFFu));
+            continue;
         }
 
         // Otherwise it's an expression-statement (Store, method call,
@@ -1622,6 +1790,12 @@ bool AmlEvaluateComputedRegionBounds(const u8* expr_bytes, u32 expr_len, const c
     }
     if (e->kind == AmlObjectKind::Name)
     {
+        u64 overlaid = 0;
+        if (NameOverlayGet(path, overlaid))
+        {
+            *out = AmlValue::Int(overlaid);
+            return {};
+        }
         const u8* data = nullptr;
         u32 dlen = 0;
         if (!AmlNameValue(e, &data, &dlen))

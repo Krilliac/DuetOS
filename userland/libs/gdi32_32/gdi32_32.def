@@ -74,3 +74,11 @@ EXPORTS
     GetROP2
     StretchDIBits
     SetDIBitsToDevice
+    SetWindowOrgEx
+    SetWindowExtEx
+    SetViewportExtEx
+    ScaleViewportExtEx
+    SetPolyFillMode
+    GetPolyFillMode
+    GetBkMode
+    GdiDuetResetDcClip

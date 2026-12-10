@@ -571,6 +571,7 @@ bool WalkEntryList(const u8* buf, u32 buf_size, u32 entry, u32 list_end, IndexEn
             break;
         DirEntry de{};
         de.mft_reference = LoadLe64(buf + entry) & 0x0000FFFFFFFFFFFFull;
+        de.sequence = static_cast<u16>(LoadLe64(buf + entry) >> 48);
         de.is_directory = (LoadLe32(buf + key + 0x38) & 0x10000000u) != 0; // FILE_ATTR_DIRECTORY (index flag)
         DecodeUtf16Name(buf + key + 0x42, name_len, de.name, sizeof(de.name));
         if (visit(ctx, de))
@@ -997,6 +998,7 @@ void SearchIndexNodeForName(const u8* buf, u32 buf_size, u32 entry, u32 list_end
         if (name_len < sizeof(out_match->name) && StrEq(decoded, target_name))
         {
             out_match->mft_reference = LoadLe64(buf + entry) & 0x0000FFFFFFFFFFFFull;
+            out_match->sequence = static_cast<u16>(LoadLe64(buf + entry) >> 48);
             out_match->is_directory = (LoadLe32(buf + key + 0x38) & 0x10000000u) != 0;
             u32 j = 0;
             while (decoded[j] != '\0' && j + 1 < sizeof(out_match->name))

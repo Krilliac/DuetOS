@@ -23,6 +23,18 @@ inline constexpr u32 kVtdRegIqh = 0x080u;  // 64-bit Invalidation Queue Head
 inline constexpr u32 kVtdRegIqt = 0x088u;  // 64-bit Invalidation Queue Tail
 inline constexpr u32 kVtdRegIqa = 0x090u;  // 64-bit Invalidation Queue Address
 inline constexpr u32 kVtdRegIrta = 0x0B8u; // 64-bit Interrupt Remapping Table Address
+// 64-bit Invalidation Queue Error Record (VT-d rev 4.1 Sec. 11.4.9.9). IQEI
+// (bits 3:0) is valid only while FSTS.IQE is set: 0 = info not available,
+// 1 = invalid tail pointer, 2 = descriptor fetch error, 3 = invalid
+// descriptor type, 4 = reserved field set in a valid type, 5 = invalid
+// descriptor width in IQA, 6 = tail not aligned to the descriptor width,
+// 7 = invalid RTADDR.TTM.
+inline constexpr u32 kVtdRegIqercd = 0x0B0u;
+inline constexpr u64 kVtdIqercdIqeiMask = 0xFULL;
+inline constexpr u64 kVtdIqeiNotAvailable = 0u;
+inline constexpr u64 kVtdIqeiFetchError = 2u;
+inline constexpr u64 kVtdIqeiInvalidType = 3u;
+inline constexpr u64 kVtdIqeiReservedField = 4u;
 inline constexpr u64 kVtdIqaPhysMask = 0x000FFFFFFFFFF000ULL;
 inline constexpr u64 kVtdIqaDw256 = 1ULL << 11;
 inline constexpr u64 kVtdIqaQs4K = 0ULL; // QS=0 => 2^(0+8) = 256 128-bit descriptors (4 KiB)
@@ -72,9 +84,23 @@ inline constexpr u8 kVtdSqIgnoreBit2 = 1u;     // Ignore bit 2 (mask 0xFFFB)
 inline constexpr u8 kVtdSqIgnoreBits2To1 = 2u; // Ignore bits 2:1 (mask 0xFFF9)
 inline constexpr u8 kVtdSqIgnoreBits2To0 = 3u; // Ignore bits 2:0 (mask 0xFFF8)
 
-// Intel VT-d §6.5.2.5 / §6.5.2.6 Queued Invalidation descriptor constants.
+// Intel VT-d Sec. 6.5.2 Queued Invalidation descriptor constants.
+//   Context-cache (type 1) and IOTLB (type 2) descriptors carry the 2-bit
+//   granularity in bits 5:4 (1 = global, 2 = domain-selective, 3 = device- /
+//   page-selective) and the Domain-ID in bits 31:16. IOTLB descriptors add
+//   DW (bit 6) / DR (bit 7) in the low qword and ADDR[63:12] | IH (bit 6) |
+//   AM[5:0] in the high qword.
+inline constexpr u64 kVtdQiTypeContextCache = 0x1ULL;
+inline constexpr u64 kVtdQiTypeIotlb = 0x2ULL;
 inline constexpr u64 kVtdQiTypeIecInvalidate = 0x4ULL;
 inline constexpr u64 kVtdQiTypeWait = 0x5ULL;
+inline constexpr u64 kVtdQiTypeMask = 0xFULL;
+inline constexpr u32 kVtdQiGranShift = 4u;
+inline constexpr u64 kVtdQiGranMask = 0x3ULL << kVtdQiGranShift;
+inline constexpr u32 kVtdQiDidShift = 16u;
+inline constexpr u64 kVtdQiIotlbDw = 1ULL << 6;
+inline constexpr u64 kVtdQiIotlbDr = 1ULL << 7;
+inline constexpr u64 kVtdQiIotlbAmMask = 0x3FULL;
 inline constexpr u64 kVtdQiIecGranIndex = 1ULL << 4; // G=1 index-selective, G=0 global
 inline constexpr u32 kVtdQiIecImShift = 27u;         // bits 31:27: 5-bit Index Mask (IM)
 inline constexpr u64 kVtdQiIecImMask = 0x1FULL;
@@ -212,17 +238,38 @@ bool VtdEnableRequested();
                                                u8 fault_vector, bool wait_hw_ready = true,
                                                bool* disabled_preenabled_out = nullptr);
 
-/// Issue a global or domain-selective Context Cache invalidation on one MMIO window.
+/// Issue a global or domain-selective Context Cache invalidation on one MMIO
+/// window through the register interface (CCMD_REG). Returns `BadState` with
+/// zero writes when GSTS.QIES is set: VT-d forbids register-based
+/// invalidation while Queued Invalidation is enabled.
 ::duetos::core::Result<void> VtdInvalidateContextCacheOnMmio(const VtdIommuInfo& info, u16 domain_id, bool global,
                                                              bool wait_hw_ready = true);
 
-/// Issue a global, domain-selective, or page-selective IOTLB invalidation on one MMIO window.
+/// Issue a global, domain-selective, or page-selective IOTLB invalidation on
+/// one MMIO window through the register interface (IOTLB_REG). Returns
+/// `BadState` with zero writes when GSTS.QIES is set.
 ::duetos::core::Result<void> VtdInvalidateIotlbOnMmio(const VtdIommuInfo& info, u16 domain_id, u64 iova,
                                                       u8 addr_mask_order, bool global, bool wait_hw_ready = true);
 
 /// Flush IOTLB (and optionally context cache) for `domain_id` across every
-/// discovered VT-d IOMMU whose translation is currently active.
-void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready = true);
+/// discovered VT-d IOMMU whose translation is currently active. Per unit, the
+/// invalidation goes through the invalidation queue (context-cache / IOTLB
+/// descriptor + wait descriptor, under that unit's lock) once QI is enabled on
+/// it, and through CCMD/IOTLB registers otherwise (domain-selective, or global
+/// when CAP.CM is set). Every unit is attempted; the first error is returned
+/// (`Timeout` on a bounded-wait expiry, `IoError` on FSTS.IQE, `BadState`
+/// when QI is enabled on a ring this driver does not own, `Busy` when the
+/// queue is full and `wait_hw_ready` is false).
+[[nodiscard]] ::duetos::core::Result<void> VtdFlushAllIommusDomain(u16 domain_id, bool inv_context,
+                                                                   bool wait_hw_ready = true);
+
+/// Index-selective Interrupt Entry Cache invalidation (IEC descriptor + wait
+/// descriptor through the invalidation queue) for IRTE `index` and
+/// 2^`index_mask` - 1 following entries, on every unit where QI runs on this
+/// driver's ring (units without it cannot have IR active). Call after every
+/// IRTE program / clear. Same error contract as VtdFlushAllIommusDomain.
+[[nodiscard]] ::duetos::core::Result<void> VtdInvalidateIecAll(u16 index, u8 index_mask = 0u,
+                                                               bool wait_hw_ready = true);
 
 /// Program every discovered IOMMU with the page tables built by VtdPagingInit,
 /// safely disabling any BIOS-pre-enabled translation first, invalidate context
@@ -282,7 +329,11 @@ struct VtdIntrRemapHwConfig
 /// and per-IOMMU QI rings, activate IR on every discovered VT-d unit via
 /// `VtdProgramIntrRemapOnMmio`, and attach the table to the unified facade.
 /// Fails closed with `ErrorCode::Unsupported` and ZERO IRTA/GCMD.IRE writes if
-/// any unit lacks `ECAP.IR` or `ECAP.QI`.
+/// any unit lacks `ECAP.IR` or `ECAP.QI`. All-or-nothing: if unit i fails,
+/// units 0..i (including i) get GCMD.IRE/CFI cleared, IRTA_REG restored, and
+/// QIE restored to its pre-call state (a displaced firmware QI ring is left
+/// disabled), and the live flag is cleared. On success QI stays enabled on
+/// every unit and all later invalidations for it are queued.
 ::duetos::core::Result<void> VtdEnableIntrRemapAll(bool wait_hw_ready = true);
 
 /// True iff `VtdEnableIntrRemapAll` succeeded and live VT-d IR is active.
@@ -326,6 +377,70 @@ VtdIntrRemapTable* VtdLiveIntrRemapTable();
 /// Build a 128-bit VT-d Invalidation Wait Descriptor (§6.5.2.6).
 [[nodiscard]] VtdQiDescriptor VtdMakeQiWaitDesc(u64 status_addr_phys, u32 status_data, bool status_write = true,
                                                 bool interrupt_flag = false, bool fence = true);
+
+/// Queued-invalidation granularity (descriptor bits 5:4, Intel VT-d Sec. 6.5.2.1-2).
+enum class VtdQiGranularity : u8
+{
+    Global = 1u,
+    Domain = 2u,
+    DeviceOrPage = 3u, // device-selective (context cache) / page-selective-within-domain (IOTLB)
+};
+
+/// Build a 128-bit Context-cache Invalidate Descriptor (type 1, Sec. 6.5.2.1).
+/// `Global` ignores `domain_id`; `DeviceOrPage` additionally encodes
+/// `source_id` (bits 47:32) and `function_mask` (bits 49:48).
+[[nodiscard]] VtdQiDescriptor VtdMakeContextCacheInvalidateDesc(VtdQiGranularity gran, u16 domain_id,
+                                                                u16 source_id = 0u, u8 function_mask = 0u);
+
+/// Build a 128-bit IOTLB Invalidate Descriptor (type 2, Sec. 6.5.2.2). `drain_reads`
+/// / `drain_writes` must only be set when CAP.DRD / CAP.DWD advertise them.
+/// For `DeviceOrPage`, `iova` is page-aligned and `addr_mask_order` (AM) is the
+/// log2 page count; both are ignored for `Global` / `Domain`.
+[[nodiscard]] VtdQiDescriptor VtdMakeIotlbInvalidateDesc(VtdQiGranularity gran, u16 domain_id, bool drain_reads,
+                                                         bool drain_writes, u64 iova = 0ULL, u8 addr_mask_order = 0u);
+
+/// One legacy-mode context-entry transition, recorded by the domain-assign
+/// path so the caller can issue the invalidations VT-d rev 4.1 Sec. 6.5.3.3
+/// Table 25 requires. Plain value type; no ownership.
+struct VtdContextChange
+{
+    u16 source_id = 0;               // bus:dev.fn of the modified context entry
+    u16 old_domain_id = 0;           // DID before the change (meaningful when old_present)
+    u16 new_domain_id = 0;           // DID written by the change
+    bool old_present = false;        // entry was present (P=1) before the change
+    bool root_entry_changed = false; // Root[bus] was repointed (per-bus context-table split)
+};
+
+/// Pure builder for the invalidation sequence of `change` (all context-cache
+/// descriptors first, then IOTLB, as Table 25 requires the IOTLB flush to
+/// follow and be at least as coarse as the context-cache flush):
+///   root entry changed or CAP.CM=1 -> global CC + global IOTLB
+///     (Table 25 "Changes to a root-table entry"; under CM the transient
+///     not-present entry may have been cached tagged DID 0, Sec. 6.2.1);
+///   else, old entry present -> device-selective CC on the OLD DID + SID and
+///     domain-selective IOTLB on the old DID (Table 25 "Changes to a
+///     context-table entry": the cached entry is tagged with the old DID, so
+///     a flush on the new DID cannot reach it);
+///   plus, when the DID changes, domain-selective CC + IOTLB on the new DID
+///     (Table 25 "Re-use Domain-ID in a context-table entry").
+/// Writes at most 4 descriptors to `out` (`cap` >= 4) and returns the count,
+/// or 0 when `out` is null / too small.
+[[nodiscard]] u32 VtdBuildContextChangeDescs(const VtdContextChange& change, bool caching_mode, bool drain_reads,
+                                             bool drain_writes, VtdQiDescriptor* out, u32 cap);
+
+/// Device-selective context-cache invalidation through CCMD_REG (CIRG=11b,
+/// DID 15:0, SID 31:16, FM 33:32; layout as Linux DMA_CCMD_SID/DMA_CCMD_FM).
+/// Same QIES refusal (`BadState`) as VtdInvalidateContextCacheOnMmio.
+::duetos::core::Result<void> VtdInvalidateContextCacheDeviceOnMmio(const VtdIommuInfo& info, u16 domain_id,
+                                                                   u16 source_id, u8 function_mask,
+                                                                   bool wait_hw_ready = true);
+
+/// Issue VtdBuildContextChangeDescs(change) on every unit whose translation is
+/// enabled: queued (one submission + wait) when QI is live on our ring,
+/// through CCMD/IOTLB registers otherwise. Every unit is attempted; the first
+/// error is returned (same codes as VtdFlushAllIommusDomain).
+[[nodiscard]] ::duetos::core::Result<void> VtdFlushContextChangeAllIommus(const VtdContextChange& change,
+                                                                          bool wait_hw_ready = true);
 
 /// Fixed-capacity freestanding manager for a VT-d Interrupt Remapping Table
 /// (`entries[0..capacity)`), tracking IRTE slot allocation, programming,
@@ -430,6 +545,23 @@ void VtdFaultIrqSelfTest();
 #if defined(DUETOS_HOST_TEST)
 void VtdResetForHostTest();
 bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info);
+
+/// Host-test fake-hardware hook: called synchronously after every 32/64-bit
+/// MMIO register store issued by vtd.cpp (`width_bytes` = 4 or 8), so a test
+/// can model GCMD->GSTS acknowledgement and IQT->IQH queue consumption.
+/// Pass nullptr to disable. Not thread-safe to change while vtd.cpp runs.
+using VtdHostMmioWriteHook = void (*)(void* mmio_base, u32 offset, u64 value, u32 width_bytes);
+void VtdSetHostMmioWriteHookForHostTest(VtdHostMmioWriteHook hook);
+
+/// Host-test views of the per-unit invalidation queue owned by vtd.cpp.
+VtdQiDescriptor* VtdHostQiRingForHostTest(u32 unit);
+volatile u32* VtdHostQiStatusForHostTest(u32 unit);
+/// True when vtd.cpp considers QI enabled on its own ring for `unit`.
+bool VtdHostQiLiveForHostTest(u32 unit);
+/// Lock/unlock g_vtd_unit_locks[unit] from a test thread, to model "another
+/// CPU is inside a QI submission" while the fault IRQ path runs.
+void VtdHostLockUnitForHostTest(u32 unit);
+void VtdHostUnlockUnitForHostTest(u32 unit);
 #endif
 
 } // namespace duetos::drivers::iommu

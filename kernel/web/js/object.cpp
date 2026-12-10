@@ -106,12 +106,37 @@ static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u3
             return false;
         slot->key = dk;
         slot->keyLen = keyLen;
+        slot->symId = 0;
         slot->used = true;
+        slot->attrs = 0;
+        slot->getter = nullptr;
+        slot->setter = nullptr;
         if (count)
             ++*count;
     }
+    else if (slot->attrs & kPropAccessor)
+    {
+        // A raw store over an accessor turns it back into a data slot
+        // (keeps the enumerability bit; drops the getter/setter pair).
+        slot->attrs = static_cast<u8>(slot->attrs & kPropNonEnum);
+        slot->getter = nullptr;
+        slot->setter = nullptr;
+    }
     slot->value = v;
     return true;
+}
+
+// Find-or-create a string-keyed slot without touching its value.
+static Prop* ChunkSlot(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen)
+{
+    bool found = false;
+    Prop* slot = FindSlot(*head, key, keyLen, found);
+    if (found)
+        return slot;
+    if (!ChunkSet(head, count, a, key, keyLen, JsValue::Undefined()))
+        return nullptr;
+    slot = FindSlot(*head, key, keyLen, found);
+    return found ? slot : nullptr;
 }
 
 static bool ChunkGet(PropChunk* head, const char* key, u32 keyLen, JsValue& out)
@@ -195,9 +220,89 @@ bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v)
         slot->keyLen = 0;
         slot->symId = symId;
         slot->used = true;
+        slot->attrs = 0;
+        slot->getter = nullptr;
+        slot->setter = nullptr;
         ++o->propCount;
     }
+    else if (slot->attrs & kPropAccessor)
+    {
+        slot->attrs = static_cast<u8>(slot->attrs & kPropNonEnum);
+        slot->getter = nullptr;
+        slot->setter = nullptr;
+    }
     slot->value = v;
+    return true;
+}
+
+Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen)
+{
+    if (!o)
+        return nullptr;
+    bool found = false;
+    Prop* slot = FindSlot(o->head, key, keyLen, found);
+    return found ? slot : nullptr;
+}
+
+Prop* ObjFindOwnSym(const JsObject* o, u32 symId)
+{
+    if (!o || symId == 0)
+        return nullptr;
+    bool found = false;
+    Prop* slot = FindSymSlot(o->head, symId, found);
+    return found ? slot : nullptr;
+}
+
+bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs)
+{
+    if (!o)
+        return false;
+    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
+    if (!slot)
+        return false;
+    slot->attrs = static_cast<u8>(attrs & static_cast<u8>(~kPropAccessor));
+    slot->getter = nullptr;
+    slot->setter = nullptr;
+    slot->value = v;
+    return true;
+}
+
+bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFunction* getter, JsFunction* setter,
+                       u8 attrs)
+{
+    if (!o)
+        return false;
+    Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
+    if (!slot)
+        return false;
+    if (!(slot->attrs & kPropAccessor))
+    {
+        slot->getter = nullptr;
+        slot->setter = nullptr;
+    }
+    if (getter)
+        slot->getter = getter;
+    if (setter)
+        slot->setter = setter;
+    slot->attrs = static_cast<u8>((attrs & static_cast<u8>(~kPropReadOnly)) | kPropAccessor);
+    slot->value = JsValue::Undefined();
+    return true;
+}
+
+bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen)
+{
+    Prop* slot = ObjFindOwn(o, key, keyLen);
+    if (!slot)
+        return false;
+    slot->used = false;
+    slot->key = nullptr;
+    slot->keyLen = 0;
+    slot->attrs = 0;
+    slot->getter = nullptr;
+    slot->setter = nullptr;
+    slot->value = JsValue::Undefined();
+    if (o->propCount)
+        --o->propCount;
     return true;
 }
 

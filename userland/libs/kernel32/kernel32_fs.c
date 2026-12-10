@@ -1173,7 +1173,17 @@ __declspec(dllexport) BOOL DeleteFileA(const char* path)
                      : "a"((long long)143), /* SYS_FILE_UNLINK */
                        "D"((long long)kpath), "S"((long long)len)
                      : "memory");
-    return status == 0 ? 1 : 0;
+    if (status == 0)
+        return 1;
+    /* NTSTATUS -> Win32: sharing violation (a handle lacks FILE_SHARE_DELETE),
+     * access denied, otherwise the file was not found. */
+    if ((unsigned long long)status == 0xC0000043ULL)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned long long)status == 0xC0000022ULL)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
+    return 0;
 }
 
 __declspec(dllexport) BOOL DeleteFileW(const wchar_t16* path)
@@ -1216,7 +1226,18 @@ __declspec(dllexport) BOOL MoveFileA(const char* src, const char* dst)
                      : "a"((long long)144), /* SYS_FILE_RENAME */
                        "D"((long long)ksrc), "S"((long long)slen), "d"((long long)kdst), "r"(r10)
                      : "memory");
-    return status == 0 ? 1 : 0;
+    if (status == 0)
+        return 1;
+    /* NTSTATUS -> Win32: sharing violation (the source or a replaced
+     * destination is held without FILE_SHARE_DELETE), access denied,
+     * otherwise the kernel's undifferentiated collision / missing source. */
+    if ((unsigned long long)status == 0xC0000043ULL)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned long long)status == 0xC0000022ULL)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(183u /* ERROR_ALREADY_EXISTS */);
+    return 0;
 }
 
 __declspec(dllexport) BOOL MoveFileW(const wchar_t16* src, const wchar_t16* dst)
@@ -3268,9 +3289,10 @@ __declspec(dllexport) DWORD SearchPathW(const wchar_t16* lpPath, const wchar_t16
  * path exists, then hand it back". That is a real answer, not a
  * placeholder — it is what the contract asks for on a filesystem
  * with no alias table. */
-// GAP: no 8.3 alias table exists to consult, so a genuine short name
-// authored elsewhere (an image copied off a Windows volume) round-trips
-// unchanged instead of expanding — revisit if a short-name tier lands.
+// GAP (DEFERRED): expanding a genuine short name (e.g. PROGRA~1) needs a
+// per-volume 8.3 alias table, and no DuetOS filesystem driver or syscall
+// exposes one; guessing "~N" from enumeration order would return the wrong
+// file. Such a name therefore round-trips unchanged when it exists.
 __declspec(dllexport) DWORD GetLongPathNameW(const wchar_t16* lpszShortPath, wchar_t16* lpszLongPath, DWORD cchBuffer)
 {
     if (lpszShortPath == (const wchar_t16*)0)
@@ -3349,9 +3371,10 @@ __declspec(dllexport) DWORD QueryDosDeviceW(const wchar_t16* lpDeviceName, wchar
  * mounted into a directory, so the owning mount point of any path
  * is its drive root. A rooted path with no drive letter belongs to
  * the current drive. */
-// GAP: no directory-mounted (junction-style) volumes exist, so the walk
-// stops at the drive root instead of probing each ancestor for a mount
-// point — revisit when the VFS grows nested mounts.
+// GAP (DEFERRED): the VFS has no directory-mounted (junction-style)
+// volumes and no syscall to enumerate mount points, so there is nothing to
+// probe on each ancestor; the drive root is the only possible answer until
+// nested mounts exist.
 __declspec(dllexport) BOOL GetVolumePathNameW(const wchar_t16* lpszFileName, wchar_t16* lpszVolumePathName,
                                               DWORD cchBufferLength)
 {
@@ -4033,13 +4056,39 @@ __declspec(dllexport) BOOL IsDBCSLeadByte(unsigned char TestChar)
     return 0;
 }
 
+int kernel32_file_times_op(unsigned long long op, HANDLE f, unsigned long long times[3]);
+
+/* SetFileTime - store the supplied FILETIMEs in the kernel per-file
+ * timestamp overlay (SYS_WIN32_EXT_OP op 3, kCapFsWrite). A NULL
+ * pointer travels as 0 = "leave unchanged"; so does an all-ones
+ * FILETIME (Win32's "stop updating" sentinel -- the kernel performs no
+ * automatic updates to stop). Every later GetFileTime / FileBasicInfo
+ * query on the same file, from any process, observes the values. */
 __declspec(dllexport) BOOL SetFileTime(HANDLE hFile, const void* lpCreationTime, const void* lpLastAccessTime,
                                        const void* lpLastWriteTime)
 {
-    (void)lpCreationTime;
-    (void)lpLastAccessTime;
-    (void)lpLastWriteTime;
-    return (hFile != (HANDLE)0 && hFile != (HANDLE)(long long)-1) ? 1 : 0;
+    if (!kernel32_is_file_handle_raw((unsigned long long)hFile))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const void* ins[3] = {lpCreationTime, lpLastAccessTime, lpLastWriteTime};
+    unsigned long long t[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (ins[i] != (const void*)0)
+        {
+            const unsigned char* p = (const unsigned char*)ins[i];
+            for (int k = 0; k < 8; ++k)
+                t[i] |= ((unsigned long long)p[k]) << (k * 8);
+        }
+    }
+    if (!kernel32_file_times_op(3 /* FileSetTimes */, hFile, t))
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL CancelIo(HANDLE hFile)

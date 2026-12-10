@@ -15,6 +15,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
@@ -72,8 +73,26 @@ bool LinuxSignalIsFatalDefault(u32 signum)
     }
 }
 
+// Default sender identity for signals without explicit siginfo: Linux
+// SEND_SIG_NOINFO -> SI_USER from the current thread group (kill(2), raise,
+// SIGPIPE). Kernel tasks with no Process report pid 0.
 i64 LinuxSignalDeliver(core::Process* target, u32 signum)
 {
+    const core::Process* caller = core::CurrentProcess();
+    core::LinuxSigInfo info{};
+    info.signo = signum;
+    info.code = core::kLinuxSiUserCode;
+    info.pid = caller != nullptr ? static_cast<i32>(caller->pid) : 0;
+    info.uid = 0; // v0 credentials: every Linux task runs as uid 0
+    return LinuxSignalDeliverInfo(target, info, 0, true);
+}
+
+i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
+                           bool* queued_out)
+{
+    if (queued_out != nullptr)
+        *queued_out = false;
+    const u32 signum = info.signo;
     if (target == nullptr)
         return kEINVAL;
     if (signum == 0 || signum >= core::Process::kLinuxSignalCount)
@@ -113,10 +132,12 @@ i64 LinuxSignalDeliver(core::Process* target, u32 signum)
     }
     // Pending publication is an SMP atomic operation. Disabling interrupts on
     // the calling CPU cannot serialize a producer running on another CPU, and
-    // signalfd is an independent consumer. The Process helper also preserves
-    // the caller's interrupt state while waking readers.
-    if (!core::ProcessLinuxSignalRaisePending(target, signum))
-        return kEINVAL;
+    // signalfd is an independent consumer. The Process helper queues the
+    // siginfo (rt signals one entry per send, RLIMIT_SIGPENDING-bounded) and
+    // preserves the caller's interrupt state while waking readers.
+    const i64 send_rc = core::ProcessLinuxSignalSend(target, info, target_tid, override_rlimit, queued_out);
+    if (send_rc != 0)
+        return send_rc;
     arch::SerialWrite("[linux/signal] deliver pid=");
     arch::SerialWriteHex(target->pid);
     arch::SerialWrite(" sig=");
@@ -142,9 +163,10 @@ i64 LinuxSignalDeliver(core::Process* target, u32 signum)
         // bitmap. signalfd / rt_sigpending will observe it.
         return 0;
     }
-    // User handler installed. v0 doesn't run it (no trampoline);
-    // the bit stays set so signalfd_read can drain it. Real handler
-    // delivery is a follow-up slice. Sub-GAP.
+    // User handler installed. The bit stays pending; the dispatcher's
+    // return path (LinuxSignalCheckAndDeliver in signal_deliver.cpp)
+    // builds the rt_sigframe and runs the handler, or signalfd_read
+    // drains it first if the signal is blocked.
     return 0;
 }
 
@@ -217,6 +239,11 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize)
             return kEFAULT;
         }
     }
+    // Linux do_sigaction(): setting SIG_IGN discards every pending instance
+    // (shared + per-thread sets and their queued siginfo).
+    constexpr u64 kSigIgnHandler = 1;
+    if (new_act != 0 && next.handler_va == kSigIgnHandler)
+        core::ProcessLinuxSignalDiscard(p, static_cast<u32>(signum));
     return 0;
 }
 
@@ -299,7 +326,9 @@ i64 DoRtSigpending(u64 user_set, u64 sigsetsize)
     if (user_set == 0)
         return kEFAULT;
     core::Process* p = core::CurrentProcess();
-    const u64 pending = core::ProcessLinuxSignalPendingSnapshot(p);
+    // Linux reports the thread's private set united with the shared set.
+    const u64 pending = core::ProcessLinuxSignalPendingSnapshot(p) |
+                        core::ProcessLinuxThreadSignalPendingSnapshot(p, sched::CurrentTaskId());
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_set), &pending, sizeof(pending)))
         return kEFAULT;
     return 0;
@@ -308,10 +337,27 @@ i64 DoRtSigpending(u64 user_set, u64 sigsetsize)
 // rt_sigsuspend / sigtimedwait. Without signal delivery these
 // would block forever; -EINTR mirrors what a signal-aware caller
 // would see, prompting most libc paths to retry.
+// rt_sigsuspend(mask, sigsetsize): install `mask` temporarily and sleep
+// until a handled signal is pending. The handler frame delivered on this
+// syscall's return records the ORIGINAL mask, so sigreturn restores it
+// (LinuxSigsuspendBegin / signal_deliver.cpp); if nothing gets delivered the
+// syscall exit restores it (LinuxSigsuspendRestoreIfPending). Always -EINTR.
 i64 DoRtSigsuspend(u64 user_mask, u64 sigsetsize)
 {
-    (void)user_mask;
-    (void)sigsetsize;
+    if (sigsetsize != sizeof(u64))
+        return kEINVAL;
+    u64 mask = 0;
+    if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(user_mask), sizeof(mask)))
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINTR;
+    // Another thread of this process is inside rt_sigsuspend (the
+    // process-wide mask has one saved-original slot): report -EINTR so the
+    // caller's libc loop retries instead of corrupting that record.
+    if (!LinuxSigsuspendBegin(p, sched::CurrentTaskId(), mask))
+        return kEINTR;
+    (void)LinuxInterruptibleWait(p, ~u64{0});
     return kEINTR;
 }
 i64 DoRtSigtimedwait(u64 user_mask, u64 user_info, u64 user_ts, u64 sigsetsize)

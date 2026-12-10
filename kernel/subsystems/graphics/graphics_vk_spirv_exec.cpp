@@ -36,8 +36,9 @@
  * forbids shader recursion, so each function is live at most once on
  * the call stack — no explicit call-stack model is needed. Pointer
  * (inout) parameters bind by aliasing the argument's storage; an
- * OpAccessChain whose base is itself a pointer parameter is the one
- * remaining GAP (see BindParam).
+ * OpAccessChain whose base is itself a pointer parameter resolves through
+ * the parameter's packed storage/offset (DoAccessChain's IdKind::Param
+ * branch), so chained access into an inout struct parameter works.
  *
  * The interpreter has a per-shader instruction budget (`kStepBudget`)
  * to bound runaway loops. Exceeding the budget aborts execution
@@ -1484,10 +1485,9 @@ void BindParam(ExecContext& ec, u32 param_id, u32 arg_id)
         // packed (storage_class<<24 | byte_offset) encoding that DoLoad /
         // DoStore expect for a non-Variable pointer id, so reads and
         // writes through the (IdKind::Param) parameter resolve to the
-        // variable's storage. GAP: an OpAccessChain whose base is a
-        // pointer parameter still needs the base to be a Variable
-        // (DoAccessChain), so chained access through an inout struct
-        // parameter is not yet resolved — rare outside hand-written GLSL.
+        // variable's storage. An OpAccessChain whose base is such a
+        // parameter is handled by DoAccessChain's IdKind::Param branch,
+        // which reads the packed storage/offset and pointee type set here.
         const VariableRecord& v = p->variables[p->id_to_index[arg_id]];
         const u32 packed = (static_cast<u32>(v.storage) << 24) | (v.storage_offset & 0x00FFFFFFu);
         ec.scalar[param_id].bits = packed;

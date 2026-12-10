@@ -211,6 +211,13 @@ KeyboardLayout Ps2KeyboardLayout();
 const char* Ps2KeyboardActiveLowerMap();
 const char* Ps2KeyboardActiveUpperMap();
 
+/// The 128-entry scancode -> ASCII lower / upper maps of any layout
+/// the translator supports (not just the active one), so the Win32
+/// MapVirtualKeyEx surface can answer for an explicit HKL. Returns
+/// false for an unknown id and leaves the outputs untouched. The
+/// arrays are static rodata. [any context, no locks]
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out);
+
 /// Program the PS/2 keyboard typematic rate + delay via the 0xF3
 /// "Set Typematic Rate/Delay" command.
 ///

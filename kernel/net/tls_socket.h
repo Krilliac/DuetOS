@@ -82,6 +82,80 @@ using CertVerifyFn = bool (*)(const u8* leaf_der, u32 leaf_len, const u8* const*
 /// handshakes.
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx);
 
+// ---------------------------------------------------------------------------
+// Certificate revocation (RFC 6960 OCSP stapling + online fallback, RFC 5280
+// CRL, RFC 7633 must-staple).
+//
+// Like the cert verifier, revocation is a decoupled hook so this TU keeps no
+// dependency on x509 / HTTP / DNS: kernel/net/tls_revocation.{h,cpp}
+// implements the policy and TlsRevocationInstallDefault() installs it. With
+// NO checker installed the driver behaves exactly as before (no
+// status_request offered, `revocation.state == NotChecked`).
+// ---------------------------------------------------------------------------
+
+/// Per-connection revocation verdict, readable by the browser after a
+/// handshake (TlsSocketState::revocation).
+enum class TlsRevocationState : u8
+{
+    NotChecked = 0,      // no checker installed, or PSK resumption (no certificate this handshake)
+    Good,                // a verified OCSP response / CRL proves the leaf is not revoked
+    Revoked,             // verified proof of revocation; handshake aborted (hard fail)
+    Unknown,             // responder answered "unknown"; soft fail, connection allowed
+    Unavailable,         // no usable revocation data (no staple / URL, fetch failed, bad response); soft fail
+    MustStapleViolation, // RFC 7633 must-staple leaf without a valid "good" staple; handshake aborted
+};
+
+/// Where the verdict came from.
+enum class TlsRevocationSource : u8
+{
+    None = 0,
+    Staple,     // TLS 1.3 CertificateEntry status_request / TLS 1.2 CertificateStatus
+    OnlineOcsp, // HTTP OCSP fetch from the leaf's AIA id-ad-ocsp URL
+    Crl,        // HTTP CRL fetch from the leaf's CRLDistributionPoints
+    Cache,      // a still-fresh earlier verified response for the same CertID
+};
+
+struct TlsRevocationInfo
+{
+    TlsRevocationState state;
+    TlsRevocationSource source;
+    bool must_staple;   // leaf carries the RFC 7633 status_request TLS Feature
+    const char* reason; // static string (never freed); nullptr when Good / NotChecked
+};
+
+/// Revocation checker hook table. All callbacks run synchronously on the
+/// handshake thread; `st` is a zeroed, caller-(driver-)owned heap block of
+/// `state_bytes` bytes that lives for one full handshake. The table itself
+/// must have static storage duration.
+///   begin     handshake start (after the ClientHello is built).
+///   on_chain  the cert verifier ACCEPTED this chain; snapshot what is
+///             needed (the DER pointers die with the handshake buffers).
+///   on_staple a stapled OCSP response arrived (after on_chain). Return
+///             false to abort the handshake (revoked / must-staple invalid).
+///   decide    once, before the client commits (TLS 1.3 Finished / TLS 1.2
+///             ClientKeyExchange) on a full handshake. May block on an
+///             online OCSP / CRL fetch. Fills `*out`; false aborts.
+///   end       always called once after begin (success or failure).
+struct TlsRevocationChecker
+{
+    u32 state_bytes;
+    void (*begin)(void* st, const char* hostname);
+    void (*on_chain)(void* st, const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                     u32 chain_count);
+    bool (*on_staple)(void* st, const u8* ocsp_der, u32 ocsp_len);
+    bool (*decide)(void* st, TlsRevocationInfo* out);
+    void (*end)(void* st);
+};
+
+/// Install (or with nullptr, remove) the process-wide revocation checker.
+/// Every hook pointer in a non-null table must be non-null; an incomplete
+/// table is refused (the previous checker stays installed) and false is
+/// returned.
+bool TlsSocketSetRevocationChecker(const TlsRevocationChecker* checker);
+
+/// Static display name for a TlsRevocationState ("good", "revoked", ...).
+const char* TlsRevocationStateName(TlsRevocationState s);
+
 /// Driver state: an established (or in-flight) TLS connection bound
 /// to a transport. Caller-owned; one per logical HTTPS connection.
 struct TlsSocketState
@@ -89,6 +163,8 @@ struct TlsSocketState
     Connection conn;
     TlsTransport transport;
     char hostname[256];
+    /// Revocation verdict of the most recent handshake on this state.
+    TlsRevocationInfo revocation;
     /// Negotiated protocol: kVersionTls12 / kVersionTls13 once Established, 0
     /// before / after a failed handshake or TlsSocketClose.
     u16 version;

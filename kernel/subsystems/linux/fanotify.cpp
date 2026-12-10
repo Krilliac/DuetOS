@@ -24,8 +24,12 @@
  *   - No permission events (FAN_OPEN_PERM / FAN_ACCESS_PERM)
  *     — would require a blocking userland response loop.
  *   - The reported `fd` is always -1 (FAN_NOFD); a real fanotify
- *     opens a fresh fd on the affected file. v0 callers that want
- *     the path can derive it from the watch they registered.
+ *     opens a fresh fd on the affected file in the reader's fd table
+ *     at read(2) time (honouring event_f_flags). That needs an
+ *     open-by-path into another process's fd table from inside
+ *     FanotifyRead plus Linux's partial-read-on-EMFILE handling; it
+ *     is not built. v0 callers that want the path can derive it from
+ *     the watch they registered.
  *   - FAN_REPORT_FID / FAN_REPORT_DIR_FID metadata variants not
  *     emitted (always the v3 base struct).
  */
@@ -280,6 +284,12 @@ void FanotifyPublishFromInotify(const char* path, u32 in_mask)
     if (path == nullptr || path[0] == '\0' || in_mask == 0)
         return;
     const u64 fan_mask = MaskInotifyToFan(in_mask);
+    // FsWatchPublish runs the sinks synchronously in the context of the
+    // task performing the filesystem mutation, so the current process is
+    // the event's originator (Linux reports its tgid). Kernel-internal
+    // mutations (no current process) report 0.
+    const ::duetos::core::Process* publisher = ::duetos::core::CurrentProcess();
+    const u32 publisher_pid = publisher != nullptr ? static_cast<u32>(publisher->pid) : 0u;
     u32 wake_mask = 0;
     auto lock_flags = sync::SpinLockAcquire(g_fan_lock);
     for (u32 i = 0; i < kFanotifyPoolCap; ++i)
@@ -342,7 +352,7 @@ void FanotifyPublishFromInotify(const char* path, u32 in_mask)
             FanEvent& e = inst.ring[inst.head];
             e.event_len = 24; // FAN_EVENT_METADATA_LEN
             e.mask = fan_mask;
-            e.pid = 0; // unknown publisher pid — sub-GAP
+            e.pid = publisher_pid;
             FanCopyPath(path, e.name);
             inst.head = (inst.head + 1) % kFanotifyRingCap;
             ++inst.count;
@@ -459,7 +469,7 @@ i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
             p[7] = 0; // metadata_len = 24
             for (u32 i = 0; i < 8; ++i)
                 p[8 + i] = static_cast<u8>((e.mask >> (i * 8)) & 0xFF);
-            // fd = -1 (FAN_NOFD) — sub-GAP
+            // fd = -1 (FAN_NOFD) -- sub-GAP, see the file header.
             for (u32 i = 0; i < 4; ++i)
                 p[16 + i] = 0xFF;
             for (u32 i = 0; i < 4; ++i)

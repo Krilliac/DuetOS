@@ -1441,6 +1441,21 @@ struct ExploitGuardQueryResult
     ExploitGuardPolicy applied_policy{};
 };
 
+/// Lock-held phase of a stack-pivot / ROP check whose platform hook (if any)
+/// has not run yet. Produced by `ExploitGuardTable::StackPivotPrecheck`, which
+/// snapshots everything the hook needs so the caller can drop its table lock,
+/// invoke `hook(shadow_snapshot, hook_ctx)` unlocked, then re-take the lock and
+/// fold the outcome in with `ExploitGuardTable::ApplyRopHookOutcome`.
+struct StackPivotPrecheck
+{
+    ExploitGuardQueryResult result{};        // verdict excluding the hook's vote
+    bool hook_pending = false;               // true: call `hook` and apply its result
+    bool rop_already_blocked = false;        // rop_shadow_blocks already counted
+    RopShadowStackHook hook = nullptr;       // snapshot of the registered hook
+    void* hook_ctx = nullptr;                // snapshot of its context
+    ShadowStackCheckState shadow_snapshot{}; // caller state copied for the hook
+};
+
 struct ExploitGuardImageQuery
 {
     const char* image_name = nullptr;
@@ -1711,17 +1726,20 @@ struct ExploitGuardTable
         return res;
     }
 
-    /// Fail-closed stack-pivot detector against thread stack bounds + optional
-    /// ROP / CET shadow-stack integrity verification hook.
-    [[nodiscard]] ExploitGuardQueryResult CheckStackPivot(const char* image_name, const u8* image_sha256,
-                                                          u64 current_rsp, const ThreadStackBounds& bounds,
-                                                          const ShadowStackCheckState* shadow_state = nullptr) noexcept
+    /// Phase 1 of the stack-pivot detector: every check except the platform
+    /// ROP / shadow-stack hook. Counters are updated here; the hook's verdict
+    /// is folded in by `ApplyRopHookOutcome`. Callers that serialise the
+    /// table with a lock call this under the lock and run the hook after
+    /// releasing it (the hook is foreign code and may be slow or re-enter).
+    [[nodiscard]] StackPivotPrecheck StackPivotPrecheckFor(const char* image_name, const u8* image_sha256,
+                                                           u64 current_rsp, const ThreadStackBounds& bounds,
+                                                           const ShadowStackCheckState* shadow_state) noexcept
     {
         ++counters.stack_pivot_checks;
         const ExploitGuardPolicy policy = ResolvePolicy(image_name, image_sha256);
 
-        ExploitGuardQueryResult res{};
-        res.applied_policy = policy;
+        StackPivotPrecheck pre{};
+        pre.result.applied_policy = policy;
         u32 mask = kEgViolationNone;
 
         if (policy.stack_pivot_enforce)
@@ -1758,6 +1776,7 @@ struct ExploitGuardTable
                 {
                     mask |= kEgViolationShadowStackMismatch | kEgViolationMissingMetadata;
                     ++counters.rop_shadow_blocks;
+                    pre.rop_already_blocked = true;
                 }
             }
             else
@@ -1769,18 +1788,57 @@ struct ExploitGuardTable
                 const bool ret_ok = (shadow_state->expected_return_va != 0ULL) &&
                                     (shadow_state->expected_return_va == shadow_state->actual_return_va);
                 const bool cet_ok = shadow_state->cet_active || !policy.fail_closed;
-                const bool hook_ok = (rop_hook == nullptr) ? true : rop_hook(*shadow_state, rop_hook_ctx);
-                if (!ssp_bounds_ok || !ret_ok || !cet_ok || !hook_ok)
+                if (!ssp_bounds_ok || !ret_ok || !cet_ok)
                 {
                     mask |= kEgViolationShadowStackMismatch;
                     ++counters.rop_shadow_blocks;
+                    pre.rop_already_blocked = true;
+                }
+                if (rop_hook != nullptr)
+                {
+                    pre.hook_pending = true;
+                    pre.hook = rop_hook;
+                    pre.hook_ctx = rop_hook_ctx;
+                    pre.shadow_snapshot = *shadow_state;
                 }
             }
         }
 
-        res.violation_mask = mask;
-        res.allowed = (mask == kEgViolationNone);
+        pre.result.violation_mask = mask;
+        pre.result.allowed = (mask == kEgViolationNone);
+        return pre;
+    }
+
+    /// Phase 2: fold the platform hook's verdict (`hook_ok`) into `pre` and
+    /// return the final result. A hook veto adds `kEgViolationShadowStackMismatch`
+    /// and counts one `rop_shadow_blocks` unless phase 1 already counted it.
+    [[nodiscard]] ExploitGuardQueryResult ApplyRopHookOutcome(const StackPivotPrecheck& pre, bool hook_ok) noexcept
+    {
+        ExploitGuardQueryResult res = pre.result;
+        if (pre.hook_pending && !hook_ok)
+        {
+            res.violation_mask |= kEgViolationShadowStackMismatch;
+            if (!pre.rop_already_blocked)
+            {
+                ++counters.rop_shadow_blocks;
+            }
+        }
+        res.allowed = (res.violation_mask == kEgViolationNone);
         return res;
+    }
+
+    /// Fail-closed stack-pivot detector against thread stack bounds + optional
+    /// ROP / CET shadow-stack integrity verification hook. Single-threaded
+    /// convenience: runs both phases back to back. Lock-protected callers
+    /// must use the two-phase API instead so the hook runs unlocked.
+    [[nodiscard]] ExploitGuardQueryResult CheckStackPivot(const char* image_name, const u8* image_sha256,
+                                                          u64 current_rsp, const ThreadStackBounds& bounds,
+                                                          const ShadowStackCheckState* shadow_state = nullptr) noexcept
+    {
+        const StackPivotPrecheck pre =
+            StackPivotPrecheckFor(image_name, image_sha256, current_rsp, bounds, shadow_state);
+        const bool hook_ok = pre.hook_pending ? pre.hook(pre.shadow_snapshot, pre.hook_ctx) : true;
+        return ApplyRopHookOutcome(pre, hook_ok);
     }
 };
 

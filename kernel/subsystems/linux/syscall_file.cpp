@@ -27,6 +27,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
+#include "fs/page_cache_identity.h"
 #include "fs/dir_snapshot.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -506,12 +507,25 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
         sb.PutStr(" (");
         sb.PutStr(label);
         sb.PutStr(") R ");
+        // Fields 4..17: ppid pgrp session tty_nr tpgid flags minflt cminflt
+        // majflt cmajflt utime stime cutime cstime (clock ticks, USER_HZ=100
+        // == scheduler tick).
+        core::LinuxCpuTimes cpu{};
+        core::ProcessLinuxCpuTimes(p, &cpu);
         sb.PutU64(ppid);
         sb.PutChar(' ');
-        sb.PutU64(pid);
+        sb.PutU64(core::ProcessLinuxPgid(p));
         sb.PutChar(' ');
-        sb.PutU64(pid);
-        sb.PutStr(" 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 ");
+        sb.PutU64(core::ProcessLinuxSid(p));
+        sb.PutStr(" 0 -1 0 0 0 0 0 ");
+        sb.PutU64(cpu.utime_ticks);
+        sb.PutChar(' ');
+        sb.PutU64(cpu.stime_ticks);
+        sb.PutChar(' ');
+        sb.PutU64(cpu.cutime_ticks);
+        sb.PutChar(' ');
+        sb.PutU64(cpu.cstime_ticks);
+        sb.PutStr(" 20 0 1 0 0 ");
         sb.PutU64(pages * 4096ull);
         sb.PutChar(' ');
         sb.PutU64(pages);
@@ -606,8 +620,13 @@ void BuildFat32DirSnapshotPath(u8 vol_idx, const char* leaf, char* out, u64 cap)
     (void)sb.Finish();
 }
 
-i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
+// One open attempt. Sets `*retry` (and returns 0) when the O_TRUNC
+// identity-checked truncate found that `leaf` no longer names the file looked
+// up at the start of this attempt: nothing was truncated, so the caller can
+// safely re-run the whole lookup.
+i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags, bool* retry)
 {
+    *retry = false;
     const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
     if (v == nullptr)
         return kENOENT;
@@ -683,14 +702,26 @@ i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char
         }
         if (::duetos::security::PersistenceCheck(leaf, "open-O_TRUNC"))
             return kEACCES;
-        // FAT32 refuses extending a 0-cluster entry via AppendInDir; delete
-        // and mark pending_create so the subsequent write recreates cleanly.
-        if (fs::fat32::Fat32DeleteAtPath(v, leaf))
+        // Truncate in place: the file keeps its directory slot and identity,
+        // so other open descriptions and mappings of it keep working and see
+        // size 0 (POSIX O_TRUNC). A clusterless entry grows on the next write
+        // (WriteInDir -> AppendInDir). The truncate is identity-checked
+        // against the entry looked up above under one volume-lock hold: a
+        // concurrent rename / unlink / recreate makes it `Stale` (nothing
+        // truncated -> retry the open), and a successful truncate always
+        // yields the post-truncate entry (never "truncated, then EIO").
+        fs::fat32::DirEntry truncated{};
+        const auto st =
+            fs::fat32::Fat32TruncateChecked(v, leaf, entry.slot_pos, entry.slot_gen, 0, nullptr, &truncated);
+        if (st == fs::fat32::Fat32CheckedStatus::Stale)
         {
-            pending_create = true;
-            entry.first_cluster = 0;
-            entry.size_bytes = 0;
+            *retry = true;
+            return 0;
         }
+        if (st != fs::fat32::Fat32CheckedStatus::Ok)
+            return kEIO;
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(vol_idx, entry), leaf, 0);
+        entry = truncated;
     }
 
     core::Process::LinuxFd payload{};
@@ -703,8 +734,27 @@ i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char
     payload.flags = fd_flags;
     payload.first_cluster = entry.first_cluster;
     payload.size = entry.size_bytes;
+    // Slot identity (0 while PendingCreate: the first write plants the entry
+    // and commits its identity).
+    payload.vfs_object = entry.slot_pos;
+    payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
     return BindSimpleRegularFd(p, payload, flags);
+}
+
+i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
+{
+    // A retry happens only when a concurrent rename / unlink / recreate of
+    // `leaf` raced the O_TRUNC; nothing was modified by the failed attempt.
+    constexpr u32 kMaxAttempts = 4;
+    for (u32 attempt = 0; attempt < kMaxAttempts; ++attempt)
+    {
+        bool retry = false;
+        const i64 rc = OpenOnFat32VolumeOnce(p, vol_idx, leaf, canon, flags, &retry);
+        if (!retry)
+            return rc;
+    }
+    return kEIO;
 }
 
 i64 StatFat32Path(u8 vol_idx, const char* leaf, u8* out_stat_144)
@@ -965,6 +1015,9 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
             if (dev.read == nullptr)
                 return kEIO;
         }
+        // A retired node id may belong to another file now: never read it.
+        if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
+            return kEIO;
         usize copied = 0;
         const u32 st = fs::duetfs::duetfs_read_file(&dev, snap.first_cluster, static_cast<u32>(offset), kernel_dst,
                                                     static_cast<usize>(len), &copied);
@@ -981,6 +1034,8 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
         fs::ext4::InodeInfo info{};
         if (!fs::ext4::Ext4ReadInode(*vol, snap.first_cluster, &info))
             return kEIO;
+        if (snap.vfs_object != 0 && info.generation != snap.vfs_generation)
+            return kEIO; // the inode number was reused by another file
         u64 got = 0;
         if (!fs::ext4::Ext4ReadFile(*vol, info, offset, kernel_dst, len, &got))
             return kEIO;
@@ -996,7 +1051,12 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
         if (rec == nullptr)
             return kENOMEM;
         i64 rv = kEIO;
-        if (fs::ntfs::NtfsReadMftRecord(*vol, snap.first_cluster, rec))
+        // Read the record named by the full reference and require its
+        // sequence number to match: a reused record is another file.
+        const u64 record = (snap.vfs_object != 0) ? (snap.vfs_object & 0x0000FFFFFFFFFFFFull) : snap.first_cluster;
+        if (fs::ntfs::NtfsReadMftRecord(*vol, record, rec) &&
+            (snap.vfs_object == 0 ||
+             (static_cast<u64>(rec[0x10]) | (static_cast<u64>(rec[0x11]) << 8)) == (snap.vfs_object >> 48)))
         {
             fs::ntfs::DataLocation data{};
             u64 got = 0;
@@ -1013,7 +1073,7 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
     case core::Process::kLinuxFdBackingExfat:
     {
         const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(snap.vfs_volume);
-        if (vol == nullptr)
+        if (vol == nullptr || fs::exfat::ExfatVolumeEpoch(snap.vfs_volume) != snap.vfs_generation)
             return kEIO;
         fs::exfat::DirEntry entry{};
         if (!fs::exfat::ExfatFindByPath(vol, snap.path, &entry))
@@ -1028,11 +1088,16 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
         const fs::fat32::Volume* v = fs::fat32::Fat32Volume(snap.vfs_volume);
         if (v == nullptr)
             return kEIO;
-        if (offset >= snap.size)
-            return 0;
         fs::fat32::DirEntry entry{};
         entry.first_cluster = snap.first_cluster;
         entry.size_bytes = snap.size;
+        // Name the file by slot + generation, never by the first-cluster /
+        // size mirrors: a truncate or regrow through another description
+        // changes those (not the identity), so read the live chain and size.
+        if (snap.vfs_object != 0 && !fs::Fat32LiveEntryFor(v, snap.path, snap.vfs_object, snap.vfs_generation, &entry))
+            return kEIO;
+        if (offset >= entry.size_bytes)
+            return 0;
         const i64 got = fs::fat32::Fat32ReadAt(v, &entry, offset, kernel_dst, len);
         return (got < 0) ? kEIO : got;
     }
@@ -1114,6 +1179,16 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
             fs::fat32::DirEntry e{};
             e.first_cluster = snap.first_cluster;
             e.size_bytes = snap.size;
+            // Live size / chain of a slot-identified FAT32 file (another
+            // description may have truncated or regrown it).
+            fs::fat32::DirEntry live{};
+            if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && snap.vfs_object != 0 &&
+                fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snap.vfs_volume), snap.path, snap.vfs_object,
+                                      snap.vfs_generation, &live))
+            {
+                e.first_cluster = live.first_cluster;
+                e.size_bytes = live.size_bytes;
+            }
             FillStatFromEntry(e, out_stat_144);
             return true;
         }
@@ -1495,6 +1570,8 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                     return kEACCES;
                 if (!fs::RamVolTruncate(mapped.backend_path, 0))
                     return kEIO;
+                fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0),
+                                                 mapped.backend_path, 0);
                 sz = 0;
             }
 
@@ -1589,6 +1666,11 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                     if (dev.read == nullptr ||
                         fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0) != fs::duetfs::kStatusOk)
                         return kEIO;
+                    fs::PageCacheNoteBackingTruncate(
+                        fs::BackingIdentityOf(
+                            core::Process::kLinuxFdBackingDuetFs, vnode.duetfs_block_handle, vnode.duetfs_node_id,
+                            fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id)),
+                        canon, 0);
                     vnode.duetfs_size_bytes = 0;
                 }
                 core::Process::LinuxFd payload{};
@@ -1598,6 +1680,9 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                 if (open_canary)
                     payload.flags = core::Process::kLinuxFdFlagCanary;
                 payload.first_cluster = vnode.duetfs_node_id;
+                // Node ids are reused: the fd names this incarnation.
+                payload.vfs_generation =
+                    fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id);
                 payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
                 CopyCStringBounded(payload.path, sizeof(payload.path), canon);
                 return BindSimpleRegularFd(p, payload, flags);
@@ -1634,18 +1719,33 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                 payload.vfs_backing = core::Process::kLinuxFdBackingExt4;
                 payload.vfs_volume = vnode.ext4_block_handle;
                 payload.first_cluster = vnode.ext4_inode;
+                // Identity = (inode, i_generation): a reused inode number is
+                // another file.
+                const fs::ext4::Volume* ev = fs::ext4::Ext4VolumeByHandle(vnode.ext4_block_handle);
+                fs::ext4::InodeInfo info{};
+                if (ev == nullptr || !fs::ext4::Ext4ReadInode(*ev, vnode.ext4_inode, &info))
+                    return kEIO;
+                payload.vfs_object = vnode.ext4_inode;
+                payload.vfs_generation = info.generation;
             }
             else if (vnode.backend == fs::VfsBackend::Ntfs)
             {
                 payload.vfs_backing = core::Process::kLinuxFdBackingNtfs;
                 payload.vfs_volume = vnode.ntfs_block_handle;
+                // Legacy u32 mirror (stat st_ino); the identity is the full
+                // 64-bit MFT reference, sequence number included.
                 payload.first_cluster = static_cast<u32>(vnode.ntfs_mft_reference & 0xFFFFFFFFull);
+                payload.vfs_object = fs::NtfsFullMftReference(vnode.ntfs_mft_reference, vnode.ntfs_sequence);
+                payload.vfs_generation = vnode.ntfs_sequence;
             }
             else
             {
                 payload.vfs_backing = core::Process::kLinuxFdBackingExfat;
                 payload.vfs_volume = vnode.exfat_volume_idx;
                 payload.first_cluster = vnode.exfat_entry.first_cluster;
+                // exFAT is path-keyed; the generation is the volume's mount
+                // epoch (a remount or any mutation retires every identity).
+                payload.vfs_generation = fs::exfat::ExfatVolumeEpoch(vnode.exfat_volume_idx);
             }
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             return BindSimpleRegularFd(p, payload, flags);
@@ -1746,7 +1846,14 @@ i64 DoClose(u64 fd)
     core::LinuxFdDetached detached{};
     if (!core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
         return kEBADF;
+    const bool fat32_file =
+        detached.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && detached.snapshot.vfs_object != 0;
+    const u32 fat32_volume = detached.snapshot.vfs_volume;
     core::LinuxFdDetachedRelease(&detached);
+    // Lazy reap: the last description of a file unlinked while open frees
+    // its chain here (no lock held; FAT32 may do I/O).
+    if (fat32_file)
+        fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_volume));
     LinuxPollEventWake();
     return 0;
 }

@@ -311,6 +311,11 @@ u64 WriteMem(u64 pid, u64 va, const u8* in, u64 len)
 
 // ---- Scan ---------------------------------------------------
 
+// Longest needle for which ScanBytes also matches across a 4 KiB page
+// boundary (stack window is 2*(this-1) bytes). Longer needles still match
+// inside a page.
+constexpr usize kStraddleNeedleMax = 256;
+
 usize ScanBytes(u64 pid, const u8* needle, usize nlen, u64* hits, usize cap)
 {
     if (needle == nullptr || nlen == 0 || hits == nullptr || cap == 0)
@@ -373,11 +378,27 @@ usize ScanBytes(u64 pid, const u8* needle, usize nlen, u64* hits, usize cap)
             failed_region = r;
             break;
         }
-        // Scan the 4 KiB page; tail-spill match must fit before
-        // the page end (we deliberately don't span pages here —
-        // a needle straddling a page boundary won't match. That's
-        // a known v0 GAP; documented in the Disasm wiki page.
+        // Scan the 4 KiB page; matches wholly inside the page are found
+        // here. A match that starts in the last nlen-1 bytes of this
+        // page and spills into the next one is found by the straddle
+        // window below, so the two scans never report the same hit.
         ScanSpan(page, sizeof(page), base, needle, nlen, hits, cap, hit_count, match_count);
+        if (nlen > 1 && nlen <= kStraddleNeedleMax)
+        {
+            // Window = last (nlen-1) bytes of this page + first (nlen-1)
+            // bytes of the following VA page, read through the
+            // transaction-safe user read (no locks held here). Region
+            // ledger order is not VA order, so adjacency is resolved by
+            // VA, not by index. An unmapped/unreadable next page simply
+            // yields no straddle match.
+            u8 window[2 * (kStraddleNeedleMax - 1)];
+            const usize spill = nlen - 1;
+            for (usize k = 0; k < spill; ++k)
+                window[k] = page[sizeof(page) - spill + k];
+            if (mm::AddressSpaceReadUserMemory(as, base + sizeof(page), window + spill, spill))
+                ScanSpan(window, 2 * spill, base + sizeof(page) - spill, needle, nlen, hits, cap, hit_count,
+                         match_count);
+        }
     }
     if (!ledger_valid)
         KLOG_WARN_V("apps/dbg", "ScanBytes aborted on incoherent region ledger index", failed_region);

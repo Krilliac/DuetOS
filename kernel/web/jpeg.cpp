@@ -482,6 +482,11 @@ struct Component
     u32 planeW = 0;
     u32 planeH = 0;
     u8* plane = nullptr; // planeW * planeH samples
+
+    // Progressive only: quantised-but-undequantised coefficients for every
+    // block of the padded plane, stored in zig-zag order (64 per block,
+    // blocks row-major, stride planeW/8). Accumulated across scans.
+    i16* coef = nullptr;
 };
 
 struct Decoder
@@ -509,6 +514,18 @@ struct Decoder
     u32 mcuH = 0;
     u32 mcusX = 0;
     u32 mcusY = 0;
+
+    // Progressive (SOF2) state: the current scan's header (T.81 B.2.3) and the
+    // end-of-band run carried between blocks of an AC scan.
+    bool progressive = false;
+    bool sawEoi = false;
+    u32 scanN = 0;
+    u32 scanComp[4] = {};
+    u32 ss = 0;
+    u32 se = 63;
+    u32 ah = 0;
+    u32 al = 0;
+    u32 eobrun = 0;
 };
 
 // Decode a single 8x8 block for component `ci` into its plane at
@@ -573,16 +590,20 @@ namespace
 // the offset of the entropy-coded data (just past SOS) on success,
 // or 0 on any malformed / unsupported input. Sets `unsupported` if
 // the rejection is specifically a non-baseline frame.
-u32 ParseHeaders(Decoder& d, bool& unsupported)
+//
+// `startOff` == 0 parses from the SOI; a non-zero value resumes at that marker
+// offset (progressive decoding re-enters here between scans). Hitting EOI sets
+// `d.sawEoi` and returns 0.
+u32 ParseHeaders(Decoder& d, bool& unsupported, u32 startOff = 0)
 {
     unsupported = false;
     const u8* p = d.data;
     const u32 n = d.len;
     if (n < 2 || p[0] != 0xFF || p[1] != 0xD8) // SOI
         return 0;
-    u32 off = 2;
+    u32 off = (startOff == 0) ? 2u : startOff;
 
-    while (off + 4 <= n)
+    while (off + 2 <= n)
     {
         if (p[off] != 0xFF)
             return 0;
@@ -593,8 +614,11 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
             return 0;
         const u8 m = p[off++];
 
-        if (m == 0xD9) // EOI before SOS — malformed
+        if (m == 0xD9) // EOI before SOS — malformed (or end of a progressive image)
+        {
+            d.sawEoi = true;
             return 0;
+        }
         if (m >= 0xD0 && m <= 0xD7) // stray RSTn in header
             continue;
 
@@ -606,8 +630,9 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
         const u8* body = p + off + 2;
         const u32 bodyLen = seg - 2;
 
-        if (m == 0xC0) // SOF0 — baseline
+        if (m == 0xC0 || m == 0xC2) // SOF0 baseline / SOF2 progressive (Huffman, 8-bit)
         {
+            d.progressive = (m == 0xC2);
             if (d.numComp != 0u || bodyLen < 6)
                 return 0;
             const u8 prec = body[0];
@@ -644,11 +669,11 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
                     return 0;
             }
         }
-        else if (m == 0xC1 || m == 0xC2 || m == 0xC3 || (m >= 0xC5 && m <= 0xCF && m != 0xC8))
+        else if (m == 0xC1 || m == 0xC3 || (m >= 0xC5 && m <= 0xCF && m != 0xC8 && m != 0xCC))
         {
-            // SOF1 (extended), SOF2 (progressive), SOF3 (lossless),
-            // SOF5..7 (differential), SOF9..15 (arithmetic) — all
-            // unsupported. 0xC4 is DHT, 0xC8 is JPGn (reserved).
+            // SOF1 (extended), SOF3 (lossless), SOF5..7 (differential),
+            // SOF9..15 (arithmetic) — all unsupported. 0xC4 is DHT,
+            // 0xC8 is JPGn (reserved), 0xCC is DAC.
             unsupported = true;
             return 0;
         }
@@ -722,7 +747,7 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
             if (d.numComp == 0u || d.width == 0u || d.height == 0u || bodyLen < 1)
                 return 0;
             const u8 ns = body[0];
-            if (ns != d.numComp || bodyLen < 1u + ns * 2u + 3u)
+            if (ns == 0 || ns > d.numComp || (!d.progressive && ns != d.numComp) || bodyLen < 1u + ns * 2u + 3u)
                 return 0;
             u8 seenMask = 0;
             for (u32 i = 0; i < ns; ++i)
@@ -742,6 +767,28 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
                 seenMask = static_cast<u8>(seenMask | static_cast<u8>(1u << ci));
                 d.comp[ci].dcTable = td;
                 d.comp[ci].acTable = ta;
+                d.scanComp[i] = ci;
+            }
+            d.scanN = ns;
+            if (d.progressive)
+            {
+                // T.81 B.2.3: Ss, Se, then Ah (high nibble) / Al (low nibble).
+                const u8* sp = body + 1 + ns * 2u;
+                d.ss = sp[0];
+                d.se = sp[1];
+                d.ah = sp[2] >> 4;
+                d.al = sp[2] & 0x0F;
+                if (d.se > 63 || d.al > 13 || (d.ah != 0 && d.ah != d.al + 1))
+                    return 0;
+                if (d.ss == 0)
+                {
+                    if (d.se != 0) // a DC scan carries only the DC coefficient
+                        return 0;
+                }
+                else if (d.se < d.ss || ns != 1) // AC scans are single-component
+                {
+                    return 0;
+                }
             }
             return off + 2 + bodyLen; // start of entropy data
         }
@@ -868,6 +915,344 @@ bool DecodeScan(Decoder& d, u32 scanStart)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Progressive JPEG (SOF2), ITU-T T.81 Annex G. Coefficients accumulate in
+// per-component zig-zag-ordered i16 arrays across all scans (spectral
+// selection Ss..Se, successive approximation Ah/Al); the dequantise + IDCT
+// runs once after the last scan.
+// ---------------------------------------------------------------------------
+
+// Locate the next RSTn after the current restart interval (same contract as
+// the baseline path's inline scan). Returns false when none is found.
+bool FindRestart(const Decoder& d, const BitReader& br, u32& newPos)
+{
+    u32 q = br.pos;
+    while (q + 1 < d.len)
+    {
+        const u8 b0 = d.data[q];
+        if (b0 == 0xFF)
+        {
+            const u8 mk = d.data[q + 1];
+            if (mk >= 0xD0 && mk <= 0xD7)
+            {
+                newPos = q + 2;
+                return true;
+            }
+            if (mk == 0x00 || mk == 0xFF)
+            {
+                ++q;
+                continue;
+            }
+            return false;
+        }
+        if (b0 >= 0xD0 && b0 <= 0xD7)
+        {
+            newPos = q + 1;
+            return true;
+        }
+        ++q;
+    }
+    return false;
+}
+
+// Apply a successive-approximation correction bit to an already-nonzero
+// coefficient (T.81 G.1.2.3 / libjpeg jdphuff): the bit refines magnitude.
+inline void RefineNonZero(BitReader& br, i16& coef, i32 p1, i32 m1)
+{
+    if (br.GetBits(1) != 0u)
+    {
+        i32 v = coef;
+        if ((v & p1) == 0)
+            v += (v >= 0) ? p1 : m1;
+        coef = static_cast<i16>(v);
+    }
+}
+
+bool DecodeProgBlock(Decoder& d, BitReader& br, Component& c, u32 blockIndex)
+{
+    i16* blk = c.coef + static_cast<u64>(blockIndex) * 64u;
+    const u32 al = d.al;
+
+    if (d.ss == 0)
+    {
+        // DC scan.
+        if (d.ah == 0)
+        {
+            const HuffTable& dc = d.huffDC[c.dcTable];
+            if (!dc.present)
+                return false;
+            const u16 s = HuffDecode(br, dc);
+            if (s == 0xFFFF || s > 15)
+                return false;
+            const i32 diff = (s != 0) ? Extend(br.GetBits(s), s) : 0;
+            c.dcPred += diff;
+            blk[0] = static_cast<i16>(static_cast<u32>(c.dcPred) << al);
+        }
+        else if (br.GetBits(1) != 0u)
+        {
+            blk[0] = static_cast<i16>(static_cast<u32>(static_cast<i32>(blk[0])) | (1u << al));
+        }
+        return true;
+    }
+
+    const HuffTable& ac = d.huffAC[c.acTable];
+    if (!ac.present)
+        return false;
+    const u32 se = d.se;
+
+    if (d.ah == 0)
+    {
+        // AC first pass.
+        if (d.eobrun > 0)
+        {
+            --d.eobrun;
+            return true;
+        }
+        for (u32 k = d.ss; k <= se; ++k)
+        {
+            const u16 rs = HuffDecode(br, ac);
+            if (rs == 0xFFFF)
+                return false;
+            const u32 r = rs >> 4;
+            const u32 sz = rs & 0x0F;
+            if (sz != 0)
+            {
+                k += r;
+                if (k > se)
+                    break; // run past the band: corrupt, stop this block
+                const i32 v = Extend(br.GetBits(sz), sz);
+                blk[k] = static_cast<i16>(static_cast<u32>(v) << al);
+            }
+            else if (r == 15)
+            {
+                k += 15; // ZRL; the loop increment makes it 16 zeros
+            }
+            else
+            {
+                d.eobrun = 1u << r;
+                if (r != 0)
+                    d.eobrun += br.GetBits(r);
+                --d.eobrun;
+                break;
+            }
+        }
+        return true;
+    }
+
+    // AC refinement pass.
+    const i32 p1 = static_cast<i32>(1u << al);
+    const i32 m1 = -p1;
+    u32 k = d.ss;
+    if (d.eobrun == 0)
+    {
+        for (; k <= se; ++k)
+        {
+            const u16 rs = HuffDecode(br, ac);
+            if (rs == 0xFFFF)
+                return false;
+            u32 r = rs >> 4;
+            i32 val = 0;
+            if ((rs & 0x0F) != 0)
+            {
+                val = (br.GetBits(1) != 0u) ? p1 : m1;
+            }
+            else if (r != 15)
+            {
+                d.eobrun = 1u << r;
+                if (r != 0)
+                    d.eobrun += br.GetBits(r);
+                break; // end of band: remaining coefficients get correction bits below
+            }
+            // Skip over `r` still-zero coefficients, refining nonzero ones met on the way.
+            do
+            {
+                if (blk[k] != 0)
+                {
+                    RefineNonZero(br, blk[k], p1, m1);
+                }
+                else
+                {
+                    if (r == 0)
+                        break;
+                    --r;
+                }
+                ++k;
+            } while (k <= se);
+            if (val != 0 && k <= se)
+                blk[k] = static_cast<i16>(val);
+        }
+    }
+    if (d.eobrun > 0)
+    {
+        for (; k <= se; ++k)
+        {
+            if (blk[k] != 0)
+                RefineNonZero(br, blk[k], p1, m1);
+        }
+        --d.eobrun;
+    }
+    return true;
+}
+
+// Decode one progressive scan whose entropy data starts at `scanStart`.
+// On success `nextOff` is the offset of the marker that ends the scan.
+bool DecodeProgScan(Decoder& d, u32 scanStart, u32& nextOff)
+{
+    BitReader br;
+    br.Reset(d.data, d.len, scanStart);
+    d.eobrun = 0;
+    for (u32 i = 0; i < d.numComp; ++i)
+        d.comp[i].dcPred = 0;
+
+    u32 mcusX = d.mcusX;
+    u32 mcusY = d.mcusY;
+    if (d.scanN == 1)
+    {
+        // A single-component scan is non-interleaved: one block per MCU over
+        // the component's own (unpadded) block grid (T.81 A.2.2).
+        const Component& c = d.comp[d.scanComp[0]];
+        const u32 compW = (d.width * c.hSamp + d.maxH - 1) / d.maxH;
+        const u32 compH = (d.height * c.vSamp + d.maxV - 1) / d.maxV;
+        mcusX = (compW + 7) / 8;
+        mcusY = (compH + 7) / 8;
+    }
+
+    const u32 restart = d.restartInterval;
+    u32 sinceRestart = 0;
+    for (u32 my = 0; my < mcusY; ++my)
+    {
+        for (u32 mx = 0; mx < mcusX; ++mx)
+        {
+            if (d.scanN == 1)
+            {
+                Component& c = d.comp[d.scanComp[0]];
+                if (!DecodeProgBlock(d, br, c, my * (c.planeW / 8) + mx))
+                    return false;
+            }
+            else
+            {
+                for (u32 si = 0; si < d.scanN; ++si)
+                {
+                    Component& c = d.comp[d.scanComp[si]];
+                    for (u32 by = 0; by < c.vSamp; ++by)
+                    {
+                        for (u32 bx = 0; bx < c.hSamp; ++bx)
+                        {
+                            const u32 blk = (my * c.vSamp + by) * (c.planeW / 8) + (mx * c.hSamp + bx);
+                            if (!DecodeProgBlock(d, br, c, blk))
+                                return false;
+                        }
+                    }
+                }
+            }
+
+            if (restart != 0)
+            {
+                ++sinceRestart;
+                const bool lastMcu = (my == mcusY - 1) && (mx == mcusX - 1);
+                if (sinceRestart == restart && !lastMcu)
+                {
+                    sinceRestart = 0;
+                    u32 np = 0;
+                    if (!FindRestart(d, br, np))
+                        return false;
+                    br.RestartAt(np);
+                    d.eobrun = 0;
+                    for (u32 i = 0; i < d.numComp; ++i)
+                        d.comp[i].dcPred = 0;
+                }
+            }
+        }
+    }
+
+    if (br.overran)
+        return false; // truncated mid-scan
+    // Find the marker that terminates this scan. If the reader already hit
+    // it, its 0xFF sits just before br.pos; otherwise scan forward over the
+    // trailing pad bits (stuffed FF00 and RSTn are not terminators).
+    if (br.hitMarker)
+    {
+        nextOff = br.pos - 1;
+        return true;
+    }
+    u32 q = br.pos;
+    while (q + 1 < d.len)
+    {
+        if (d.data[q] == 0xFF)
+        {
+            const u8 mk = d.data[q + 1];
+            if (mk != 0x00 && mk != 0xFF && !(mk >= 0xD0 && mk <= 0xD7))
+            {
+                nextOff = q;
+                return true;
+            }
+        }
+        ++q;
+    }
+    nextOff = d.len; // no terminator: ParseHeaders will report end of data
+    return true;
+}
+
+// Dequantise + inverse-DCT every block of every component into its plane.
+bool FinishProgressive(Decoder& d)
+{
+    for (u32 ci = 0; ci < d.numComp; ++ci)
+    {
+        Component& c = d.comp[ci];
+        if (!d.quantPresent[c.quantSel])
+            return false;
+        const u16* q = d.quant[c.quantSel];
+        const u32 bw = c.planeW / 8;
+        const u32 bh = c.planeH / 8;
+        for (u32 by = 0; by < bh; ++by)
+        {
+            for (u32 bx = 0; bx < bw; ++bx)
+            {
+                const i16* blk = c.coef + (static_cast<u64>(by) * bw + bx) * 64u;
+                i32 coeff[64];
+                for (u32 k = 0; k < 64; ++k)
+                {
+                    // Natural-order slot; clamp the product so a hostile
+                    // quantiser cannot push the fixed-point IDCT past i32.
+                    const u32 zz = kZigZag[k];
+                    i64 v = static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]);
+                    if (v > 16384)
+                        v = 16384;
+                    else if (v < -16384)
+                        v = -16384;
+                    coeff[zz] = static_cast<i32>(v);
+                }
+                IDCT8x8(coeff, c.plane + (by * 8) * c.planeW + bx * 8, c.planeW);
+            }
+        }
+    }
+    return true;
+}
+
+// Drive every scan of a progressive file. `scanStart` is the entropy-data
+// offset of the first scan (as returned by ParseHeaders).
+bool DecodeProgressive(Decoder& d, u32 scanStart)
+{
+    constexpr u32 kMaxScans = 512;
+    u32 off = scanStart;
+    for (u32 scans = 0; scans < kMaxScans; ++scans)
+    {
+        u32 next = 0;
+        if (!DecodeProgScan(d, off, next))
+            return false;
+        bool unsupported = false;
+        const u32 r = ParseHeaders(d, unsupported, next);
+        if (r == 0)
+        {
+            if (d.sawEoi)
+                return FinishProgressive(d);
+            return false;
+        }
+        off = r;
+    }
+    return false; // scan-count cap hit
+}
+
 // Allocate component planes (each rounded to its block grid) and the
 // final RGBA buffer; returns false if the arena is exhausted.
 bool AllocPlanes(Decoder& d, JpegImage* out)
@@ -889,7 +1274,7 @@ bool AllocPlanes(Decoder& d, JpegImage* out)
     for (u32 i = 0; i < d.numComp; ++i)
     {
         Component& c = d.comp[i];
-        if (!d.quantPresent[c.quantSel])
+        if (!d.progressive && !d.quantPresent[c.quantSel])
             return false;
         c.planeW = d.mcusX * c.hSamp * 8;
         c.planeH = d.mcusY * c.vSamp * 8;
@@ -899,6 +1284,17 @@ bool AllocPlanes(Decoder& d, JpegImage* out)
         c.plane = d.arena->Alloc(static_cast<u32>(sz));
         if (!c.plane)
             return false;
+        if (d.progressive)
+        {
+            if (sz * 2u > 0xFFFFFFFFull)
+                return false;
+            u8* cb = d.arena->Alloc(static_cast<u32>(sz * 2u));
+            if (!cb)
+                return false;
+            for (u32 z = 0; z < static_cast<u32>(sz * 2u); ++z)
+                cb[z] = 0;
+            c.coef = reinterpret_cast<i16*>(cb);
+        }
     }
 
     const u64 outBytes = static_cast<u64>(d.width) * d.height * 4;
@@ -1011,6 +1407,8 @@ bool JpegProbeHeader(const u8* data, u32 len, JpegHeaderInfo* out)
             out->components = comps;
             out->sofMarker = marker;
             out->baseline = (marker == 0xC0u && prec == 8u && (comps == 1u || comps == 3u));
+            out->progressive = (marker == 0xC2u && prec == 8u && (comps == 1u || comps == 3u));
+            out->supported = out->baseline || out->progressive;
             out->ok = true;
             return true;
         }
@@ -1019,7 +1417,7 @@ bool JpegProbeHeader(const u8* data, u32 len, JpegHeaderInfo* out)
     return false;
 }
 
-u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components)
+u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components, bool progressive)
 {
     if (width == 0u || height == 0u || width > kJpegMaxDimension || height > kJpegMaxDimension)
         return 0u;
@@ -1030,7 +1428,8 @@ u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components)
     const u64 pw = ((static_cast<u64>(width) + 15u) / 16u) * 16u;
     const u64 ph = ((static_cast<u64>(height) + 15u) / 16u) * 16u;
     const u64 planeBytes = pw * ph;
-    const u64 planesTotal = static_cast<u64>(components) * (planeBytes + 16u);
+    // A progressive decode also keeps one 16-bit coefficient per sample.
+    const u64 planesTotal = static_cast<u64>(components) * (planeBytes * (progressive ? 3u : 1u) + 32u);
     const u64 rgbaBytes = static_cast<u64>(width) * static_cast<u64>(height) * 4u + 16u;
     const u64 total = planesTotal + rgbaBytes + 64u;
     if (total > 0xFFFFFFFFull)
@@ -1055,6 +1454,13 @@ bool JpegDecode(const u8* data, u32 len, PngArena& arena, JpegImage* out)
 
     if (!AllocPlanes(d, out))
         return false;
+    if (d.progressive)
+    {
+        if (!DecodeProgressive(d, scanStart))
+            return false;
+        ComposeRgba(d, out);
+        return true;
+    }
     if (!DecodeScan(d, scanStart))
         return false;
     ComposeRgba(d, out);

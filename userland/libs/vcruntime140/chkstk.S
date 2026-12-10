@@ -1,14 +1,14 @@
 /*
  * userland/libs/vcruntime140/chkstk.S
  *
- * vcruntime140.dll's __chkstk export — Microsoft x64 stack-probe
+ * vcruntime140.dll's __chkstk export - Microsoft x64 stack-probe
  * helper. MSVC's codegen sometimes emits `call __chkstk` that
  * resolves to vcruntime140 (vs ntdll) depending on import-library
  * order, and a runtime GetProcAddress("vcruntime140.dll",
  * "__chkstk") needs an actual export. The kernel-side thunk table
  * (kernel/subsystems/win32/thunks_table.inc) catches the at-load
  * IAT resolution today, but the DLL itself must also carry a real
- * body — otherwise the export shows up in the EAT as a null RVA
+ * body - otherwise the export shows up in the EAT as a null RVA
  * and any caller that bypasses the thunk table faults.
  *
  * This body is identical to ../ntdll/chkstk.S (the canonical
@@ -34,7 +34,7 @@ __chkstk:
     pushq   %r10
     pushq   %r11
     movq    %rsp, %r11
-    addq    $16, %r11               /* skip our two pushes — r11 = caller RSP at call */
+    addq    $16, %r11               /* skip our two pushes - r11 = caller RSP at call */
     movq    %rax, %r10              /* r10 = bytes left to probe */
 .Lloop:
     cmpq    $4096, %r10

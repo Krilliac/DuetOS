@@ -26,10 +26,13 @@
 namespace duetos::core::klog_pending
 {
 
-// Hosted KVM profiles can emit bursts just under 190 records before the 1 Hz
-// consumer gets its first turn. 256 keeps that measured peak below 75% while
-// retaining a small, fixed (~100 KiB) BSS footprint.
-inline constexpr u32 kCapacity = 256;
+// Sized for a whole boot with no drain at all: across the 11 x86 CI smoke rows
+// the persistence sink receives at most ~813 Info+ records between install and
+// the end of the boot self-tests (peak ~241 per second). 256 slots overflowed
+// whenever the 1 Hz UI-ticker drain slipped behind the reaper-race self-test
+// burst. 1024 slots (~400 KiB BSS) absorb that full boot volume; the drain
+// worker is additionally woken at kDrainHighWater (klog_persist_policy.h).
+inline constexpr u32 kCapacity = 1024;
 inline constexpr u32 kLineBytes = 384;
 inline constexpr u32 kClaimAttempts = 8;
 static_assert((kCapacity & (kCapacity - 1U)) == 0U, "klog pending capacity must be a power of two");

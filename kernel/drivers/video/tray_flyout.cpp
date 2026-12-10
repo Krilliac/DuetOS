@@ -47,7 +47,7 @@ void SyncControlCenterLiveState()
                         duetos::subsystems::audio::AudioIsMuted());
 
     const auto bl = duetos::drivers::power::BacklightSnapshotRead();
-    const bool bl_avail = (bl.status == duetos::drivers::power::BacklightStatus::AvailableAcpi);
+    const bool bl_avail = duetos::drivers::power::BacklightIsAvailable(bl.status);
     if (bl_avail && bl.level_valid)
     {
         g_cc.SetBrightness(bl.level_pct, true);

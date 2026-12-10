@@ -515,10 +515,15 @@ u32 CollectInlineSiblings(const LayoutCtx& ctx, const ComputedStyle* inheritedSt
 i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const ComputedStyle& parentStyle, i32 contentX,
                   i32 contentW, i32 originY)
 {
-    // Line accumulator. Fragments per line are bounded; busy lines
-    // truncate (GAP).
-    constexpr u32 kMaxFragsPerLine = 256;
-    LineFrag* frags = ArenaArray<LineFrag>(ctx.arena, kMaxFragsPerLine);
+    // Line accumulator. Starts at kInitialFragsPerLine and doubles on demand
+    // (see roomForFrag below), so a very busy line -- a wide nowrap run of
+    // short words, say -- keeps every fragment instead of dropping the tail.
+    // The outgrown array is reclaimed with the rest of this block's scratch
+    // by the caller's arena mark/rewind.
+    constexpr u32 kInitialFragsPerLine = 256;
+    constexpr u32 kMaxFragsPerLine = 1u << 16; // growth backstop; the arena is the real bound
+    u32 fragCap = kInitialFragsPerLine;
+    LineFrag* frags = ArenaArray<LineFrag>(ctx.arena, fragCap);
     if (frags == nullptr)
     {
         return originY;
@@ -528,6 +533,32 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
     i32 penX = 0;       // x within current line band for the next fragment
     u32 nFrags = 0;     // fragments on the current line
     i32 lineHeight = 0; // tallest line-height seen on the current line
+    // True when frags[nFrags] may be written, growing the array if it is
+    // full. False only when the arena (or the backstop) refuses the growth;
+    // the fragment is then dropped, the one remaining truncation path.
+    auto roomForFrag = [&]() -> bool
+    {
+        if (nFrags < fragCap)
+        {
+            return true;
+        }
+        if (fragCap >= kMaxFragsPerLine)
+        {
+            return false;
+        }
+        LineFrag* bigger = ArenaArray<LineFrag>(ctx.arena, fragCap * 2u);
+        if (bigger == nullptr)
+        {
+            return false;
+        }
+        for (u32 k = 0; k < nFrags; ++k)
+        {
+            bigger[k] = frags[k];
+        }
+        frags = bigger;
+        fragCap *= 2u;
+        return true;
+    };
     const TextAlign align = parentStyle.textAlign;
     const i32 fullRight = SatAdd(contentX, contentW);
     i32 lineLeft = contentX;
@@ -613,7 +644,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     refreshBand(dropBandH);
                 }
             }
-            if (nFrags < kMaxFragsPerLine)
+            if (roomForFrag())
             {
                 frags[nFrags] = LineFrag{&run, 0, 0, penX, outerW, imgW, imgH, outerH, outerH, true};
                 ++nFrags;
@@ -647,7 +678,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     ++i;
                 }
                 const u32 segLen = i - segStart;
-                if (segLen > 0 && nFrags < kMaxFragsPerLine)
+                if (segLen > 0 && roomForFrag())
                 {
                     const i32 w = ctx.metrics.AdvanceFor(segLen, rs.fontSize);
                     frags[nFrags] = LineFrag{&run, segStart, segLen, penX, w, 0, 0, 0, textAscent, false};
@@ -730,7 +761,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             if (nowrap || wordW <= curLineAvailW)
             {
                 // Whole word fits on a (possibly fresh) line (or nowrap forbids breaking).
-                if (nFrags < kMaxFragsPerLine)
+                if (roomForFrag())
                 {
                     frags[nFrags] = LineFrag{&run, i, wordLen, penX, wordW, 0, 0, 0, textAscent, false};
                     ++nFrags;
@@ -763,7 +794,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                         lineHeight = rlh;
                         refreshBand(lineHeight);
                     }
-                    if (nFrags < kMaxFragsPerLine)
+                    if (roomForFrag())
                     {
                         const i32 w = ctx.metrics.AdvanceFor(take, rs.fontSize);
                         frags[nFrags] = LineFrag{&run, chunkStart, take, penX, w, 0, 0, 0, textAscent, false};
@@ -894,6 +925,44 @@ void ResolveImageDimensions(const Node* node, const ComputedStyle& s, i32 cbWidt
     outH = ClampMinMaxPx(h, minH, maxH);
 }
 
+// Gather a block's inline runs into arena scratch above `mark`, with no
+// fixed run cap: start at kInitialRuns and, while the collector fills the
+// array (so it may have stopped early), rewind and retry at double the
+// size. `collect(runs, cap)` must be repeatable (the collectors only read
+// the DOM) and return the run count. If the arena cannot hold a larger
+// array the last size that fit is used, so only then is content dropped.
+// Returns nullptr (nRuns = 0) when even the initial array does not fit.
+template <typename CollectFn> InlineRun* CollectRunsGrowing(LayoutCtx& ctx, u32 mark, CollectFn collect, u32& nRuns)
+{
+    constexpr u32 kInitialRuns = 256;
+    constexpr u32 kMaxRuns = 1u << 16; // growth backstop; the arena is the real bound
+    nRuns = 0;
+    u32 cap = kInitialRuns;
+    bool last = false;
+    for (;;)
+    {
+        ctx.arena.Rewind(mark);
+        InlineRun* runs = ArenaArray<InlineRun>(ctx.arena, cap);
+        if (runs == nullptr)
+        {
+            if (cap == kInitialRuns)
+            {
+                return nullptr;
+            }
+            cap /= 2u; // the previous size fit: settle for it
+            last = true;
+            continue;
+        }
+        const u32 n = collect(runs, cap);
+        if (n < cap || last || cap >= kMaxRuns)
+        {
+            nRuns = n;
+            return runs;
+        }
+        cap *= 2u;
+    }
+}
+
 i32 LayoutInline(LayoutCtx& ctx, const Node* parent, const ComputedStyle& parentStyle, i32 contentX, i32 contentW,
                  i32 originY, const char* parentHref)
 {
@@ -905,25 +974,22 @@ i32 LayoutInline(LayoutCtx& ctx, const Node* parent, const ComputedStyle& parent
     // returned y is a value, not a pointer, so reclaiming is safe.
     const u32 mark = ctx.arena.BytesUsed();
     i32 result = originY;
-    // Gather runs. Bound the run count; deep inline trees beyond this
-    // truncate (GAP) rather than over-allocating.
-    constexpr u32 kMaxRuns = 256;
-    InlineRun* runs = ArenaArray<InlineRun>(ctx.arena, kMaxRuns);
-    if (runs != nullptr)
+    // If the inline-context block is itself an <a href>, its inline
+    // content is part of that link; otherwise inherit the link the
+    // block pass threaded down (an ancestor anchor wrapping a block).
+    const char* selfHref = AnchorHref(parent);
+    if (selfHref == nullptr)
     {
-        // If the inline-context block is itself an <a href>, its inline
-        // content is part of that link; otherwise inherit the link the
-        // block pass threaded down (an ancestor anchor wrapping a block).
-        const char* selfHref = AnchorHref(parent);
-        if (selfHref == nullptr)
-        {
-            selfHref = parentHref;
-        }
-        const u32 nRuns = CollectInlineRuns(ctx, parent, &parentStyle, selfHref, runs, kMaxRuns, 0);
-        if (nRuns != 0)
-        {
-            result = LayInlineRuns(ctx, runs, nRuns, parentStyle, contentX, contentW, originY);
-        }
+        selfHref = parentHref;
+    }
+    // Gather runs (growable: see CollectRunsGrowing).
+    u32 nRuns = 0;
+    InlineRun* runs = CollectRunsGrowing(
+        ctx, mark, [&](InlineRun* buf, u32 cap)
+        { return CollectInlineRuns(ctx, parent, &parentStyle, selfHref, buf, cap, 0); }, nRuns);
+    if (runs != nullptr && nRuns != 0)
+    {
+        result = LayInlineRuns(ctx, runs, nRuns, parentStyle, contentX, contentW, originY);
     }
     ctx.arena.Rewind(mark);
     return result;
@@ -940,15 +1006,13 @@ i32 LayoutInlineSiblings(LayoutCtx& ctx, const ComputedStyle& parentStyle, const
     // LayoutInline (reclaims this call's `runs` + LayInlineRuns' frags).
     const u32 mark = ctx.arena.BytesUsed();
     i32 result = originY;
-    constexpr u32 kMaxRuns = 256;
-    InlineRun* runs = ArenaArray<InlineRun>(ctx.arena, kMaxRuns);
-    if (runs != nullptr)
+    u32 nRuns = 0;
+    InlineRun* runs = CollectRunsGrowing(
+        ctx, mark, [&](InlineRun* buf, u32 cap)
+        { return CollectInlineSiblings(ctx, &parentStyle, parentHref, first, stopBefore, buf, cap); }, nRuns);
+    if (runs != nullptr && nRuns != 0)
     {
-        const u32 nRuns = CollectInlineSiblings(ctx, &parentStyle, parentHref, first, stopBefore, runs, kMaxRuns);
-        if (nRuns != 0)
-        {
-            result = LayInlineRuns(ctx, runs, nRuns, parentStyle, contentX, contentW, originY);
-        }
+        result = LayInlineRuns(ctx, runs, nRuns, parentStyle, contentX, contentW, originY);
     }
     ctx.arena.Rewind(mark);
     return result;

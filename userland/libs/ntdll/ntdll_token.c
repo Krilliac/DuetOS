@@ -885,6 +885,39 @@ __declspec(dllexport) NTSTATUS ZwOpenFile(HANDLE* FileHandle, ULONG DesiredAcces
     return NtOpenFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess, OpenOptions);
 }
 
+/* Honour NtReadFile / NtWriteFile's ByteOffset on a kernel file handle.
+ * NULL, FILE_USE_FILE_POINTER_POSITION (-1, and the (-1,-1) pair some
+ * callers build) mean "use the cursor". FILE_WRITE_TO_END_OF_FILE (-2)
+ * is write-only and seeks to EOF. Any other non-negative value seeks
+ * there first (SYS_FILE_SEEK, whence SET), which also leaves the
+ * cursor after the transfer exactly as Windows does for synchronous
+ * handles. Returns 0 on success or the NTSTATUS to fail with. */
+static NTSTATUS ntdll_apply_byte_offset(HANDLE FileHandle, void* ByteOffset, int for_write)
+{
+    if (ByteOffset == (void*)0)
+        return 0;
+    const long long off = *(const long long*)ByteOffset;
+    if (off == -1)
+        return 0;
+    long long whence_set = 0;
+    long long target = off;
+    if (off == -2 && for_write)
+    {
+        whence_set = 2; /* SEEK_END */
+        target = 0;
+    }
+    else if (off < 0)
+    {
+        return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    }
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)23 /* SYS_FILE_SEEK */), "D"((long long)FileHandle), "S"(target), "d"(whence_set)
+                     : "memory");
+    return rv < 0 ? (NTSTATUS)0xC0000008 : 0; /* STATUS_INVALID_HANDLE */
+}
+
 __declspec(dllexport) NTSTATUS NtReadFile(HANDLE FileHandle, HANDLE Event, void* ApcRoutine, void* ApcContext,
                                           void* IoStatusBlock, void* Buffer, ULONG Length, void* ByteOffset, void* Key)
 {
@@ -892,12 +925,17 @@ __declspec(dllexport) NTSTATUS NtReadFile(HANDLE FileHandle, HANDLE Event, void*
     (void)ApcRoutine;
     (void)ApcContext;
     (void)Key;
-    /* ByteOffset is honoured only for the special "no-cursor-update"
-     * marker (-1, -1) which means "read at current cursor". v0
-     * always uses the per-handle cursor — explicit-offset reads
-     * would need a SYS_FILE_PREAD which doesn't exist yet. Sub-
-     * GAP. */
-    (void)ByteOffset;
+    const NTSTATUS off_status = ntdll_apply_byte_offset(FileHandle, ByteOffset, 0);
+    if (off_status != 0)
+    {
+        if (IoStatusBlock != (void*)0)
+        {
+            unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
+            iosb[0] = off_status;
+            iosb[1] = 0;
+        }
+        return off_status;
+    }
     long long n;
     /* SYS_FILE_READ = 21. */
     __asm__ volatile("int $0x80"
@@ -938,7 +976,6 @@ __declspec(dllexport) NTSTATUS NtWriteFile(HANDLE FileHandle, HANDLE Event, void
     (void)ApcRoutine;
     (void)ApcContext;
     (void)Key;
-    (void)ByteOffset;
     const unsigned long long h_raw = (unsigned long long)FileHandle;
     /* Route Win32 std console handles (zero- or sign-extended -11/-12) to
      * SYS_WRITE(fd=1), matching kernel32 WriteFile behavior. Real PE/Rust
@@ -973,6 +1010,17 @@ __declspec(dllexport) NTSTATUS NtWriteFile(HANDLE FileHandle, HANDLE Event, void
             iosb[1] = (unsigned long long)w;
         }
         return NTSTATUS_SUCCESS;
+    }
+    const NTSTATUS off_status = ntdll_apply_byte_offset(FileHandle, ByteOffset, 1);
+    if (off_status != 0)
+    {
+        if (IoStatusBlock != (void*)0)
+        {
+            unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
+            iosb[0] = off_status;
+            iosb[1] = 0;
+        }
+        return off_status;
     }
     long long n;
     /* SYS_FILE_WRITE = 43. */
@@ -1121,17 +1169,34 @@ __declspec(dllexport) NTSTATUS NtSetInformationFile(HANDLE FileHandle, void* IoS
     }
     if (FileInformationClass == 4 /* FileBasicInformation */)
     {
-        /* FILE_BASIC_INFORMATION: 4 LARGE_INTEGER timestamps +
-         * u32 attributes + u32 pad. v0 doesn't track times on
-         * disk (FAT32 cluster-time updates aren't wired through
-         * the SYS_FILE_WRITE path), so the safe shape is
-         * accept-as-success — the caller's expectation is "the
-         * timestamps are now what I set" but most callers only
-         * use this to bump LastAccess / LastWrite which we'd
-         * silently lose anyway. Length must cover at least the
-         * 4 timestamps (32 bytes). Sub-GAP: timestamps unobserved. */
+        /* FILE_BASIC_INFORMATION: CreationTime, LastAccessTime,
+         * LastWriteTime, ChangeTime (LARGE_INTEGER each) + u32
+         * attributes + u32 pad. The first three go to the kernel
+         * per-file timestamp overlay through SYS_WIN32_EXT_OP op 3
+         * (FileSetTimes, kCapFsWrite), where 0 and -1 both mean
+         * "leave unchanged" exactly as NT defines them, so a later
+         * GetFileTime / FileBasicInformation query from any process
+         * observes the values. ChangeTime has no Win32 reader and no
+         * kernel slot; the attribute word is accepted without effect
+         * (no backend stores per-file attribute bits beyond
+         * directory / normal). Length must cover the 4 timestamps. */
         if (Length < 32)
             return (NTSTATUS)0xC0000004;
+        {
+            const unsigned char* in = (const unsigned char*)FileInformation;
+            unsigned long long t[3] = {0, 0, 0};
+            for (unsigned f = 0; f < 3; ++f)
+                for (unsigned i = 0; i < 8; ++i)
+                    t[f] |= ((unsigned long long)in[f * 8 + i]) << (i * 8);
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                               "D"((long long)3), "S"((long long)FileHandle), "d"((long long)t)
+                             : "memory");
+            if (rv != 0)
+                return NTSTATUS_ACCESS_DENIED; /* bad handle, pipe, or no kCapFsWrite */
+        }
         if (IoStatusBlock != (void*)0)
         {
             unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
@@ -1140,11 +1205,34 @@ __declspec(dllexport) NTSTATUS NtSetInformationFile(HANDLE FileHandle, void* IoS
         }
         return NTSTATUS_SUCCESS;
     }
-    /* FileEndOfFileInformation (20) — truncate-by-handle.
-     * FileRenameInformation (10) — rename-by-handle.
-     * FileDispositionInformation (13) — delete-on-close.
-     * Each needs a new kernel syscall (SYS_FILE_TRUNCATE,
-     * handle->path resolution, per-handle flags) — separate slices. */
+    if (FileInformationClass == 20 /* FileEndOfFileInformation */)
+    {
+        /* FILE_END_OF_FILE_INFORMATION { LARGE_INTEGER EndOfFile }:
+         * resize through SYS_FILE_TRUNCATE (232). */
+        if (Length < 8)
+            return (NTSTATUS)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+        const long long eof = *(const long long*)FileInformation;
+        if (eof < 0)
+            return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)232 /* SYS_FILE_TRUNCATE */), "D"((long long)FileHandle), "S"(eof)
+                         : "memory");
+        if (rv != 0)
+            return NTSTATUS_ACCESS_DENIED; /* bad handle, read-only backing or no kCapFsWrite */
+        if (IoStatusBlock != (void*)0)
+        {
+            unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
+            iosb[0] = 0;
+            iosb[1] = 0;
+        }
+        return NTSTATUS_SUCCESS;
+    }
+    /* FileRenameInformation (10) - rename-by-handle.
+     * FileDispositionInformation (13) - delete-on-close.
+     * Each needs a new kernel syscall (handle->path resolution,
+     * per-handle flags) and stays STATUS_NOT_IMPLEMENTED. */
     return (NTSTATUS)0xC0000002;
 }
 

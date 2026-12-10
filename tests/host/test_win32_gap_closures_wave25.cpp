@@ -445,6 +445,42 @@ void test_advapi32_32_rrf_and_regsam()
     // Closing a handle removes its tracked slot.
     advapi32_32_w25::reg_rights_remove(&rtbl, h_ro);
     EXPECT_EQ(advapi32_32_w25::reg_rights_check(&rtbl, h_ro, REG_KEY_SET_VALUE), 1);
+
+    // REG_EXPAND_SZ expansion overflow: the return value reports the full
+    // required size (> dst_cap) so callers can return ERROR_MORE_DATA.
+    char small[8] = {};
+    const char* ovf_src = "%SystemRoot%\\x";
+    const unsigned need_len =
+        advapi32_32_w25::reg_expand_env_a(ovf_src, static_cast<unsigned>(std::strlen(ovf_src)), small, 8u);
+    EXPECT_EQ(need_len, 13u); // 12 chars of expansion + NUL
+    EXPECT_TRUE(need_len > 8u);
+    EXPECT_EQ(small[7], '\0');
+
+    // Full rights table fails closed: no eviction of an existing entry.
+    advapi32_32_w25::RegHandleRightsTable ftbl{};
+    for (unsigned i = 0; i < 16u; ++i)
+        EXPECT_EQ(advapi32_32_w25::reg_rights_record(&ftbl, 0x700u + i, REG_KEY_READ), 1);
+    EXPECT_EQ(advapi32_32_w25::reg_rights_record(&ftbl, 0x7FFu, REG_KEY_READ | REG_KEY_WRITE), 0);
+    EXPECT_EQ(advapi32_32_w25::reg_rights_check(&ftbl, 0x700u, REG_KEY_SET_VALUE), 0);
+
+    // Large text value: narrow bytes at buf[n..2n) widen in place to UTF-16LE
+    // (the RegQueryValueExW path for values above REG_DATA_MAX).
+    constexpr unsigned kBig = 600u;
+    static unsigned char big[kBig * 2u];
+    for (unsigned char& b : big)
+        b = 0xEEu;
+    for (unsigned i = 0; i < kBig; ++i)
+        big[kBig + i] = static_cast<unsigned char>('A' + (i % 26u));
+    big[kBig + kBig - 1u] = 0u;
+    advapi32_32_w25::reg_widen_tail_inplace(big, kBig);
+    bool widen_ok = true;
+    for (unsigned i = 0; i < kBig; ++i)
+    {
+        const unsigned char want = (i == kBig - 1u) ? 0u : static_cast<unsigned char>('A' + (i % 26u));
+        if (big[2u * i] != want || big[2u * i + 1u] != 0u)
+            widen_ok = false;
+    }
+    EXPECT_TRUE(widen_ok);
 }
 
 // ---------------------------------------------------------------------------

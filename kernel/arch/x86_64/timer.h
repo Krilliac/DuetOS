@@ -10,7 +10,9 @@
  * 0x20 (IRQ 0 in the remapped IDT layout).
  *
  * Scope limits that will be fixed in later commits:
- *   - BSP only. Per-CPU calibration + per-CPU ticks come with SMP.
+ *   - Calibration runs on the BSP; APs re-measure their own LAPIC
+ *     against the BSP's chosen HPET / PM-timer reference and keep the
+ *     BSP value unless they differ (see LapicTimerStartOnCurrent).
  *   - One-shot calibration at boot. No recalibration on CPU frequency
  *     changes (power management). Fine for early bring-up, but any
  *     serious workload will want either TSC-deadline mode or HPET-based
@@ -283,6 +285,49 @@ inline constexpr u32 TimerSelectLapicTicksPer10Ms(u32 hpet_ticks, u32 pmtmr_tick
     return chosen;
 }
 
+/// Agreement band (percent) for the per-CPU LAPIC re-measurement below:
+/// two samples on one CPU must agree this closely to be trusted, and a
+/// trusted result this close to the BSP's value is treated as "same clock".
+inline constexpr u32 kTimerPerCpuLapicTolerancePct = 2u;
+
+/// Decide which LAPIC ticks-per-10ms value an AP arms its timer with.
+/// `bsp_ticks` is the BSP's boot calibration; `sample_a` / `sample_b` are
+/// two back-to-back measurements of THIS CPU's LAPIC against the same
+/// shared reference clock the BSP calibrated against (0 = measurement
+/// failed). Returns the AP's own rate only when
+///   - both samples succeeded and agree within the tolerance band
+///     (a preempted / interrupted window disagrees and is rejected),
+///   - their mean differs from the BSP value by more than the band
+///     (otherwise the BSP value is kept so homogeneous parts stay
+///     bit-identical to the BSP), and
+///   - the mean is within [bsp/2, bsp*2] (a bus clock off by more than
+///     2x is a broken measurement, not package variance).
+/// Every other case returns `bsp_ticks`. `*out_own` (optional) reports
+/// whether the AP's own measurement was adopted.
+inline constexpr u32 TimerSelectPerCpuLapicTicks(u32 bsp_ticks, u32 sample_a, u32 sample_b, bool* out_own = nullptr)
+{
+    bool own = false;
+    u32 chosen = bsp_ticks;
+    if (bsp_ticks != 0u && TimerRatesWithinTolerance(sample_a, sample_b, kTimerPerCpuLapicTolerancePct))
+    {
+        const u64 mean = (static_cast<u64>(sample_a) + static_cast<u64>(sample_b)) / 2ULL;
+        const u64 bsp = static_cast<u64>(bsp_ticks);
+        const bool same_clock = TimerRatesWithinTolerance(mean, bsp, kTimerPerCpuLapicTolerancePct);
+        const bool plausible = (mean * 2ULL >= bsp) && (mean <= bsp * 2ULL);
+        if (!same_clock && plausible)
+        {
+            // mean <= max(sample_a, sample_b), so it fits in u32.
+            chosen = static_cast<u32>(mean);
+            own = true;
+        }
+    }
+    if (out_own != nullptr)
+    {
+        *out_own = own;
+    }
+    return chosen;
+}
+
 /// Validate whether `IA32_TSC_DEADLINE` mode is safe to arm on this CPU:
 /// requires CPUID leaf 1 ECX[24], Invariant TSC, and a calibrated TSC rate
 /// inside [100 MHz, 20 GHz] producing a non-zero per-tick TSC delta.
@@ -333,16 +378,17 @@ void TimerVerifyDeliveryOrFallback();
 /// not a synchronised clock.
 u64 TimerTicks();
 
-/// Arm the LAPIC timer on the calling CPU using the cached calibration
-/// from TimerInit. Used by APs in SchedEnterOnAp — TimerInit ran on
-/// the BSP and computed g_lapic_ticks_per_period; the AP's LAPIC bus
-/// clock is assumed identical (defensible v0 assumption for a
-/// homogeneous package). Idempotent — programs the AP's LAPIC timer
-/// MMIO registers; doesn't touch the global tick counter or install
-/// the IDT handler (already installed BSP-side).
-///
-/// `// GAP: per-package LAPIC frequency variance — recalibrate per CPU
-/// when the workload exposes drift.`
+/// Arm the LAPIC timer on the calling CPU. Used by APs in SchedEnterOnAp
+/// (and the S3 resume paths). TimerInit ran on the BSP and computed
+/// g_lapic_ticks_per_period; on an AP this re-measures the AP's own
+/// LAPIC twice against the reference clock the BSP calibration chose
+/// (HPET or ACPI PM Timer -- both shared, read-only, safe to sample from
+/// many CPUs at once; PIT ch2 is a single one-shot device the BSP owns,
+/// so a PIT-/CPUID-/synthetic-calibrated boot keeps the BSP value) and
+/// picks via TimerSelectPerCpuLapicTicks. Costs two 10 ms windows per
+/// AP with IRQs masked. On the BSP the TimerInit value is used directly.
+/// Programs only this CPU's LAPIC timer MMIO registers; doesn't touch
+/// the global tick counter or install the IDT handler (BSP-side).
 void LapicTimerStartOnCurrent();
 
 /// Inform the init-wedge watchdog that boot init has finished. After

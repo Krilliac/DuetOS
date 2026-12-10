@@ -105,6 +105,112 @@ struct Frag
     u32 len;
 };
 
+// Group-name characters: ASCII identifier chars or any non-ASCII byte
+// (a UTF-8 identifier is accepted without ID_Start validation).
+static bool ReNameChar(char ch, bool first)
+{
+    const u8 b = static_cast<u8>(ch);
+    if (b >= 0x80u)
+        return true;
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$')
+        return true;
+    return !first && ch >= '0' && ch <= '9';
+}
+
+// Length of a valid group name starting at p[i] and terminated by '>',
+// or 0 when malformed.
+static u32 ReScanName(const char* p, u32 n, u32 i)
+{
+    u32 k = i;
+    while (k < n && p[k] != '>')
+    {
+        if (!ReNameChar(p[k], k == i))
+            return 0;
+        ++k;
+    }
+    if (k >= n || k == i)
+        return 0;
+    return k - i;
+}
+
+// Pre-scan for `(?<name>` groups, recording each name by capture index.
+// Returns false on a malformed or duplicate name.
+static bool RePrescanNames(const char* p, u32 n, const char** names, u32* lens, bool& any)
+{
+    any = false;
+    u32 g = 1;
+    bool inClass = false;
+    for (u32 i = 0; i < n; ++i)
+    {
+        const char ch = p[i];
+        if (ch == '\\')
+        {
+            ++i;
+            continue;
+        }
+        if (inClass)
+        {
+            if (ch == ']')
+                inClass = false;
+            continue;
+        }
+        if (ch == '[')
+        {
+            inClass = true;
+            continue;
+        }
+        if (ch != '(')
+            continue;
+        if (i + 1 < n && p[i + 1] == '?')
+        {
+            if (i + 3 < n && p[i + 2] == '<' && p[i + 3] != '=' && p[i + 3] != '!')
+            {
+                const u32 len = ReScanName(p, n, i + 3);
+                if (len == 0)
+                    return false;
+                if (g < kReMaxGroups)
+                {
+                    for (u32 k = 1; k < g; ++k)
+                    {
+                        if (lens[k] != len)
+                            continue;
+                        bool eq = true;
+                        for (u32 j = 0; j < len && eq; ++j)
+                            eq = names[k][j] == p[i + 3 + j];
+                        if (eq)
+                            return false; // duplicate group name
+                    }
+                    names[g] = p + i + 3;
+                    lens[g] = len;
+                }
+                any = true;
+                ++g;
+            }
+            continue;
+        }
+        ++g;
+    }
+    return true;
+}
+
+// Capture index of the named group `name`, or 0 when unknown.
+static u32 ReLookupName(const char* const* names, const u32* lens, const char* name, u32 len)
+{
+    if (!names)
+        return 0;
+    for (u32 g = 1; g < kReMaxGroups; ++g)
+    {
+        if (lens[g] != len)
+            continue;
+        bool eq = true;
+        for (u32 j = 0; j < len && eq; ++j)
+            eq = names[g][j] == name[j];
+        if (eq)
+            return g;
+    }
+    return 0;
+}
+
 // The compiler state. Builds fragments in the arena; `ok`/`err` latch the
 // first failure so a malformed pattern stops emitting.
 struct ReCompiler
@@ -133,6 +239,11 @@ struct ReCompiler
 
     bool ok;
     ErrorCode err;
+
+    // Named groups, pre-scanned before compilation so `\k<name>` may
+    // refer forward. Null when the pattern has no `(?<name>`.
+    const char** groupNames;
+    u32* groupNameLens;
 
     char Peek(u32 o = 0) const { return (o < n && pos < n - o) ? p[pos + o] : '\0'; }
     bool Eof() const { return pos >= n; }
@@ -917,9 +1028,22 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
             c.Adv();
             c.Adv();
         }
+        else if (c.Peek() == '?' && c.Peek(1) == '<')
+        {
+            // Named capturing group (?<name>...): the name was validated
+            // and recorded by RePrescanNames; skip over it here.
+            const u32 len = ReScanName(c.p, c.n, c.pos + 2);
+            if (len == 0)
+            {
+                c.Fail(ErrorCode::InvalidArgument);
+                return Frag{nullptr, 0};
+            }
+            for (u32 k = 0; k < len + 3; ++k) // '?' '<' name '>'
+                c.Adv();
+        }
         else if (c.Peek() == '?')
         {
-            // Unsupported group extension (e.g. named groups (?<name>...)).
+            // Unsupported group extension.
             c.Fail(ErrorCode::InvalidArgument);
             return Frag{nullptr, 0};
         }
@@ -1022,13 +1146,31 @@ Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
                 return Frag{nullptr, 0};
             cls->uniRangeStart = c.uniRangeCount;
             cls->uniRangeCount = 0;
-            cls->posProps = (e == 'p') ? bit : kPropNone;
-            cls->negProps = (e == 'P') ? bit : kPropNone;
+            cls->posProps = (e == 'p') ? bit : static_cast<u16>(kPropNone);
+            cls->negProps = (e == 'P') ? bit : static_cast<u16>(kPropNone);
             cls->negated = false;
             cls->matchNonAscii = false;
             ReInst inst{};
             inst.op = ReOp::Class;
             inst.n = idx;
+            return FragSingle(c, inst);
+        }
+        // Named backreference \k<name> (only when the pattern has named
+        // groups; otherwise `\k` stays an identity escape, Annex B).
+        if (e == 'k' && c.groupNames)
+        {
+            const u32 len = (c.Peek() == '<') ? ReScanName(c.p, c.n, c.pos + 1) : 0;
+            const u32 g = len ? ReLookupName(c.groupNames, c.groupNameLens, c.p + c.pos + 1, len) : 0;
+            if (g == 0)
+            {
+                c.Fail(ErrorCode::InvalidArgument);
+                return Frag{nullptr, 0};
+            }
+            for (u32 k = 0; k < len + 2; ++k) // '<' name '>'
+                c.Adv();
+            ReInst inst{};
+            inst.op = ReOp::Backref;
+            inst.n = g;
             return FragSingle(c, inst);
         }
         // Numeric backreferences: \1..\9 (and multi-digit \10..\15).
@@ -1730,8 +1872,63 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
         uniRangeCap = kReMaxUnicodeRanges;
     }
 
-    ReCompiler c{arena, pattern, patLen,  0,     classes, kReMaxClasses, 0, uniRanges, uniRangeCap,  0,
-                 1,     ic,      unicode, false, false,   kReMaxProgram, 0, true,      ErrorCode::Ok};
+    // Named groups (pre-scanned so \k<name> can refer forward).
+    const char** groupNames = nullptr;
+    u32* groupNameLens = nullptr;
+    for (u32 i = 0; i + 2 < patLen; ++i)
+    {
+        if (pattern[i] == '(' && pattern[i + 1] == '?' && pattern[i + 2] == '<')
+        {
+            groupNames = arena.NewArray<const char*>(kReMaxGroups);
+            groupNameLens = arena.NewArray<u32>(kReMaxGroups);
+            if (!groupNames || !groupNameLens)
+                return Err{ErrorCode::OutOfMemory};
+            bool anyNamed = false;
+            if (!RePrescanNames(pattern, patLen, groupNames, groupNameLens, anyNamed))
+                return Err{ErrorCode::InvalidArgument};
+            if (!anyNamed)
+            {
+                groupNames = nullptr;
+                groupNameLens = nullptr;
+                break;
+            }
+            // Own the names: `pattern` need not outlive the program.
+            for (u32 gi = 1; gi < kReMaxGroups; ++gi)
+            {
+                if (!groupNames[gi])
+                    continue;
+                char* copy = static_cast<char*>(arena.Alloc(groupNameLens[gi] + 1u, 1));
+                if (!copy)
+                    return Err{ErrorCode::OutOfMemory};
+                for (u32 j = 0; j < groupNameLens[gi]; ++j)
+                    copy[j] = groupNames[gi][j];
+                groupNames[gi] = copy;
+            }
+            break;
+        }
+    }
+
+    ReCompiler c{arena,
+                 pattern,
+                 patLen,
+                 0,
+                 classes,
+                 kReMaxClasses,
+                 0,
+                 uniRanges,
+                 uniRangeCap,
+                 0,
+                 1,
+                 ic,
+                 unicode,
+                 false,
+                 false,
+                 kReMaxProgram,
+                 0,
+                 true,
+                 ErrorCode::Ok,
+                 groupNames,
+                 groupNameLens};
 
     Frag body = BuildAlt(c);
     if (c.ok && !c.Eof())
@@ -1778,6 +1975,8 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
     prog->dotAll = dotAll;
     prog->unicode = unicode;
     prog->sticky = sticky;
+    prog->groupNames = groupNames;
+    prog->groupNameLens = groupNameLens;
     return prog;
 }
 

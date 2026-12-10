@@ -1355,6 +1355,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = block_handle;
     out->ntfs_mft_reference = entry.mft_reference;
+    out->ntfs_sequence = entry.sequence;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = entry.is_directory;
     SetBackendPathCanonical(out, subpath);
@@ -1408,6 +1409,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     }
 
     u64 cur_ref = root->ntfs_mft_reference;
+    u16 cur_seq = root->ntfs_sequence;
     bool cur_is_dir = true;
     const char* p = bounded;
     while (*p != '\0')
@@ -1436,6 +1438,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
             return false;
         }
         cur_ref = entry.mft_reference;
+        cur_seq = entry.sequence;
         cur_is_dir = entry.is_directory;
     }
 
@@ -1444,6 +1447,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = root->ntfs_block_handle;
     out->ntfs_mft_reference = cur_ref;
+    out->ntfs_sequence = cur_seq;
     out->ntfs_size_bytes = size;
     out->ntfs_is_dir = cur_is_dir;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);

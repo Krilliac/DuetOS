@@ -24,10 +24,14 @@
  *     installed into the TLS socket layer and receives the server's
  *     FULL certificate chain (leaf + intermediates) from the handshake,
  *     validating it against x509's embedded REAL roots (incl. ISRG Root
- *     X1). A real-internet leaf that chains (depth <= 2) to a trusted
- *     root is accepted. GAP: no CRL/OCSP revocation, no name
- *     constraints, and the root set is a hand-picked subset — sites
- *     chaining to any other root fail closed.
+ *     X1). A real-internet leaf that chains (leaf + up to 3
+ *     intermediates) to a trusted root is accepted; nameConstraints,
+ *     keyUsage and EKU are enforced by the verifier. The root set is the
+ *     generated Mozilla NSS server-auth store. Leaf revocation is checked
+ *     by net/tls_revocation (stapled OCSP, online OCSP, CRL fallback,
+ *     must-staple); a revoked leaf fails the handshake. GAP: intermediate
+ *     certificates are not revocation-checked, and a PSK-resumed
+ *     handshake reports NotChecked (no certificate in that handshake).
  *   - Body cap is `kHttpResponseCap` (64 KiB). Pages larger than
  *     this show a `(truncated)` banner — streamed downloads to disk
  *     are a follow-up.
@@ -50,8 +54,11 @@
  *     8x8 console font; <img> resolves + fetches + decodes (PNG/JPEG)
  *     against the page URL and blits, with a placeholder box on
  *     failure. The body scrolls in pixel units over the laid-out
- *     display list. GAP: floats/flex/grid/tables/positioning are the
- *     layout engine's documented v0 limits; no link navigation yet.
+ *     display list. Links are hit-tested from the display list and
+ *     followed on click. Floats, flexbox, grid, tables and
+ *     positioning are laid out by kernel/web/layout; what the engine
+ *     still lacks is listed under GAP in web/layout.h and web/css.h
+ *     (monospace font only, no bidi, no :hover / @media / calc()).
  *
  * UI shape (one window, four modes):
  *
@@ -275,5 +282,38 @@ void BrowserClickSelfTest();
 /// cursor on tactility themes. No-op before BrowserInit has
 /// wired a window.
 void BrowserMouseInput(duetos::u32 cursor_x, duetos::u32 cursor_y, duetos::u8 button_mask);
+
+/// Pump the active tab's JS timers (setTimeout / setInterval) with the
+/// caller's monotonic millisecond clock, re-laying-out the page when a timer
+/// callback mutated the DOM. `now_ms` must be time::MonotonicNs() / 1000000 (the
+/// clock page scripts are armed against at load). Thread: the compositor / UI thread (same as
+/// BrowserMouseInput); a no-op while a page fetch is rendering. The desktop
+/// compositor loop (core/boot_tasks.cpp) calls it every frame (see
+/// JsDomContextRunTimers in web/js_dom.h for the semantics). Caller holds
+/// CompositorLock; it never does network I/O: images a relayout or paint found
+/// uncached are handed to a "browser-img" worker from here. Returns true when
+/// a timer callback changed the DOM and the page was re-laid-out, or that
+/// worker delivered images since the last tick (the caller should recompose).
+bool BrowserTick(duetos::u64 now_ms);
+
+/// Revocation outcome of the current page's TLS leaf certificate.
+enum class TlsRevocationStatus : duetos::u8
+{
+    NotChecked = 0, // no revocation information (the default today)
+    Good = 1,       // a verified OCSP/CRL answer says "good"
+    Revoked = 2,    // a verified OCSP/CRL answer says "revoked"
+    Unknown = 3,    // a check ran but produced no usable answer
+};
+
+/// TLS status display hook. The browser's HTTPS transport calls this once
+/// per handshake (success or failure) with the leaf's revocation outcome
+/// from net/tls_revocation; the browser records it and shows Revoked /
+/// Unknown on the status line. Thread: the fetch worker (same affinity as
+/// every other status-line writer); the value is one byte.
+void BrowserSetTlsRevocationStatus(TlsRevocationStatus status);
+
+/// The last value passed to BrowserSetTlsRevocationStatus (NotChecked
+/// until the TLS layer reports one).
+TlsRevocationStatus BrowserTlsRevocation();
 
 } // namespace duetos::apps::browser

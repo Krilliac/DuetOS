@@ -465,7 +465,7 @@ int main()
     {
         // A comb with more teeth than GDI_FILL_MAX_CROSSINGS / 2, so one
         // scanline is crossed by more edges than the scan can track.
-        constexpr int kTeeth = 40;
+        constexpr int kTeeth = GDI_FILL_MAX_CROSSINGS / 2 + 1;
         constexpr int kPts = kTeeth * 2;
         int comb_x[kPts];
         int comb_y[kPts];
@@ -476,11 +476,12 @@ int main()
             comb_x[i * 2 + 1] = i * 3 + 1;
             comb_y[i * 2 + 1] = 20;
         }
-        GdiFillEdge work[256];
+        static GdiFillEdge work[kPts + 8];
         SpanBag bag;
         BagInit(&bag);
         const int sub_start[1] = {0};
-        EXPECT_EQ(GdiFillPathSpans(comb_x, comb_y, kPts, sub_start, 1, GDI_FILL_ALTERNATE, work, 256, BagCollect, &bag),
+        EXPECT_EQ(GdiFillPathSpans(comb_x, comb_y, kPts, sub_start, 1, GDI_FILL_ALTERNATE, work, kPts + 8, BagCollect,
+                                   &bag),
                   -1);
     }
 

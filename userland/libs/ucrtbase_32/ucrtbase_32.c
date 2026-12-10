@@ -996,12 +996,29 @@ __declspec(dllexport) int ___mb_cur_max_func(void)
 {
     return 1;
 }
-__declspec(dllexport) char* setlocale(int cat, const char* loc)
+/* Locale model: the only locale with data in this CRT is "C" (ASCII
+ * ctype, "." decimal point, no grouping). setlocale accepts "C", "POSIX"
+ * and "" (the user-default locale, which is "C" here) for LC_ALL (0) and
+ * each category LC_COLLATE..LC_TIME (1..5); any other name, or a
+ * category outside 0..5, fails with NULL instead of pretending to
+ * switch. A NULL locale queries the current name, which is always "C". */
+static int u32_locale_is_c(const char* s)
 {
-    (void)cat;
-    (void)loc;
-    static char kC[] = "C";
-    return kC;
+    if (s[0] == 0)
+        return 1;
+    if (s[0] == 'C' && s[1] == 0)
+        return 1;
+    return s[0] == 'P' && s[1] == 'O' && s[2] == 'S' && s[3] == 'I' && s[4] == 'X' && s[5] == 0;
+}
+
+__declspec(dllexport) char* setlocale(int category, const char* locale)
+{
+    static char c_locale[] = "C";
+    if (category < 0 || category > 5)
+        return (char*)0;
+    if (!locale)
+        return c_locale;
+    return u32_locale_is_c(locale) ? c_locale : (char*)0;
 }
 
 typedef struct _lconv32
@@ -1016,13 +1033,39 @@ typedef struct _lconv32
     char* mon_grouping;
     char* positive_sign;
     char* negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+    /* UCRT appends the wide spellings (locale.h struct lconv). */
+    unsigned short* _W_decimal_point;
+    unsigned short* _W_thousands_sep;
+    unsigned short* _W_int_curr_symbol;
+    unsigned short* _W_currency_symbol;
+    unsigned short* _W_mon_decimal_point;
+    unsigned short* _W_mon_thousands_sep;
+    unsigned short* _W_positive_sign;
+    unsigned short* _W_negative_sign;
 } lconv32;
 
+/* The "C" locale's lconv (C11 7.11.2.1): only decimal_point is
+ * non-empty; every char member is CHAR_MAX ("not available"). The
+ * previous table stopped after negative_sign (callers reading
+ * frac_digits / *_sign_posn read past it) and gave mon_decimal_point
+ * "." instead of "". */
 __declspec(dllexport) lconv32* localeconv(void)
 {
     static char dot[] = ".";
     static char empty[] = "";
-    static lconv32 lc = {dot, empty, empty, empty, empty, dot, empty, empty, empty, empty};
+    static unsigned short wdot[2] = {'.', 0};
+    static unsigned short wempty[1] = {0};
+    static lconv32 lc = {dot,   empty,  empty,  empty,  empty,  empty,  empty,  empty, empty,
+                         empty, 127,    127,    127,    127,    127,    127,    127,   127,
+                         wdot,  wempty, wempty, wempty, wempty, wempty, wempty, wempty};
     return &lc;
 }
 

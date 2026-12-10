@@ -22,7 +22,7 @@
  *     crossed C++ frames of the original throw (dtors ALREADY run)
  *     target frame                 <- target_frame (catch continuation)
  *
- * An exception raised inside the catch body — `throw;` or a new throw —
+ * An exception raised inside the catch body - `throw;` or a new throw -
  * walks that whole stack again. Unaided, the walk (a) re-runs the
  * destructors of the already-unwound crossed frames, and (b) reaches
  * the target frame with ControlPc still inside the inner try, so the
@@ -62,7 +62,7 @@
  * Record lifetime: pushed right before the funclet call, popped when it
  * returns normally; on an exceptional exit every record whose funclet
  * invocation lies below a frame the pass-2 unwind leaves or targets is
- * popped (cxr_pop_below) — those catches are over once that unwind
+ * popped (cxr_pop_below) - those catches are over once that unwind
  * completes. A push also prunes records at or below its own invocation
  * point (they cannot still be running: e.g. a catch left by longjmp).
  *
@@ -70,10 +70,21 @@
  * ever touched by its owning thread afterwards; released (TID -> 0)
  * when its last record pops.
  *
- * GAP — revisit: a thread that dies inside a catch body (ExitThread /
- * TerminateThread) leaks its slot permanently (kernel MintTaskId is a
- * non-wrapping 64-bit counter); a fiber switch out of a running catch
- * body is not modelled (records are keyed by thread, not by stack); an
+ * Dead-thread reclamation: a thread that dies inside a catch body
+ * (ExitThread / TerminateThread) leaves its slot claimed, and the
+ * kernel's MintTaskId is a non-wrapping 64-bit counter, so its TID is
+ * never reused and the slot would never come back on its own. When a
+ * claim finds the table full, cxr_slot_find_reclaiming asks the
+ * caller-supplied liveness probe about every other claimed TID and
+ * frees the slots of threads that are gone, then retries. The probe in
+ * the DLL is SYS_WIN32_EXT_OP op 9 (ThreadAlive): ungated, scoped to
+ * the caller's own process, and it answers "dead" only for a TID that
+ * no live task of this process carries -- so it can never free a live
+ * thread's slot. 64 slots bound the live set; a table full of live
+ * catches still makes cxr_push fail closed.
+ *
+ * Not modelled: a fiber switch out of a running catch body
+ * (records are keyed by thread, not by stack); an
  * SEH __except in a DEAD frame can still accept the nested exception
  * (ntdll's __C_specific_handler does not consult this table).
  */
@@ -131,7 +142,18 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
         cxr_i32 try_high;
         cxr_i32 catch_high;
         cxr_u32 is_fh4;
+        cxr_u64 exc_record;  /* EXCEPTION_RECORD being handled (__current_exception, foreign `throw;`) */
+        cxr_u64 exc_context; /* CONTEXT the personality saw (__current_exception_context) */
     } CxrActiveCatch;
+
+    /* A popped record whose thrown object nobody else on the thread still
+     * owns: the caller runs ThrowInfo.pmfnUnwind on `object`. */
+    typedef struct CxrDestroy
+    {
+        cxr_u64 object;
+        cxr_u64 throw_info;
+        cxr_u64 throw_base;
+    } CxrDestroy;
 
     typedef struct CxrThreadSlot
     {
@@ -143,7 +165,7 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
 
     typedef struct CxrTable
     {
-        cxr_u32 live; /* claimed slots — lets the hot path skip the TID lookup */
+        cxr_u32 live; /* claimed slots - lets the hot path skip the TID lookup */
         cxr_u32 reserved;
         CxrThreadSlot slots[CXR_MAX_THREADS];
     } CxrTable;
@@ -177,9 +199,11 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
         dst->try_high = src->try_high;
         dst->catch_high = src->catch_high;
         dst->is_fh4 = src->is_fh4;
+        dst->exc_record = src->exc_record;
+        dst->exc_context = src->exc_context;
     }
 
-    /* Slots currently claimed — 0 means no thread is inside a catch body,
+    /* Slots currently claimed - 0 means no thread is inside a catch body,
      * so a personality can skip the per-thread lookup entirely. */
     static inline cxr_u32 cxr_table_live(CxrTable* t)
     {
@@ -210,6 +234,46 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
             }
         }
         return (CxrThreadSlot*)0;
+    }
+
+    /* Liveness probe for cxr_slot_find_reclaiming: returns non-zero
+     * while `tid` is a live thread of this process. */
+    typedef int (*CxrTidAliveFn)(cxr_u64 tid);
+
+    /* Free every claimed slot whose owner the probe reports dead.
+     * `self` (the caller's own TID) is never probed. A dead owner can no
+     * longer touch its slot, so the CAS from its TID to 0 races only
+     * with another reclaimer, and exactly one of them wins the slot.
+     * Returns the number of slots freed. */
+    static inline cxr_u32 cxr_reclaim_dead(CxrTable* t, cxr_u64 self, CxrTidAliveFn is_alive)
+    {
+        cxr_u32 freed = 0u;
+        if (t == (CxrTable*)0 || is_alive == (CxrTidAliveFn)0)
+            return 0u;
+        for (cxr_u32 i = 0u; i < CXR_MAX_THREADS; ++i)
+        {
+            const cxr_u64 owner = CXR_LOAD_U64(&t->slots[i].tid);
+            if (owner == 0u || owner == self || is_alive(owner))
+                continue;
+            if (CXR_CAS_U64(&t->slots[i].tid, owner, 0ull))
+            {
+                CXR_ADD_U32(&t->live, 0xFFFFFFFFu); /* -1 */
+                ++freed;
+            }
+        }
+        return freed;
+    }
+
+    /* cxr_slot_find(create = 1), plus one dead-owner reclamation pass
+     * when every slot is taken. */
+    static inline CxrThreadSlot* cxr_slot_find_reclaiming(CxrTable* t, cxr_u64 tid, CxrTidAliveFn is_alive)
+    {
+        CxrThreadSlot* s = cxr_slot_find(t, tid, 1);
+        if (s != (CxrThreadSlot*)0 || t == (CxrTable*)0 || tid == 0u)
+            return s;
+        if (cxr_reclaim_dead(t, tid, is_alive) == 0u)
+            return (CxrThreadSlot*)0;
+        return cxr_slot_find(t, tid, 1);
     }
 
     /* Give the slot back once its last record is gone. */
@@ -248,7 +312,7 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
      * records whose invocation lies at or below this one (a running
      * catch is always ABOVE a newer invocation, so those are stale).
      * Returns the record index (pass it to cxr_pop_to) or -1 on
-     * overflow / bad input — the caller must fail closed. */
+     * overflow / bad input - the caller must fail closed. */
     static inline int cxr_push(CxrThreadSlot* s, const CxrActiveCatch* r)
     {
         if (s == (CxrThreadSlot*)0 || r == (const CxrActiveCatch*)0 || r->invoke_sp == 0u)
@@ -287,6 +351,87 @@ static inline int cxr_cas_u64_gnu(cxr_u64* p, cxr_u64 cmp, cxr_u64 xchg)
             s->depth = CXR_MAX_DEPTH;
         while (s->depth > 0u && s->recs[s->depth - 1u].invoke_sp < frame)
             --s->depth;
+    }
+
+    /* Thrown-object ownership (MSVC's _IsExceptionObjectToBeDestroyed rule).
+     * The runtime owns the object a catch is handling and destroys it
+     * (ThrowInfo.pmfnUnwind) when that catch ends, unless the object is
+     * still referenced: by an OLDER running catch (`throw;` caught inside
+     * a catch body of the same exception), or by the exception the
+     * current dispatch is carrying (`throw;` leaving the catch - the next
+     * catch takes ownership). Each distinct object is reported once: a
+     * popped record defers to any older record with the same object. */
+
+    /* Is `object` referenced by a record strictly below `index`? */
+    static inline int cxr_object_held_below(const CxrThreadSlot* s, cxr_u32 index, cxr_u64 object)
+    {
+        if (s == (const CxrThreadSlot*)0 || object == 0u)
+            return 0;
+        const cxr_u32 lim = (index > CXR_MAX_DEPTH) ? CXR_MAX_DEPTH : index;
+        for (cxr_u32 j = 0u; j < lim; ++j)
+        {
+            if (s->recs[j].object == object)
+                return 1;
+        }
+        return 0;
+    }
+
+    /* Pop records down to `new_depth`, newest first, writing to `out`
+     * (capacity `cap`, CXR_MAX_DEPTH always suffices) every object that
+     * becomes ownerless. `inflight` is the object of the exception being
+     * dispatched (0 on a normal catch exit). Returns the count written. */
+    static inline cxr_u32 cxr_pop_to_depth_collect(CxrThreadSlot* s, cxr_u32 new_depth, cxr_u64 inflight,
+                                                   CxrDestroy* out, cxr_u32 cap)
+    {
+        cxr_u32 n = 0u;
+        if (s == (CxrThreadSlot*)0)
+            return 0u;
+        if (s->depth > CXR_MAX_DEPTH)
+            s->depth = CXR_MAX_DEPTH;
+        while (s->depth > new_depth)
+        {
+            const cxr_u32 top = s->depth - 1u;
+            const CxrActiveCatch* r = &s->recs[top];
+            if (r->object != 0u && r->throw_info != 0u && r->object != inflight &&
+                !cxr_object_held_below(s, top, r->object) && out != (CxrDestroy*)0 && n < cap)
+            {
+                out[n].object = r->object;
+                out[n].throw_info = r->throw_info;
+                out[n].throw_base = r->throw_base;
+                ++n;
+            }
+            s->depth = top;
+        }
+        return n;
+    }
+
+    /* cxr_pop_below plus ownership collection. */
+    static inline cxr_u32 cxr_pop_below_collect(CxrThreadSlot* s, cxr_u64 frame, cxr_u64 inflight, CxrDestroy* out,
+                                                cxr_u32 cap)
+    {
+        if (s == (CxrThreadSlot*)0)
+            return 0u;
+        cxr_u32 d = (s->depth > CXR_MAX_DEPTH) ? CXR_MAX_DEPTH : s->depth;
+        while (d > 0u && s->recs[d - 1u].invoke_sp < frame)
+            --d;
+        return cxr_pop_to_depth_collect(s, d, inflight, out, cap);
+    }
+
+    /* cxr_pop_to (the funclet of record `index` returned normally) plus
+     * ownership collection; nothing is in flight. */
+    static inline cxr_u32 cxr_pop_to_collect(CxrThreadSlot* s, int index, CxrDestroy* out, cxr_u32 cap)
+    {
+        if (s == (CxrThreadSlot*)0 || index < 0)
+            return 0u;
+        return cxr_pop_to_depth_collect(s, (cxr_u32)index, 0u, out, cap);
+    }
+
+    /* Is `object` still handled by any running catch on this thread? */
+    static inline int cxr_object_active(const CxrThreadSlot* s, cxr_u64 object)
+    {
+        if (s == (const CxrThreadSlot*)0)
+            return 0;
+        return cxr_object_held_below(s, s->depth, object);
     }
 
     /* Classify one frame (establisher `frame`, function containing the

@@ -390,7 +390,10 @@ bool IommuIntrRemapActive();
 /// Activate live hardware Interrupt Remapping on the detected IOMMU vendor(s).
 /// Requires `IommuIntrRemapRequested() == true` and policy != `Off`; fails
 /// closed with `ErrorCode::Unsupported` and zero IRTA/GCMD.IRE writes when
-/// hardware does not advertise IR support.
+/// hardware does not advertise IR support. Returns Ok with
+/// `IommuIntrRemapActive() == false` when only partial coverage was reached
+/// (AMD-Vi: some MADT IOAPIC has no IVRS entry or IRT); logs
+/// `[iommu] intremap partial vendor=amd` in that case.
 ::duetos::core::Result<void> IommuEnableIntrRemapAtBoot();
 
 class VtdIntrRemapTable;

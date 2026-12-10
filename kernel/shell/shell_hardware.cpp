@@ -29,6 +29,7 @@
 #include "arch/x86_64/cpu_mitigations.h"
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/cpufreq.h"
+#include "arch/x86_64/cpufreq_epb.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/rapl.h"
 #include "arch/x86_64/serial.h"
@@ -1688,6 +1689,50 @@ void CmdCpuFreq(u32 argc, char** argv)
     ConsoleWriteln(duetos::arch::CpuFreqTuneEnabled() ? "on (booted with cpufreq=tune)"
                                                       : "off (boot with cpufreq=tune to unlock writes)");
 
+    // EPB is independent of the P-state window (it also exists where no
+    // ratio control does), so it is shown and dispatched first.
+    const auto epb_info = duetos::arch::CpuFreqEpbRead();
+    ConsoleWrite("EPB:          ");
+    if (!epb_info.supported)
+        ConsoleWriteln("(unsupported — CPUID.06H:ECX[3] clear)");
+    else if (!epb_info.readable)
+        ConsoleWriteln("(advertised but MSR 0x1B0 did not read)");
+    else
+    {
+        WriteU64Dec(epb_info.current);
+        const char* epb_name = duetos::arch::cpufreq_epb::EpbName(epb_info.current);
+        ConsoleWrite(epb_name != nullptr ? "  (" : "  (custom");
+        if (epb_name != nullptr)
+            ConsoleWrite(epb_name);
+        ConsoleWriteln("; 0=performance .. 15=power)");
+    }
+    if (argc >= 2 && StrEq(argv[1], "epb"))
+    {
+        // `cpufreq epb <0..15|performance|balance-performance|normal|
+        // balance-power|power>` — the sysfs energy_perf_bias vocabulary.
+        if (argc < 3)
+        {
+            ConsoleWriteln(
+                "USAGE:        cpufreq epb <0..15|performance|balance-performance|normal|balance-power|power>");
+            return;
+        }
+        if (!RequireCap(::duetos::core::kCapPowerTune, "CPUFREQ EPB"))
+            return;
+        duetos::u8 epb_want = 0;
+        if (!duetos::arch::cpufreq_epb::EpbParse(argv[2], &epb_want))
+        {
+            ConsoleWriteln("ERROR: epb must be 0..15 or performance|balance-performance|normal|balance-power|power");
+            ShellSetExit(1);
+            return;
+        }
+        const auto epb_status = duetos::arch::CpuFreqSetEnergyPerfBias(epb_want);
+        ConsoleWrite("EPB SET:      ");
+        ConsoleWriteln(duetos::arch::CpuFreqSetStatusName(epb_status));
+        if (epb_status != duetos::arch::CpuFreqSetStatus::Ok)
+            ShellSetExit(1);
+        return;
+    }
+
     if (!caps.valid)
     {
         ConsoleWriteln("CONTROL:      (unsupported — no writable P-state interface on this part)");
@@ -1698,6 +1743,7 @@ void CmdCpuFreq(u32 argc, char** argv)
     if (argc < 3 || !StrEq(argv[1], "set"))
     {
         ConsoleWriteln("USAGE:        cpufreq set <value> [epp]   (requires cap PowerTune + cpufreq=tune)");
+        ConsoleWriteln("              cpufreq epb <0..15|name>    (energy/perf bias; same gates)");
         return;
     }
 

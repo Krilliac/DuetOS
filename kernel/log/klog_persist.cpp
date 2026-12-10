@@ -5,6 +5,8 @@
 #include "fs/fat32.h"
 #include "log/klog.h"
 #include "log/klog_pending_ring.h"
+#include "log/klog_persist_policy.h"
+#include "sched/sched.h"
 #include "time/timekeeper.h"
 
 /*
@@ -24,11 +26,18 @@
  * giving us a catch-all bucket.
  *
  * Producers never enter FAT32 or mutate per-area state. They copy a complete
- * record into a bounded sequence-published MPMC ring and return. A periodic
- * process-context consumer drains at most one ring lap, folds records into the
- * per-area buffers, and performs FAT32 I/O behind an atomic single-consumer
- * gate. Warn/Error lines emitted by FAT32 enqueue for the next flush instead
- * of recursively re-entering the filesystem.
+ * record into a bounded sequence-published MPMC ring and return
+ * (klog_pending::Submit: consecutive identical lines are coalesced into a
+ * "previous line repeated N more times" record, a full ring is counted as
+ * loss). Process-context consumers drain at most one ring lap, fold records
+ * into the per-area buffers, and perform FAT32 I/O behind an atomic
+ * single-consumer gate. Two consumers exist: the 1 Hz UI ticker, and the
+ * `klog-drain` worker, which polls a producer-set doorbell every
+ * kDrainPollTicks and drains as soon as the ring passes kDrainHighWater.
+ * Producers never wake the worker through the scheduler because they may run
+ * in IRQ context or under g_sched_lock (the scheduler logs while holding it).
+ * Warn/Error lines emitted by FAT32 enqueue for the next flush instead of
+ * recursively re-entering the filesystem.
  *
  * Rotation policy (kRotationDepth == 4) — applied independently
  * per area:
@@ -141,12 +150,20 @@ constexpr AreaBase kAreaBases[] = {
     {29, "ARITH"},    // Arith
 };
 
+// Drain-worker poll period (scheduler ticks, 10 ms each). The worker only
+// touches FAT32 when the doorbell is set, so an idle poll costs one atomic
+// exchange; 2 ticks bounds the reaction to a burst at ~20 ms.
+constexpr u64 kDrainPollTicks = 2;
+
 constinit bool g_installed = false;
 constinit klog_pending::Ring g_pending_lines{};
 constinit bool g_flush_active = false;
-constinit u64 g_pending_drops = 0;
+// Producer policy state: coalescing word, loss counter, drain doorbell.
+constinit klog_pending::ProducerState g_producer{};
 // Consumer-owned: only read/written while g_flush_active is held.
 constinit u64 g_reported_pending_drops = 0;
+// Set once the drain worker task exists (install runs once per boot).
+constinit bool g_drain_worker_started = false;
 
 // --- helpers ---------------------------------------------------
 
@@ -437,18 +454,43 @@ void AppendPendingRecord(const klog_pending::Record& record)
     }
 }
 
+// Report genuine loss once per drain. Coalesced repeats are not loss and never
+// reach this path. The serial line keeps the "pending queue full" signature the
+// boot smoke gates treat as fatal, so real persistence loss still fails CI; the
+// on-disk KERNEL.LOG gets a matching gap marker so a reader of the file knows
+// lines are missing (the serial copy remains complete).
 void ReportPendingDrops()
 {
-    const u64 drops = __atomic_load_n(&g_pending_drops, __ATOMIC_ACQUIRE);
-    if (drops == g_reported_pending_drops)
+    const u64 lost = klog_pending::TakeNewDrops(&g_producer, &g_reported_pending_drops);
+    if (lost == 0)
     {
         return;
     }
-    g_reported_pending_drops = drops;
-    arch::SerialLineGuard guard;
-    arch::SerialWrite("[klog-persist] pending queue full; dropped=");
-    arch::SerialWriteHex(drops);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[klog-persist] pending queue full; dropped=");
+        arch::SerialWriteHex(lost);
+        arch::SerialWrite(" total=");
+        arch::SerialWriteHex(g_reported_pending_drops);
+        arch::SerialWrite("\n");
+    }
+    klog_pending::Record gap{};
+    gap.area_bits = static_cast<u32>(LogArea::General);
+    u32 used = 0;
+    constexpr const char kGapPrefix[] = "[klog-persist] persistence queue overflow: ";
+    constexpr const char kGapSuffix[] = " lines missing here (serial log is complete)\n";
+    for (u32 i = 0; kGapPrefix[i] != '\0' && used < klog_pending::kLineBytes; ++i)
+    {
+        gap.bytes[used++] = kGapPrefix[i];
+    }
+    used += klog_pending::policy_detail::AppendDecimal(gap.bytes + used, klog_pending::kLineBytes - used, lost);
+    for (u32 i = 0; kGapSuffix[i] != '\0' && used < klog_pending::kLineBytes; ++i)
+    {
+        gap.bytes[used++] = kGapSuffix[i];
+    }
+    gap.length = used;
+    AppendPendingRecord(gap);
+    FlushArea(SlotFor(LogArea::General));
 }
 
 // Drain at most one complete queue lap. The bound prevents a FAT32 warning
@@ -456,6 +498,9 @@ void ReportPendingDrops()
 // such re-entrant records remain queued for the next periodic flush.
 void FlushAllAreasOwned()
 {
+    // Close out a still-open run of identical lines so the files are complete
+    // up to this drain.
+    (void)klog_pending::FlushRepeatSummary(&g_pending_lines, &g_producer);
     klog_pending::Record record{};
     u32 drained = 0;
     while (drained < klog_pending::kCapacity && klog_pending::Dequeue(&g_pending_lines, &record))
@@ -491,19 +536,39 @@ bool FlushAllAreas()
     return true;
 }
 
-// Producer entry point: validate context and copy one complete record into the
-// bounded atomic handoff. It never allocates, blocks, mutates per-area buffers,
-// or enters FAT32. Queue exhaustion is observable and fail-closed: the in-RAM
-// klog/serial record remains authoritative while only this on-disk copy drops.
+// Producer entry point: validate context and hand one complete record to the
+// bounded atomic queue policy. It never allocates, blocks, calls the scheduler,
+// mutates per-area buffers, or enters FAT32. Queue exhaustion is observable and
+// fail-closed: the in-RAM klog/serial record remains authoritative while only
+// this on-disk copy drops (counted in g_producer.dropped_lines). Crossing the
+// high-water mark only sets the drain doorbell.
 void LineSink(LogLevel /*level*/, LogArea area, const char* line, u32 line_len)
 {
     if (!__atomic_load_n(&g_installed, __ATOMIC_ACQUIRE) || line == nullptr || line_len == 0)
     {
         return;
     }
-    if (!klog_pending::Enqueue(&g_pending_lines, static_cast<u32>(area), line, line_len))
+    (void)klog_pending::Submit(&g_pending_lines, &g_producer, static_cast<u32>(area), line, line_len);
+}
+
+// Process-context drain worker. Sleeps kDrainPollTicks at a time and drains
+// only when a producer rang the doorbell (ring depth reached kDrainHighWater or
+// a record was dropped). If another consumer holds the gate it is already
+// draining; the request is re-armed so a long self-test hold is retried.
+// Thread affinity: any CPU; never exits.
+void DrainWorkerMain(void*)
+{
+    for (;;)
     {
-        __atomic_fetch_add(&g_pending_drops, 1U, __ATOMIC_RELAXED);
+        sched::SchedSleepTicks(kDrainPollTicks);
+        if (!klog_pending::TakeDrainRequest(&g_producer))
+        {
+            continue;
+        }
+        if (!FlushAllAreas())
+        {
+            klog_pending::RequestDrain(&g_producer);
+        }
     }
 }
 
@@ -557,7 +622,9 @@ bool KlogPersistInstall()
     // the queue cannot race a producer. Later calls are the idempotent no-op
     // above; live queue state is never reset under active writers.
     klog_pending::Initialize(&g_pending_lines);
-    __atomic_store_n(&g_pending_drops, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_producer.coalesce, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_producer.dropped_lines, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_producer.drain_doorbell, 0U, __ATOMIC_RELAXED);
     g_reported_pending_drops = 0;
 
     InitAreaTable();
@@ -595,6 +662,17 @@ bool KlogPersistInstall()
     // LineSink; flush whatever it accumulated so the on-disk
     // files are current before this function returns.
     FlushAllAreasOwned();
+    if (!g_drain_worker_started)
+    {
+        // Install is gate-serialized and runs once per boot, so the plain
+        // flag cannot race. A failed spawn leaves the 1 Hz UI-ticker drain
+        // and the 1024-slot ring as the only protection; say so on serial.
+        g_drain_worker_started = sched::SchedCreate(DrainWorkerMain, nullptr, "klog-drain").created;
+        if (!g_drain_worker_started)
+        {
+            arch::SerialWrite("[klog-persist] drain worker spawn failed — 1 Hz drain only\n");
+        }
+    }
     arch::SerialWrite("[klog-persist] online — per-area logs (KERNEL.LOG + <AREA>.LOG)\n");
     return true;
 }
@@ -611,7 +689,7 @@ bool KlogPersistInstalled()
 
 u64 KlogPersistDroppedLines()
 {
-    return __atomic_load_n(&g_pending_drops, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_producer.dropped_lines, __ATOMIC_ACQUIRE);
 }
 
 void KlogPersistSelfTest()

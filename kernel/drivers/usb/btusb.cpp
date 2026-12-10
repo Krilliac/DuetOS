@@ -9,6 +9,7 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "net/bluetooth/bt_host.h"
 #include "net/bluetooth/diag.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
@@ -140,12 +141,11 @@ constexpr u32 kAclRxBufBytes = 4096;
 // packet is at least its 4-byte header (handle + length).
 constexpr u32 kAclMinBytes = 4;
 
-// Fixed xHCI Interval for the HCI event endpoint (period = 2^N ×
-// 125 µs; N=6 → 8 ms). HCI events are not isochronous and we drain
-// the ring in a task with its own timeout, so the exact period is
-// not latency-critical. GAP: not derived from the descriptor's
-// bInterval — fine for events, would need refining for an
-// isochronous (SCO) path which v0 does not have.
+// Fallback xHCI Interval for the HCI event endpoint (period = 2^N x
+// 125 us; N=6 -> 8 ms), used only when the descriptor carries no
+// usable bInterval or the slot's speed is unknown. Normally the
+// Interval is derived from the endpoint's bInterval and the device
+// speed via xhci::XhciIntervalFromBInterval.
 constexpr u8 kEvtInterval = 6;
 
 constexpr u32 kEvtRxBufBytes = 260; // HCI event max = 2-byte hdr + 255 params.
@@ -172,10 +172,33 @@ struct BtusbState
     void* acl_tx_ctx;
     BtusbAclIngressHook acl_ingress_hook;
     void* acl_ingress_ctx;
+    BtusbHciEventHook hci_event_hook;
+    void* hci_event_ctx;
     BtusbStats stats;
 };
 
 constinit BtusbState g_state{};
+
+// L2CAP reassembly for the ingress hook (Vol 4 Part E 5.4.2 PB flag).
+// LE controllers fragment at their ACL buffer size (often 27 bytes), so
+// an SMP Public Key (69-byte B-frame) or a large ATT PDU arrives in
+// pieces. One slot per live ACL handle; only the ACL RX pump task
+// touches these, so they need no lock.
+constexpr u32 kAclReasmSlots = 4u;
+constexpr u32 kAclReasmBytes = duetos::net::bluetooth::kL2capHeaderBytes + duetos::net::bluetooth::kL2capMaxMtu;
+
+struct AclReasm
+{
+    bool active;
+    u16 handle;
+    u32 want;
+    u32 have;
+    u64 last_use;
+    u8 buf[kAclReasmBytes];
+};
+
+constinit AclReasm g_reasm[kAclReasmSlots] = {};
+constinit u64 g_reasm_seq = 0;
 
 constexpr u16 kOcfLeCreateConnection = 0x000Du;
 
@@ -191,13 +214,16 @@ bool AclAcceptLen(u32 got)
 // Bluetooth primary interface's endpoints. Returns true iff the
 // ACL bulk-IN + bulk-OUT pair (mandatory for the keyboard data
 // path) were found. The interrupt-IN (events) endpoint is recorded
-// when present but is not required by v0 (see GAP). Bounds-checked
+// when present but is not required for ACL bring-up. Bounds-checked
 // against `len`; a malformed descriptor yields false.
 bool ClassifyEndpoints(const u8* cfg, u32 len, u8* acl_in, u16* acl_in_mps, u8* acl_out, u16* acl_out_mps, u8* event_in,
-                       u16* event_in_mps)
+                       u16* event_in_mps, u8* event_in_binterval = nullptr)
 {
-    if (cfg == nullptr || acl_in == nullptr || acl_out == nullptr || event_in == nullptr || event_in_mps == nullptr)
+    if (cfg == nullptr || acl_in == nullptr || acl_in_mps == nullptr || acl_out == nullptr || acl_out_mps == nullptr ||
+        event_in == nullptr || event_in_mps == nullptr)
         return false;
+    if (event_in_binterval != nullptr)
+        *event_in_binterval = 0;
     *acl_in = 0;
     *acl_out = 0;
     *event_in = 0;
@@ -250,6 +276,8 @@ bool ClassifyEndpoints(const u8* cfg, u32 len, u8* acl_in, u16* acl_in_mps, u8* 
                 {
                     *event_in = ep_addr;
                     *event_in_mps = mps;
+                    if (event_in_binterval != nullptr)
+                        *event_in_binterval = cfg[off + 6];
                 }
                 break;
             default:
@@ -306,6 +334,11 @@ void ProcessHciEvent(const u8* buf, u32 len)
 
     if (g_state.diag_slot_valid)
         BluetoothDiagRecordEvent(g_state.diag_slot, hdr);
+
+    // Host stack (LE connection manager, SMP, SSP, SCO) sees every event.
+    // Bounded by the header parse above: len >= 2 + parameter length.
+    if (g_state.hci_event_hook != nullptr)
+        g_state.hci_event_hook(g_state.hci_event_ctx, buf, 2u + hdr.parameter_total_length);
 
     if (hdr.event_code == kEvtCommandComplete)
     {
@@ -471,9 +504,10 @@ bool BringUp(u8 slot_id)
     }
 
     u8 acl_in = 0, acl_out = 0, evt_in = 0;
+    u8 evt_binterval = 0;
     u16 acl_in_mps = 0, acl_out_mps = 0, evt_in_mps = 0;
-    const bool classified =
-        ClassifyEndpoints(cfg, total, &acl_in, &acl_in_mps, &acl_out, &acl_out_mps, &evt_in, &evt_in_mps);
+    const bool classified = ClassifyEndpoints(cfg, total, &acl_in, &acl_in_mps, &acl_out, &acl_out_mps, &evt_in,
+                                              &evt_in_mps, &evt_binterval);
     const u8 config_value = cfg[5];
     mm::FreeFrame(cfg_phys);
     if (!classified)
@@ -528,8 +562,14 @@ bool BringUp(u8 slot_id)
     // spec; a device without it can still pump ACL but won't report
     // bring-up responses).
     bool evt_ok = false;
+    u8 evt_interval = kEvtInterval;
+    {
+        const u8 speed = xhci::XhciSlotSpeed(slot_id);
+        if (speed != 0 && evt_binterval != 0)
+            evt_interval = u8(xhci::XhciIntervalFromBInterval(speed, evt_binterval));
+    }
     if (evt_in != 0 && evt_in_mps != 0 &&
-        xhci::XhciConfigureInterruptInEndpoint(slot_id, evt_in, evt_in_mps, kEvtInterval))
+        xhci::XhciConfigureInterruptInEndpoint(slot_id, evt_in, evt_in_mps, evt_interval))
     {
         g_state.evt_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
         if (g_state.evt_buf_phys != mm::kNullFrame)
@@ -996,6 +1036,8 @@ bool BtusbProbe()
     // HID device on a BT-only config the drain is a no-op.
     if (!ok)
         xhci::XhciPauseEventConsumer(false);
+    else
+        (void)duetos::net::bluetooth::BtHostAttach(); // LE/SMP/GATT/SSP/SCO host stack
     return ok;
 }
 
@@ -1112,7 +1154,102 @@ void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx)
 {
     g_state.acl_ingress_hook = hook;
     g_state.acl_ingress_ctx = ctx;
+    for (u32 i = 0; i < kAclReasmSlots; ++i)
+        g_reasm[i].active = false;
 }
+
+void BtusbSetHciEventHook(BtusbHciEventHook hook, void* ctx)
+{
+    g_state.hci_event_hook = hook;
+    g_state.hci_event_ctx = ctx;
+}
+
+bool BtusbSendHciCommand(const u8* cmd, u32 len)
+{
+    if (!g_state.online || cmd == nullptr || len < 3u || len > 3u + 255u)
+        return false;
+    if (len != 3u + static_cast<u32>(cmd[2]))
+        return false; // header length must match the buffer
+    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(len));
+}
+
+namespace
+{
+
+AclReasm* ReasmSlot(u16 handle, bool create)
+{
+    for (u32 i = 0; i < kAclReasmSlots; ++i)
+    {
+        if (g_reasm[i].active && g_reasm[i].handle == handle)
+            return &g_reasm[i];
+    }
+    if (!create)
+        return nullptr;
+    u32 victim = 0;
+    for (u32 i = 0; i < kAclReasmSlots; ++i)
+    {
+        if (!g_reasm[i].active)
+        {
+            victim = i;
+            break;
+        }
+        if (g_reasm[i].last_use < g_reasm[victim].last_use)
+            victim = i; // evict the stalest partial PDU
+    }
+    g_reasm[victim].active = false;
+    return &g_reasm[victim];
+}
+
+// Feed one ACL fragment; delivers each complete L2CAP B-frame to the
+// ingress hook. Orphan continuations, overflows and over-long
+// fragments drop the partial PDU (never re-synchronise mid-PDU).
+void ReasmFeed(u16 handle, u8 pb, const u8* frag, u32 frag_len)
+{
+    using namespace duetos::net::bluetooth;
+    AclReasm* r = nullptr;
+    if (pb == kAclPbContinuation)
+    {
+        r = ReasmSlot(handle, false);
+        if (r == nullptr)
+            return;
+        if (frag_len > r->want - r->have)
+        {
+            r->active = false;
+            return;
+        }
+        for (u32 i = 0; i < frag_len; ++i)
+            r->buf[r->have + i] = frag[i];
+        r->have += frag_len;
+    }
+    else
+    {
+        if (frag_len < kL2capHeaderBytes)
+            return;
+        const u32 want = kL2capHeaderBytes + ReadLe16Local(frag);
+        if (want > kAclReasmBytes || frag_len > want)
+        {
+            AclReasm* stale = ReasmSlot(handle, false);
+            if (stale != nullptr)
+                stale->active = false;
+            return;
+        }
+        r = ReasmSlot(handle, true);
+        r->active = true;
+        r->handle = handle;
+        r->want = want;
+        r->have = frag_len;
+        for (u32 i = 0; i < frag_len; ++i)
+            r->buf[i] = frag[i];
+    }
+    r->last_use = ++g_reasm_seq;
+    if (r->have == r->want)
+    {
+        r->active = false;
+        g_state.acl_ingress_hook(g_state.acl_ingress_ctx, handle, r->buf, r->want);
+    }
+}
+
+} // namespace
 
 void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len)
 {
@@ -1127,10 +1264,10 @@ void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len)
         BtHidAclHeader hdr{};
         const u8* payload = nullptr;
         u32 payload_len = 0u;
-        if (BtHidParseAclHeader(acl_pkt, len, &hdr, &payload, &payload_len) && hdr.bc == 0u &&
-            hdr.pb != kAclPbContinuation && hdr.pb != 0x03u && payload != nullptr && payload_len >= kL2capHeaderBytes)
+        if (BtHidParseAclHeader(acl_pkt, len, &hdr, &payload, &payload_len) && hdr.bc == 0u && hdr.pb != 0x03u &&
+            payload != nullptr && payload_len > 0u)
         {
-            g_state.acl_ingress_hook(g_state.acl_ingress_ctx, hdr.handle, payload, payload_len);
+            ReasmFeed(hdr.handle, hdr.pb, payload, payload_len);
         }
         return;
     }
@@ -1186,6 +1323,11 @@ void BtusbSelfTest()
     Expect(ai == 0x82 && aimps == 64, "acl-in ep + mps");
     Expect(ao == 0x02 && aomps == 64, "acl-out ep + mps");
     Expect(ei == 0x81 && eimps == 16, "event-in ep + mps located");
+    {
+        u8 bi = 0xFF;
+        Expect(ClassifyEndpoints(cfg, sizeof(cfg), &ai, &aimps, &ao, &aomps, &ei, &eimps, &bi) && bi == 1,
+               "event-in bInterval captured");
+    }
 
     // Endpoints outside a Bluetooth interface must be ignored.
     const u8 not_bt[] = {9,

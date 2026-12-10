@@ -21,8 +21,10 @@
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/mount.h"
+#include "fs/object_generation.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/types.h"
 
@@ -1064,6 +1066,128 @@ u32 DuetFsBoot()
     // 5. Probe and mount any pre-formatted on-disk v9 DuetFS volumes.
     DuetFsMountDiskVolumes();
     return kBootHandleSentinel;
+}
+
+namespace
+{
+
+// (mount handle, node id) -> generation; see duetfs.h "Node generations".
+constinit ObjectGenerationMap g_node_gens{};
+constinit sched::Mutex g_node_gens_lock{};
+// Serializes the tracked unlink / rename wrappers, so the link-count check
+// and the operation it decides on are not interleaved with another tracked
+// unlink of the same node's other name. Outer to g_node_gens_lock.
+constinit sched::Mutex g_tracked_unlink_lock{};
+
+u64 NodeGenerationKey(u32 mount_handle, u32 node_id)
+{
+    // +1 keeps the key non-zero (0 = empty bucket) for handle 0 / node 0.
+    return ((static_cast<u64>(mount_handle) + 1u) << 32) | node_id;
+}
+
+// Retire `node_id`: give it a fresh generation. False on OOM.
+bool RetireNode(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const bool ok = g_node_gens.Set(NodeGenerationKey(mount_handle, node_id), NextObjectGeneration());
+    sched::MutexUnlock(&g_node_gens_lock);
+    return ok;
+}
+
+// Look `path` up without following a final symlink (unlink / rename act on
+// the link itself). False on a miss.
+bool LookupNodeNoFollow(const Device* dev, const u8* path, usize path_max, u32* node_id_out)
+{
+    LookupResult r{};
+    if (duetfs_lookup(dev, path, path_max, &r) != kStatusOk || r.kind == kKindMiss)
+        return false;
+    *node_id_out = r.node_id;
+    return true;
+}
+
+// Make sure the generation map already holds a key for `node_id`, so the
+// post-success RetireNode is an in-place update that cannot fail (only a NEW
+// key can hit OOM / the cap). Stores the current generation: no observable
+// change. False on OOM.
+bool ReserveNodeGeneration(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const u64 key = NodeGenerationKey(mount_handle, node_id);
+    const bool ok = g_node_gens.Set(key, g_node_gens.Get(key, 0));
+    sched::MutexUnlock(&g_node_gens_lock);
+    return ok;
+}
+
+// Decide, BEFORE an unlink / rename-over, whether removing one name of
+// `node_id` frees it (its last hard link): only then does the id become
+// reusable by another file, so only then is it retired -- and only AFTER the
+// operation succeeded (a failed unlink must leave the node and every fd /
+// mapping of it untouched). Removing one of several links never retires.
+// `*retire_out` = retire after success. kStatusOk or the failure status (the
+// operation must then not run).
+u32 PrepareRetireIfLastLink(const Device* dev, u32 mount_handle, u32 node_id, bool* retire_out)
+{
+    *retire_out = false;
+    u32 links = 0;
+    const u32 st = duetfs_node_link_count(dev, node_id, &links);
+    if (st != kStatusOk)
+        return st;
+    if (links > 1)
+        return kStatusOk;
+    if (!ReserveNodeGeneration(mount_handle, node_id))
+        return kStatusIo;
+    *retire_out = true;
+    return kStatusOk;
+}
+
+} // namespace
+
+u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const u64 gen = g_node_gens.Get(NodeGenerationKey(mount_handle, node_id), 0);
+    sched::MutexUnlock(&g_node_gens_lock);
+    return gen;
+}
+
+u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max)
+{
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 victim = 0;
+    bool retire = false;
+    u32 st = kStatusOk;
+    if (LookupNodeNoFollow(dev, path, path_max, &victim))
+        st = PrepareRetireIfLastLink(dev, mount_handle, victim, &retire);
+    if (st == kStatusOk)
+        st = duetfs_unlink_path(dev, path, path_max);
+    // Retire only once the last name is really gone (the key was reserved
+    // above, so this update cannot fail).
+    if (st == kStatusOk && retire)
+        (void)RetireNode(mount_handle, victim);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
+u32 DuetFsRenameTracked(const Device* dev, u32 mount_handle, const u8* old_path, usize old_max, const u8* new_path,
+                        usize new_max)
+{
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 src = 0;
+    u32 victim = 0;
+    u32 st = kStatusOk;
+    const bool have_src = LookupNodeNoFollow(dev, old_path, old_max, &src);
+    // Only the replaced target can lose a name, and only its last one frees
+    // it; renaming a name onto another link of the same node frees nothing.
+    bool retire = false;
+    if (LookupNodeNoFollow(dev, new_path, new_max, &victim) && (!have_src || victim != src))
+        st = PrepareRetireIfLastLink(dev, mount_handle, victim, &retire);
+    if (st == kStatusOk)
+        st = duetfs_rename(dev, old_path, old_max, new_path, new_max);
+    // The replaced target is retired only after the rename succeeded.
+    if (st == kStatusOk && retire)
+        (void)RetireNode(mount_handle, victim);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
 }
 
 void DuetFsSelfTest()

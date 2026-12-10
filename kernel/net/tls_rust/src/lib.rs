@@ -784,10 +784,7 @@ pub unsafe extern "C" fn duetos_tls13_parse_server_hello(
     true
 }
 
-fn parse_certificate13_core(
-    s: &[u8],
-    allow_status_request: bool,
-) -> Option<(DuetosTls13Certificate, *const u8, u32)> {
+fn parse_certificate13_core(s: &[u8], allow_status_request: bool) -> Option<(DuetosTls13Certificate, *const u8, u32)> {
     let mut c = Cursor::new(s);
     // certificate_request_context must be empty in a server Certificate.
     if c.u8()? != 0 {
@@ -2849,7 +2846,9 @@ mod tests {
         assert!(parse_cr(&cert_req_body(&[], &dup)).is_none());
 
         // Null args reject.
-        assert!(!unsafe { duetos_tls13_parse_certificate_request(body_ctx.as_ptr(), body_ctx.len() as u32, ptr::null_mut()) });
+        assert!(!unsafe {
+            duetos_tls13_parse_certificate_request(body_ctx.as_ptr(), body_ctx.len() as u32, ptr::null_mut())
+        });
         let mut out = DuetosTls13CertRequest {
             context: ptr::null(),
             context_len: 7,

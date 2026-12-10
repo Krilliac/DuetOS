@@ -71,6 +71,7 @@ EXPORTS
     CreateFileW
     ReadFile
     SetFilePointer
+    SetFilePointerEx
     GetFileSize
     GetFileSizeEx
     GetFileAttributesA
@@ -135,6 +136,10 @@ EXPORTS
     RaiseException
     HeapSetInformation
     HeapQueryInformation
+    HeapLock
+    HeapUnlock
+    HeapValidate
+    HeapWalk
     GetModuleHandleExA
     GetModuleHandleExW
     GetModuleFileNameW

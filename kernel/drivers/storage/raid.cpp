@@ -305,16 +305,179 @@ i32 RaidExecuteRaid5Read(RaidArray& arr, u64 lba, u32 count, void* buf)
     return rc;
 }
 
+u32 Raid5MissingCount(const RaidArray& arr)
+{
+    u32 missing = 0u;
+    for (u32 m = 0u; m < arr.member_count; ++m)
+    {
+        if (arr.member_health[m] != RaidMemberHealth::Online)
+        {
+            ++missing;
+        }
+    }
+    return missing;
+}
+
+void Raid5FaultMember(RaidArray& arr, u32 m)
+{
+    if (arr.member_health[m] == RaidMemberHealth::Online)
+    {
+        arr.member_health[m] = RaidMemberHealth::Faulted;
+        ++arr.failover_count;
+        KLOG_WARN_V("drivers/raid", "RAID-5 member I/O error; marked member faulted", m);
+    }
+}
+
+void Raid5XorInto(u8* acc, const u8* src, u32 bytes)
+{
+    for (u32 i = 0u; i < bytes; ++i)
+    {
+        acc[i] = static_cast<u8>(acc[i] ^ src[i]);
+    }
+}
+
+// parity = new_data ^ XOR(every data member of this row except D). Reads
+// N-2 members; a read error faults that member and returns false.
+bool Raid5ParityFromPeers(RaidArray& arr, const Raid5StripeLocation& loc, const u8* new_data, u8* parity, u8* peer)
+{
+    const u32 ss = arr.sector_size;
+    for (u32 i = 0u; i < ss; ++i)
+    {
+        parity[i] = new_data[i];
+    }
+    for (u32 m = 0u; m < arr.member_count; ++m)
+    {
+        if (m == loc.data_member || m == loc.parity_member)
+        {
+            continue;
+        }
+        if (BlockDeviceRead(arr.member_handles[m], loc.member_lba, 1u, peer) != 0)
+        {
+            Raid5FaultMember(arr, m);
+            return false;
+        }
+        Raid5XorInto(parity, peer, ss);
+    }
+    return true;
+}
+
+// Write one array sector of RAID-5 under arr.lock. A RAID-5 array tolerates
+// one non-Online member; with D = target data member and P = the stripe
+// row's parity member:
+//   - every member Online: reconstruct-write, P' = XOR(other data) ^ D_new,
+//     write D and P. Self-correcting even if the row's parity was never
+//     initialised (RaidCreateArray performs no initial resync).
+//   - D and P Online, some OTHER member missing: read-modify-write,
+//     P' = P ^ D_old ^ D_new. Needs only D and P, and keeps the missing
+//     member reconstructible from the updated parity.
+//   - P missing: write D only (no parity to maintain).
+//   - D missing: reconstruct-write of P alone, so a later degraded read of D
+//     returns D_new.
+// A read error marks that member Faulted and re-plans; two missing members
+// fail the sector. `scratch_a` / `scratch_b` are caller-owned, ss bytes each.
+// Returns 0 iff D_new is durable: written to D, or recoverable from P with
+// every other member Online.
+i32 Raid5WriteSector(RaidArray& arr, const Raid5StripeLocation& loc, const u8* new_data, u8* scratch_a, u8* scratch_b)
+{
+    const u32 ss = arr.sector_size;
+    const u32 d = loc.data_member;
+    const u32 p = loc.parity_member;
+    // Each re-plan faults one more member, so this terminates within
+    // member_count iterations (two missing -> return).
+    for (;;)
+    {
+        const u32 missing = Raid5MissingCount(arr);
+        if (missing > 1u)
+        {
+            return -1;
+        }
+        const bool d_on = (arr.member_health[d] == RaidMemberHealth::Online);
+        const bool p_on = (arr.member_health[p] == RaidMemberHealth::Online);
+
+        if (d_on && p_on)
+        {
+            u8* parity = scratch_b;
+            if (missing == 0u)
+            {
+                if (!Raid5ParityFromPeers(arr, loc, new_data, parity, scratch_a))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                u8* old_data = scratch_a;
+                if (BlockDeviceRead(arr.member_handles[d], loc.member_lba, 1u, old_data) != 0)
+                {
+                    Raid5FaultMember(arr, d);
+                    continue;
+                }
+                if (BlockDeviceRead(arr.member_handles[p], loc.member_lba, 1u, parity) != 0)
+                {
+                    Raid5FaultMember(arr, p);
+                    continue;
+                }
+                Raid5XorInto(parity, old_data, ss);
+                Raid5XorInto(parity, new_data, ss);
+            }
+            const bool wrote_d = (BlockDeviceWrite(arr.member_handles[d], loc.member_lba, 1u, new_data) == 0);
+            if (!wrote_d)
+            {
+                Raid5FaultMember(arr, d);
+            }
+            const bool wrote_p = (BlockDeviceWrite(arr.member_handles[p], loc.member_lba, 1u, parity) == 0);
+            if (!wrote_p)
+            {
+                Raid5FaultMember(arr, p);
+            }
+            if (!wrote_d && !wrote_p)
+            {
+                return -1;
+            }
+            return (Raid5MissingCount(arr) <= 1u) ? 0 : -1;
+        }
+
+        if (d_on)
+        {
+            // Parity member missing: the data block alone carries the write.
+            if (BlockDeviceWrite(arr.member_handles[d], loc.member_lba, 1u, new_data) != 0)
+            {
+                Raid5FaultMember(arr, d);
+                return -1;
+            }
+            return 0;
+        }
+
+        if (p_on)
+        {
+            // Target data member missing: fold the new data into parity
+            // computed from every surviving data member of this row.
+            u8* parity = scratch_b;
+            if (!Raid5ParityFromPeers(arr, loc, new_data, parity, scratch_a))
+            {
+                return -1;
+            }
+            if (BlockDeviceWrite(arr.member_handles[p], loc.member_lba, 1u, parity) != 0)
+            {
+                Raid5FaultMember(arr, p);
+                return -1;
+            }
+            return 0;
+        }
+
+        return -1;
+    }
+}
+
 i32 RaidExecuteRaid5Write(RaidArray& arr, u64 lba, u32 count, const void* buf)
 {
     const auto* src = static_cast<const u8*>(buf);
     const u32 ss = arr.sector_size;
-    auto* stripe_buf = static_cast<u8*>(mm::KMalloc(static_cast<u64>(arr.member_count + 1u) * static_cast<u64>(ss)));
-    if (stripe_buf == nullptr)
+    auto* scratch = static_cast<u8*>(mm::KMalloc(2u * static_cast<u64>(ss)));
+    if (scratch == nullptr)
     {
         return -1;
     }
-    u8* parity_buf = stripe_buf + static_cast<u64>(arr.member_count) * static_cast<u64>(ss);
 
     i32 rc = 0;
     for (u32 s = 0u; s < count; ++s)
@@ -326,76 +489,14 @@ i32 RaidExecuteRaid5Write(RaidArray& arr, u64 lba, u32 count, const void* buf)
             break;
         }
         const u8* new_data = src + static_cast<u64>(s) * static_cast<u64>(ss);
-
-        // Read all other data members in the stripe (requires healthy peer data).
-        const u8* data_ptrs[kRaidMaxMembers] = {};
-        u32 data_idx = 0u;
-        bool peers_ok = true;
-        for (u32 m = 0u; m < arr.member_count; ++m)
-        {
-            if (m == loc.parity_member)
-            {
-                continue;
-            }
-            if (m == loc.data_member)
-            {
-                data_ptrs[data_idx++] = new_data;
-                continue;
-            }
-            if (arr.member_health[m] != RaidMemberHealth::Online)
-            {
-                peers_ok = false;
-                break;
-            }
-            u8* slot = stripe_buf + static_cast<u64>(m) * static_cast<u64>(ss);
-            if (BlockDeviceRead(arr.member_handles[m], loc.member_lba, 1u, slot) != 0)
-            {
-                arr.member_health[m] = RaidMemberHealth::Faulted;
-                ++arr.failover_count;
-                peers_ok = false;
-                break;
-            }
-            data_ptrs[data_idx++] = slot;
-        }
-        if (!peers_ok || !Raid5ComputeParity(data_ptrs, data_idx, ss, parity_buf))
-        {
-            rc = -1;
-            break;
-        }
-
-        u32 wrote_ok = 0u;
-        if (arr.member_health[loc.data_member] == RaidMemberHealth::Online)
-        {
-            if (BlockDeviceWrite(arr.member_handles[loc.data_member], loc.member_lba, 1u, new_data) == 0)
-            {
-                ++wrote_ok;
-            }
-            else
-            {
-                arr.member_health[loc.data_member] = RaidMemberHealth::Faulted;
-                ++arr.failover_count;
-            }
-        }
-        if (arr.member_health[loc.parity_member] == RaidMemberHealth::Online)
-        {
-            if (BlockDeviceWrite(arr.member_handles[loc.parity_member], loc.member_lba, 1u, parity_buf) == 0)
-            {
-                ++wrote_ok;
-            }
-            else
-            {
-                arr.member_health[loc.parity_member] = RaidMemberHealth::Faulted;
-                ++arr.failover_count;
-            }
-        }
-        if (wrote_ok == 0u)
+        if (Raid5WriteSector(arr, loc, new_data, scratch, scratch + ss) != 0)
         {
             rc = -1;
             break;
         }
     }
 
-    mm::KFree(stripe_buf);
+    mm::KFree(scratch);
     return rc;
 }
 
@@ -943,23 +1044,30 @@ bool RaidSetMemberHealth(u32 array_id, u32 member_idx, RaidMemberHealth health)
     {
         return false;
     }
+    const RaidMemberHealth cur = arr.member_health[member_idx];
+    if (health == RaidMemberHealth::Online && cur != RaidMemberHealth::Online)
+    {
+        // A Faulted / Degraded / Rebuilding member holds stale blocks for every
+        // write it missed; only RaidRebuildMember may return it to Online.
+        KLOG_WARN_V("drivers/raid", "refused administrative Online for stale member; rebuild required", member_idx);
+        return false;
+    }
+    if (health == RaidMemberHealth::Rebuilding)
+    {
+        // Rebuilding is owned by RaidRebuildMember for the rebuild's duration.
+        return false;
+    }
     arr.member_health[member_idx] = health;
     return true;
 }
 
-bool RaidRebuildMember(u32 array_id, u32 member_idx)
+namespace
 {
-    if (array_id >= kRaidMaxArrays)
-    {
-        return false;
-    }
-    RaidArray& arr = g_arrays[array_id];
-    RaidLockScope guard(arr.lock);
-    if (!arr.active || arr.level != RaidLevel::Raid1 || member_idx >= arr.member_count)
-    {
-        return false;
-    }
 
+// RAID-1: copy every array sector from a healthy Online mirror onto
+// `member_idx`. Caller holds arr.lock and has set member_idx Rebuilding.
+bool RaidRebuildCopyRaid1(RaidArray& arr, u32 member_idx)
+{
     u32 src_idx = 0u;
     if (!RaidSelectHealthySource(arr.member_health, arr.member_count, member_idx, &src_idx))
     {
@@ -967,12 +1075,6 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
     }
     const u32 src_handle = arr.member_handles[src_idx];
     const u32 dst_handle = arr.member_handles[member_idx];
-    if (!BlockDeviceIsWritable(dst_handle))
-    {
-        return false;
-    }
-
-    arr.member_health[member_idx] = RaidMemberHealth::Rebuilding;
 
     const u32 batch_sectors =
         (arr.array_sectors < kRaidRebuildBatchSectors) ? static_cast<u32>(arr.array_sectors) : kRaidRebuildBatchSectors;
@@ -980,7 +1082,6 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
     auto* copy_buf = static_cast<u8*>(mm::KMalloc(copy_bytes));
     if (copy_buf == nullptr)
     {
-        arr.member_health[member_idx] = RaidMemberHealth::Faulted;
         return false;
     }
 
@@ -992,14 +1093,12 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
         if (BlockDeviceRead(src_handle, cur_lba, take, copy_buf) != 0)
         {
             arr.member_health[src_idx] = RaidMemberHealth::Faulted;
-            arr.member_health[member_idx] = RaidMemberHealth::Faulted;
             ++arr.failover_count;
             mm::KFree(copy_buf);
             return false;
         }
         if (BlockDeviceWrite(dst_handle, cur_lba, take, copy_buf) != 0)
         {
-            arr.member_health[member_idx] = RaidMemberHealth::Faulted;
             ++arr.failover_count;
             mm::KFree(copy_buf);
             return false;
@@ -1007,6 +1106,128 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
         cur_lba += take;
     }
     mm::KFree(copy_buf);
+    return true;
+}
+
+// RAID-5: regenerate every used member LBA of `member_idx` as the XOR of the
+// same LBA on all other members. XOR of the N-1 survivors yields the missing
+// block whether that row holds data or parity there, so one loop rebuilds
+// both. Requires every other member Online. Caller holds arr.lock and has set
+// member_idx Rebuilding. Scratch: 2 * batch * sector_size bytes of heap.
+bool RaidRebuildXorRaid5(RaidArray& arr, u32 member_idx)
+{
+    for (u32 m = 0u; m < arr.member_count; ++m)
+    {
+        if (m != member_idx && arr.member_health[m] != RaidMemberHealth::Online)
+        {
+            return false;
+        }
+    }
+    // Used per-member span: array_sectors = usable_per_member * (N - 1).
+    const u64 per_member = arr.array_sectors / static_cast<u64>(arr.member_count - 1u);
+    if (per_member == 0u)
+    {
+        return false;
+    }
+    const u32 batch_sectors =
+        (per_member < kRaidRebuildBatchSectors) ? static_cast<u32>(per_member) : kRaidRebuildBatchSectors;
+    const u32 batch_bytes = batch_sectors * arr.sector_size;
+    auto* buf = static_cast<u8*>(mm::KMalloc(2u * static_cast<u64>(batch_bytes)));
+    if (buf == nullptr)
+    {
+        return false;
+    }
+    u8* acc = buf;
+    u8* tmp = buf + batch_bytes;
+    const u32 dst_handle = arr.member_handles[member_idx];
+
+    u64 cur_lba = 0u;
+    while (cur_lba < per_member)
+    {
+        const u64 rem = per_member - cur_lba;
+        const u32 take = (rem < static_cast<u64>(batch_sectors)) ? static_cast<u32>(rem) : batch_sectors;
+        const u32 take_bytes = take * arr.sector_size;
+        for (u32 i = 0u; i < take_bytes; ++i)
+        {
+            acc[i] = 0u;
+        }
+        for (u32 m = 0u; m < arr.member_count; ++m)
+        {
+            if (m == member_idx)
+            {
+                continue;
+            }
+            if (BlockDeviceRead(arr.member_handles[m], cur_lba, take, tmp) != 0)
+            {
+                Raid5FaultMember(arr, m);
+                mm::KFree(buf);
+                return false;
+            }
+            Raid5XorInto(acc, tmp, take_bytes);
+        }
+        if (BlockDeviceWrite(dst_handle, cur_lba, take, acc) != 0)
+        {
+            ++arr.failover_count;
+            mm::KFree(buf);
+            return false;
+        }
+        cur_lba += take;
+    }
+    mm::KFree(buf);
+    return true;
+}
+
+} // namespace
+
+bool RaidRebuildMember(u32 array_id, u32 member_idx)
+{
+    if (array_id >= kRaidMaxArrays)
+    {
+        return false;
+    }
+    RaidArray& arr = g_arrays[array_id];
+    RaidLockScope guard(arr.lock);
+    if (!arr.active || (arr.level != RaidLevel::Raid1 && arr.level != RaidLevel::Raid5) ||
+        member_idx >= arr.member_count)
+    {
+        return false;
+    }
+    const u32 dst_handle = arr.member_handles[member_idx];
+    if (!BlockDeviceIsWritable(dst_handle))
+    {
+        return false;
+    }
+    // Preflight before touching member_idx's state: a rebuild that cannot
+    // have a complete source must leave the array exactly as it was.
+    if (arr.level == RaidLevel::Raid1)
+    {
+        u32 src_idx = 0u;
+        if (!RaidSelectHealthySource(arr.member_health, arr.member_count, member_idx, &src_idx))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        for (u32 m = 0u; m < arr.member_count; ++m)
+        {
+            if (m != member_idx && arr.member_health[m] != RaidMemberHealth::Online)
+            {
+                return false;
+            }
+        }
+    }
+
+    // Rebuilding for the whole pass: I/O is excluded by arr.lock meanwhile,
+    // and a failed pass leaves the member Faulted (never silently Online).
+    arr.member_health[member_idx] = RaidMemberHealth::Rebuilding;
+    const bool copied =
+        (arr.level == RaidLevel::Raid1) ? RaidRebuildCopyRaid1(arr, member_idx) : RaidRebuildXorRaid5(arr, member_idx);
+    if (!copied)
+    {
+        arr.member_health[member_idx] = RaidMemberHealth::Faulted;
+        return false;
+    }
 
     if (BlockDeviceFlush(dst_handle) != 0)
     {
@@ -1034,8 +1255,10 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
     }
 
     ++arr.rebuild_count;
-    core::LogWith2Values(core::LogLevel::Info, "drivers/raid", "RAID-1 online rebuild complete", "member", member_idx,
-                         "generation", arr.generation);
+    core::LogWith2Values(core::LogLevel::Info, "drivers/raid",
+                         (arr.level == RaidLevel::Raid1) ? "RAID-1 online rebuild complete"
+                                                         : "RAID-5 XOR reconstruction rebuild complete",
+                         "member", member_idx, "generation", arr.generation);
     return true;
 }
 
@@ -1122,6 +1345,124 @@ bool RaidVerifyArrayParity(u32 array_id, u64 lba, u32 count)
     return ok;
 }
 
+namespace
+{
+
+bool RaidSelfTestBytesEqual(const u8* a, const u8* b, u32 n)
+{
+    for (u32 i = 0u; i < n; ++i)
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// RAID-5 leg of RaidSelfTest over three zeroed RAM children (32 x 512 B,
+// chunk 4 -> 56 array sectors). `tx_buf` / `rx_buf` hold `io_sectors`
+// sectors each. Exercises healthy write + parity scrub, degraded read,
+// degraded write through all three degraded paths (RMW with a missing peer,
+// reconstruct-write for a missing target, data-only for missing parity),
+// refusal of an administrative Online for a stale member, and XOR rebuild.
+// Returns nullptr on success, else a static failure message. Always destroys
+// the array it creates.
+const char* RaidSelfTestRaid5(u32 ram0, u32 ram1, u32 ram2, u8* tx_buf, u8* rx_buf, u32 io_sectors)
+{
+    constexpr u32 kSectorSize = 512u;
+    RaidArrayConfig cfg{};
+    cfg.level = RaidLevel::Raid5;
+    cfg.chunk_sectors = 4u;
+    cfg.member_count = 3u;
+    cfg.member_handles[0] = ram0;
+    cfg.member_handles[1] = ram1;
+    cfg.member_handles[2] = ram2;
+    const u32 id = RaidCreateArray(cfg);
+    if (id == kRaidInvalidArray)
+    {
+        return "RAID-5 create failed";
+    }
+    const char* fail = nullptr;
+    RaidArrayInfoDesc info{};
+    const u32 bytes = io_sectors * kSectorSize;
+    u32 h = kRaidInvalidBlockHandle;
+    if (!RaidArrayInfo(id, &info) || info.array_sectors != 56u)
+    {
+        fail = "RAID-5 geometry mismatch";
+    }
+    else
+    {
+        h = info.block_handle;
+    }
+
+    // Healthy write over rows 0 and 1, read back, full-array parity scrub.
+    for (u32 i = 0u; fail == nullptr && i < bytes; ++i)
+    {
+        tx_buf[i] = static_cast<u8>((i * 13u + 7u) & 0xFFu);
+    }
+    if (fail == nullptr &&
+        (BlockDeviceWrite(h, 0u, io_sectors, tx_buf) != 0 || BlockDeviceRead(h, 0u, io_sectors, rx_buf) != 0 ||
+         !RaidSelfTestBytesEqual(tx_buf, rx_buf, bytes)))
+    {
+        fail = "RAID-5 healthy write/read mismatch";
+    }
+    if (fail == nullptr && !RaidVerifyArrayParity(id, 0u, 56u))
+    {
+        fail = "RAID-5 parity scrub failed after healthy write";
+    }
+
+    // Fault member 1: data for LBA 4..7 (row 0), parity for row 1.
+    if (fail == nullptr && !RaidSetMemberHealth(id, 1u, RaidMemberHealth::Faulted))
+    {
+        fail = "RAID-5 fault injection failed";
+    }
+    if (fail == nullptr &&
+        (BlockDeviceRead(h, 0u, io_sectors, rx_buf) != 0 || !RaidSelfTestBytesEqual(tx_buf, rx_buf, bytes)))
+    {
+        fail = "RAID-5 degraded read mismatch";
+    }
+    for (u32 i = 0u; fail == nullptr && i < bytes; ++i)
+    {
+        tx_buf[i] = static_cast<u8>(0xC3u ^ ((i * 29u) & 0xFFu));
+    }
+    if (fail == nullptr &&
+        (BlockDeviceWrite(h, 0u, io_sectors, tx_buf) != 0 || BlockDeviceRead(h, 0u, io_sectors, rx_buf) != 0 ||
+         !RaidSelfTestBytesEqual(tx_buf, rx_buf, bytes)))
+    {
+        fail = "RAID-5 degraded write/read mismatch";
+    }
+    if (fail == nullptr && RaidSetMemberHealth(id, 1u, RaidMemberHealth::Online))
+    {
+        fail = "RAID-5 stale member accepted administrative Online";
+    }
+
+    // XOR rebuild, then everything must be Online and parity-consistent.
+    if (fail == nullptr && !RaidRebuildMember(id, 1u))
+    {
+        fail = "RAID-5 rebuild failed";
+    }
+    if (fail == nullptr &&
+        (!RaidArrayInfo(id, &info) || info.member_health[1] != RaidMemberHealth::Online || info.generation != 2u))
+    {
+        fail = "RAID-5 post-rebuild state mismatch";
+    }
+    if (fail == nullptr && !RaidVerifyArrayParity(id, 0u, 56u))
+    {
+        fail = "RAID-5 parity scrub failed after rebuild";
+    }
+    if (fail == nullptr &&
+        (BlockDeviceRead(h, 0u, io_sectors, rx_buf) != 0 || !RaidSelfTestBytesEqual(tx_buf, rx_buf, bytes)))
+    {
+        fail = "RAID-5 post-rebuild read mismatch";
+    }
+
+    (void)RaidDestroyArray(id);
+    return fail;
+}
+
+} // namespace
+
 void RaidSelfTest()
 {
     KLOG_TRACE_SCOPE("drivers/raid", "RaidSelfTest");
@@ -1137,7 +1478,8 @@ void RaidSelfTest()
     // both RAM disks on exit and destroy both RAID array slots cleanly.
     const u32 ram0 = RamBlockDeviceCreate("raid_st0", kSectorSize, kMemberSectors);
     const u32 ram1 = RamBlockDeviceCreate("raid_st1", kSectorSize, kMemberSectors);
-    if (ram0 == kBlockHandleInvalid || ram1 == kBlockHandleInvalid)
+    const u32 ram2 = RamBlockDeviceCreate("raid_st2", kSectorSize, kMemberSectors);
+    if (ram0 == kBlockHandleInvalid || ram1 == kBlockHandleInvalid || ram2 == kBlockHandleInvalid)
     {
         SerialWrite("[raid-selftest] FAIL: RamBlockDeviceCreate failed\n");
         return;
@@ -1169,6 +1511,7 @@ void RaidSelfTest()
         }
         (void)BlockDeviceDiscard(ram0, 0u, static_cast<u32>(kMemberSectors));
         (void)BlockDeviceDiscard(ram1, 0u, static_cast<u32>(kMemberSectors));
+        (void)BlockDeviceDiscard(ram2, 0u, static_cast<u32>(kMemberSectors));
         mm::KFree(tx_buf);
         mm::KFree(rx_buf);
         mm::KFree(sec_buf);
@@ -1425,8 +1768,29 @@ void RaidSelfTest()
         }
     }
 
-    cleanup(kRaidInvalidArray, r1_id);
-    SerialWrite("[raid-selftest] PASS (RAID-0 cross-stripe + RAID-1 failover + online rebuild + superblock CRC)\n");
+    // ---- Part 3: RAID-5 parity scrub + degraded read/write + XOR rebuild ----
+    if (!RaidDestroyArray(r1_id))
+    {
+        cleanup(kRaidInvalidArray, kRaidInvalidArray);
+        SerialWrite("[raid-selftest] FAIL: RAID-1 destroy failed\n");
+        return;
+    }
+    (void)BlockDeviceDiscard(ram0, 0u, static_cast<u32>(kMemberSectors));
+    (void)BlockDeviceDiscard(ram1, 0u, static_cast<u32>(kMemberSectors));
+    (void)BlockDeviceDiscard(ram2, 0u, static_cast<u32>(kMemberSectors));
+    const char* r5_fail = RaidSelfTestRaid5(ram0, ram1, ram2, tx_buf, rx_buf, kStripeIoSectors);
+    if (r5_fail != nullptr)
+    {
+        cleanup(kRaidInvalidArray, kRaidInvalidArray);
+        SerialWrite("[raid-selftest] FAIL: ");
+        SerialWrite(r5_fail);
+        SerialWrite("\n");
+        return;
+    }
+
+    cleanup(kRaidInvalidArray, kRaidInvalidArray);
+    SerialWrite("[raid-selftest] PASS (RAID-0 cross-stripe + RAID-1 failover + online rebuild + superblock CRC + "
+                "RAID-5 degraded read/write + XOR rebuild + parity scrub)\n");
 }
 
 } // namespace duetos::drivers::storage

@@ -1213,6 +1213,46 @@ bool Ps2KeyboardSetLayout(KeyboardLayout layout)
     }
 }
 
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out)
+{
+    const char* lower = nullptr;
+    const char* upper = nullptr;
+    switch (layout)
+    {
+    case KeyboardLayout::US:
+        lower = kKeymapLowerUS;
+        upper = kKeymapUpperUS;
+        break;
+    case KeyboardLayout::UK:
+        lower = kKeymapLowerUK;
+        upper = kKeymapUpperUK;
+        break;
+    case KeyboardLayout::Dvorak:
+        lower = kKeymapLowerDvorak;
+        upper = kKeymapUpperDvorak;
+        break;
+    case KeyboardLayout::DE:
+        lower = kKeymapLowerDE;
+        upper = kKeymapUpperDE;
+        break;
+    case KeyboardLayout::FR:
+        lower = kKeymapLowerFR;
+        upper = kKeymapUpperFR;
+        break;
+    case KeyboardLayout::Colemak:
+        lower = kKeymapLowerColemak;
+        upper = kKeymapUpperColemak;
+        break;
+    default:
+        return false;
+    }
+    if (lower_out != nullptr)
+        *lower_out = lower;
+    if (upper_out != nullptr)
+        *upper_out = upper;
+    return true;
+}
+
 const char* Ps2KeyboardActiveLowerMap()
 {
     return g_keymap_lower;

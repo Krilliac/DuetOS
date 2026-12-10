@@ -1273,6 +1273,9 @@ bool ComputeExt4DxHash(u8 version, const u32 seed[4], const char* name, u32* out
     if (!duetos::fs::ext4_rust::duetos_ext4_parse_inode(ino_ptr, ino_avail, v.inode_size, v.feature_ro_compat, &ino))
         return Err{ErrorCode::BadState};
     CopyInode(ino, *out);
+    // i_generation is not part of the parsed subset; read it directly (every
+    // inode record is >= 128 bytes, so 0x64..0x67 is always present).
+    out->generation = (ino_avail >= 0x68u && v.inode_size >= 0x68u) ? LoadLe32(ino_ptr + 0x64u) : 0u;
     return {};
 }
 
@@ -2062,6 +2065,18 @@ void EncodeInodeFields(const Volume& v, const InodeInfo& info, u8* dst)
     }
 }
 
+// i_generation for a freshly allocated inode: one past the value the
+// previous occupant left on disk (never 0), so an identity (inode,
+// generation) cached for the old file can never match the new one.
+u32 NextInodeGeneration(u32 old_generation)
+{
+    const u32 next = old_generation + 1u;
+    return (next == 0u) ? 1u : next;
+}
+
+// `zero_record` = a fresh inode (Ext4CreateFile): the record is cleared and
+// gets a new i_generation; otherwise the record is rewritten in place and
+// i_generation is preserved.
 ::duetos::core::Result<void> WriteInode(const Volume& v, u32 sector_size, u32 ino_num, const InodeInfo& info,
                                         bool zero_record)
 {
@@ -2091,9 +2106,12 @@ void EncodeInodeFields(const Volume& v, const InodeInfo& info, u8* dst)
     if (static_cast<u64>(offset_in_block) + v.inode_size <= v.block_size)
     {
         u8* p = g_w_inode_scratch + offset_in_block;
+        const u32 old_generation = LoadLe32(p + 0x64u);
         if (zero_record)
             ByteZero(p, v.inode_size);
         EncodeInodeFields(v, info, p);
+        if (zero_record)
+            StoreLe32(p + 0x64u, NextInodeGeneration(old_generation));
         if (!WriteBlockFrom(v, table_block_phys, sector_size, g_w_inode_scratch))
             return Err{ErrorCode::IoError};
         return {};
@@ -2109,6 +2127,13 @@ void EncodeInodeFields(const Volume& v, const InodeInfo& info, u8* dst)
 
     const u32 first_part = v.block_size - offset_in_block;
     const u32 second_part = v.inode_size - first_part;
+    u8 old_gen_bytes[4];
+    for (u32 i = 0u; i < 4u; ++i)
+    {
+        const u32 at = 0x64u + i;
+        old_gen_bytes[i] =
+            (at < first_part) ? g_w_inode_scratch[offset_in_block + at] : g_w_block_scratch[at - first_part];
+    }
     if (zero_record)
     {
         ByteZero(g_inode_scratch, v.inode_size);
@@ -2121,6 +2146,8 @@ void EncodeInodeFields(const Volume& v, const InodeInfo& info, u8* dst)
             g_inode_scratch[first_part + i] = g_w_block_scratch[i];
     }
     EncodeInodeFields(v, info, g_inode_scratch);
+    if (zero_record)
+        StoreLe32(g_inode_scratch + 0x64u, NextInodeGeneration(LoadLe32(old_gen_bytes)));
     for (u32 i = 0u; i < first_part; ++i)
         g_w_inode_scratch[offset_in_block + i] = g_inode_scratch[i];
     for (u32 i = 0u; i < second_part; ++i)

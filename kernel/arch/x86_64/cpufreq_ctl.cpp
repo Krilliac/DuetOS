@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/cpu_sensor_math.h"
+#include "arch/x86_64/cpufreq_epb.h"
 #include "arch/x86_64/cpufreq_msr.h"
 #include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
@@ -79,9 +80,11 @@ constinit CtlAvail g_ctl = {};
 /// firmware already chose it (in which case IA32_PERF_CTL is ignored by
 /// the part anyway), and the legacy register is used otherwise.
 ///
-/// GAP: on a part where firmware left HWP off the operator gets the
-/// legacy PERF_CTL path and no EPP control — revisit together with the
-/// EPP / idle-governor work, which needs this same enable decision.
+/// On a part where firmware left HWP off the operator gets the legacy
+/// PERF_CTL path (ratio control works); CpuFreqSetTargetWithEpp still
+/// refuses there, as its cpufreq.h contract states, and the energy
+/// preference goes through the architectural non-HWP knob instead:
+/// IA32_ENERGY_PERF_BIAS (CpuFreqSetEnergyPerfBias, `cpufreq epb`).
 bool HwpActive()
 {
     // CPUID.06H:EAX bit 7 — HWP supported.
@@ -317,6 +320,26 @@ void ApplyTargetOnCpu(void* raw_arg)
     RecordBroadcastResult(*req, status);
 }
 
+u32 EpbField(u64 v)
+{
+    return ::duetos::arch::cpufreq_epb::EpbFromMsr(v);
+}
+
+// Runs on every online CPU under IpiCallEach (IF=0): EPB is per logical
+// CPU on most parts, so each core splices its own copy. Never sleeps.
+void ApplyEpbOnCpu(void* raw_arg)
+{
+    auto* req = static_cast<BroadcastApplyRequest*>(raw_arg);
+    u64 cur = 0;
+    CpuFreqSetStatus status = CpuFreqSetStatus::Unsupported;
+    if (ReadMsrSafe(msr::kIa32EnergyPerfBias, &cur))
+    {
+        const u64 composed = ::duetos::arch::cpufreq_epb::EpbWithValue(cur, static_cast<u8>(req->target));
+        status = WriteVerified(msr::kIa32EnergyPerfBias, composed, req->target, &EpbField);
+    }
+    RecordBroadcastResult(*req, status);
+}
+
 void LogTransition(const CpuFreqControlCaps& caps, u32 target, bool set_epp, u8 clamped_epp, u32 cpus)
 {
     // WARN, not DEBUG: the operating point of the CPU was changed by
@@ -500,6 +523,67 @@ CpuFreqSetStatus CpuFreqSetTargetWithEpp(u32 target, i32 epp)
     return ApplyTargetInternal(target, true, epp);
 }
 
+CpuFreqEpbInfo CpuFreqEpbRead()
+{
+    CpuFreqEpbInfo info{};
+    if (!CpuHas(kCpuFeatMsr))
+        return info;
+    info.supported = ::duetos::arch::cpufreq_epb::EpbSupported(msr::Cpuid(6).ecx);
+    if (!info.supported)
+        return info;
+    u64 v = 0;
+    if (ReadMsrSafe(msr::kIa32EnergyPerfBias, &v))
+    {
+        info.readable = true;
+        info.current = ::duetos::arch::cpufreq_epb::EpbFromMsr(v);
+    }
+    return info;
+}
+
+CpuFreqSetStatus CpuFreqSetEnergyPerfBias(u32 epb)
+{
+    // Gate 1 first, before any MSR is even read (same contract as
+    // ApplyTargetInternal).
+    if (!g_tune_enabled)
+        return CpuFreqSetStatus::TuneModeOff;
+    const CpuFreqEpbInfo info = CpuFreqEpbRead();
+    if (!info.supported || !info.readable)
+        return CpuFreqSetStatus::Unsupported;
+    if (epb > ::duetos::arch::cpufreq_epb::kEpbMax)
+        return CpuFreqSetStatus::OutOfRange;
+
+    BroadcastApplyRequest req{};
+    req.mechanism = CpuFreqMechanism::None;
+    req.target = epb;
+    req.first_error = static_cast<u8>(CpuFreqSetStatus::Ok);
+    const u32 dispatched = ::duetos::cpu::IpiCallEach(&ApplyEpbOnCpu, &req, /*wait=*/true);
+    const u32 ok = __atomic_load_n(&req.ok_count, __ATOMIC_ACQUIRE);
+    const u32 fail = __atomic_load_n(&req.fail_count, __ATOMIC_ACQUIRE);
+    CpuFreqSetStatus status = CpuFreqSetStatus::Ok;
+    if (fail != 0)
+        status = static_cast<CpuFreqSetStatus>(__atomic_load_n(&req.first_error, __ATOMIC_ACQUIRE));
+    else if (dispatched == 0 || ok == 0)
+        status = CpuFreqSetStatus::Unsupported;
+
+    if (status == CpuFreqSetStatus::Ok)
+    {
+        KLOG_WARN("arch/cpufreq", "IA32_ENERGY_PERF_BIAS written across CPUs (operator tune mode)");
+        SerialLineGuard guard;
+        SerialWrite("[cpufreq] epb old=");
+        SerialWriteHex(info.current);
+        SerialWrite(" new=");
+        SerialWriteHex(epb);
+        SerialWrite(" cpus=");
+        SerialWriteHex(ok);
+        SerialWrite("\n");
+    }
+    else
+    {
+        KLOG_WARN("arch/cpufreq", "EPB SMP broadcast write did not take effect on all CPUs");
+    }
+    return status;
+}
+
 void CpuFreqControlSelfTest()
 {
     using core::PanicWithValue;
@@ -558,6 +642,17 @@ void CpuFreqControlSelfTest()
     if (!g_tune_enabled && (CpuFreqSetTarget(1) != CpuFreqSetStatus::TuneModeOff ||
                             CpuFreqSetTargetWithEpp(1, 128) != CpuFreqSetStatus::TuneModeOff))
         PanicWithValue("arch/cpufreq", "P-state write not refused with tune mode off", 6);
+
+    // EPB: splice preserves reserved 63:4, and a locked boot refuses the
+    // write before any MSR access (same default-locked invariant).
+    {
+        namespace epb = ::duetos::arch::cpufreq_epb;
+        if (epb::EpbWithValue(0xFFFF'FFFF'FFFF'FFF0ULL, 6u) != 0xFFFF'FFFF'FFFF'FFF6ULL ||
+            epb::EpbFromMsr(0x1234ULL) != 4u || !epb::EpbSupported(1u << 3) || epb::EpbSupported(~(1u << 3)))
+            PanicWithValue("arch/cpufreq", "EPB splice/decode wrong", 7);
+        if (!g_tune_enabled && CpuFreqSetEnergyPerfBias(6u) != CpuFreqSetStatus::TuneModeOff)
+            PanicWithValue("arch/cpufreq", "EPB write not refused with tune mode off", 8);
+    }
 
     SerialWrite("[cpufreq-ctl-selftest] PASS (ratio admission + MSR splices + caps honesty + default-locked)\n");
 }

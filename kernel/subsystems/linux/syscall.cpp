@@ -57,6 +57,7 @@
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/linux_syscall_table_generated.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/syscall_socket.h"
 #include "syscall/syscall.h"
 
@@ -1178,6 +1179,8 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // depth, not a boolean, so only the outermost dispatcher return can
     // finalize cancellation after every handler-local reference unwinds.
     sched::ScopedTaskCancellationDeferral cancellation_guard;
+    // Charge this syscall's CPU time as system time (utime/stime split).
+    sched::ScopedSyscallServiceAccounting syscall_accounting;
     if constexpr (kTraceLinuxSyscallDispatch)
     {
         KLOG_TRACE_SCOPE("linux/syscall", "LinuxSyscallDispatch");
@@ -1275,15 +1278,9 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoNanosleep(frame->rdi, frame->rsi);
         break;
     case kSysMprotect:
-        if (const auto* cp = core::CurrentProcess();
-            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
-        {
-            rv = kEPERM;
-        }
-        else
-        {
-            rv = DoMprotect(frame->rdi, frame->rsi, frame->rdx);
-        }
+        // mseal(2) is enforced inside DoMprotect, under the VM transaction
+        // DoMseal records seals under (after the EINVAL argument checks).
+        rv = DoMprotect(frame->rdi, frame->rsi, frame->rdx);
         break;
     case kSysPread:
         rv = DoPread64(frame->rdi, frame->rsi, frame->rdx, static_cast<i64>(frame->r10));
@@ -1398,6 +1395,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
     case kSysMunmap:
+        // DoMunmap re-checks seals inside its VM transaction (authoritative).
+        // This early check is NOT redundant: IoUringUnmapRange below tears
+        // down io_uring ring mappings outside that transaction, so a sealed
+        // ring must be refused before it runs.
         if (const auto* cp = core::CurrentProcess();
             cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
         {
@@ -1430,15 +1431,9 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoPause();
         break;
     case kSysMremap:
-        if (const auto* cp = core::CurrentProcess();
-            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
-        {
-            rv = kEPERM;
-        }
-        else
-        {
-            rv = DoMremap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
-        }
+        // mseal(2) for the source range and an MREMAP_FIXED target is
+        // enforced inside DoMremap's VM transaction.
+        rv = DoMremap(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
         break;
     case kSysMsync:
         rv = DoMsync(frame->rdi, frame->rsi, frame->rdx);
@@ -2460,7 +2455,15 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
                 core::ScopedProcessRuntimeAccess parent_runtime(parent);
                 if (parent_runtime && LinuxSignalGetHandlerVa(parent, kSigChld) != kSigIgn)
                 {
-                    (void)core::ProcessLinuxSignalRaisePending(parent, kSigChld);
+                    // Voluntary exit: CLD_EXITED with the low 8 bits of the
+                    // exit code (rdi is still the exit/exit_group argument).
+                    core::LinuxSigInfo info{};
+                    info.signo = kSigChld;
+                    info.code = core::kLinuxCldExitedCode;
+                    info.pid = static_cast<i32>(proc->pid);
+                    info.uid = 0;
+                    info.status = static_cast<i32>(frame->rdi & 0xFFu);
+                    (void)LinuxSignalDeliverInfo(parent, info, 0, true);
                 }
             }
         }
@@ -2491,12 +2494,12 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     ::duetos::sched::SyscallTrailRecord(::duetos::sched::kSyscallAbiLinux, static_cast<u32>(nr), frame->rdi, frame->rsi,
                                         frame->rdx, frame->r10, frame->rax);
 
-    // ITIMER_REAL deadline check — if alarm() / setitimer() has
-    // armed a deadline that has now passed, OR SIGALRM into
-    // pending_signals so the signal-deliver pass below picks it
-    // up on this same syscall return. Lazy delivery (no per-tick
-    // callback hook in v0); see kernel/subsystems/linux/
-    // syscall_timer.cpp for the rationale.
+    // Interval / POSIX timer check -- raise every timer whose deadline has
+    // passed so the signal-deliver pass below picks it up on this same
+    // syscall return. This also covers (and consumes) any timer work the
+    // scheduler tick flagged while the task was in the kernel; IRQ returns
+    // to ring 3 run the same pair (LinuxExitToUserMode, linux_exit_work.h).
+    (void)sched::SchedCurrentTaskTakeUserWork();
     LinuxAlarmCheckAndRaise(const_cast<core::Process*>(proc));
 
     // Pending-signal check — if a user-installed handler is due,
@@ -2506,6 +2509,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // the saved frame (including the rax we just wrote, so the
     // post-signal world sees the original syscall's return value).
     LinuxSignalCheckAndDeliver(frame);
+
+    // rt_sigsuspend: when no handler frame took the original mask over, put
+    // it back now (no-op unless this thread is returning from sigsuspend).
+    LinuxSigsuspendRestoreIfPending(const_cast<core::Process*>(proc), sched::CurrentTaskId());
 }
 
 void SyscallInit()

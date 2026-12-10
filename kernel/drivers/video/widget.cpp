@@ -56,6 +56,7 @@
 #include "drivers/video/dialog.h"
 #include "i18n/live_ui_hooks.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
@@ -522,8 +523,15 @@ struct RegisteredWindow
     u32 generation;                   // public HWND generation (non-zero, non-wrapping)
     WinGdiPrim prims[kWinDisplayListDepth];
     u32 prim_count;
-    u8 blit_pool[kWinBlitPoolBytes];
+    alignas(8) u8 blit_pool[kWinBlitPoolBytes];
     u32 blit_pool_used; // bytes consumed since the last list reset
+    // Clip region installed by WindowClientSetClip. `clip_pool_off` is
+    // where the current region is snapshotted in blit_pool for the
+    // primitives of this paint cycle (kWinGdiNoOffset = not yet).
+    gdiraster::GdiClipRect clip[kWinClipMaxRects];
+    u32 clip_count;
+    u32 clip_pool_off;
+    bool clip_enabled;
     // Per-window Win32 longs — backs SetWindowLongPtr /
     // GetWindowLongPtr for GWLP_WNDPROC, GWLP_USERDATA, and
     // two extras.
@@ -588,9 +596,334 @@ struct RegisteredWindow
     u32* present_pixels; // dynamically allocated BGRA8888 swapchain/present buffer
     u32 present_w;
     u32 present_h;
+    // Bumped (from g_gdi_version_seq, so unique across slot reuse) on
+    // every change that can alter composed client pixels: a display-list
+    // append or reset and a present-buffer swap. Keys the GetPixel tile.
+    u64 gdi_version;
 };
 
 constinit RegisteredWindow g_windows[kMaxWindows] = {};
+
+// ---------------------------------------------------------------
+// GDI display-list payload records and replay.
+//
+// Variable-size primitive data (clip rect lists, polygon vertices,
+// pattern tiles, long text) lives in the window's payload pool
+// (RegisteredWindow::blit_pool) at 8-byte-aligned offsets; a WinGdiPrim
+// refers to it by offset. Every record is written by the kernel from
+// validated input, and every offset is range-checked again on replay.
+// ---------------------------------------------------------------
+
+struct GdiShapeRec
+{
+    u32 shape;
+    u32 winding;
+    u32 pat_off; // kWinGdiNoOffset = solid brush
+    u32 pat_w;
+    u32 pat_h;
+    i32 org_x;
+    i32 org_y;
+    u32 ncontours;
+    u32 npts;
+    u32 data_off; // u32 counts[ncontours] then GdiPoint pts[npts]
+};
+
+struct GdiStrokeRec
+{
+    gdiraster::GdiPen pen;
+    u32 shape;
+    u32 inside;
+    u32 npts;
+    u32 data_off; // GdiPoint pts[npts]
+};
+
+struct GdiBlitRec
+{
+    u32 rop3;
+    u32 rgb;
+    u32 pat_off;
+    u32 pat_w;
+    u32 pat_h;
+    i32 org_x;
+    i32 org_y;
+};
+
+struct GdiTextRec
+{
+    gdiraster::GlyphLookupFn glyph;
+    u32 len;
+    u32 glyph_h;
+    u32 cell_w;
+    u32 cell_h;
+    i32 escapement;
+    u32 bg;
+    u32 flags;    // bit 0 opaque, bit 1 underline, bit 2 strikeout
+    u32 data_off; // char text[len]
+};
+
+// Scratch for polygon fills and wide strokes during replay. Guarded by
+// the compositor mutex, which every replay and readback caller holds.
+// One GdiCross (48 B) per vertex: the active-edge table of FillPolygon.
+constinit gdiraster::GdiCross g_gdi_cross[kWinGdiMaxPoints] = {};
+constinit gdiraster::GdiPoint g_gdi_stroke_pts[kWinGdiMaxPoints] = {};
+constinit u32 g_gdi_stroke_counts[kWinGdiMaxPoints / 3] = {};
+
+// Raster-work budgets for display-list replay, in gdiraster work units
+// (see GdiTarget::Charge): every primitive -- fills, pattern brushes,
+// destination-reading raster ops, lines, outlines, text and blits --
+// charges its pixels, clip searches and clip rects walked, and polygon
+// fills are also capped at kPolyWorkPerCall per call. One window's
+// replay spends at most kGdiWindowWorkBudget per compose and one
+// compose at most kGdiComposeWorkBudget over all windows, so a hostile
+// display list or clip region delays a compose by a bounded amount. A
+// primitive that runs out stops and empties the window's budget (its
+// later primitives draw nothing); the rest of the frame still
+// composes. Guarded by the compositor mutex.
+constexpr u64 kGdiWindowWorkBudget = 1ULL << 24;
+constexpr u64 kGdiComposeWorkBudget = 1ULL << 26;
+
+// Source of RegisteredWindow::gdi_version values. Compositor mutex.
+constinit u64 g_gdi_version_seq = 0;
+
+// GetPixel readback tile (64 Ki px, 256 KiB): WindowClientReadPixel
+// rasters the display list once into the client-wide strip of rows
+// around the pixel asked for and answers further reads in it from the
+// cache until the window's gdi_version, client size or fill colour
+// changes. Compositor mutex.
+constexpr u32 kGdiReadTilePixels = 64u * 1024u;
+using GdiReadTile = gdiraster::ReadbackTile<kGdiReadTilePixels>;
+constinit GdiReadTile g_gdi_read_tile = {};
+
+template <class R> const R* GdiPoolAt(const RegisteredWindow& w, u32 off, u64 count)
+{
+    if (off >= kWinBlitPoolBytes || (off % alignof(R)) != 0 || count == 0)
+        return nullptr;
+    if (count > (kWinBlitPoolBytes - off) / sizeof(R))
+        return nullptr;
+    return reinterpret_cast<const R*>(w.blit_pool + off);
+}
+
+/// Framebuffer sink: client-local pixels at screen offset (ox, oy).
+struct FbGdiSink
+{
+    u32 ox;
+    u32 oy;
+
+    void SinkPut(i32 x, i32 y, u32 rgb)
+    {
+        FramebufferPutPixel(ox + static_cast<u32>(x), oy + static_cast<u32>(y), rgb);
+    }
+    void SinkRect(i32 x, i32 y, i32 w, i32 h, u32 rgb)
+    {
+        FramebufferFillRect(ox + static_cast<u32>(x), oy + static_cast<u32>(y), static_cast<u32>(w),
+                            static_cast<u32>(h), rgb);
+    }
+    void SinkBlit(i32 x, i32 y, const u32* src, i32 w, i32 h, u32 pitch_px)
+    {
+        FramebufferBlit(ox + static_cast<u32>(x), oy + static_cast<u32>(y), src, static_cast<u32>(w),
+                        static_cast<u32>(h), pitch_px);
+    }
+    u32 SinkGet(i32 x, i32 y)
+    {
+        return FramebufferReadComposePixel(ox + static_cast<u32>(x), oy + static_cast<u32>(y));
+    }
+};
+
+bool GdiBrushFromPool(const RegisteredWindow& w, u32 rgb, u32 pat_off, u32 pat_w, u32 pat_h, i32 org_x, i32 org_y,
+                      gdiraster::GdiBrush* out)
+{
+    out->rgb = rgb;
+    out->pat = nullptr;
+    out->pat_w = 0;
+    out->pat_h = 0;
+    out->org_x = org_x;
+    out->org_y = org_y;
+    if (pat_off == kWinGdiNoOffset)
+        return true;
+    if (pat_w == 0 || pat_h == 0 || pat_w > kWinGdiMaxPatternSide || pat_h > kWinGdiMaxPatternSide)
+        return false;
+    const u32* pat = GdiPoolAt<u32>(w, pat_off, static_cast<u64>(pat_w) * pat_h);
+    if (pat == nullptr)
+        return false;
+    out->pat = pat;
+    out->pat_w = pat_w;
+    out->pat_h = pat_h;
+    return true;
+}
+
+/// Draw one display-list primitive into `sink`, whose pixel space is
+/// the window's client area (client_w x client_h, origin top-left).
+/// `work` is the shared raster-work budget (never null).
+template <class Sink>
+void ReplayGdiPrim(Sink& sink, const RegisteredWindow& w, const WinGdiPrim& pr, u32 client_w, u32 client_h, u64* work)
+{
+    using namespace gdiraster;
+    if (pr.kind == WinGdiPrimKind::None || pr.clip_count == kWinGdiNoOffset)
+        return;
+    const GdiClipRect* clip = nullptr;
+    if (pr.clip_count != 0)
+    {
+        clip = GdiPoolAt<GdiClipRect>(w, pr.clip_off, pr.clip_count);
+        if (clip == nullptr)
+            return; // never draw unclipped when the clip cannot be resolved
+    }
+    GdiTarget<Sink> tg(&sink, static_cast<i32>(client_w), static_cast<i32>(client_h), clip, pr.clip_count,
+                       (pr.rop2 == 0) ? kRop2Copy : pr.rop2);
+    tg.work_budget = work;
+    const i64 x = pr.x;
+    const i64 y = pr.y;
+    const i64 pw = pr.w;
+    const i64 ph = pr.h;
+    switch (pr.kind)
+    {
+    case WinGdiPrimKind::FillRect:
+        if (pw > 0 && ph > 0)
+            tg.Rect(x, y, x + pw, y + ph, pr.colour_rgb);
+        break;
+    case WinGdiPrimKind::Rectangle:
+        RectOutline(tg, x, y, pw, ph, pr.colour_rgb);
+        break;
+    case WinGdiPrimKind::TextOut:
+    {
+        u32 n = 0;
+        while (n < kWinTextOutMax && pr.text[n] != '\0')
+            ++n;
+        const GdiTextRun run{pr.x, pr.y, pr.text, n, Font8x8Lookup, 8, 8, 8, 0, pr.colour_rgb, 0, false, false, false};
+        DrawTextRun(tg, run);
+        break;
+    }
+    case WinGdiPrimKind::Line:
+        LineSolid(tg, x, y, x + pw, y + ph, pr.colour_rgb);
+        break;
+    case WinGdiPrimKind::Ellipse:
+        EllipseOutline(tg, x, y, pw, ph, pr.colour_rgb);
+        break;
+    case WinGdiPrimKind::FilledEllipse:
+    {
+        const GdiBrush b{pr.colour_rgb, nullptr, 0, 0, 0, 0};
+        FillEllipseBrush(tg, x, y, pw, ph, b);
+        break;
+    }
+    case WinGdiPrimKind::Pixel:
+        tg.Put(x, y, pr.colour_rgb);
+        break;
+    case WinGdiPrimKind::Blit:
+    {
+        if (pw <= 0 || ph <= 0)
+            break;
+        const u32* src = GdiPoolAt<u32>(w, pr.pool_off, static_cast<u64>(pw) * static_cast<u64>(ph));
+        if (src != nullptr)
+            tg.Blit(x, y, src, pw, ph, static_cast<u32>(pw));
+        break;
+    }
+    case WinGdiPrimKind::Shape:
+    {
+        const GdiShapeRec* rec = GdiPoolAt<GdiShapeRec>(w, pr.ext_off, 1);
+        GdiBrush brush{};
+        if (rec == nullptr ||
+            !GdiBrushFromPool(w, pr.colour_rgb, rec->pat_off, rec->pat_w, rec->pat_h, rec->org_x, rec->org_y, &brush))
+            break;
+        if (rec->shape == kWinGdiShapeRect)
+        {
+            FillRectBrush(tg, x, y, pw, ph, brush);
+        }
+        else if (rec->shape == kWinGdiShapeEllipse)
+        {
+            FillEllipseBrush(tg, x, y, pw, ph, brush);
+        }
+        else if (rec->shape == kWinGdiShapePolygon)
+        {
+            if (rec->npts == 0 || rec->npts > kWinGdiMaxPoints || rec->ncontours == 0 ||
+                rec->ncontours > kWinGdiMaxContours)
+                break;
+            const u32* counts = GdiPoolAt<u32>(w, rec->data_off, rec->ncontours);
+            const GdiPoint* pts =
+                GdiPoolAt<GdiPoint>(w, rec->data_off + rec->ncontours * static_cast<u32>(sizeof(u32)), rec->npts);
+            if (counts == nullptr || pts == nullptr)
+                break;
+            u64 total = 0;
+            for (u32 c = 0; c < rec->ncontours; ++c)
+                total += counts[c];
+            if (total != rec->npts)
+                break;
+            (void)FillPolygon(tg, pts, counts, rec->ncontours, 0, rec->winding != 0, brush, g_gdi_cross,
+                              kWinGdiMaxPoints);
+        }
+        break;
+    }
+    case WinGdiPrimKind::Stroke:
+    {
+        const GdiStrokeRec* rec = GdiPoolAt<GdiStrokeRec>(w, pr.ext_off, 1);
+        if (rec == nullptr || !DashValid(rec->pen))
+            break;
+        if (rec->shape == kWinGdiStrokeEllipse)
+        {
+            EllipseRing(tg, x, y, pw, ph, rec->pen.width, rec->inside != 0, rec->pen.rgb);
+            break;
+        }
+        if (rec->npts == 0 || rec->npts > kWinGdiMaxPoints)
+            break;
+        const GdiPoint* pts = GdiPoolAt<GdiPoint>(w, rec->data_off, rec->npts);
+        if (pts == nullptr)
+            break;
+        StrokeScratch scratch{g_gdi_stroke_pts,
+                              kWinGdiMaxPoints,
+                              g_gdi_stroke_counts,
+                              kWinGdiMaxPoints / 3,
+                              g_gdi_cross,
+                              kWinGdiMaxPoints,
+                              0,
+                              0};
+        (void)StrokePolyline(tg, pts, rec->npts, rec->shape == kWinGdiStrokeClosed, rec->pen, scratch);
+        break;
+    }
+    case WinGdiPrimKind::BlitRop:
+    {
+        const GdiBlitRec* rec = GdiPoolAt<GdiBlitRec>(w, pr.ext_off, 1);
+        GdiBrush brush{};
+        if (rec == nullptr || pw <= 0 || ph <= 0 ||
+            !GdiBrushFromPool(w, rec->rgb, rec->pat_off, rec->pat_w, rec->pat_h, rec->org_x, rec->org_y, &brush))
+            break;
+        const u32* src = nullptr;
+        if (pr.pool_off != kWinGdiNoOffset)
+        {
+            src = GdiPoolAt<u32>(w, pr.pool_off, static_cast<u64>(pw) * static_cast<u64>(ph));
+            if (src == nullptr)
+                break;
+        }
+        BlitRop(tg, x, y, pw, ph, src, static_cast<u32>(pw), rec->rop3, brush);
+        break;
+    }
+    case WinGdiPrimKind::TextEx:
+    {
+        const GdiTextRec* rec = GdiPoolAt<GdiTextRec>(w, pr.ext_off, 1);
+        if (rec == nullptr || rec->len == 0 || rec->len > kWinTextLongMax || rec->glyph == nullptr)
+            break;
+        const char* text = GdiPoolAt<char>(w, rec->data_off, rec->len);
+        if (text == nullptr)
+            break;
+        const GdiTextRun run{pr.x,
+                             pr.y,
+                             text,
+                             rec->len,
+                             rec->glyph,
+                             rec->glyph_h,
+                             rec->cell_w,
+                             rec->cell_h,
+                             rec->escapement,
+                             pr.colour_rgb,
+                             rec->bg,
+                             (rec->flags & 1u) != 0,
+                             (rec->flags & 2u) != 0,
+                             (rec->flags & 4u) != 0};
+        DrawTextRun(tg, run);
+        break;
+    }
+    case WinGdiPrimKind::None:
+    default:
+        break;
+    }
+}
 // High-water mark over g_windows. Dead, non-retired slots below this mark are
 // eligible for generation-bumped reuse.
 constinit u32 g_window_count = 0;
@@ -781,17 +1114,27 @@ constinit ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = 
 // wParam = timer_id, and `remaining_ticks` is reset to
 // `interval_ticks`. 32 slots is enough for many simultaneous
 // SetTimer callers — upgrade to a dynamic table when needed.
+//
+// A slot whose `hwnd` is kWindowInvalid is a THREAD timer (Win32
+// SetTimer(NULL, ...)): it posts WM_TIMER with hwnd 0 to the
+// {owner_pid, owner_tid} task queue instead of a window's queue.
+// Window timers keep owner_tid == 0 (their queue is the window's).
 struct WindowTimerSlot
 {
     bool in_use;
     u8 _pad[3];
     u32 timer_id;
     u64 owner_pid;
+    u64 owner_tid; // thread timers only; 0 for window timers
     WindowHandle hwnd;
     u32 interval_ticks;
     u32 remaining_ticks;
 };
 constinit WindowTimerSlot g_timers[kWindowTimersMax] = {};
+// Next id handed out for a thread timer. Win32 lets the system pick
+// a thread timer's id; ids stay positive in a PE32 `int` (bit 31
+// clear) and never 0.
+constinit u32 g_thread_timer_next_id = 1;
 
 // Currently-active (focused) window — the one with the brightly
 // painted title bar. Follows the topmost z-order slot: WindowRaise
@@ -1424,6 +1767,10 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].ring3_generation = false;
     g_windows[h].prim_count = 0;
     g_windows[h].blit_pool_used = 0;
+    g_windows[h].gdi_version = ++g_gdi_version_seq;
+    g_windows[h].clip_count = 0;
+    g_windows[h].clip_pool_off = kWinGdiNoOffset;
+    g_windows[h].clip_enabled = false;
     EnqueuePresentFreeLocked(g_windows[h].present_pixels);
     g_windows[h].present_pixels = nullptr;
     g_windows[h].present_w = 0;
@@ -2545,6 +2892,7 @@ void WindowClose(WindowHandle h)
     window.present_pixels = nullptr;
     window.present_w = 0;
     window.present_h = 0;
+    window.gdi_version = ++g_gdi_version_seq;
 
     if (g_mouse_capture == h)
     {
@@ -2738,6 +3086,7 @@ void WindowDispatchWheel(WindowHandle h, i32 /*client_x*/, i32 /*client_y*/, i32
 
 void WindowDrawAllOrdered()
 {
+    u64 compose_work = kGdiComposeWorkBudget;
     for (u32 i = 0; i < g_z_order_count; ++i)
     {
         const WindowHandle h = g_z_order[i];
@@ -2958,259 +3307,19 @@ void WindowDrawAllOrdered()
         }
 
         // Replay GDI display list. Ring-3 PEs record primitives via
-        // SYS_GDI_* syscalls; the compositor replays them here in i64
-        // geometry with analytical clipping and iteration caps so
-        // extreme user coordinates can never trigger signed overflow
-        // or compositor spins.
-        for (u32 p = 0; p < g_windows[h].prim_count; ++p)
+        // SYS_GDI_* syscalls; the compositor replays them here through
+        // the shared rasteriser (win_gdi_raster.h), which clips every
+        // pixel to the client rect and the primitive's clip region in
+        // i64 geometry with iteration caps, so extreme user coordinates
+        // can never trigger signed overflow or compositor spins.
+        if (client_w != 0 && client_h != 0)
         {
-            const WinGdiPrim& pr = g_windows[h].prims[p];
-            if (pr.kind == WinGdiPrimKind::None || client_w == 0 || client_h == 0)
-                continue;
-            const i64 cx_min = static_cast<i64>(client_x);
-            const i64 cy_min = static_cast<i64>(client_y);
-            const i64 cx_max = cx_min + static_cast<i64>(client_w);
-            const i64 cy_max = cy_min + static_cast<i64>(client_h);
-            const i64 ax64 = cx_min + static_cast<i64>(pr.x);
-            const i64 ay64 = cy_min + static_cast<i64>(pr.y);
-
-            switch (pr.kind)
-            {
-            case WinGdiPrimKind::FillRect:
-            {
-                u32 rx = 0, ry = 0, rw = 0, rh = 0;
-                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
-                                      &rh))
-                {
-                    FramebufferFillRect(rx, ry, rw, rh, pr.colour_rgb);
-                }
-                break;
-            }
-            case WinGdiPrimKind::Rectangle:
-            {
-                u32 rx = 0, ry = 0, rw = 0, rh = 0;
-                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
-                                      &rh))
-                {
-                    FramebufferDrawRect(rx, ry, rw, rh, pr.colour_rgb, 1);
-                }
-                break;
-            }
-            case WinGdiPrimKind::TextOut:
-            {
-                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
-                    break;
-                const u32 px = static_cast<u32>(ax64);
-                const u32 py = static_cast<u32>(ay64);
-                if (static_cast<i64>(py) + 8 > cy_max)
-                    break; // no vertical room for one 8x8 glyph row
-                const u32 avail_cols = static_cast<u32>((cx_max - ax64) / 8);
-                char clipped[kWinTextOutMax + 1];
-                u32 n = 0;
-                while (n < avail_cols && n < kWinTextOutMax && pr.text[n] != '\0')
-                {
-                    clipped[n] = pr.text[n];
-                    ++n;
-                }
-                clipped[n] = '\0';
-                if (n > 0)
-                {
-                    FramebufferDrawStringTransparent(px, py, clipped, pr.colour_rgb);
-                }
-                break;
-            }
-            case WinGdiPrimKind::Line:
-            {
-                // Analytically clip the segment in i64 against the client rect
-                // before stepping Bresenham in i64 with a hard iteration cap.
-                i64 x0 = 0;
-                i64 y0 = 0;
-                i64 x1 = 0;
-                i64 y1 = 0;
-                if (!ClipSegmentToRectI64(ax64, ay64, ax64 + static_cast<i64>(pr.w), ay64 + static_cast<i64>(pr.h),
-                                          cx_min, cy_min, cx_max, cy_max, &x0, &y0, &x1, &y1))
-                {
-                    break;
-                }
-                const i64 dx_l = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-                const i64 sx = (x1 >= x0) ? 1 : -1;
-                const i64 dy_l = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
-                const i64 sy = (y1 >= y0) ? 1 : -1;
-                i64 err = dx_l + dy_l;
-                for (u32 step = 0; step < kMaxCompositorLineSteps; ++step)
-                {
-                    if (x0 >= cx_min && x0 < cx_max && y0 >= cy_min && y0 < cy_max)
-                    {
-                        FramebufferPutPixel(static_cast<u32>(x0), static_cast<u32>(y0), pr.colour_rgb);
-                    }
-                    if (x0 == x1 && y0 == y1)
-                        break;
-                    const i64 e2 = 2 * err;
-                    if (e2 >= dy_l)
-                    {
-                        err += dy_l;
-                        x0 += sx;
-                    }
-                    if (e2 <= dx_l)
-                    {
-                        err += dx_l;
-                        y0 += sy;
-                    }
-                }
-                break;
-            }
-            case WinGdiPrimKind::Ellipse:
-            {
-                u32 rx = 0, ry = 0, pw = 0, ph = 0;
-                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
-                                       &ph))
-                {
-                    break;
-                }
-                if (pw < 2 || ph < 2)
-                {
-                    FramebufferPutPixel(rx, ry, pr.colour_rgb);
-                    break;
-                }
-                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
-                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
-                const i64 a = static_cast<i64>(ra);
-                const i64 b = static_cast<i64>(rb);
-                const i64 xc = static_cast<i64>(rx) + a;
-                const i64 yc = static_cast<i64>(ry) + b;
-                const i64 a2 = a * a;
-                const i64 b2 = b * b;
-                auto plot4 = [&](i64 x_off, i64 y_off)
-                {
-                    const i64 px_pts[4] = {xc + x_off, xc - x_off, xc + x_off, xc - x_off};
-                    const i64 py_pts[4] = {yc + y_off, yc + y_off, yc - y_off, yc - y_off};
-                    for (u32 k = 0; k < 4; ++k)
-                    {
-                        if (px_pts[k] >= cx_min && px_pts[k] < cx_max && py_pts[k] >= cy_min && py_pts[k] < cy_max)
-                        {
-                            FramebufferPutPixel(static_cast<u32>(px_pts[k]), static_cast<u32>(py_pts[k]),
-                                                pr.colour_rgb);
-                        }
-                    }
-                };
-                u32 steps = 0;
-                // Region 1.
-                i64 x = 0;
-                i64 y = b;
-                i64 d1 = b2 - a2 * b + a2 / 4;
-                i64 dx = 2 * b2 * x;
-                i64 dy = 2 * a2 * y;
-                while (dx < dy && steps < kMaxCompositorEllipseSteps)
-                {
-                    plot4(x, y);
-                    ++steps;
-                    if (d1 < 0)
-                    {
-                        x++;
-                        dx += 2 * b2;
-                        d1 += dx + b2;
-                    }
-                    else
-                    {
-                        x++;
-                        y--;
-                        dx += 2 * b2;
-                        dy -= 2 * a2;
-                        d1 += dx - dy + b2;
-                    }
-                }
-                // Region 2.
-                i64 d2 = b2 * (2 * x + 1) * (2 * x + 1) / 4 + a2 * (y - 1) * (y - 1) - a2 * b2;
-                while (y >= 0 && steps < kMaxCompositorEllipseSteps)
-                {
-                    plot4(x, y);
-                    ++steps;
-                    if (d2 > 0)
-                    {
-                        y--;
-                        dy -= 2 * a2;
-                        d2 += a2 - dy;
-                    }
-                    else
-                    {
-                        y--;
-                        x++;
-                        dx += 2 * b2;
-                        dy -= 2 * a2;
-                        d2 += dx - dy + a2;
-                    }
-                }
-                break;
-            }
-            case WinGdiPrimKind::FilledEllipse:
-            {
-                u32 rx = 0, ry = 0, pw = 0, ph = 0;
-                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
-                                       &ph))
-                {
-                    break;
-                }
-                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
-                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
-                if (ra == 0 || rb == 0)
-                    break;
-                const i64 a = static_cast<i64>(ra);
-                const i64 b = static_cast<i64>(rb);
-                const i64 cx = static_cast<i64>(rx) + a;
-                const i64 cy = static_cast<i64>(ry) + b;
-                const i64 a2 = a * a;
-                const i64 b2 = b * b;
-                const i64 a2b2 = a2 * b2;
-                const i64 x0 = static_cast<i64>(rx);
-                const i64 y0 = static_cast<i64>(ry);
-                const i64 x1 = x0 + static_cast<i64>(pw);
-                const i64 y1 = y0 + static_cast<i64>(ph);
-                for (i64 yy = y0; yy < y1; ++yy)
-                {
-                    const i64 dy = yy - cy;
-                    const i64 dy2 = dy * dy;
-                    for (i64 xx = x0; xx < x1; ++xx)
-                    {
-                        const i64 dx = xx - cx;
-                        if (dx * dx * b2 + dy2 * a2 <= a2b2)
-                            FramebufferPutPixel(static_cast<u32>(xx), static_cast<u32>(yy), pr.colour_rgb);
-                    }
-                }
-                break;
-            }
-            case WinGdiPrimKind::Pixel:
-                if (ax64 >= cx_min && ax64 < cx_max && ay64 >= cy_min && ay64 < cy_max)
-                {
-                    FramebufferPutPixel(static_cast<u32>(ax64), static_cast<u32>(ay64), pr.colour_rgb);
-                }
-                break;
-            case WinGdiPrimKind::Blit:
-            {
-                if (pr.w <= 0 || pr.h <= 0 || pr.pool_off >= kWinBlitPoolBytes)
-                    break;
-                const u64 bytes = static_cast<u64>(pr.w) * static_cast<u64>(pr.h) * 4ULL;
-                if (bytes > static_cast<u64>(kWinBlitPoolBytes - pr.pool_off))
-                    break;
-                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
-                    break; // don't paint over chrome
-                const u32 ux = static_cast<u32>(ax64);
-                const u32 uy = static_cast<u32>(ay64);
-                const u32 avail_w = static_cast<u32>(cx_max - ax64);
-                const u32 avail_h = static_cast<u32>(cy_max - ay64);
-                const u32 w_use = (static_cast<u32>(pr.w) > avail_w) ? avail_w : static_cast<u32>(pr.w);
-                const u32 h_use = (static_cast<u32>(pr.h) > avail_h) ? avail_h : static_cast<u32>(pr.h);
-                if (w_use == 0 || h_use == 0)
-                    break;
-                const auto* src = reinterpret_cast<const u32*>(g_windows[h].blit_pool + pr.pool_off);
-                FramebufferBlit(ux, uy, src, w_use, h_use, static_cast<u32>(pr.w));
-                break;
-            }
-            case WinGdiPrimKind::None:
-                break;
-            default:
-                // Unknown primitive kind — skip rather than render garbage.
-                break;
-            }
+            FbGdiSink fb_sink{client_x, client_y};
+            const u64 window_start = (compose_work < kGdiWindowWorkBudget) ? compose_work : kGdiWindowWorkBudget;
+            u64 window_work = window_start;
+            for (u32 p = 0; p < g_windows[h].prim_count; ++p)
+                ReplayGdiPrim(fb_sink, g_windows[h], g_windows[h].prims[p], client_w, client_h, &window_work);
+            compose_work -= window_start - window_work;
         }
 
         // Dynamic content drawer — runs after chrome + widgets
@@ -3338,6 +3447,7 @@ u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src
     w.present_pixels = new_pixels;
     w.present_w = src_w;
     w.present_h = src_h;
+    w.gdi_version = ++g_gdi_version_seq;
     return old_pixels;
 }
 
@@ -3760,6 +3870,7 @@ u32 WindowReapByTask(u64 pid, u64 tid)
             ++reaped;
         }
     }
+    WindowThreadTimerReap(pid, tid);
     (void)GuiMessageReapTask(pid, tid);
     // Reaping an active-but-empty queue is still a Gone transition.
     WindowMsgWakeAll();
@@ -3787,6 +3898,7 @@ u32 WindowReapByOwner(u64 pid)
             ++reaped;
         }
     }
+    WindowThreadTimerReap(pid, 0);
     (void)GuiMessageReapProcess(pid);
     // A process going away could have been holding a pump open
     // in a sibling thread. Wake any GetMessage blockers so they
@@ -3863,11 +3975,75 @@ void CopyAsciiClamped(char* dst, u32 cap, const char* src)
     dst[i] = '\0';
 }
 
-// Append a primitive, evicting oldest on overflow — mirrors
-// message-ring overflow policy so long-running redrawers don't
-// panic on fullness.
-void PrimListAppend(RegisteredWindow& w, const WinGdiPrim& p)
+/// Reserve `bytes` of payload pool, 8-byte aligned. Returns the byte
+/// offset, or kWinGdiNoOffset when the pool cannot hold it this cycle.
+u32 GdiPoolAlloc(RegisteredWindow& w, u64 bytes)
 {
+    const u32 start = (w.blit_pool_used + 7u) & ~7u;
+    if (start > kWinBlitPoolBytes || bytes > kWinBlitPoolBytes - start)
+        return kWinGdiNoOffset;
+    w.blit_pool_used = start + static_cast<u32>(bytes);
+    return start;
+}
+
+void GdiPoolCopy(RegisteredWindow& w, u32 off, const void* src, u64 bytes)
+{
+    const u8* s = static_cast<const u8*>(src);
+    u8* d = w.blit_pool + off;
+    for (u64 i = 0; i < bytes; ++i)
+        d[i] = s[i];
+}
+
+/// Copy a pattern tile into the pool. *out_off is kWinGdiNoOffset for
+/// a solid brush. False on a bad tile size or a full pool.
+bool GdiPoolBrush(RegisteredWindow& w, const gdiraster::GdiBrush& b, u32* out_off)
+{
+    *out_off = kWinGdiNoOffset;
+    if (b.pat == nullptr)
+        return true;
+    if (b.pat_w == 0 || b.pat_h == 0 || b.pat_w > kWinGdiMaxPatternSide || b.pat_h > kWinGdiMaxPatternSide)
+        return false;
+    const u64 bytes = static_cast<u64>(b.pat_w) * b.pat_h * sizeof(u32);
+    const u32 off = GdiPoolAlloc(w, bytes);
+    if (off == kWinGdiNoOffset)
+        return false;
+    GdiPoolCopy(w, off, b.pat, bytes);
+    *out_off = off;
+    return true;
+}
+
+// Append a primitive under the window's current clip region, evicting
+// the oldest on overflow -- mirrors message-ring overflow policy so
+// long-running redrawers don't panic on fullness. The region is
+// snapshotted into the payload pool once per paint cycle; a primitive
+// whose clip cannot be stored is dropped rather than drawn unclipped.
+void GdiTouch(RegisteredWindow& w)
+{
+    w.gdi_version = ++g_gdi_version_seq;
+}
+
+bool PrimListAppend(RegisteredWindow& w, const WinGdiPrim& prim)
+{
+    GdiTouch(w);
+    WinGdiPrim p = prim;
+    p.clip_off = 0;
+    p.clip_count = 0;
+    if (w.clip_enabled)
+    {
+        if (w.clip_count == 0)
+            return true; // empty region: nothing is visible
+        if (w.clip_pool_off == kWinGdiNoOffset)
+        {
+            const u64 bytes = static_cast<u64>(w.clip_count) * sizeof(gdiraster::GdiClipRect);
+            const u32 off = GdiPoolAlloc(w, bytes);
+            if (off == kWinGdiNoOffset)
+                return false;
+            GdiPoolCopy(w, off, w.clip, bytes);
+            w.clip_pool_off = off;
+        }
+        p.clip_off = w.clip_pool_off;
+        p.clip_count = w.clip_count;
+    }
     if (w.prim_count == kWinDisplayListDepth)
     {
         for (u32 i = 1; i < kWinDisplayListDepth; ++i)
@@ -3878,6 +4054,7 @@ void PrimListAppend(RegisteredWindow& w, const WinGdiPrim& p)
     }
     w.prims[w.prim_count] = p;
     ++w.prim_count;
+    return true;
 }
 
 } // namespace
@@ -4019,18 +4196,15 @@ void WindowClientBitBlt(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pix
         return; // too large — caller should have clipped to kWinBlitMaxPx
     }
     const u32 bytes = static_cast<u32>(bytes64);
-    if (w.blit_pool_used + bytes > kWinBlitPoolBytes)
+    const u32 saved_used = w.blit_pool_used;
+    const u32 off = GdiPoolAlloc(w, bytes);
+    if (off == kWinGdiNoOffset)
     {
-        // Pool full for this frame; drop — a real composite reset
-        // on the next prim_count clear will reclaim space.
+        // Pool full for this frame; drop -- the next display-list
+        // clear reclaims the space.
         return;
     }
-    const u32 off = w.blit_pool_used;
-    u8* dst = w.blit_pool + off;
-    const u8* src = reinterpret_cast<const u8*>(src_pixels);
-    for (u32 i = 0; i < bytes; ++i)
-        dst[i] = src[i];
-    w.blit_pool_used += bytes;
+    GdiPoolCopy(w, off, src_pixels, bytes);
 
     WinGdiPrim p{};
     p.kind = WinGdiPrimKind::Blit;
@@ -4039,7 +4213,295 @@ void WindowClientBitBlt(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pix
     p.w = static_cast<i32>(src_w);
     p.h = static_cast<i32>(src_h);
     p.pool_off = off;
-    PrimListAppend(w, p);
+    if (!PrimListAppend(w, p))
+        w.blit_pool_used = saved_used;
+}
+
+bool WindowClientSetClip(WindowHandle h, const gdiraster::GdiClipRect* rects, u32 count, bool enabled)
+{
+    if (!WindowValid(h))
+        return false;
+    RegisteredWindow& w = g_windows[h];
+    if (!enabled)
+    {
+        w.clip_enabled = false;
+        w.clip_count = 0;
+        w.clip_pool_off = kWinGdiNoOffset;
+        return true;
+    }
+    if (count > kWinClipMaxRects || (count != 0 && rects == nullptr) || !gdiraster::ClipListIsBanded(rects, count))
+        return false;
+    for (u32 i = 0; i < count; ++i)
+        w.clip[i] = rects[i];
+    w.clip_count = count;
+    w.clip_enabled = true;
+    w.clip_pool_off = kWinGdiNoOffset;
+    return true;
+}
+
+bool WindowClientFillShape(WindowHandle h, const WinGdiFillDesc& d)
+{
+    if (!WindowValid(h) || d.shape > kWinGdiShapePolygon)
+        return false;
+    RegisteredWindow& w = g_windows[h];
+    if (w.clip_enabled && w.clip_count == 0)
+        return true;
+    if (d.shape == kWinGdiShapePolygon)
+    {
+        if (d.pts == nullptr || d.counts == nullptr || d.npts == 0 || d.npts > kWinGdiMaxPoints || d.ncontours == 0 ||
+            d.ncontours > kWinGdiMaxContours)
+            return false;
+        u64 total = 0;
+        for (u32 c = 0; c < d.ncontours; ++c)
+            total += d.counts[c];
+        if (total != d.npts)
+            return false;
+    }
+    const u32 saved_used = w.blit_pool_used;
+    GdiShapeRec rec{};
+    rec.shape = d.shape;
+    rec.winding = d.winding ? 1u : 0u;
+    rec.pat_w = d.brush.pat_w;
+    rec.pat_h = d.brush.pat_h;
+    rec.org_x = d.brush.org_x;
+    rec.org_y = d.brush.org_y;
+    rec.data_off = kWinGdiNoOffset;
+    bool ok = GdiPoolBrush(w, d.brush, &rec.pat_off);
+    if (ok && d.shape == kWinGdiShapePolygon)
+    {
+        rec.ncontours = d.ncontours;
+        rec.npts = d.npts;
+        const u64 counts_bytes = static_cast<u64>(d.ncontours) * sizeof(u32);
+        const u64 pts_bytes = static_cast<u64>(d.npts) * sizeof(gdiraster::GdiPoint);
+        rec.data_off = GdiPoolAlloc(w, counts_bytes + pts_bytes);
+        ok = rec.data_off != kWinGdiNoOffset;
+        if (ok)
+        {
+            GdiPoolCopy(w, rec.data_off, d.counts, counts_bytes);
+            auto* dst = reinterpret_cast<gdiraster::GdiPoint*>(w.blit_pool + rec.data_off + counts_bytes);
+            for (u32 i = 0; i < d.npts; ++i)
+            {
+                dst[i].x = gdiraster::ClampCoord(d.pts[i].x);
+                dst[i].y = gdiraster::ClampCoord(d.pts[i].y);
+            }
+        }
+    }
+    WinGdiPrim p{};
+    if (ok)
+    {
+        p.ext_off = GdiPoolAlloc(w, sizeof(rec));
+        ok = p.ext_off != kWinGdiNoOffset;
+    }
+    if (ok)
+    {
+        GdiPoolCopy(w, p.ext_off, &rec, sizeof(rec));
+        p.kind = WinGdiPrimKind::Shape;
+        p.rop2 = d.rop2;
+        p.x = d.x;
+        p.y = d.y;
+        p.w = d.w;
+        p.h = d.h;
+        p.colour_rgb = d.brush.rgb;
+        ok = PrimListAppend(w, p);
+    }
+    if (!ok)
+        w.blit_pool_used = saved_used;
+    return ok;
+}
+
+bool WindowClientStroke(WindowHandle h, const WinGdiStrokeDesc& d)
+{
+    if (!WindowValid(h) || d.shape > kWinGdiStrokeEllipse || !gdiraster::DashValid(d.pen) || d.pen.width > 1024 ||
+        d.pen.cap > gdiraster::kCapFlat || d.pen.join > gdiraster::kJoinMiter)
+        return false;
+    RegisteredWindow& w = g_windows[h];
+    if (w.clip_enabled && w.clip_count == 0)
+        return true;
+    const bool poly = d.shape != kWinGdiStrokeEllipse;
+    if (poly && (d.pts == nullptr || d.npts == 0 || d.npts > kWinGdiMaxPoints))
+        return false;
+    const u32 saved_used = w.blit_pool_used;
+    GdiStrokeRec rec{};
+    rec.pen = d.pen;
+    rec.shape = d.shape;
+    rec.inside = d.inside ? 1u : 0u;
+    rec.data_off = kWinGdiNoOffset;
+    bool ok = true;
+    if (poly)
+    {
+        rec.npts = d.npts;
+        rec.data_off = GdiPoolAlloc(w, static_cast<u64>(d.npts) * sizeof(gdiraster::GdiPoint));
+        ok = rec.data_off != kWinGdiNoOffset;
+        if (ok)
+        {
+            auto* dst = reinterpret_cast<gdiraster::GdiPoint*>(w.blit_pool + rec.data_off);
+            for (u32 i = 0; i < d.npts; ++i)
+            {
+                dst[i].x = gdiraster::ClampCoord(d.pts[i].x);
+                dst[i].y = gdiraster::ClampCoord(d.pts[i].y);
+            }
+        }
+    }
+    WinGdiPrim p{};
+    if (ok)
+    {
+        p.ext_off = GdiPoolAlloc(w, sizeof(rec));
+        ok = p.ext_off != kWinGdiNoOffset;
+    }
+    if (ok)
+    {
+        GdiPoolCopy(w, p.ext_off, &rec, sizeof(rec));
+        p.kind = WinGdiPrimKind::Stroke;
+        p.rop2 = d.rop2;
+        p.x = d.x;
+        p.y = d.y;
+        p.w = d.w;
+        p.h = d.h;
+        p.colour_rgb = d.pen.rgb;
+        ok = PrimListAppend(w, p);
+    }
+    if (!ok)
+        w.blit_pool_used = saved_used;
+    return ok;
+}
+
+bool WindowClientBitBltRop(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pixels, u32 src_w, u32 src_h, u32 rop3,
+                           const gdiraster::GdiBrush& brush)
+{
+    if (!WindowValid(h) || src_w == 0 || src_h == 0 || src_w > 0x7FFFFFFFu || src_h > 0x7FFFFFFFu)
+        return false;
+    if (gdiraster::Rop3UsesSrc(rop3) && src_pixels == nullptr)
+        return false;
+    RegisteredWindow& w = g_windows[h];
+    if (w.clip_enabled && w.clip_count == 0)
+        return true;
+    const u32 saved_used = w.blit_pool_used;
+    WinGdiPrim p{};
+    p.pool_off = kWinGdiNoOffset;
+    bool ok = true;
+    if (gdiraster::Rop3UsesSrc(rop3))
+    {
+        const u64 bytes = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4;
+        p.pool_off = (bytes <= kWinBlitPoolBytes) ? GdiPoolAlloc(w, bytes) : kWinGdiNoOffset;
+        ok = p.pool_off != kWinGdiNoOffset;
+        if (ok)
+            GdiPoolCopy(w, p.pool_off, src_pixels, bytes);
+    }
+    GdiBlitRec rec{};
+    rec.rop3 = rop3;
+    rec.rgb = brush.rgb;
+    rec.pat_w = brush.pat_w;
+    rec.pat_h = brush.pat_h;
+    rec.org_x = brush.org_x;
+    rec.org_y = brush.org_y;
+    ok = ok && GdiPoolBrush(w, brush, &rec.pat_off);
+    if (ok)
+    {
+        p.ext_off = GdiPoolAlloc(w, sizeof(rec));
+        ok = p.ext_off != kWinGdiNoOffset;
+    }
+    if (ok)
+    {
+        GdiPoolCopy(w, p.ext_off, &rec, sizeof(rec));
+        p.kind = WinGdiPrimKind::BlitRop;
+        p.x = dst_x;
+        p.y = dst_y;
+        p.w = static_cast<i32>(src_w);
+        p.h = static_cast<i32>(src_h);
+        ok = PrimListAppend(w, p);
+    }
+    if (!ok)
+        w.blit_pool_used = saved_used;
+    return ok;
+}
+
+bool WindowClientTextEx(WindowHandle h, const WinGdiTextDesc& d)
+{
+    if (!WindowValid(h) || d.text == nullptr || d.len == 0 || d.len > kWinTextLongMax || d.glyph == nullptr ||
+        (d.glyph_h != 8 && d.glyph_h != 16) || d.cell_w == 0 || d.cell_w > 256 || d.cell_h == 0 || d.cell_h > 256)
+        return false;
+    RegisteredWindow& w = g_windows[h];
+    if (w.clip_enabled && w.clip_count == 0)
+        return true;
+    const u32 saved_used = w.blit_pool_used;
+    GdiTextRec rec{};
+    rec.glyph = d.glyph;
+    rec.len = d.len;
+    rec.glyph_h = d.glyph_h;
+    rec.cell_w = d.cell_w;
+    rec.cell_h = d.cell_h;
+    rec.escapement = d.escapement;
+    rec.bg = d.bg;
+    rec.flags = (d.opaque ? 1u : 0u) | (d.underline ? 2u : 0u) | (d.strikeout ? 4u : 0u);
+    rec.data_off = GdiPoolAlloc(w, d.len);
+    bool ok = rec.data_off != kWinGdiNoOffset;
+    WinGdiPrim p{};
+    if (ok)
+    {
+        char* dst = reinterpret_cast<char*>(w.blit_pool + rec.data_off);
+        for (u32 i = 0; i < d.len; ++i)
+        {
+            const char c = d.text[i];
+            dst[i] = (c >= 0x20 && c < 0x7F) ? c : '?';
+        }
+        p.ext_off = GdiPoolAlloc(w, sizeof(rec));
+        ok = p.ext_off != kWinGdiNoOffset;
+    }
+    if (ok)
+    {
+        GdiPoolCopy(w, p.ext_off, &rec, sizeof(rec));
+        p.kind = WinGdiPrimKind::TextEx;
+        p.rop2 = d.rop2;
+        p.x = d.x;
+        p.y = d.y;
+        p.colour_rgb = d.fg;
+        ok = PrimListAppend(w, p);
+    }
+    if (!ok)
+        w.blit_pool_used = saved_used;
+    return ok;
+}
+
+bool WindowClientReadPixel(WindowHandle h, i32 x, i32 y, u32* out_rgb)
+{
+    if (!WindowValid(h) || out_rgb == nullptr)
+        return false;
+    const RegisteredWindow& w = g_windows[h];
+    const WindowChrome& c = w.chrome;
+    const TitlebarRect cr = ComputeWindowClientRect(c.x, c.y, c.w, c.h, EffectiveTitleHeight(c));
+    if (x < 0 || y < 0 || static_cast<u32>(x) >= cr.w || static_cast<u32>(y) >= cr.h)
+        return false;
+    const u32 base_rgb = c.colour_client & 0x00FFFFFFu;
+    const u64 key[GdiReadTile::kKeyWords] = {static_cast<u64>(h) | (static_cast<u64>(w.generation) << 32),
+                                             w.gdi_version, static_cast<u64>(cr.w) | (static_cast<u64>(cr.h) << 32),
+                                             base_rgb};
+    auto fill = [&](u32* px, u32 tx, u32 ty, u32 tw, u32 th)
+    {
+        // Seed with what the compositor paints under the display list:
+        // the presented surface where it reaches, else the client fill.
+        for (u32 j = 0; j < th; ++j)
+        {
+            const u32 cy = ty + j;
+            for (u32 i = 0; i < tw; ++i)
+            {
+                const u32 cx = tx + i;
+                u32 rgb = base_rgb;
+                if (w.present_pixels != nullptr && cx < w.present_w && cy < w.present_h)
+                    rgb = w.present_pixels[static_cast<u64>(cy) * w.present_w + cx] & 0x00FFFFFFu;
+                px[static_cast<u64>(j) * tw + i] = rgb;
+            }
+        }
+        // Full client bounds, tile-sized sink: every primitive lands as
+        // the compositor draws it. Tile origin and extent are within the
+        // client rect plus one tile (< 2^31), so the i32 casts are exact.
+        gdiraster::TileSink sink{px, static_cast<i32>(tx), static_cast<i32>(ty), static_cast<i32>(tw),
+                                 static_cast<i32>(th)};
+        u64 work = kGdiWindowWorkBudget;
+        for (u32 p = 0; p < w.prim_count; ++p)
+            ReplayGdiPrim(sink, w, w.prims[p], cr.w, cr.h, &work);
+    };
+    *out_rgb = g_gdi_read_tile.Read(key, static_cast<u32>(x), static_cast<u32>(y), cr.w, fill) & 0x00FFFFFFu;
+    return true;
 }
 
 void WindowClearDisplayList(WindowHandle h)
@@ -4050,6 +4512,8 @@ void WindowClearDisplayList(WindowHandle h)
     }
     g_windows[h].prim_count = 0;
     g_windows[h].blit_pool_used = 0;
+    g_windows[h].clip_pool_off = kWinGdiNoOffset;
+    GdiTouch(g_windows[h]);
 }
 
 namespace
@@ -4774,7 +5238,7 @@ u32 AllocTimerSlot()
 
 bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
 {
-    if (pid == 0 || !WindowValid(hwnd) || g_windows[hwnd].owner_pid != pid)
+    if (pid == 0 || hwnd == kWindowInvalid || !WindowValid(hwnd) || g_windows[hwnd].owner_pid != pid)
     {
         return false;
     }
@@ -4805,6 +5269,7 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
         }
         g_timers[slot].in_use = true;
         g_timers[slot].owner_pid = pid;
+        g_timers[slot].owner_tid = 0;
         g_timers[slot].hwnd = hwnd;
         g_timers[slot].timer_id = timer_id;
     }
@@ -4813,8 +5278,104 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
     return true;
 }
 
+u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms)
+{
+    if (pid == 0 || tid == 0 || interval_ms == 0)
+    {
+        return 0;
+    }
+    const u32 ticks = ComputeTimerIntervalTicks(interval_ms);
+    // Win32: an id that names an existing thread timer of this process
+    // re-arms it; any other id is ignored and a fresh one is chosen.
+    u32 slot = (requested_id != 0) ? FindTimerSlot(pid, kWindowInvalid, requested_id) : kWindowTimersMax;
+    if (slot != kWindowTimersMax && g_timers[slot].owner_tid != tid)
+    {
+        // Another thread's timer: Win32 re-arms the timer it names, but
+        // its WM_TIMER keeps going to the thread that created it.
+        g_timers[slot].interval_ticks = ticks;
+        g_timers[slot].remaining_ticks = ticks;
+        return requested_id;
+    }
+    if (slot == kWindowTimersMax)
+    {
+        u32 owned_timers = 0;
+        for (u32 i = 0; i < kWindowTimersMax; ++i)
+        {
+            if (g_timers[i].in_use && g_timers[i].owner_pid == pid)
+            {
+                ++owned_timers;
+            }
+        }
+        if (owned_timers >= kMaxTimersPerProcess)
+        {
+            return 0;
+        }
+        slot = AllocTimerSlot();
+        if (slot == kWindowTimersMax)
+        {
+            return 0;
+        }
+        // Pick an id no live thread timer of this process uses. The
+        // table is 32 slots, so at most 32 probes collide.
+        u32 id = 0;
+        for (u32 probe = 0; probe <= kWindowTimersMax; ++probe)
+        {
+            u32 candidate = g_thread_timer_next_id;
+            g_thread_timer_next_id = (candidate >= 0x7FFFFFFFu) ? 1u : candidate + 1u;
+            if (FindTimerSlot(pid, kWindowInvalid, candidate) == kWindowTimersMax)
+            {
+                id = candidate;
+                break;
+            }
+        }
+        if (id == 0)
+        {
+            return 0;
+        }
+        g_timers[slot].in_use = true;
+        g_timers[slot].owner_pid = pid;
+        g_timers[slot].owner_tid = tid;
+        g_timers[slot].hwnd = kWindowInvalid;
+        g_timers[slot].timer_id = id;
+    }
+    g_timers[slot].interval_ticks = ticks;
+    g_timers[slot].remaining_ticks = ticks;
+    return g_timers[slot].timer_id;
+}
+
+bool WindowThreadTimerKill(u64 pid, u32 timer_id)
+{
+    if (pid == 0 || timer_id == 0)
+    {
+        return false;
+    }
+    const u32 slot = FindTimerSlot(pid, kWindowInvalid, timer_id);
+    if (slot == kWindowTimersMax)
+    {
+        return false;
+    }
+    g_timers[slot].in_use = false;
+    return true;
+}
+
+void WindowThreadTimerReap(u64 pid, u64 tid)
+{
+    for (u32 i = 0; i < kWindowTimersMax; ++i)
+    {
+        auto& s = g_timers[i];
+        if (s.in_use && s.hwnd == kWindowInvalid && s.owner_pid == pid && (tid == 0 || s.owner_tid == tid))
+        {
+            s.in_use = false;
+        }
+    }
+}
+
 bool WindowTimerKill(u64 pid, WindowHandle hwnd, u32 timer_id)
 {
+    if (hwnd == kWindowInvalid)
+    {
+        return false; // thread timers go through WindowThreadTimerKill
+    }
     const u32 slot = FindTimerSlot(pid, hwnd, timer_id);
     if (slot == kWindowTimersMax)
     {
@@ -4843,6 +5404,28 @@ void WindowTimerTick()
         auto& s = g_timers[i];
         if (!s.in_use)
             continue;
+        if (s.hwnd == kWindowInvalid)
+        {
+            // Thread timer: post WM_TIMER (hwnd 0) to the creating task's
+            // queue. A queue that is reaped (task gone) drops the timer; a
+            // merely full queue skips this tick, like a window timer.
+            if (s.remaining_ticks > 1)
+            {
+                --s.remaining_ticks;
+                continue;
+            }
+            s.remaining_ticks = s.interval_ticks;
+            if (!WindowPostThreadMessage(s.owner_pid, s.owner_tid, kWmTimer, s.timer_id, 0))
+            {
+                GuiMessageClaim claim{};
+                GuiMessageProbeToken token{};
+                if (GuiMessageProbeQueue(s.owner_pid, s.owner_tid, 0, &claim, &token) == GuiMessageProbeResult::Gone)
+                {
+                    s.in_use = false;
+                }
+            }
+            continue;
+        }
         if (!WindowValid(s.hwnd) || g_windows[s.hwnd].owner_pid != s.owner_pid)
         {
             // Target died out from under us — drop the timer.

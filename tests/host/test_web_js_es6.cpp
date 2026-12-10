@@ -1,0 +1,484 @@
+/*
+ * Hosted unit test for the kernel/web/js ES2015+ language and library
+ * surface:
+ *   1. JSON         (parse throws SyntaxError / RangeError, reviver,
+ *                    stringify replacer / indent / toJSON / omission)
+ *   2. Iteration    (Symbol.iterator protocol, iterator close on break,
+ *                    for-in over the prototype chain, Array.from / of,
+ *                    keys / values / entries)
+ *   3. Labels       (labelled break / continue, labelled blocks)
+ *   4. Destructuring (declarations, params, defaults, rest, assignment,
+ *                    catch bindings, for-of heads)
+ *   5. Spread       (calls, new, arrays, objects)
+ *   6. Classes      (ctor, methods, static, accessors, fields, extends /
+ *                    super, instanceof, getPrototypeOf)
+ *   7. Tagged templates and String.raw
+ *   8. Unicode      (identifiers, escapes, UTF-16 code-unit semantics,
+ *                    case mapping)
+ *   9. ASI
+ *  10. RegExp named groups
+ *  11. Object reflection API, accessors, call / apply / bind, operators
+ *  12. Boot JsSelfTest() battery.
+ */
+
+#include <cstdio>
+#include <cstdlib>
+
+#include "arch/x86_64/serial.h"
+#include "debug/probes.h"
+#include "util/string.h"
+#include "web/js/ast.h"
+#include "web/js/builtins.h"
+#include "web/js/engine.h"
+#include "web/js/interp.h"
+#include "web/js/lexer.h"
+#include "web/js/regexp.h"
+
+static int g_failures = 0;
+
+namespace duetos::arch
+{
+void SerialWrite(const char* s)
+{
+    if (!s)
+        return;
+    for (u32 i = 0; s[i] != '\0'; ++i)
+    {
+        if (s[i] == 'F' && s[i + 1] == 'A' && s[i + 2] == 'I' && s[i + 3] == 'L')
+        {
+            std::fprintf(stderr, "SELFTEST FAIL: %s\n", s);
+            ++g_failures;
+            break;
+        }
+    }
+}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64)
+{
+    ++g_failures;
+}
+} // namespace duetos::debug
+
+namespace duetos::core
+{
+[[noreturn]] void BoundsCheckedFailed(const char*, usize, usize)
+{
+    std::abort();
+}
+u64 RandomU64()
+{
+    return 0x123456789ABCDEF0ULL;
+}
+} // namespace duetos::core
+
+namespace duetos::time
+{
+u64 RealtimeFiletime()
+{
+    return 116444736000000000ULL + 17000000000000000ULL;
+}
+} // namespace duetos::time
+
+namespace
+{
+
+using namespace duetos;
+using duetos::core::ErrorCode;
+using duetos::core::Result;
+using namespace duetos::web::js;
+
+void CheckStrEq(const char* got, const char* want, const char* label, int line)
+{
+    if (!got || !want || !core::StrEqual(got, want))
+    {
+        std::fprintf(stderr, "%s:%d: FAIL: %s -- got \"%s\", want \"%s\"\n", __FILE__, line, label,
+                     got ? got : "(null)", want ? want : "(null)");
+        ++g_failures;
+    }
+}
+
+void ExpectJsVal(const char* src, const char* want, int line)
+{
+    char resBuf[512] = {};
+    char conBuf[256] = {};
+    EvalConfig cfg;
+    Result<void> r =
+        JsEvalToString(src, static_cast<u32>(core::StrLen(src)), resBuf, sizeof(resBuf), conBuf, sizeof(conBuf), cfg);
+    if (!r.has_value())
+    {
+        std::fprintf(stderr, "%s:%d: FAIL: JsEvalToString(%s) error=%u\n", __FILE__, line, src,
+                     static_cast<unsigned>(r.error()));
+        ++g_failures;
+        return;
+    }
+    CheckStrEq(resBuf, want, src, line);
+}
+
+void ExpectJsErr(const char* src, ErrorCode want, int line)
+{
+    JsValue v = JsValue::Undefined();
+    char conBuf[128] = {};
+    EvalConfig cfg;
+    cfg.stepBudget = 3000; // trip Timeout well before the 1 MiB arena fills
+    Result<void> r = JsEval(src, static_cast<u32>(core::StrLen(src)), &v, conBuf, sizeof(conBuf), cfg);
+    if (r.has_value() || r.error() != want)
+    {
+        std::fprintf(stderr, "%s:%d: FAIL: ExpectJsErr(%s) hasVal=%d err=%u want=%u\n", __FILE__, line, src,
+                     r.has_value() ? 1 : 0, r.has_value() ? 0u : static_cast<unsigned>(r.error()),
+                     static_cast<unsigned>(want));
+        ++g_failures;
+    }
+}
+
+#define CHECK_JS(src, want) ExpectJsVal(src, want, __LINE__)
+#define CHECK_JS_ERR(src, want) ExpectJsErr(src, want, __LINE__)
+
+// Evaluates `body` inside try and yields the caught error's name.
+#define THROWS(body) "let r_ = 'none'; try { " body " } catch (e) { r_ = e.name; } r_;"
+
+void TestJson()
+{
+    CHECK_JS(THROWS("JSON.parse('{bad');"), "SyntaxError");
+    CHECK_JS(THROWS("JSON.parse('[1,]');"), "SyntaxError");
+    CHECK_JS(THROWS("JSON.parse('');"), "SyntaxError");
+    CHECK_JS("let r = ''; try { JSON.parse('{bad'); } catch (e) { r = (e instanceof SyntaxError) + ',' + "
+             "(e instanceof Error); } r;",
+             "true,true");
+    CHECK_JS(THROWS("JSON.parse('['.repeat(100) + ']'.repeat(100));"), "RangeError");
+    CHECK_JS("JSON.parse(' [1, 2] ').length;", "2");
+    CHECK_JS("JSON.parse('[1,2]', (k, v) => typeof v === 'number' ? v * 2 : v).join();", "2,4");
+    CHECK_JS("JSON.stringify(JSON.parse('{\"a\":1,\"b\":2}', (k, v) => k === 'a' ? undefined : v));", "{\"b\":2}");
+    CHECK_JS("let ks = []; JSON.parse('{\"a\":{\"b\":1}}', function (k, v) { ks.push(k); return v; }); ks.join('|');",
+             "b|a|");
+    CHECK_JS("JSON.parse('\"\\\\ud83d\\\\ude00\"').length;", "2");
+
+    CHECK_JS("JSON.stringify({ a: 1, b: [1, 2] }, null, 2);", "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ]\n}");
+    CHECK_JS("JSON.stringify([1], null, '--');", "[\n--1\n]");
+    CHECK_JS("JSON.stringify({}, null, 2) + JSON.stringify([], null, 2);", "{}[]");
+    CHECK_JS("JSON.stringify({ a: 1, b: 2, c: 3 }, ['c', 'a']);", "{\"c\":3,\"a\":1}");
+    CHECK_JS("JSON.stringify({ a: 1, b: 'x' }, (k, v) => typeof v === 'number' ? v + 1 : v);", "{\"a\":2,\"b\":\"x\"}");
+    CHECK_JS("JSON.stringify({ x: { toJSON(k) { return 'k=' + k; } } });", "{\"x\":\"k=x\"}");
+    CHECK_JS("JSON.stringify({ a: undefined, b: function () {}, c: 1, d: Symbol('s') });", "{\"c\":1}");
+    CHECK_JS("JSON.stringify([undefined, function () {}]);", "[null,null]");
+    CHECK_JS("typeof JSON.stringify(undefined);", "undefined");
+    CHECK_JS("JSON.stringify({ get a() { return 7; } });", "{\"a\":7}");
+    CHECK_JS("let o = {}; Object.defineProperty(o, 'h', { value: 1 }); o.v = 2; JSON.stringify(o);", "{\"v\":2}");
+    CHECK_JS("JSON.stringify(new Date(0));", "\"1970-01-01T00:00:00.000Z\"");
+    CHECK_JS("JSON.stringify('\\ud800');", "\"\\ud800\"");
+    // Side effects are seen exactly once (single-pass serializer).
+    CHECK_JS("let n = 0; let big = 'y'.repeat(2000); JSON.stringify({ get a() { n++; return big; } }); n;", "1");
+}
+
+void TestIteration()
+{
+    CHECK_JS("let it = { [Symbol.iterator]() { let i = 0; return { next() { return i < 3 ? { value: i++, done: false } "
+             ": { value: undefined, done: true }; } }; } }; let r = []; for (const x of it) r.push(x); r.join();",
+             "0,1,2");
+    CHECK_JS("let closed = false; let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; "
+             "}, return() { closed = true; return {}; } }; } }; for (const x of it) break; closed;",
+             "true");
+    CHECK_JS("let closed = 0; let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, "
+             "return() { closed++; return {}; } }; } }; try { for (const x of it) throw 1; } catch (e) {} closed;",
+             "1");
+    CHECK_JS("let [a, b] = { [Symbol.iterator]() { let i = 10; return { next: () => ({ value: i++, done: false }) }; } "
+             "}; a + b;",
+             "21");
+    CHECK_JS("typeof Symbol.iterator + ',' + typeof [][Symbol.iterator];", "symbol,function");
+    CHECK_JS("[...['a', 'b'].entries()].map(e => e.join(':')).join();", "0:a,1:b");
+    CHECK_JS("[...['a', 'b'].keys()].join();", "0,1");
+    CHECK_JS("let r = []; for (const v of ['x', 'y'].values()) r.push(v); r.join();", "x,y");
+    CHECK_JS("Array.from('abc').join('-');", "a-b-c");
+    CHECK_JS("Array.from({ length: 2, 0: 'x', 1: 'y' }).join();", "x,y");
+    CHECK_JS("Array.from([1, 2], x => x * 2).join();", "2,4");
+    CHECK_JS("Array.of(7, 8).length;", "2");
+    CHECK_JS(THROWS("for (const x of 5) {}"), "TypeError");
+    CHECK_JS(THROWS("let [a] = {};"), "TypeError");
+
+    CHECK_JS("let o = { a: 1, b: 2 }; let r = ''; for (let k in o) r += k; r;", "ab");
+    CHECK_JS("function P() { this.a = 1; } P.prototype.b = 2; let r = ''; for (let k in new P()) r += k; r;", "ab");
+    CHECK_JS("let o = {}; Object.defineProperty(o, 'h', { value: 1 }); o.v = 2; let r = ''; for (let k in o) r += k; "
+             "r;",
+             "v");
+    CHECK_JS("let r = ''; for (var k in 'hi') r += k; r + k;", "011");
+    CHECK_JS("let r = 0; for (let k in null) r++; for (let k in undefined) r++; r;", "0");
+    CHECK_JS("class A { m() {} } let r = ''; for (let k in new A()) r += k; r === '';", "true");
+}
+
+void TestLabels()
+{
+    CHECK_JS("let r = 0; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j == 1) continue "
+             "outer; if (i == 2) break outer; r++; } } r;",
+             "2");
+    CHECK_JS("let x = 0; blk: { x = 1; break blk; x = 2; } x;", "1");
+    CHECK_JS("let n = 0; a: while (true) { b: do { n++; if (n > 3) break a; continue a; } while (false); } n;", "4");
+    CHECK_JS("let s = ''; o: for (const x of [1, 2, 3]) { for (const y of [1, 2]) { if (y == 2) continue o; s += x; } "
+             "} s;",
+             "123");
+    CHECK_JS("let s = ''; L: { try { break L; } finally { s += 'f'; } s += 'x'; } s;", "f");
+    CHECK_JS("let r = 0; sw: switch (1) { case 1: for (;;) { r = 5; break sw; } } r;", "5");
+}
+
+void TestDestructuring()
+{
+    CHECK_JS("let [a, , b = 5, ...rest] = [1, 2, undefined, 4, 5]; a + ',' + b + ',' + rest.join('|');", "1,5,4|5");
+    CHECK_JS("let { x, y: { z = 3 } = {}, ...o } = { x: 1, p: 2, q: 3 }; x + ',' + z + ',' + Object.keys(o).join();",
+             "1,3,p,q");
+    CHECK_JS("function f({ a, b = 2 }, [c] = [9], ...r) { return a + b + c + r.length; } f({ a: 1 });", "12");
+    CHECK_JS("function f(a, b = a * 2) { return b; } f(3);", "6");
+    CHECK_JS("(({ a }) => a)({ a: 4 });", "4");
+    CHECK_JS("(([a, b]) => a * b)([3, 4]);", "12");
+    CHECK_JS("let a, b; [a, b] = [1, 2]; [a, b] = [b, a]; a + ',' + b;", "2,1");
+    CHECK_JS("let o = {}; ({ p: o.q, r: o['s'] } = { p: 1, r: 2 }); o.q + o.s;", "3");
+    CHECK_JS("let k = 'z'; let { [k]: v } = { z: 9 }; v;", "9");
+    CHECK_JS(THROWS("let { a } = null;"), "TypeError");
+    CHECK_JS(THROWS("let [a] = undefined;"), "TypeError");
+    CHECK_JS("let r; try { throw { m: 'x' }; } catch ({ m }) { r = m; } r;", "x");
+    CHECK_JS("let s = 0; for (const [k, v] of [[1, 2], [3, 4]]) s += k * v; s;", "14");
+    CHECK_JS("let s = ''; for (const { n } of [{ n: 'a' }, { n: 'b' }]) s += n; s;", "ab");
+    CHECK_JS("let [x = 1, y = x + 1] = []; x + y;", "3");
+    CHECK_JS("let { length } = 'abc'; length;", "3");
+    CHECK_JS("let [c1, c2] = 'hi'; c1 + c2;", "hi");
+    CHECK_JS("var { a: aa = 10, b: bb = 20 } = { a: 1 }; aa + bb;", "21");
+    CHECK_JS("let n = 0; let { a = n++ } = { a: 5 }; n;", "0");
+    CHECK_JS("function f(...[a, b]) { return a - b; } f(9, 4);", "5");
+    CHECK_JS("let x = 1, [y] = [2], { z } = { z: 3 }; x + y + z;", "6");
+    CHECK_JS("let { a, ...rest } = { a: 1, b: 2, c: 3 }; JSON.stringify(rest);", "{\"b\":2,\"c\":3}");
+    CHECK_JS("let r = [1, 2, 3]; let [first, ...others] = r; others.length + first;", "3");
+    CHECK_JS("function f(a, b = 1, c) {} function g(a, ...b) {} f.length + ',' + g.length;", "1,1");
+}
+
+void TestSpread()
+{
+    CHECK_JS("Math.max(...[1, 5, 3]);", "5");
+    CHECK_JS("[0, ...[1, 2], ...'ab'].join();", "0,1,2,a,b");
+    CHECK_JS("let o = { ...{ a: 1, b: 2 }, b: 3 }; o.a + o.b;", "4");
+    CHECK_JS("let o = { ...null, ...undefined, ...'hi' }; o[0] + o[1];", "hi");
+    CHECK_JS("function f(...a) { return a.length; } f(...[1, 2], 3, ...[]);", "3");
+    CHECK_JS("function P(a, b) { this.s = a + b; } new P(...[1, 2]).s;", "3");
+    CHECK_JS("[...[...[1, 2]]].length;", "2");
+    CHECK_JS("let a = [1, , 3]; a.length + ',' + a[1];", "3,undefined");
+    CHECK_JS("let o = { m(...xs) { return this.k + xs.length; }, k: 10 }; o.m(...[1, 2]);", "12");
+    CHECK_JS(THROWS("Math.max(...5);"), "TypeError");
+}
+
+void TestClasses()
+{
+    CHECK_JS("class A { constructor(x) { this.x = x; } get dbl() { return this.x * 2; } static make() { return new "
+             "A(5); } m() { return this.x; } } A.make().dbl;",
+             "10");
+    CHECK_JS("class A { constructor(x) { this.x = x; } hi() { return 'A' + this.x; } } class B extends A { "
+             "constructor() { super(7); } hi() { return 'B' + super.hi(); } } new B().hi();",
+             "BA7");
+    CHECK_JS("class A { constructor(a, b) { this.s = a + b; } } class B extends A {} new B(1, 2).s;", "3");
+    CHECK_JS("class A {} class B extends A {} let b = new B(); (b instanceof B) + ',' + (b instanceof A) + ',' + (b "
+             "instanceof Object);",
+             "true,true,true");
+    CHECK_JS("class A { static f() { return 1; } } class B extends A {} B.f();", "1");
+    CHECK_JS("class C { set v(x) { this._v = x * 2; } get v() { return this._v; } } let c = new C(); c.v = 4; c.v;",
+             "8");
+    CHECK_JS("class C { a = 1; static s = 2; b = this.a + 1; } new C().b + C.s;", "4");
+    CHECK_JS("class A { x = 'a'; } class B extends A { y = this.x + 'b'; } new B().y;", "ab");
+    CHECK_JS(THROWS("class A {} A();"), "TypeError");
+    CHECK_JS("class C { m() {} } Object.keys(C.prototype).length;", "0");
+    CHECK_JS("class A {} class B extends A {} (Object.getPrototypeOf(B) === A) + ',' + (Object.getPrototypeOf(new "
+             "B()) === B.prototype);",
+             "true,true");
+    CHECK_JS("let n = 'go'; class C { [n]() { return 1; } } new C().go();", "1");
+    CHECK_JS("class R { [Symbol.iterator]() { let i = 0; return { next: () => ({ value: i, done: i++ >= 2 }) }; } } "
+             "[...new R()].join();",
+             "0,1");
+    CHECK_JS("typeof class {};", "function");
+    CHECK_JS("class A { m() { return 'a'; } } class B extends A { m() { return super.m() + 'b'; } } class C extends "
+             "B { m() { return super.m() + 'c'; } } new C().m();",
+             "abc");
+    CHECK_JS("class P { constructor() { this.t = 'p'; } } class Q extends P { constructor() { super(); this.t += 'q'; "
+             "} } new Q().t;",
+             "pq");
+    CHECK_JS("class A { static s() { return this.n; } } A.n = 4; A.s();", "4");
+    CHECK_JS("let C = class Named { who() { return typeof Named; } }; new C().who();", "function");
+    CHECK_JS("class A { get [Symbol.toPrimitive]() { return 0; } } 'ok';", "ok");
+    CHECK_JS("class E extends Error { constructor(m) { super(m); this.name = 'E'; } } let e = new E('boom'); e.name + "
+             "':' + e.message + ':' + (e instanceof Error);",
+             "E:boom:true");
+}
+
+void TestTemplates()
+{
+    CHECK_JS("function t(s, ...v) { return s.raw.join('|') + '#' + v.join(','); } t`a${1}b${2}c`;", "a|b|c#1,2");
+    CHECK_JS("String.raw`x\\ny${1}`;", "x\\ny1");
+    CHECK_JS("(s => s[0])`\\u0041`;", "A");
+    CHECK_JS("(s => s.raw[0])`\\u0041`;", "\\u0041");
+    CHECK_JS("(s => s.length)``;", "1");
+    CHECK_JS("let o = { f(s) { return this === o; } }; o.f`x`;", "true");
+    CHECK_JS("String.raw({ raw: ['a', 'b', 'c'] }, 1, 2);", "a1b2c");
+}
+
+void TestUnicode()
+{
+    CHECK_JS("var caf\xC3\xA9 = 3; caf\xC3\xA9 + 1;", "4");
+    CHECK_JS("var \\u0061b = 5; ab;", "5");
+    CHECK_JS("var \\u{62}c = 6; bc;", "6");
+    CHECK_JS("let \xCF\x80 = 3; \xCF\x80 * 2;", "6");
+    CHECK_JS("'\\u00e9t\\u00e9'.length;", "3");
+    CHECK_JS("'\\uD83D\\uDE00'.length;", "2");
+    CHECK_JS("'\\u{1F600}' === '\\uD83D\\uDE00';", "true");
+    CHECK_JS("'a\\uD83D\\uDE00b'.charCodeAt(1);", "55357");
+    CHECK_JS("'a\\uD83D\\uDE00b'.charCodeAt(2);", "56832");
+    CHECK_JS("'a\\uD83D\\uDE00b'.codePointAt(1);", "128512");
+    CHECK_JS("[...'a\\uD83D\\uDE00b'].length;", "3");
+    CHECK_JS("'a\\uD83D\\uDE00b'.slice(1, 3) === '\\uD83D\\uDE00';", "true");
+    CHECK_JS("let s = '\\uD83D\\uDE00'; (s[0] + s[1]) === s;", "true");
+    CHECK_JS("'\\uD83D\\uDE00'.slice(0, 1).length + ',' + '\\uD83D\\uDE00'.slice(1).charCodeAt(0);", "1,56832");
+    CHECK_JS("'x\\uD83D\\uDE00y'.indexOf('y') + ',' + 'x\\uD83D\\uDE00y'.lastIndexOf('x');", "3,0");
+    CHECK_JS("'h\\u00e9llo'.indexOf('l') + ',' + 'h\\u00e9llo'.substring(2, 4) + ',' + 'h\\u00e9llo'.at(-1);",
+             "2,ll,o");
+    CHECK_JS("'\\u00e9'.toUpperCase() === '\\u00c9';", "true");
+    CHECK_JS("'\\u0391\\u0392'.toLowerCase() === '\\u03b1\\u03b2';", "true");
+    CHECK_JS("'stra\\u00dfe'.toUpperCase();", "STRASSE");
+    CHECK_JS("'\\u0416'.toLowerCase() === '\\u0436';", "true");
+    CHECK_JS("String.fromCharCode(0xD83D, 0xDE00) === '\\uD83D\\uDE00';", "true");
+    CHECK_JS("String.fromCodePoint(128512).length + ',' + String.fromCodePoint(65, 66);", "2,AB");
+    CHECK_JS(THROWS("String.fromCodePoint(0x110000);"), "RangeError");
+    CHECK_JS("'\\u00e9\\u00e9'.split('').length;", "2");
+    CHECK_JS("'ab'.padStart(5, '\\u00e9').length + ',' + 'ab'.padEnd(4, 'xyz');", "5,abxy");
+    CHECK_JS("'\\u00e9abc'.startsWith('ab', 1) + ',' + '\\u00e9abc'.endsWith('\\u00e9a', 2);", "true,true");
+    CHECK_JS("'abc'.substr(-2, 1) + 'abcdef'.substr(2);", "bcdef");
+    CHECK_JS("let r = ''; for (const c of '\\u00e9x') r += c.length; r;", "11");
+    CHECK_JS("'caf\\u00e9!'.match(/!/).index;", "4");
+    CHECK_JS("'\\u00e9-x'.search(/x/);", "2");
+    CHECK_JS("Object.keys('\\u00e9b').join();", "0,1");
+}
+
+void TestAsi()
+{
+    CHECK_JS("let a = 1\nlet b = 2\na + b", "3");
+    CHECK_JS("let x = 1\nlet y = x\n++x\nx", "2");
+    CHECK_JS("function f() { return\n 5 } typeof f()", "undefined");
+    CHECK_JS("let s = 'a'\n;[1, 2].forEach(v => s += v)\ns", "a12");
+    CHECK_JS("let i = 0\ni\n++\ni\ni", "1");
+    CHECK_JS("let n = 0; do n++\nwhile (n < 3) n", "3");
+    CHECK_JS("var o = { a: 1 }\nvar k = o\n.a\nk", "1");
+    CHECK_JS("let t = 0, lab = 0\nlab: for (;;) { t++; if (t > 2) break\nlab }\nt", "3");
+}
+
+void TestNamedGroups()
+{
+    CHECK_JS("'2024-05'.match(/(?<y>\\d+)-(?<m>\\d+)/).groups.m;", "05");
+    CHECK_JS("'2024-05'.replace(/(?<y>\\d+)-(?<m>\\d+)/, '$<m>/$<y>');", "05/2024");
+    CHECK_JS("/(?<a>x)\\k<a>/.test('xx') + ',' + /(?<a>x)\\k<a>/.test('xy');", "true,false");
+    CHECK_JS("/(?<n>\\d)/.exec('a1').groups.n;", "1");
+    CHECK_JS("typeof /(\\d)/.exec('a1').groups;", "undefined");
+    CHECK_JS("'ab'.replace(/(?<f>a)/, (m, p1, off, s, g) => g.f + off);", "a0b");
+    CHECK_JS("let g = /(?<q>z)?y/.exec('y').groups; ('q' in g) + ',' + typeof g.q;", "true,undefined");
+    CHECK_JS(THROWS("new RegExp('(?<a>x)(?<a>y)');"), "SyntaxError");
+}
+
+void TestObjectApi()
+{
+    CHECK_JS("Object.getPrototypeOf({}) === Object.prototype;", "true");
+    CHECK_JS("let o = Object.create(null); typeof o.toString + ',' + Object.getPrototypeOf(o);", "undefined,null");
+    CHECK_JS("let p = { g() { return 1; } }; let o = Object.create(p); o.g() + ',' + p.isPrototypeOf(o);", "1,true");
+    CHECK_JS("let o = Object.create({}, { x: { value: 3, enumerable: true } }); o.x + Object.keys(o).join();", "3x");
+    CHECK_JS("let o = {}; Object.setPrototypeOf(o, { z: 3 }); o.z;", "3");
+    CHECK_JS(THROWS("let a = {}; let b = Object.create(a); Object.setPrototypeOf(a, b);"), "TypeError");
+    CHECK_JS("let o = {}; Object.defineProperty(o, 'x', { get() { return 42; } }); o.x;", "42");
+    CHECK_JS("let o = {}; Object.defineProperty(o, 'x', { value: 1 }); o.x = 2; o.x + ',' + Object.keys(o).length;",
+             "1,0");
+    CHECK_JS("let d = Object.getOwnPropertyDescriptor({ a: 1 }, 'a'); d.value + ',' + d.writable + ',' + d.enumerable "
+             "+ ',' + d.configurable;",
+             "1,true,true,true");
+    CHECK_JS("let d = Object.getOwnPropertyDescriptor({ get a() { return 1; } }, 'a'); typeof d.get + typeof d.set;",
+             "functionundefined");
+    CHECK_JS("let o = Object.freeze({ a: 1 }); o.a = 2; o.b = 3; o.a + ',' + o.b + ',' + Object.isFrozen(o);",
+             "1,undefined,true");
+    CHECK_JS(THROWS("Object.freeze([1]).push(2);"), "TypeError");
+    CHECK_JS("let a = Object.freeze([1]); a[0] = 9; a[0];", "1");
+    CHECK_JS("let o = Object.seal({ a: 1 }); o.a = 2; delete o.a; o.b = 1; o.a + ',' + Object.isSealed(o) + ',' + "
+             "o.b;",
+             "2,true,undefined");
+    CHECK_JS("let o = Object.preventExtensions({ a: 1 }); o.b = 1; Object.isExtensible(o) + ',' + o.b;",
+             "false,undefined");
+    CHECK_JS(THROWS("let o = Object.freeze({ a: 1 }); Object.defineProperty(o, 'a', { value: 2 });"), "TypeError");
+    CHECK_JS("let o = {}; Object.defineProperty(o, 'h', { value: 1 }); o.v = 2; Object.getOwnPropertyNames(o).join();",
+             "h,v");
+    CHECK_JS("Object.defineProperties({}, { a: { value: 1, enumerable: true }, b: { value: 2 } }).a;", "1");
+    CHECK_JS("let o = { a: 1 }; o.propertyIsEnumerable('a') + ',' + o.propertyIsEnumerable('toString');", "true,false");
+    CHECK_JS("Object.keys(Object.prototype).length;", "0");
+
+    CHECK_JS("('a' in { a: 1 }) + ',' + ('toString' in {}) + ',' + (0 in [1]) + ',' + (1 in [1]);",
+             "true,true,true,false");
+    CHECK_JS(THROWS("'a' in 'abc';"), "TypeError");
+    CHECK_JS("let o = { a: 1, b: 2 }; delete o.a; Object.keys(o).join() + ',' + o.a;", "b,undefined");
+    CHECK_JS("let o = Object.freeze({ a: 1 }); delete o.a;", "false");
+    CHECK_JS("typeof void 0 + ',' + (1, 2);", "undefined,2");
+    CHECK_JS("let o = { __proto__: { q: 1 } }; o.q + ',' + Object.keys(o).length;", "1,0");
+    CHECK_JS("let o = { _a: 1, get a() { return this._a + 1; }, set a(v) { this._a = v; } }; o.a = 5; o.a;", "6");
+    CHECK_JS("let o = { a: 1 }; o.__proto__ === Object.prototype;", "true");
+    CHECK_JS("let p = { get v() { return this.k; } }; let o = Object.create(p); o.k = 7; o.v;", "7");
+    CHECK_JS("let log = ''; let p = { set v(x) { log += x; } }; let o = Object.create(p); o.v = 3; log + ',' + "
+             "o.hasOwnProperty('v');",
+             "3,false");
+
+    CHECK_JS("function f(a, b) { return this.x + a + b; } f.call({ x: 1 }, 2, 3);", "6");
+    CHECK_JS("function f(a, b) { return this.x + a + b; } f.apply({ x: 1 }, [2, 3]);", "6");
+    CHECK_JS("function f(a, b) { return this.x + a + b; } let g = f.bind({ x: 1 }, 2); g(3) + ',' + g.name + ',' + "
+             "g.length;",
+             "6,bound f,1");
+    CHECK_JS("function F() {} (F.prototype.constructor === F) + ',' + (new F() instanceof F);", "true,true");
+    CHECK_JS("function F() { this.a = 1; } F.prototype.get = function () { return this.a; }; new F().get();", "1");
+    CHECK_JS("function f(a, b, c) {} f.length + ',' + f.name;", "3,f");
+    CHECK_JS("[1, 2, 3].map(function (x) { return x * this.k; }.bind({ k: 2 })).join();", "2,4,6");
+    CHECK_JS("Math.max.apply(null, [1, 9, 3]);", "9");
+    CHECK_JS("function F(a) { this.a = a; } let B = F.bind(null, 4); new B().a;", "4");
+    CHECK_JS("let e = new TypeError('x'); (e instanceof TypeError) + ',' + (e instanceof RangeError) + ',' + (e "
+             "instanceof Error);",
+             "true,false,true");
+    CHECK_JS("([] instanceof Array) + ',' + ({} instanceof Array) + ',' + (/x/ instanceof RegExp);", "true,false,true");
+    CHECK_JS(THROWS("({}) instanceof 5;"), "TypeError");
+}
+
+void TestUncatchable()
+{
+    // Runaway iterators still hit the step budget (Timeout is uncatchable,
+    // and is not swallowed by the for-of IteratorClose path).
+    CHECK_JS_ERR("let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() "
+                 "{ return {}; } }; } }; try { for (const x of it) {} } catch (e) {}",
+                 ErrorCode::Timeout);
+    // A throw from return() during a throw-close is suppressed.
+    CHECK_JS("let it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { "
+             "throw 'inner'; } }; } }; let r; try { for (const x of it) throw 'outer'; } catch (e) { r = e; } r;",
+             "outer");
+}
+
+} // namespace
+
+int main()
+{
+    TestJson();
+    TestIteration();
+    TestLabels();
+    TestDestructuring();
+    TestSpread();
+    TestClasses();
+    TestTemplates();
+    TestUnicode();
+    TestAsi();
+    TestNamedGroups();
+    TestObjectApi();
+    TestUncatchable();
+
+    // Full boot selftest battery: regression guard for the engine edits.
+    duetos::web::js::JsSelfTest();
+
+    if (g_failures != 0)
+    {
+        std::fprintf(stderr, "[test_web_js_es6] FAIL (%d failures)\n", g_failures);
+        return 1;
+    }
+    std::printf("[test_web_js_es6] PASS\n");
+    return 0;
+}

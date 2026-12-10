@@ -17,16 +17,25 @@
  *
  * Template literals (backtick) are supported: `text${expr}more` lexes
  * into TemplateStr / TemplateExprStart / TemplateExprEnd pieces the
- * parser folds into a string-concat tree. GAP: tagged templates and
- * raw-string (String.raw) access are not supported.
- * GAP: full Unicode identifiers — ASCII + `_`/`$` only.
+ * parser folds into a string-concat tree (or, for a tagged template, a
+ * call carrying the cooked + raw strings). A TemplateStr token's
+ * start/len is the RAW source slice; strData/strLen the cooked text.
+ * Identifiers accept non-ASCII code points and `\uXXXX` / `\u{...}`
+ * escapes (decoded into the arena). The ID_Start/ID_Continue test is a
+ * compact range table, not the full UCD: every non-ASCII code point is
+ * an identifier character EXCEPT whitespace, line terminators and the
+ * punctuation / symbol / arrow / box-drawing / dingbat / emoji blocks
+ * (see IsUnicodeIdChar). Unicode Zs whitespace and U+FEFF are trivia.
  * Regex literals (`/pattern/flags`) ARE lexed: a `/` starts a regex only
  * where an expression is expected (statement start, or after `(` `,` `=`
  * `:` `[` `{` `;` `return` `typeof`, an operator, etc.) — NOT after an
  * identifier / number / `)` / `]`, where `/` is the division operator.
- * GAP: full ASI restartable-production rules — we only insert before
- *      `}` , at EOF, and after a newline when the next token can't
- *      continue the current expression (a pragmatic subset).
+ * ASI follows ES2023 §12.10: a `;` is inserted before `}`, at EOF and
+ * where the offending token follows a line terminator (Token::
+ * newlineBefore), never inside a for(;;) header, and the restricted
+ * productions (`return`/`throw`/`break`/`continue` + label, postfix
+ * `++`/`--`, arrow `=>`) honour [no LineTerminator here]. The parser
+ * applies the rule (ExpectSemi); the lexer only records newlines.
  */
 
 namespace duetos::web::js
@@ -74,6 +83,16 @@ enum class Tok : u8
     KwCatch,
     KwFinally,
     KwThrow,
+    KwDo,     // do-while (lowered by the parser onto For)
+    KwSwitch, // switch / case / default (lowered by the parser)
+    KwCase,
+    KwClass,
+    KwExtends,
+    KwSuper,
+    KwInstanceof,
+    KwVoid,
+    KwDelete,
+    KwDefault, // LAST keyword: IsIdentName in parser.cpp ranges KwVar..KwDefault
 
     // punctuation / operators
     LParen,
@@ -88,6 +107,7 @@ enum class Tok : u8
     Dot,
     Question, // ?
     Arrow,    // =>
+    Ellipsis, // ... (spread / rest)
 
     Assign,    // =
     PlusEq,    // +=

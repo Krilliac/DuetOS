@@ -1,7 +1,7 @@
 /*
  * kernel/arch/aarch64/exceptions.S
  *
- * AArch64 exception vector table — installed in VBAR_EL1 by
+ * AArch64 exception vector table - installed in VBAR_EL1 by
  * boot.S. The hardware mandates a fixed layout: 16 entries of
  * 128 bytes each, 2 KiB aligned, organised as four groups of
  * four:
@@ -11,21 +11,21 @@
  *   0x080   Current    SP0       IRQ
  *   0x100   Current    SP0       FIQ
  *   0x180   Current    SP0       SError
- *   0x200   Current    SPx       Synchronous   ← kernel-mode exception (the common case)
- *   0x280   Current    SPx       IRQ           ← kernel-mode IRQ
+ *   0x200   Current    SPx       Synchronous   <- kernel-mode exception (the common case)
+ *   0x280   Current    SPx       IRQ           <- kernel-mode IRQ
  *   0x300   Current    SPx       FIQ
  *   0x380   Current    SPx       SError
- *   0x400   Lower      AArch64   Synchronous   ← user-mode SVC / data abort / etc.
- *   0x480   Lower      AArch64   IRQ           ← IRQ while user-mode runs
+ *   0x400   Lower      AArch64   Synchronous   <- user-mode SVC / data abort / etc.
+ *   0x480   Lower      AArch64   IRQ           <- IRQ while user-mode runs
  *   0x500   Lower      AArch64   FIQ
  *   0x580   Lower      AArch64   SError
- *   0x600   Lower      AArch32   Synchronous   ← we don't target AArch32 user mode
+ *   0x600   Lower      AArch32   Synchronous   <- we don't target AArch32 user mode
  *   0x680   Lower      AArch32   IRQ
  *   0x700   Lower      AArch32   FIQ
  *   0x780   Lower      AArch32   SError
  *
  * Each entry is 128 bytes. We use the branch-to-common-handler
- * pattern: 32-bit `b` is enough for ±128 MiB of code reach, and
+ * pattern: 32-bit `b` is enough for +/-128 MiB of code reach, and
  * fits well within 128 bytes. The common handlers save the
  * trap frame, call into C++, restore, and ERET.
  *
@@ -33,7 +33,7 @@
  * stub. As the kernel grows, AArch64-side trap classification
  * (decode ESR_EL1.EC: SVC vs data abort vs instruction abort
  * vs MMU fault) and per-class handlers replace the unified
- * stub. The vector LAYOUT is correct already — only the
+ * stub. The vector LAYOUT is correct already - only the
  * handler body grows.
  */
 
@@ -45,7 +45,7 @@
     .globl  vectors
     .type   vectors, %function
 vectors:
-    /* Current EL with SP0 — Synchronous / IRQ / FIQ / SError.
+    /* Current EL with SP0 - Synchronous / IRQ / FIQ / SError.
      * SP0 means SP_EL0 is the kernel SP, which is unusual; we
      * typically run kernel code with SPSel=1 (SP_EL1). These
      * entries fire only if SPSel was explicitly set to 0,
@@ -59,9 +59,9 @@ vectors:
     .balign 128
     b       AArch64UnhandledExceptionStub
 
-    /* Current EL with SPx — kernel-mode normal case. */
+    /* Current EL with SPx - kernel-mode normal case. */
     .balign 128
-    b       AArch64KernelSyncStub          /* 0x200: kernel-mode synchronous */
+    b       AArch64KernelSyncEntry         /* 0x200: kernel-mode synchronous (stack-overflow check first) */
     .balign 128
     b       AArch64KernelIrqStub           /* 0x280: kernel-mode IRQ */
     .balign 128
@@ -69,7 +69,7 @@ vectors:
     .balign 128
     b       AArch64KernelSErrorStub        /* 0x380: kernel-mode SError */
 
-    /* Lower EL using AArch64 — user-mode entry. */
+    /* Lower EL using AArch64 - user-mode entry. */
     .balign 128
     b       AArch64UserSyncStub            /* 0x400: SVC / data abort from EL0 */
     .balign 128
@@ -79,7 +79,7 @@ vectors:
     .balign 128
     b       AArch64UserSErrorStub          /* 0x580: SError from EL0 */
 
-    /* Lower EL using AArch32 — DuetOS does not run AArch32
+    /* Lower EL using AArch32 - DuetOS does not run AArch32
      * userland, so any entry here is a misroute. */
     .balign 128
     b       AArch64UnhandledExceptionStub
@@ -90,7 +90,7 @@ vectors:
     .balign 128
     b       AArch64UnhandledExceptionStub
     .balign 128
-    /* End-of-table marker — the next .balign 2048 in any TU
+    /* End-of-table marker - the next .balign 2048 in any TU
      * after us would clobber overflow if we accidentally grew
      * past 16 entries. */
     .size   vectors, . - vectors
@@ -101,7 +101,7 @@ vectors:
  * a C++ handler, then restores and ERETs.
  *
  * The trap frame layout (top-of-stack first, growing down by
- * pushes — AArch64 grows toward lower addresses):
+ * pushes - AArch64 grows toward lower addresses):
  *
  *   [sp + 0x00] x0
  *   [sp + 0x08] x1
@@ -113,7 +113,7 @@ vectors:
  *   [sp +0x110] esr_el1               (exception syndrome)
  *   [sp +0x118] far_el1               (fault address; valid only for data/instr aborts)
  *
- * Total: 36 × 8 = 288 bytes. Aligned to 16 (stack ABI).
+ * Total: 36 x 8 = 288 bytes. Aligned to 16 (stack ABI).
  *
  * AArch64UnhandledExceptionStub is the "this shouldn't happen"
  * sink. AArch64Kernel* / AArch64User* dispatch to per-source
@@ -196,6 +196,57 @@ AArch64UnhandledExceptionStub:
     bl      AArch64UnhandledException       /* C++ handler; STUB body lives in arch/aarch64/traps.cpp once written */
     RESTORE_TRAP_FRAME 0
     .size   AArch64UnhandledExceptionStub, . - AArch64UnhandledExceptionStub
+
+/* -------------------------------------------------------------------------
+ * EL1 synchronous entry with a kernel-stack-overflow check (hw/kstack.h).
+ *
+ * Thread stacks live in TTBR1 L0[510] = [0xFFFFFF0000000000,
+ * 0xFFFFFF8000000000) in 32 KiB slots: a 16 KiB unmapped guard below a
+ * 16 KiB stack, so a valid SP there has bit 14 set. If SP - 288 (where
+ * SAVE_TRAP_FRAME would store) is in that window with bit 14 clear, the
+ * frame stores would fault again forever: switch to this CPU's overflow
+ * stack (CpuLocal +0 via TPIDR_EL1) first.
+ *
+ * Scratch: TPIDRRO_EL0 holds x0 across the check. It is a kernel scratch
+ * register on this path; EL0 must not rely on its value (the kernel never
+ * gives it one). IRQs are masked by the exception entry, and nothing in
+ * the window can fault, so the scratch cannot be clobbered by nesting.
+ * ------------------------------------------------------------------------- */
+    .globl  AArch64KernelSyncEntry
+    .type   AArch64KernelSyncEntry, %function
+AArch64KernelSyncEntry:
+    msr     tpidrro_el0, x0
+    mov     x0, sp
+    sub     x0, x0, #288
+    and     x0, x0, #0xFFFFFF8000000000
+    eor     x0, x0, #0xFFFFFF0000000000
+    cbnz    x0, 1f                          /* not a guarded thread stack */
+    mov     x0, sp
+    sub     x0, x0, #288
+    tbz     x0, #14, AArch64KernelStackOverflowStub
+1:
+    mrs     x0, tpidrro_el0
+    b       AArch64KernelSyncStub
+    .size   AArch64KernelSyncEntry, . - AArch64KernelSyncEntry
+
+    .type   AArch64KernelStackOverflowStub, %function
+AArch64KernelStackOverflowStub:
+    mrs     x0, tpidr_el1
+    ldr     x0, [x0]                        /* CpuLocal::overflow_stack_top */
+    add     sp, sp, x0                      /* swap SP and x0 without a scratch: */
+    sub     x0, sp, x0                      /*   x0 = old SP */
+    sub     sp, sp, x0                      /*   SP = overflow stack top */
+    stp     x0, xzr, [sp, #-16]!            /* keep the overflowing SP */
+    mrs     x0, tpidrro_el0                 /* the interrupted x0 */
+    SAVE_TRAP_FRAME 0
+    ldr     x1, [sp, #288]
+    str     x1, [sp, #0xF8]                 /* frame SP slot = the overflowing SP */
+    mov     x0, sp
+    bl      AArch64KernelStackOverflow      /* noreturn: kills the thread or panics */
+2:
+    wfe
+    b       2b
+    .size   AArch64KernelStackOverflowStub, . - AArch64KernelStackOverflowStub
 
     .globl  AArch64KernelSyncStub
     .type   AArch64KernelSyncStub, %function

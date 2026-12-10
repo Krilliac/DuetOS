@@ -80,6 +80,7 @@ void KEventSet(KEvent* e)
 {
     sched::MutexLock(&e->inner);
     e->signaled = true;
+    ++e->set_epoch;
     if (e->manual_reset)
     {
         // Wake every waiter; they each re-check `signaled` under
@@ -196,6 +197,78 @@ KEventWaitResult KEventWaitTimed(KEvent* e, u64 ticks)
     sched::MutexUnlock(&e->inner);
     KObjectRelease(&e->base);
     return KEventWaitResult::Signaled;
+}
+
+u64 KEventSetEpoch(KEvent* e)
+{
+    if (e == nullptr)
+    {
+        return 0;
+    }
+    sched::MutexLock(&e->inner);
+    const u64 epoch = e->set_epoch;
+    sched::MutexUnlock(&e->inner);
+    return epoch;
+}
+
+KEventWaitResult KEventWaitTimedSince(KEvent* e, u64 ticks, bool infinite, u64 epoch_snapshot)
+{
+    if (e == nullptr || !KObjectAcquire(&e->base))
+    {
+        return KEventWaitResult::Failed;
+    }
+    sched::MutexLock(&e->inner);
+    // A manual-reset Set after the snapshot satisfies the wait even if
+    // a Reset already cleared the latch (the pulse released us).
+    auto satisfied = [e, epoch_snapshot]() -> bool
+    { return e->signaled || (e->manual_reset && e->set_epoch != epoch_snapshot); };
+    KEventWaitResult result = KEventWaitResult::Signaled;
+    if (!satisfied())
+    {
+        if (!infinite && ticks == 0)
+        {
+            result = KEventWaitResult::TimedOut;
+        }
+        else
+        {
+            const u64 deadline = infinite ? 0 : RelativeDeadlineFromNow(sched::SchedNowTicks(), ticks);
+            while (!satisfied())
+            {
+                sched::WaitQueueBlockResult wait_result;
+                if (infinite)
+                {
+                    wait_result = sched::CondvarWaitCancellable(&e->cv, &e->inner);
+                }
+                else
+                {
+                    const u64 now = sched::SchedNowTicks();
+                    if (TickDeadlineReached(now, deadline))
+                    {
+                        result = KEventWaitResult::TimedOut;
+                        break;
+                    }
+                    wait_result = sched::CondvarWaitTimeoutCancellable(&e->cv, &e->inner, deadline - now);
+                }
+                if (wait_result == sched::WaitQueueBlockResult::Cancelled)
+                {
+                    result = KEventWaitResult::Cancelled;
+                    break;
+                }
+                if (wait_result == sched::WaitQueueBlockResult::TimedOut && !satisfied())
+                {
+                    result = KEventWaitResult::TimedOut;
+                    break;
+                }
+            }
+        }
+    }
+    if (result == KEventWaitResult::Signaled && !e->manual_reset)
+    {
+        e->signaled = false;
+    }
+    sched::MutexUnlock(&e->inner);
+    KObjectRelease(&e->base);
+    return result;
 }
 
 bool KEventIsSignaled(KEvent* e)

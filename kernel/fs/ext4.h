@@ -75,6 +75,11 @@ struct InodeInfo
     bool uses_extents; // EXT4_EXTENTS_FL (0x80000) set
     u16 block0_magic;  // if uses_extents: low u16 of i_block[0] = 0xF30A
     u8 i_block[60];    // raw i_block area: extent tree or block ptrs
+    // i_generation (inode offset 0x64): the inode's incarnation. A reused
+    // inode number with a different generation is a different file (page
+    // cache / fd identity). Ext4CreateFile gives every fresh inode the
+    // previous on-disk value + 1; the in-place inode rewrites leave it alone.
+    u32 generation;
 };
 
 // Parsed ext4 directory entry.

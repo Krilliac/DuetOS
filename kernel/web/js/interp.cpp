@@ -5,6 +5,7 @@
 #include "util/string.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
+#include "web/js/utf16.h"
 #include "web/stack_guard.h"
 
 /*
@@ -68,6 +69,14 @@ enum class FrameKind : u8
     Try,
     Throw,
     JsCall,
+    Seq,
+    ForOf,
+    ForIn,
+    Labeled,
+    Class,
+    SuperCall,
+    FieldInit,
+    Delete,
 };
 
 } // namespace
@@ -92,6 +101,10 @@ struct EvalFrame
     char* tmplBuf;
     u32 tmplLen;
     u32 tmplCap;
+    JsValue valC;               // ForOf iterator `next` / Class key / SuperCall scratch
+    Env* env2;                  // Class: instance-member scope / loop: per-iteration env
+    Env* env3;                  // Class: static-member scope
+    const AstNode* savedTarget; // Try: I.flowTarget saved with pendingFlow
 };
 
 namespace
@@ -112,6 +125,29 @@ bool IsNameEq(const char* a, u32 an, const char* lit)
         if (a[i] != lit[i])
             return false;
     return true;
+}
+
+bool SliceEq2(const char* a, u32 an, const char* b, u32 bn)
+{
+    if (an != bn || !a || !b)
+        return false;
+    for (u32 i = 0; i < an; ++i)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+// Does the propagating break / continue (I.flowTarget) bind to `stmt`?
+// An unlabelled jump binds to the innermost loop; a labelled one only to
+// the statement carrying that label.
+bool JumpTargets(const Interp& I, const AstNode* stmt, bool viaLoopLabel)
+{
+    const AstNode* t = I.flowTarget;
+    if (!t || !t->str)
+        return viaLoopLabel;
+    if (viaLoopLabel)
+        return stmt->label && SliceEq2(stmt->label, stmt->labelLen, t->str, t->strLen);
+    return SliceEq2(stmt->str, stmt->strLen, t->str, t->strLen);
 }
 
 // Detect in-place arena rewind (e.g. JsDomContext::Create) and clear stale pointers.
@@ -213,6 +249,126 @@ JsValue ArgAt(const Interp& I, u32 idx)
     return I.argChunks[idx >> kArgChunkShift][idx & (kArgChunkSize - 1u)];
 }
 
+void SetArgAt(Interp& I, u32 idx, const JsValue& v)
+{
+    I.argChunks[idx >> kArgChunkShift][idx & (kArgChunkSize - 1u)] = v;
+}
+
+// Push every value of an iterable onto the argument stack (call spread).
+Result<void> SpreadIntoArgs(Interp& I, const JsValue& v)
+{
+    if (v.type == JsType::Object && v.as.obj && v.as.obj->isArray)
+    {
+        // Re-read length each step: a getter-free array cannot change here,
+        // but stay robust to it anyway.
+        for (u32 i = 0; i < v.as.obj->length; ++i)
+            JS_TRY(PushArg(I, v.as.obj->elems[i]));
+        return {};
+    }
+    IterCursor c{};
+    JS_TRY(IterOpen(I, v, c));
+    for (;;)
+    {
+        JsValue x{};
+        JS_TRY_ASSIGN(bool more, IterStep(I, c, x));
+        if (!more)
+            break;
+        JS_TRY(PushArg(I, x));
+    }
+    return {};
+}
+
+// Bind a closure's parameters (rest-aware) and `this` into a fresh call
+// environment. `getArg(i)` yields actual argument i (< argc).
+template <typename GetArg>
+Result<Env*> BindCallEnv(Interp& I, JsFunction* fn, u32 argc, GetArg getArg, const JsValue& thisVal)
+{
+    Env* callEnv = EnvNew(I.arena, fn->closure);
+    if (!callEnv)
+        return Err{ErrorCode::OutOfMemory};
+    const AstNode* fnode = fn->node;
+    for (u32 i = 0; i < fnode->kidCount; ++i)
+    {
+        const AstNode* p = fnode->kids[i];
+        if (p->kind == Ast::Spread)
+        {
+            JsObject* rest = ObjNew(I.arena, true);
+            if (!rest)
+                return Err{ErrorCode::OutOfMemory};
+            for (u32 k = i; k < argc; ++k)
+                if (!ArrPush(rest, I.arena, getArg(k)))
+                    return Err{ErrorCode::OutOfMemory};
+            if (!EnvDefine(callEnv, I.arena, p->a->str, p->a->strLen, JsValue::Obj(rest)))
+                return Err{ErrorCode::OutOfMemory};
+            break;
+        }
+        const JsValue v = (i < argc) ? getArg(i) : JsValue::Undefined();
+        if (!EnvDefine(callEnv, I.arena, p->str, p->strLen, v))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    // Bind `this` on method / constructor calls (regular functions only; an
+    // arrow resolves `this` lexically through its closure chain).
+    if (fnode->kind == Ast::Function && thisVal.type != JsType::Undefined)
+    {
+        if (!EnvDefine(callEnv, I.arena, "this", 4, thisVal))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    return callEnv;
+}
+
+bool ClassHasInstanceFields(const AstNode* cls)
+{
+    if (!cls)
+        return false;
+    for (u32 i = 0; i < cls->kidCount; ++i)
+        if (cls->kids[i]->declKind == 3 && !cls->kids[i]->boolVal)
+            return true;
+    return false;
+}
+
+// Define `key` (a normalized property key: string, int index or symbol)
+// on `o` as a data property with `attrs`.
+Result<void> DefineByKey(Interp& I, JsObject* o, const JsValue& key, const JsValue& v, u8 attrs)
+{
+    if (key.type == JsType::Symbol && key.as.sym)
+    {
+        if (!ObjSetSym(o, I.arena, key.as.sym->id, v))
+            return Err{ErrorCode::OutOfMemory};
+        if (Prop* pr = ObjFindOwnSym(o, key.as.sym->id))
+            pr->attrs = attrs;
+        return {};
+    }
+    JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, key));
+    if (o->isArray)
+    {
+        u32 idx = 0;
+        bool isIdx = ks->len > 0 && ks->len <= 8;
+        for (u32 i = 0; isIdx && i < ks->len; ++i)
+            isIdx = ks->data[i] >= '0' && ks->data[i] <= '9' && !(i == 0 && ks->data[0] == '0' && ks->len > 1);
+        if (isIdx)
+        {
+            for (u32 i = 0; i < ks->len; ++i)
+                idx = idx * 10u + static_cast<u32>(ks->data[i] - '0');
+            if (!ArrSet(o, I.arena, idx, v))
+                return Err{ErrorCode::OutOfMemory};
+            return {};
+        }
+    }
+    if (!ObjDefine(o, I.arena, ks->data, ks->len, v, attrs))
+        return Err{ErrorCode::OutOfMemory};
+    return {};
+}
+
+Result<void> DefineAccessorByKey(Interp& I, JsObject* o, const JsValue& key, JsFunction* g, JsFunction* st, u8 attrs)
+{
+    if (key.type == JsType::Symbol)
+        return {}; // symbol-keyed accessors: GAP (rare); silently skipped
+    JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, key));
+    if (!ObjDefineAccessor(o, I.arena, ks->data, ks->len, g, st, attrs))
+        return Err{ErrorCode::OutOfMemory};
+    return {};
+}
+
 bool TemplateAppend(Arena& a, char*& buf, u32& len, u32& cap, const char* src, u32 n)
 {
     if (len + n + 1 > cap)
@@ -243,6 +399,7 @@ JsFunction* MakeClosure(Interp& I, const AstNode* n, Env* env)
     fn->closure = env;
     fn->nativeId = 0;
     fn->name = n->str;
+    fn->fnKind = (n->kind == Ast::Function && n->declKind == 3) ? kFnMethod : kFnPlain;
     return fn;
 }
 
@@ -251,14 +408,66 @@ bool BlockNeedsScope(const AstNode* n)
     for (u32 i = 0; i < n->kidCount; ++i)
     {
         const AstNode* s = n->kids[i];
-        if (s && (s->kind == Ast::VarDecl || (s->kind == Ast::Function && s->str)))
+        if (s && (s->kind == Ast::VarDecl || (s->kind == Ast::Function && s->str) ||
+                  (s->kind == Ast::Class && s->boolVal) || (s->kind == Ast::Block && s->boolVal)))
             return true;
     }
     return false;
 }
 
+// Build the strings array of a tagged template: cooked chunks with a
+// non-enumerable `raw` array of the raw chunks.
+Result<JsValue> MakeTemplateObject(Interp& I, const AstNode* n)
+{
+    JsObject* cooked = ObjNew(I.arena, true);
+    JsObject* raw = ObjNew(I.arena, true);
+    if (!cooked || !raw)
+        return Err{ErrorCode::OutOfMemory};
+    for (u32 i = 0; i < n->kidCount; ++i)
+    {
+        JsString* c = MakeString(I.arena, n->keys[i], n->keyLens[i]);
+        JsString* r = MakeString(I.arena, n->kids[i]->str, n->kids[i]->strLen);
+        if (!c || !r || !ArrPush(cooked, I.arena, JsValue::Str(c)) || !ArrPush(raw, I.arena, JsValue::Str(r)))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    if (!ObjDefine(cooked, I.arena, "raw", 3, JsValue::Obj(raw), kPropNonEnum | kPropReadOnly))
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Obj(cooked);
+}
+
 Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
 {
+    // WTF-8 concatenation: a trailing lone high surrogate (ED A0..AF xx)
+    // followed by a leading lone low surrogate (ED B0..BF xx) fuses into
+    // the 4-byte UTF-8 form of the astral code point.
+    if (sa->len >= 3 && sb->len >= 3 && static_cast<u8>(sa->data[sa->len - 3]) == 0xEDu &&
+        (static_cast<u8>(sa->data[sa->len - 2]) & 0xF0u) == 0xA0u && static_cast<u8>(sb->data[0]) == 0xEDu &&
+        (static_cast<u8>(sb->data[1]) & 0xF0u) == 0xB0u)
+    {
+        const u32 hi = 0xD000u | ((static_cast<u32>(static_cast<u8>(sa->data[sa->len - 2])) & 0x3Fu) << 6) |
+                       (static_cast<u32>(static_cast<u8>(sa->data[sa->len - 1])) & 0x3Fu);
+        const u32 lo = 0xD000u | ((static_cast<u32>(static_cast<u8>(sb->data[1])) & 0x3Fu) << 6) |
+                       (static_cast<u32>(static_cast<u8>(sb->data[2])) & 0x3Fu);
+        const u32 cp = 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
+        const u32 ln2 = sa->len - 3 + 4 + sb->len - 3;
+        char* b2 = static_cast<char*>(I.arena.Alloc(ln2 + 1, 1));
+        JsString* js2 = I.arena.New<JsString>();
+        if (!b2 || !js2)
+            return Err{ErrorCode::OutOfMemory};
+        u32 o = 0;
+        for (u32 i = 0; i < sa->len - 3; ++i)
+            b2[o++] = sa->data[i];
+        b2[o++] = static_cast<char>(0xF0u | (cp >> 18));
+        b2[o++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        b2[o++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        b2[o++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        for (u32 i = 3; i < sb->len; ++i)
+            b2[o++] = sb->data[i];
+        b2[o] = '\0';
+        js2->data = b2;
+        js2->len = o;
+        return JsValue::Str(js2);
+    }
     const u32 ln = sa->len + sb->len;
     char* buf = static_cast<char*>(I.arena.Alloc(ln + 1, 1));
     if (!buf)
@@ -287,6 +496,16 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
     {
         JS_TRY_ASSIGN(bool eq, LooseEqualsResult(I, a, b));
         return JsValue::Bool(!eq);
+    }
+    if (op == Op::In)
+    {
+        JS_TRY_ASSIGN(bool has, HasPropertyOp(I, b, a));
+        return JsValue::Bool(has);
+    }
+    if (op == Op::Instanceof)
+    {
+        JS_TRY_ASSIGN(bool is, InstanceOfOp(I, a, b));
+        return JsValue::Bool(is);
     }
     if (op == Op::StrictEq)
         return JsValue::Bool(StrictEquals(a, b));
@@ -475,13 +694,8 @@ Result<JsValue> ReadIndex(Interp& I, const JsValue& obj, const JsValue& idx)
         }
         if (obj.type == JsType::String && obj.as.str)
         {
-            if (uIdx < obj.as.str->len)
-            {
-                JsString* ch = MakeString(I.arena, obj.as.str->data + uIdx, 1);
-                if (!ch)
-                    return Err{ErrorCode::OutOfMemory};
-                return JsValue::Str(ch);
-            }
+            if (uIdx < JsStrUnitLen(obj.as.str))
+                return JsStrSliceUnits(I, obj.as.str, uIdx, uIdx + 1u);
             return JsValue::Undefined();
         }
     }
@@ -498,13 +712,8 @@ Result<JsValue> ReadIndex(Interp& I, const JsValue& obj, const JsValue& idx)
         }
         if (obj.type == JsType::String && obj.as.str)
         {
-            if (uIdx < obj.as.str->len)
-            {
-                JsString* ch = MakeString(I.arena, obj.as.str->data + uIdx, 1);
-                if (!ch)
-                    return Err{ErrorCode::OutOfMemory};
-                return JsValue::Str(ch);
-            }
+            if (uIdx < JsStrUnitLen(obj.as.str))
+                return JsStrSliceUnits(I, obj.as.str, uIdx, uIdx + 1u);
             return JsValue::Undefined();
         }
     }
@@ -517,9 +726,59 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
         return ThrowTypeError(I, "Cannot set properties of null");
     if (obj.type == JsType::Undefined)
         return ThrowTypeError(I, "Cannot set properties of undefined");
-    if (obj.type != JsType::Object || !obj.as.obj)
+    if (obj.type == JsType::String || obj.type == JsType::Number || obj.type == JsType::Boolean ||
+        obj.type == JsType::Symbol)
+        return val; // sloppy mode: a write to a primitive is silently dropped
+    JsObject* o = nullptr;
+    if (obj.type == JsType::Function && obj.as.fn)
+    {
+        o = FunctionProps(I, obj.as.fn);
+        if (!o)
+            return Err{ErrorCode::OutOfMemory};
+    }
+    else if (obj.type == JsType::Object && obj.as.obj)
+        o = obj.as.obj;
+    else
         return ThrowTypeError(I, "Cannot set properties of non-object");
-    JsObject* o = obj.as.obj;
+    // `__proto__` accessor (Object.prototype.__proto__ setter).
+    if (IsNameEq(key, keyLen, "__proto__") && obj.type == JsType::Object && !ObjFindOwn(o, key, keyLen))
+    {
+        if (val.type == JsType::Null)
+        {
+            o->proto = nullptr;
+            o->nullProto = true;
+        }
+        else if (val.type == JsType::Object && val.as.obj)
+        {
+            for (const JsObject* c = val.as.obj; c; c = c->proto)
+                if (c == o)
+                    return ThrowTypeError(I, "Cyclic __proto__ value");
+            o->proto = val.as.obj;
+            o->nullProto = false;
+        }
+        return val;
+    }
+    // Accessor / read-only lookup along the prototype chain ([[Set]]).
+    for (JsObject* cur = o; cur; cur = cur->proto)
+    {
+        Prop* pr = ObjFindOwn(cur, key, keyLen);
+        if (!pr)
+            continue;
+        if (pr->attrs & kPropAccessor)
+        {
+            if (pr->setter)
+            {
+                JsValue arg = val;
+                JS_TRY(CallFunction(I, pr->setter, &arg, 1, obj));
+            }
+            return val; // no setter: silently ignored (sloppy mode)
+        }
+        if (pr->attrs & kPropReadOnly)
+            return val;
+        break; // ordinary data property: own -> overwrite, inherited -> shadow
+    }
+    if (o->nonExtensible && !ObjFindOwn(o, key, keyLen))
+        return val;
     if (o->hostSet)
     {
         JS_TRY_ASSIGN(bool handled, o->hostSet(I, o, key, keyLen, val));
@@ -561,13 +820,36 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
         return ThrowTypeError(I, "Cannot set properties of null");
     if (obj.type == JsType::Undefined)
         return ThrowTypeError(I, "Cannot set properties of undefined");
+    if (obj.type == JsType::Function && obj.as.fn)
+    {
+        if (idx.type == JsType::Symbol && idx.as.sym)
+        {
+            JsObject* fp = FunctionProps(I, obj.as.fn);
+            if (!fp || !ObjSetSym(fp, I.arena, idx.as.sym->id, val))
+                return Err{ErrorCode::OutOfMemory};
+            return val;
+        }
+        JS_TRY_ASSIGN(JsString * fk, ToJsStringResult(I, idx));
+        return WriteMember(I, obj, fk->data, fk->len, val);
+    }
     if (obj.type != JsType::Object || !obj.as.obj)
-        return ThrowTypeError(I, "Cannot set properties of non-object");
+        return val; // primitive receiver: silently dropped (sloppy mode)
     if (idx.type == JsType::Symbol && idx.as.sym)
     {
+        if (obj.as.obj->nonExtensible && !ObjFindOwnSym(obj.as.obj, idx.as.sym->id))
+            return val;
         if (!ObjSetSym(obj.as.obj, I.arena, idx.as.sym->id, val))
             return Err{ErrorCode::OutOfMemory};
         return val;
+    }
+    // Frozen arrays: element writes are silently ignored (sloppy mode).
+    if (obj.as.obj->isArray && obj.as.obj->frozen)
+    {
+        JS_TRY_ASSIGN(JsString * fk, ToJsStringResult(I, idx));
+        u32 fIdx = 0;
+        if (ParseCanonicalArrayIndex(fk->data, fk->len, fIdx))
+            return val;
+        return WriteMember(I, obj, fk->data, fk->len, val);
     }
     // SEC-002: dense fast path for in-range array indices.
     if (obj.as.obj->isArray && idx.IsNumber() && idx.as.num.isInt && idx.as.num.ival >= 0 &&
@@ -721,6 +1003,11 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     }
     case Ast::ObjectLit:
     {
+        if (n->boolVal)
+        {
+            Result<JsValue> se = ThrowError(I, "SyntaxError", "Invalid shorthand property initializer");
+            return Err{se.error()};
+        }
         JsObject* obj = NewPlainObject(I);
         if (!obj)
             return Err{ErrorCode::OutOfMemory};
@@ -880,6 +1167,39 @@ Result<void> PushExpr(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
         f->argBase = I.argTop;
         return {};
     }
+    case Ast::Hole:
+        immediate = true;
+        immVal = JsValue::Undefined();
+        return {};
+    case Ast::TemplateObj:
+    {
+        JS_TRY_ASSIGN(JsValue tv, MakeTemplateObject(I, n));
+        immediate = true;
+        immVal = tv;
+        return {};
+    }
+    case Ast::Seq:
+    case Ast::Class:
+    case Ast::SuperCall:
+    case Ast::Delete:
+    {
+        JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+        f->kind = n->kind == Ast::Seq         ? FrameKind::Seq
+                  : n->kind == Ast::Class     ? FrameKind::Class
+                  : n->kind == Ast::SuperCall ? FrameKind::SuperCall
+                                              : FrameKind::Delete;
+        f->node = n;
+        f->env = env;
+        f->phase = 0;
+        f->idx = 0;
+        f->argBase = I.argTop;
+        return {};
+    }
+    case Ast::Spread:
+    {
+        Result<JsValue> se = ThrowError(I, "SyntaxError", "Unexpected spread element");
+        return Err{se.error()};
+    }
     default:
         return Err{ErrorCode::BadState};
     }
@@ -939,7 +1259,20 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     case Ast::ExprStmt:
         return PushExpr(I, n->a, env, immediate, immVal);
     case Ast::Block:
-        return PushBlock(I, n, env, true, immediate, immVal);
+        return PushBlock(I, n, env, !n->boolVal, immediate, immVal);
+    case Ast::ForOf:
+    case Ast::ForIn:
+    case Ast::Labeled:
+    {
+        JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+        f->kind =
+            n->kind == Ast::ForOf ? FrameKind::ForOf : (n->kind == Ast::ForIn ? FrameKind::ForIn : FrameKind::Labeled);
+        f->node = n;
+        f->env = env;
+        f->phase = 0;
+        f->idx = 0;
+        return {};
+    }
     case Ast::Program:
         return PushBlock(I, n, env, false, immediate, immVal);
     case Ast::Function:
@@ -996,11 +1329,13 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     }
     case Ast::Break:
         I.flow = Flow::Break;
+        I.flowTarget = n;
         immediate = true;
         immVal = JsValue::Undefined();
         return {};
     case Ast::Continue:
         I.flow = Flow::Continue;
+        I.flowTarget = n;
         immediate = true;
         immVal = JsValue::Undefined();
         return {};
@@ -1026,6 +1361,26 @@ Result<void> PushStmt(Interp& I, const AstNode* n, Env* env, bool& immediate, Js
     default:
         return PushExpr(I, n, env, immediate, immVal);
     }
+}
+
+// Push a FieldInit frame that defines `ctor`'s instance fields on `inst`
+// (evaluated in a scope whose `this` is the instance, child of the class
+// scope). No-op when the class declares no instance fields.
+Result<void> PushFieldInit(Interp& I, JsFunction* ctor, JsObject* inst)
+{
+    if (!ctor || !inst || !ClassHasInstanceFields(ctor->cls))
+        return {};
+    Env* fe = EnvNew(I.arena, ctor->closure);
+    if (!fe || !EnvDefine(fe, I.arena, "this", 4, JsValue::Obj(inst)))
+        return Err{ErrorCode::OutOfMemory};
+    JS_TRY_ASSIGN(EvalFrame * f, AllocFrame(I));
+    f->kind = FrameKind::FieldInit;
+    f->node = ctor->cls;
+    f->env = fe;
+    f->obj = inst;
+    f->idx = 0;
+    f->phase = 0;
+    return {};
 }
 
 // Run the iterative VM loop until I.frameTop unwinds back to `entryBase`.
@@ -1061,10 +1416,37 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     I.frameTop--;
                     continue;
                 }
-                if (f.kind == FrameKind::Call || f.kind == FrameKind::Assign)
+                if (f.kind == FrameKind::Call || f.kind == FrameKind::Assign || f.kind == FrameKind::SuperCall)
                 {
                     if (I.argTop > f.argBase)
                         I.argTop = f.argBase;
+                    I.frameTop--;
+                    continue;
+                }
+                if (f.kind == FrameKind::ForOf && catchable && f.phase == 3 && f.extra == kIterGeneric)
+                {
+                    // IteratorClose on a throw out of the loop body: the
+                    // original throw wins and return()'s own throw is
+                    // suppressed; uncatchable faults from it still escalate.
+                    const JsValue thrown = I.pendingThrow;
+                    I.hasPendingThrow = false;
+                    IterCursor c{};
+                    c.kind = kIterGeneric;
+                    c.iter = f.valB;
+                    c.next = f.valC;
+                    f.extra = 0;
+                    Result<void> cr = IterClose(I, c);
+                    if (!cr && !I.hasPendingThrow)
+                    {
+                        pendingErr = cr.error();
+                        catchable = false;
+                        I.pendingThrow = JsValue::Undefined();
+                    }
+                    else
+                    {
+                        I.pendingThrow = thrown;
+                        I.hasPendingThrow = true;
+                    }
                     I.frameTop--;
                     continue;
                 }
@@ -1076,6 +1458,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         f.extra = 1; // hasOutcomeErr
                         f.savedErr = pendingErr;
                         f.pendingFlow = I.flow;
+                        f.savedTarget = I.flowTarget;
                         if (f.node->b)
                         {
                             const JsValue thrown = I.pendingThrow;
@@ -1155,6 +1538,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                         f.extra = 1;
                         f.savedErr = pendingErr;
                         f.pendingFlow = I.flow;
+                        f.savedTarget = I.flowTarget;
                         f.flag = I.hasPendingThrow;
                         f.valA = I.pendingThrow;
                         f.savedReturnValue = I.returnValue;
@@ -1261,12 +1645,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
         switch (f.kind)
         {
         case FrameKind::ArrayLit:
-            if (f.phase == 0)
-            {
-                f.phase = 1;
-                pushChildExpr(n->kids[f.idx], env);
-            }
-            else
+        {
+            // phase 1: element value ready; phase 2: spread source ready.
+            if (f.phase == 1)
             {
                 if (!ArrPush(f.obj, I.arena, result))
                 {
@@ -1274,28 +1655,74 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 f.idx++;
-                if (f.idx < n->kidCount)
-                    pushChildExpr(n->kids[f.idx], env);
-                else
-                    completeWith(JsValue::Obj(f.obj));
+            }
+            else if (f.phase == 2)
+            {
+                Result<JsObject*> items = IterToArray(I, result);
+                if (!items)
+                {
+                    failWith(items.error());
+                    break;
+                }
+                bool oom = false;
+                for (u32 i = 0; i < items.value()->length && !oom; ++i)
+                    oom = !ArrPush(f.obj, I.arena, items.value()->elems[i]);
+                if (oom)
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                f.idx++;
+            }
+            if (f.idx >= n->kidCount)
+            {
+                completeWith(JsValue::Obj(f.obj));
+                break;
+            }
+            const AstNode* el = n->kids[f.idx];
+            if (el && el->kind == Ast::Spread)
+            {
+                f.phase = 2;
+                pushChildExpr(el->a, env);
+            }
+            else
+            {
+                f.phase = 1;
+                pushChildExpr(el, env);
             }
             break;
+        }
 
         case FrameKind::ObjectLit:
+        {
+            const u8 kind = n->entryKinds ? n->entryKinds[f.idx] : kObjEntryValue;
             if (f.phase == 0)
             {
-                if (n->keyExprs && n->keyExprs[f.idx])
+                if (kind == kObjEntrySpread)
+                {
+                    f.phase = 4; // wait for spread source
+                    pushChildExpr(n->kids[f.idx]->a, env);
+                }
+                else if (n->keyExprs && n->keyExprs[f.idx])
                 {
                     f.phase = 1; // wait for computed key
                     pushChildExpr(n->keyExprs[f.idx], env);
                 }
                 else
                 {
-                    f.phase = 2; // wait for value (static key)
+                    JsString* ks = MakeString(I.arena, n->keys[f.idx] ? n->keys[f.idx] : "", n->keyLens[f.idx]);
+                    if (!ks)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    f.valA = JsValue::Str(ks);
+                    f.phase = 3; // wait for value
                     pushChildExpr(n->kids[f.idx], env);
                 }
+                break;
             }
-            else if (f.phase == 1)
+            if (f.phase == 1)
             {
                 // ES2023 §13.2.5.5: coerce computed property key via ToPropertyKey
                 // BEFORE evaluating the property value expression.
@@ -1305,60 +1732,62 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     failWith(pk.error());
                     break;
                 }
-                f.valA = pk.value(); // normalized computed key
-                f.phase = 3;         // wait for value (computed key)
+                f.valA = pk.value();
+                f.phase = 3;
                 pushChildExpr(n->kids[f.idx], env);
+                break;
             }
-            else if (f.phase == 2)
+            if (f.phase == 3) // key in valA, value in result
             {
-                if (!ObjSet(f.obj, I.arena, n->keys[f.idx], n->keyLens[f.idx], result))
+                Result<void> dr{};
+                if (kind == kObjEntryGetter || kind == kObjEntrySetter)
                 {
-                    failWith(ErrorCode::OutOfMemory);
+                    JsFunction* af = result.type == JsType::Function ? result.as.fn : nullptr;
+                    dr = DefineAccessorByKey(I, f.obj, f.valA, kind == kObjEntryGetter ? af : nullptr,
+                                             kind == kObjEntrySetter ? af : nullptr, 0);
+                }
+                else if (kind == kObjEntryProto)
+                {
+                    if (result.type == JsType::Object && result.as.obj)
+                    {
+                        f.obj->proto = result.as.obj;
+                        f.obj->nullProto = false;
+                    }
+                    else if (result.type == JsType::Null)
+                    {
+                        f.obj->proto = nullptr;
+                        f.obj->nullProto = true;
+                    }
+                }
+                else
+                {
+                    dr = DefineByKey(I, f.obj, f.valA, result, 0);
+                }
+                if (!dr)
+                {
+                    failWith(dr.error());
                     break;
                 }
-                f.idx++;
-                if (f.idx < n->kidCount)
-                {
-                    f.phase = 0;
-                    hasResult = false;
-                }
-                else
-                    completeWith(JsValue::Obj(f.obj));
             }
-            else // phase == 3: computed key in valA, value in result
+            else // phase == 4: spread source in result
             {
-                if (f.valA.type == JsType::Symbol && f.valA.as.sym)
+                Result<void> cr = CopyDataProperties(I, f.obj, result, nullptr);
+                if (!cr)
                 {
-                    if (!ObjSetSym(f.obj, I.arena, f.valA.as.sym->id, result))
-                    {
-                        failWith(ErrorCode::OutOfMemory);
-                        break;
-                    }
+                    failWith(cr.error());
+                    break;
                 }
-                else
-                {
-                    Result<JsString*> ks = ToJsStringResult(I, f.valA);
-                    if (!ks)
-                    {
-                        failWith(ks.error());
-                        break;
-                    }
-                    if (!ObjSet(f.obj, I.arena, ks.value()->data, ks.value()->len, result))
-                    {
-                        failWith(ErrorCode::OutOfMemory);
-                        break;
-                    }
-                }
-                f.idx++;
-                if (f.idx < n->kidCount)
-                {
-                    f.phase = 0;
-                    hasResult = false;
-                }
-                else
-                    completeWith(JsValue::Obj(f.obj));
             }
+            f.idx++;
+            if (f.idx < n->kidCount)
+            {
+                f.phase = 0;
+                hasResult = false;
+            }
+            else
+                completeWith(JsValue::Obj(f.obj));
             break;
+        }
 
         case FrameKind::Template:
             if (f.phase == 0)
@@ -1435,6 +1864,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
                 case Op::NotOp:
                     completeWith(JsValue::Bool(!ToBoolean(result)));
+                    break;
+                case Op::Void:
+                    completeWith(JsValue::Undefined());
                     break;
                 default:
                     failWith(ErrorCode::BadState);
@@ -1830,6 +2262,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 f.valB = m.value();
+                if (ce->boolVal) // super.method(...): keep the current `this`
+                {
+                    f.valA = JsValue::Undefined();
+                    EnvGet(env, "this", 4, f.valA);
+                }
                 f.phase = 5;
                 f.idx = 0;
                 f.argBase = I.argTop;
@@ -1850,6 +2287,11 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     break;
                 }
                 f.valB = m.value();
+                if (ce->boolVal)
+                {
+                    f.valA = JsValue::Undefined();
+                    EnvGet(env, "this", 4, f.valA);
+                }
                 f.phase = 5;
                 f.idx = 0;
                 f.argBase = I.argTop;
@@ -1866,122 +2308,228 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             else if (f.phase == 5) // Evaluate args[idx] or dispatch
             {
-                const u32 argc = n->kidCount < kMaxCallArgs ? n->kidCount : kMaxCallArgs;
-                if (f.idx < argc)
+                if (f.idx < n->kidCount)
                 {
-                    f.phase = 6;
-                    pushChildExpr(n->kids[f.idx], env);
-                }
-                else
-                {
-                    if (!f.valB.IsCallable())
+                    const AstNode* arg = n->kids[f.idx];
+                    if (arg && arg->kind == Ast::Spread)
                     {
-                        I.argTop = f.argBase;
-                        Result<JsValue> te =
-                            ThrowTypeError(I, n->boolVal ? "Value is not a constructor" : "Value is not a function");
-                        failWith(te.error());
-                        break;
-                    }
-                    JsFunction* fn = f.valB.as.fn;
-                    if (fn->nativeId != 0)
-                    {
-                        if (n->boolVal && fn->nativeId == kSymbolCtor)
-                        {
-                            I.argTop = f.argBase;
-                            Result<JsValue> te = ThrowTypeError(I, "Symbol is not a constructor");
-                            failWith(te.error());
-                            break;
-                        }
-                        Result<JsValue> nr = InvokeNativeFromArgStack(I, fn, f.valA, f.argBase, argc);
-                        if (!nr)
-                            failWith(nr.error());
-                        else
-                            completeWith(nr.value());
+                        f.phase = 7;
+                        pushChildExpr(arg->a, env);
                     }
                     else
                     {
-                        // JS closure call: execute iteratively on the arena frame stack!
-                        const AstNode* fnode = fn->node;
-                        const bool isConstruct = n->boolVal;
-                        if (isConstruct && fnode->kind == Ast::Arrow)
-                        {
-                            I.argTop = f.argBase;
-                            Result<JsValue> te = ThrowTypeError(I, "Value is not a constructor");
-                            failWith(te.error());
-                            break;
-                        }
-                        if (I.depth >= I.maxDepth)
-                        {
-                            I.argTop = f.argBase;
-                            Result<JsValue> re =
-                                ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
-                            failWith(re.error());
-                            break;
-                        }
-                        if (isConstruct)
-                        {
-                            JsObject* inst = NewPlainObject(I);
-                            if (!inst)
-                            {
-                                I.argTop = f.argBase;
-                                failWith(ErrorCode::OutOfMemory);
-                                break;
-                            }
-                            f.valA = JsValue::Obj(inst);
-                        }
-                        Env* callEnv = EnvNew(I.arena, fn->closure);
-                        if (!callEnv)
-                        {
-                            I.argTop = f.argBase;
-                            failWith(ErrorCode::OutOfMemory);
-                            break;
-                        }
-                        for (u32 i = 0; i < fnode->kidCount; ++i)
-                        {
-                            const AstNode* p = fnode->kids[i];
-                            JsValue v = (i < argc) ? ArgAt(I, f.argBase + i) : JsValue::Undefined();
-                            if (!EnvDefine(callEnv, I.arena, p->str, p->strLen, v))
-                            {
-                                I.argTop = f.argBase;
-                                failWith(ErrorCode::OutOfMemory);
-                                break;
-                            }
-                        }
-                        if (hasErr)
-                            break;
-                        // Bind `this` on method / constructor calls (only for regular functions,
-                        // not arrows, and only when recv is non-undefined to avoid allocating a
-                        // PropChunk for 0-param recursive functions).
-                        if (fnode->kind == Ast::Function && f.valA.type != JsType::Undefined)
-                        {
-                            if (!EnvDefine(callEnv, I.arena, "this", 4, f.valA))
-                            {
-                                I.argTop = f.argBase;
-                                failWith(ErrorCode::OutOfMemory);
-                                break;
-                            }
-                        }
-                        I.argTop = f.argBase;
-                        I.depth++;
-
-                        // Replace Call frame in-place with JsCall boundary frame.
-                        f.kind = FrameKind::JsCall;
-                        f.node = fnode;
-                        f.env = callEnv;
-                        f.flag = isConstruct;
-                        f.savedFlow = I.flow;
-                        I.flow = Flow::Normal;
-                        f.phase = 1;
-                        pushChildStmt(fnode->a, callEnv);
+                        f.phase = 6;
+                        pushChildExpr(arg, env);
                     }
+                    break;
+                }
+                const bool isConstruct = n->boolVal;
+                u32 argc = I.argTop - f.argBase;
+                if (!f.valB.IsCallable())
+                {
+                    I.argTop = f.argBase;
+                    Result<JsValue> te =
+                        ThrowTypeError(I, isConstruct ? "Value is not a constructor" : "Value is not a function");
+                    failWith(te.error());
+                    break;
+                }
+                JsFunction* fn = f.valB.as.fn;
+                JsValue recv = f.valA;
+                // Unwrap bound functions and Function.prototype.call/apply so a
+                // JS -> JS call through them stays on the iterative frame stack.
+                bool unwrapErr = false;
+                for (u32 guard = 0; guard < 16; ++guard)
+                {
+                    if (fn->fnKind == kFnBound && fn->nativeCtx)
+                    {
+                        const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
+                        // Insert the bound arguments in front of the actuals.
+                        for (u32 k = 0; k < bd->argc; ++k)
+                        {
+                            Result<void> pa = PushArg(I, JsValue::Undefined());
+                            if (!pa)
+                            {
+                                failWith(pa.error());
+                                unwrapErr = true;
+                                break;
+                            }
+                        }
+                        if (unwrapErr)
+                            break;
+                        for (u32 k = argc; k > 0; --k)
+                            SetArgAt(I, f.argBase + k - 1 + bd->argc, ArgAt(I, f.argBase + k - 1));
+                        for (u32 k = 0; k < bd->argc; ++k)
+                            SetArgAt(I, f.argBase + k, bd->args[k]);
+                        argc += bd->argc;
+                        recv = bd->thisVal;
+                        fn = bd->target;
+                        continue;
+                    }
+                    if (!isConstruct && fn->nativeId == kFnCall && recv.type == JsType::Function && recv.as.fn)
+                    {
+                        JsFunction* target = recv.as.fn;
+                        recv = argc > 0 ? ArgAt(I, f.argBase) : JsValue::Undefined();
+                        for (u32 k = 1; k < argc; ++k)
+                            SetArgAt(I, f.argBase + k - 1, ArgAt(I, f.argBase + k));
+                        if (argc > 0)
+                        {
+                            --argc;
+                            --I.argTop;
+                        }
+                        fn = target;
+                        continue;
+                    }
+                    if (!isConstruct && fn->nativeId == kFnApply && recv.type == JsType::Function && recv.as.fn)
+                    {
+                        JsFunction* target = recv.as.fn;
+                        const JsValue newThis = argc > 0 ? ArgAt(I, f.argBase) : JsValue::Undefined();
+                        const JsValue list = argc > 1 ? ArgAt(I, f.argBase + 1) : JsValue::Undefined();
+                        I.argTop = f.argBase;
+                        argc = 0;
+                        if (list.type == JsType::Object && list.as.obj)
+                        {
+                            Result<JsObject*> arr =
+                                list.as.obj->isArray ? Result<JsObject*>{list.as.obj} : IterToArray(I, list);
+                            if (!arr)
+                            {
+                                failWith(arr.error());
+                                unwrapErr = true;
+                                break;
+                            }
+                            for (u32 k = 0; k < arr.value()->length; ++k)
+                            {
+                                Result<void> pa = PushArg(I, arr.value()->elems[k]);
+                                if (!pa)
+                                {
+                                    failWith(pa.error());
+                                    unwrapErr = true;
+                                    break;
+                                }
+                            }
+                            if (unwrapErr)
+                                break;
+                            argc = arr.value()->length;
+                        }
+                        else if (list.type != JsType::Undefined && list.type != JsType::Null)
+                        {
+                            Result<JsValue> te = ThrowTypeError(I, "CreateListFromArrayLike called on non-object");
+                            failWith(te.error());
+                            unwrapErr = true;
+                            break;
+                        }
+                        recv = newThis;
+                        fn = target;
+                        continue;
+                    }
+                    break;
+                }
+                if (unwrapErr)
+                {
+                    I.argTop = f.argBase;
+                    break;
+                }
+                if (fn->nativeId != 0)
+                {
+                    if (isConstruct && fn->nativeId == kSymbolCtor)
+                    {
+                        I.argTop = f.argBase;
+                        Result<JsValue> te = ThrowTypeError(I, "Symbol is not a constructor");
+                        failWith(te.error());
+                        break;
+                    }
+                    Result<JsValue> nr = InvokeNativeFromArgStack(I, fn, recv, f.argBase, argc);
+                    if (!nr)
+                        failWith(nr.error());
+                    else
+                        completeWith(nr.value());
+                    break;
+                }
+                // JS closure call: execute iteratively on the arena frame stack.
+                const AstNode* fnode = fn->node;
+                if (isConstruct && (fnode->kind == Ast::Arrow || fn->fnKind == kFnMethod))
+                {
+                    I.argTop = f.argBase;
+                    Result<JsValue> te = ThrowTypeError(I, "Value is not a constructor");
+                    failWith(te.error());
+                    break;
+                }
+                if (!isConstruct && (fn->fnKind == kFnClassBase || fn->fnKind == kFnClassDerived))
+                {
+                    I.argTop = f.argBase;
+                    Result<JsValue> te = ThrowTypeError(I, "Class constructor cannot be invoked without 'new'");
+                    failWith(te.error());
+                    break;
+                }
+                if (I.depth >= I.maxDepth)
+                {
+                    I.argTop = f.argBase;
+                    Result<JsValue> re = ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
+                    failWith(re.error());
+                    break;
+                }
+                if (isConstruct)
+                {
+                    JsObject* inst = NewPlainObject(I);
+                    if (!inst)
+                    {
+                        I.argTop = f.argBase;
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    if (JsObject* protoObj = FunctionPrototypeObject(I, fn))
+                        inst->proto = protoObj;
+                    recv = JsValue::Obj(inst);
+                }
+                const u32 argBase = f.argBase;
+                Result<Env*> ce2 = BindCallEnv(I, fn, argc, [&](u32 k) { return ArgAt(I, argBase + k); }, recv);
+                I.argTop = f.argBase;
+                if (!ce2)
+                {
+                    failWith(ce2.error());
+                    break;
+                }
+                Env* callEnv = ce2.value();
+                I.depth++;
+
+                // Replace Call frame in-place with JsCall boundary frame.
+                f.kind = FrameKind::JsCall;
+                f.node = fnode;
+                f.env = callEnv;
+                f.flag = isConstruct;
+                f.valA = recv;
+                f.savedFlow = I.flow;
+                I.flow = Flow::Normal;
+                f.phase = 1;
+                pushChildStmt(fnode->a, callEnv);
+                // A base class runs its instance field initializers before the
+                // constructor body (pushed on top so they execute first).
+                if (!hasErr && isConstruct && fn->fnKind == kFnClassBase && ClassHasInstanceFields(fn->cls))
+                {
+                    Result<void> fi = PushFieldInit(I, fn, recv.as.obj);
+                    if (!fi)
+                        failWith(fi.error());
+                    else
+                        hasResult = false;
                 }
             }
-            else // phase == 6: got arg value
+            else if (f.phase == 6) // got arg value
             {
                 Result<void> pa = PushArg(I, result);
                 if (!pa)
                 {
                     failWith(pa.error());
+                    break;
+                }
+                f.idx++;
+                f.phase = 5;
+                hasResult = false;
+            }
+            else // phase == 7: got a spread argument's iterable
+            {
+                Result<void> sr = SpreadIntoArgs(I, result);
+                if (!sr)
+                {
+                    failWith(sr.error());
                     break;
                 }
                 f.idx++;
@@ -2099,17 +2647,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             {
                 if (I.flow == Flow::Break)
                 {
-                    I.flow = Flow::Normal;
+                    if (JumpTargets(I, n, true))
+                    {
+                        I.flow = Flow::Normal;
+                        I.flowTarget = nullptr;
+                    }
                     completeWith(JsValue::Undefined());
                 }
-                else if (I.flow == Flow::Return)
+                else if (I.flow == Flow::Return || (I.flow == Flow::Continue && !JumpTargets(I, n, true)))
                 {
                     completeWith(JsValue::Undefined());
                 }
                 else
                 {
                     if (I.flow == Flow::Continue)
+                    {
                         I.flow = Flow::Normal;
+                        I.flowTarget = nullptr;
+                    }
                     f.phase = 0;
                     hasResult = false;
                 }
@@ -2172,17 +2727,24 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             {
                 if (I.flow == Flow::Break)
                 {
-                    I.flow = Flow::Normal;
+                    if (JumpTargets(I, n, true))
+                    {
+                        I.flow = Flow::Normal;
+                        I.flowTarget = nullptr;
+                    }
                     completeWith(JsValue::Undefined());
                 }
-                else if (I.flow == Flow::Return)
+                else if (I.flow == Flow::Return || (I.flow == Flow::Continue && !JumpTargets(I, n, true)))
                 {
                     completeWith(JsValue::Undefined());
                 }
                 else
                 {
                     if (I.flow == Flow::Continue)
+                    {
                         I.flow = Flow::Normal;
+                        I.flowTarget = nullptr;
+                    }
                     if (n->b)
                     {
                         f.phase = 5;
@@ -2241,6 +2803,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 // Try or catch completed normally (without error/throw).
                 f.valB = result;
                 f.pendingFlow = I.flow;
+                f.savedTarget = I.flowTarget;
                 f.extra = 0;
                 if (n->c)
                 {
@@ -2271,6 +2834,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 else
                 {
                     I.flow = f.pendingFlow;
+                    I.flowTarget = f.savedTarget;
                     completeWith(f.valB);
                 }
             }
@@ -2286,6 +2850,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     I.hasPendingThrow = f.flag;
                     I.pendingThrow = f.valA;
                     I.flow = f.pendingFlow;
+                    I.flowTarget = f.savedTarget;
                     if (f.pendingFlow == Flow::Return)
                         I.returnValue = f.savedReturnValue;
                     if (f.extra != 0)
@@ -2301,6 +2866,688 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 }
             }
             break;
+
+        case FrameKind::Seq:
+            if (f.phase == 0)
+                f.phase = 1;
+            if (f.idx < n->kidCount)
+                pushChildExpr(n->kids[f.idx++], env);
+            else
+                completeWith(result);
+            break;
+
+        case FrameKind::Labeled:
+            if (f.phase == 0)
+            {
+                f.phase = 1;
+                pushChildStmt(n->a, env);
+            }
+            else
+            {
+                if (I.flow == Flow::Break && JumpTargets(I, n, false))
+                {
+                    I.flow = Flow::Normal;
+                    I.flowTarget = nullptr;
+                }
+                completeWith(result);
+            }
+            break;
+
+        case FrameKind::ForOf:
+        case FrameKind::ForIn:
+        {
+            // phase 0: evaluate the source; 1: open the iterator / key list;
+            // 2: step + bind + run body; 3: body finished.
+            // Cursor: extra = kind, valA = src, idx, valB = iterator, valC = next.
+            auto loadCursor = [&](IterCursor& c)
+            {
+                c.kind = static_cast<u8>(f.extra);
+                c.src = f.valA;
+                c.idx = f.idx;
+                c.iter = f.valB;
+                c.next = f.valC;
+            };
+            auto storeCursor = [&](const IterCursor& c)
+            {
+                f.extra = c.kind;
+                f.valA = c.src;
+                f.idx = c.idx;
+                f.valB = c.iter;
+                f.valC = c.next;
+            };
+            if (f.phase == 0)
+            {
+                f.phase = 1;
+                pushChildExpr(n->a, env);
+                break;
+            }
+            if (f.phase == 1)
+            {
+                IterCursor c{};
+                if (f.kind == FrameKind::ForIn)
+                {
+                    Result<JsObject*> keys = ForInKeys(I, result);
+                    if (!keys)
+                    {
+                        failWith(keys.error());
+                        break;
+                    }
+                    c.kind = kIterArray;
+                    c.src = JsValue::Obj(keys.value());
+                }
+                else
+                {
+                    Result<void> o = IterOpen(I, result, c);
+                    if (!o)
+                    {
+                        failWith(o.error());
+                        break;
+                    }
+                }
+                storeCursor(c);
+                // `var` binds once in the enclosing scope (visible after the loop).
+                if (n->declKind == 0 && !EnvDefine(env, I.arena, n->str, n->strLen, JsValue::Undefined()))
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                f.phase = 2;
+                hasResult = false;
+                break;
+            }
+            if (f.phase == 3)
+            {
+                const bool brk = I.flow == Flow::Break;
+                const bool ret = I.flow == Flow::Return;
+                const bool cont = I.flow == Flow::Continue;
+                if (brk || ret || (cont && !JumpTargets(I, n, true)))
+                {
+                    if (brk && JumpTargets(I, n, true))
+                    {
+                        I.flow = Flow::Normal;
+                        I.flowTarget = nullptr;
+                    }
+                    if (f.extra == kIterGeneric)
+                    {
+                        // IteratorClose on an abrupt exit; keep the pending flow.
+                        const Flow keepFlow = I.flow;
+                        const AstNode* keepTarget = I.flowTarget;
+                        const JsValue keepRet = I.returnValue;
+                        IterCursor c{};
+                        loadCursor(c);
+                        Result<void> cr = IterClose(I, c);
+                        I.flow = keepFlow;
+                        I.flowTarget = keepTarget;
+                        I.returnValue = keepRet;
+                        if (!cr)
+                        {
+                            failWith(cr.error());
+                            break;
+                        }
+                    }
+                    completeWith(JsValue::Undefined());
+                    break;
+                }
+                if (cont)
+                {
+                    I.flow = Flow::Normal;
+                    I.flowTarget = nullptr;
+                }
+                f.phase = 2;
+            }
+            // phase 2: next value
+            if (!I.Tick())
+            {
+                failWith(ErrorCode::Timeout);
+                break;
+            }
+            IterCursor c{};
+            loadCursor(c);
+            JsValue v{};
+            Result<bool> st = IterStep(I, c, v);
+            if (!st)
+            {
+                failWith(st.error());
+                break;
+            }
+            storeCursor(c);
+            if (!st.value())
+            {
+                completeWith(JsValue::Undefined());
+                break;
+            }
+            Env* iterEnv = env;
+            if (n->declKind == 1 || n->declKind == 2)
+            {
+                // Fresh binding per iteration (closures capture this pass's value).
+                iterEnv = EnvNew(I.arena, env);
+                if (!iterEnv || !EnvDefine(iterEnv, I.arena, n->str, n->strLen, v))
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+            }
+            else if (!EnvAssign(env, n->str, n->strLen, v) && !EnvDefine(I.global, I.arena, n->str, n->strLen, v))
+            {
+                failWith(ErrorCode::OutOfMemory);
+                break;
+            }
+            f.phase = 3;
+            pushChildStmt(n->d, iterEnv);
+            break;
+        }
+
+        case FrameKind::Delete:
+        {
+            const AstNode* t = n->a;
+            if (f.phase == 0)
+            {
+                if (t && (t->kind == Ast::Member || t->kind == Ast::Index))
+                {
+                    f.phase = 1;
+                    pushChildExpr(t->a, env);
+                }
+                else
+                {
+                    f.phase = 3; // `delete x` / `delete 1`: evaluate, yield true
+                    pushChildExpr(t && t->kind == Ast::Ident ? nullptr : t, env);
+                }
+                break;
+            }
+            if (f.phase == 1)
+            {
+                f.valA = result;
+                if (t->kind == Ast::Index)
+                {
+                    f.phase = 2;
+                    pushChildExpr(t->b, env);
+                    break;
+                }
+                JsString* ks = MakeString(I.arena, t->str, t->strLen);
+                if (!ks)
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                result = JsValue::Str(ks);
+                f.phase = 2;
+            }
+            if (f.phase == 2)
+            {
+                const JsValue o = f.valA;
+                if (o.type == JsType::Null || o.type == JsType::Undefined)
+                {
+                    Result<JsValue> te = ThrowTypeError(I, "Cannot convert undefined or null to object");
+                    failWith(te.error());
+                    break;
+                }
+                JsObject* obj = o.type == JsType::Object
+                                    ? o.as.obj
+                                    : (o.type == JsType::Function ? FunctionProps(I, o.as.fn) : nullptr);
+                bool ok = true;
+                if (obj)
+                {
+                    Result<JsValue> pk = ToPropertyKeyValue(I, result);
+                    if (!pk)
+                    {
+                        failWith(pk.error());
+                        break;
+                    }
+                    const JsValue key = pk.value();
+                    if (key.type == JsType::Symbol)
+                    {
+                        Prop* pr = ObjFindOwnSym(obj, key.as.sym->id);
+                        if (pr && (pr->attrs & kPropNonConfig))
+                            ok = false;
+                        else if (pr)
+                            pr->used = false;
+                    }
+                    else
+                    {
+                        const JsString* ks = key.as.str;
+                        u32 idx = 0;
+                        if (obj->isArray && IsNameEq(ks->data, ks->len, "length"))
+                            ok = false;
+                        else if (obj->isArray && ParseCanonicalArrayIndex(ks->data, ks->len, idx))
+                        {
+                            if (idx < obj->length)
+                                obj->elems[idx] = JsValue::Undefined(); // holes read as undefined
+                        }
+                        else
+                        {
+                            Prop* pr = ObjFindOwn(obj, ks->data, ks->len);
+                            if (pr && (pr->attrs & kPropNonConfig))
+                                ok = false;
+                            else if (pr)
+                                ObjDeleteOwn(obj, ks->data, ks->len);
+                        }
+                    }
+                }
+                completeWith(JsValue::Bool(ok));
+                break;
+            }
+            completeWith(JsValue::Bool(true)); // phase 3
+            break;
+        }
+
+        case FrameKind::Class:
+        {
+            // valB = parent ctor value, valC = parent prototype (Obj / Null),
+            // flag = has heritage; obj = C.prototype; valA = C; env2 = class
+            // scope (instance members), env3 = static scope.
+            if (f.phase == 0)
+            {
+                if (n->a)
+                {
+                    f.phase = 1;
+                    pushChildExpr(n->a, env);
+                    break;
+                }
+                f.flag = false;
+                f.valB = JsValue::Undefined();
+                f.valC = JsValue::Null();
+                f.phase = 2;
+            }
+            else if (f.phase == 1)
+            {
+                f.flag = true;
+                f.valB = result;
+                if (result.type == JsType::Null)
+                    f.valC = JsValue::Null();
+                else if (result.type == JsType::Function && result.as.fn && result.as.fn->fnKind != kFnMethod &&
+                         !(result.as.fn->node && result.as.fn->node->kind == Ast::Arrow))
+                {
+                    Result<JsValue> pp = GetMember(I, result, "prototype", 9);
+                    if (!pp)
+                    {
+                        failWith(pp.error());
+                        break;
+                    }
+                    if (pp.value().type != JsType::Object && pp.value().type != JsType::Null)
+                    {
+                        Result<JsValue> te = ThrowTypeError(I, "Class extends value does not have valid prototype");
+                        failWith(te.error());
+                        break;
+                    }
+                    f.valC = pp.value();
+                }
+                else
+                {
+                    Result<JsValue> te = ThrowTypeError(I, "Class extends value is not a constructor or null");
+                    failWith(te.error());
+                    break;
+                }
+                f.phase = 2;
+            }
+            if (f.phase == 2)
+            {
+                JsObject* proto = NewPlainObject(I);
+                Env* ce2 = EnvNew(I.arena, env);
+                Env* se = ce2 ? EnvNew(I.arena, ce2) : nullptr;
+                JsFunction* C = MakeClosure(I, n->b, ce2);
+                JsObject* cprops = C ? FunctionProps(I, C) : nullptr;
+                if (!proto || !se || !cprops)
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                if (f.flag)
+                {
+                    if (f.valC.type == JsType::Null)
+                    {
+                        proto->proto = nullptr;
+                        proto->nullProto = true;
+                    }
+                    else
+                        proto->proto = f.valC.as.obj;
+                    if (f.valB.type == JsType::Function)
+                    {
+                        cprops->proto = FunctionProps(I, f.valB.as.fn);
+                        // Object.getPrototypeOf(Derived) === Base (hidden key).
+                        if (!ObjDefine(cprops, I.arena, "%parent", 7, f.valB, kPropNonEnum))
+                        {
+                            failWith(ErrorCode::OutOfMemory);
+                            break;
+                        }
+                    }
+                }
+                C->fnKind = f.flag ? kFnClassDerived : kFnClassBase;
+                C->cls = n;
+                C->name = n->str;
+                const JsValue cv = JsValue::Fn(C);
+                bool ok = ObjDefine(cprops, I.arena, "prototype", 9, JsValue::Obj(proto),
+                                    kPropNonEnum | kPropReadOnly | kPropNonConfig) &&
+                          ObjDefine(proto, I.arena, "constructor", 11, cv, kPropNonEnum) &&
+                          EnvDefine(ce2, I.arena, "%sp", 3, f.flag ? f.valC : JsValue::Obj(I.objectProto)) &&
+                          EnvDefine(ce2, I.arena, "%sc", 3, f.flag ? f.valB : JsValue::Undefined()) &&
+                          EnvDefine(ce2, I.arena, "%cls", 4, cv) &&
+                          EnvDefine(se, I.arena, "%sp", 3, f.flag ? f.valB : JsValue::Undefined());
+                if (ok && n->str)
+                    ok = EnvDefine(ce2, I.arena, n->str, n->strLen, cv);
+                if (!ok)
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                f.obj = proto;
+                f.valA = cv;
+                f.env2 = ce2;
+                f.env3 = se;
+                f.idx = 0;
+                f.phase = 3;
+                hasResult = false;
+                break;
+            }
+            if (f.phase == 4)
+            {
+                Result<JsValue> pk = NormalizePropertyKey(I, result);
+                if (!pk)
+                {
+                    failWith(pk.error());
+                    break;
+                }
+                f.valB = pk.value();
+                f.phase = 5;
+            }
+            else if (f.phase == 6)
+            {
+                Result<void> dr = DefineByKey(I, FunctionProps(I, f.valA.as.fn), f.valB, result, 0);
+                if (!dr)
+                {
+                    failWith(dr.error());
+                    break;
+                }
+                f.idx++;
+                f.phase = 3;
+            }
+            if (f.phase == 5)
+            {
+                const AstNode* m = n->kids[f.idx];
+                JsObject* target = m->boolVal ? FunctionProps(I, f.valA.as.fn) : f.obj;
+                Env* menv = m->boolVal ? f.env3 : f.env2;
+                if (m->declKind == 3) // static field: evaluate with this = C
+                {
+                    Env* sf = EnvNew(I.arena, f.env3);
+                    if (!sf || !EnvDefine(sf, I.arena, "this", 4, f.valA))
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                    f.phase = 6;
+                    pushChildExpr(m->b, sf);
+                    break;
+                }
+                JsFunction* mf = MakeClosure(I, m->b, menv);
+                if (!mf)
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                Result<void> dr = (m->declKind == 0)
+                                      ? DefineByKey(I, target, f.valB, JsValue::Fn(mf), kPropNonEnum)
+                                      : DefineAccessorByKey(I, target, f.valB, m->declKind == 1 ? mf : nullptr,
+                                                            m->declKind == 2 ? mf : nullptr, kPropNonEnum);
+                if (!dr)
+                {
+                    failWith(dr.error());
+                    break;
+                }
+                f.idx++;
+                f.phase = 3;
+            }
+            // phase 3: next member
+            while (f.phase == 3 && f.idx < n->kidCount && n->kids[f.idx]->declKind == 3 && !n->kids[f.idx]->boolVal)
+                f.idx++; // instance fields run at construction
+            if (f.idx >= n->kidCount)
+            {
+                if (n->boolVal && !EnvDefine(env, I.arena, n->str, n->strLen, f.valA))
+                {
+                    failWith(ErrorCode::OutOfMemory);
+                    break;
+                }
+                completeWith(f.valA);
+                break;
+            }
+            const AstNode* m = n->kids[f.idx];
+            if (m->a)
+            {
+                f.phase = 4;
+                pushChildExpr(m->a, f.env2);
+                break;
+            }
+            JsString* ks = MakeString(I.arena, m->str ? m->str : "", m->strLen);
+            if (!ks)
+            {
+                failWith(ErrorCode::OutOfMemory);
+                break;
+            }
+            f.valB = JsValue::Str(ks);
+            f.phase = 5;
+            hasResult = false;
+            break;
+        }
+
+        case FrameKind::FieldInit:
+        {
+            // obj = instance; idx = member cursor; valA = computed key.
+            if (f.phase == 1)
+            {
+                Result<JsValue> pk = NormalizePropertyKey(I, result);
+                if (!pk)
+                {
+                    failWith(pk.error());
+                    break;
+                }
+                f.valA = pk.value();
+                f.phase = 2;
+                pushChildExpr(n->kids[f.idx]->b, env);
+                break;
+            }
+            if (f.phase == 2)
+            {
+                Result<void> dr = DefineByKey(I, f.obj, f.valA, result, 0);
+                if (!dr)
+                {
+                    failWith(dr.error());
+                    break;
+                }
+                f.idx++;
+            }
+            while (f.idx < n->kidCount && !(n->kids[f.idx]->declKind == 3 && !n->kids[f.idx]->boolVal))
+                f.idx++;
+            if (f.idx >= n->kidCount)
+            {
+                completeWith(JsValue::Undefined());
+                break;
+            }
+            const AstNode* m = n->kids[f.idx];
+            if (m->a)
+            {
+                f.phase = 1;
+                pushChildExpr(m->a, env);
+                break;
+            }
+            JsString* ks = MakeString(I.arena, m->str ? m->str : "", m->strLen);
+            if (!ks)
+            {
+                failWith(ErrorCode::OutOfMemory);
+                break;
+            }
+            f.valA = JsValue::Str(ks);
+            f.phase = 2;
+            pushChildExpr(m->b, env);
+            break;
+        }
+
+        case FrameKind::SuperCall:
+        {
+            // valA = this, valB = parent ctor; phases 5/6/7 = argument
+            // evaluation (as Call); 9 = parent returned; 10 = fields pushed.
+            if (f.phase == 0)
+            {
+                f.valB = JsValue::Undefined();
+                f.valA = JsValue::Undefined();
+                if (!EnvGet(env, "%sc", 3, f.valB) || f.valB.type == JsType::Undefined)
+                {
+                    Result<JsValue> se = ThrowError(I, "SyntaxError", "'super' keyword unexpected here");
+                    failWith(se.error());
+                    break;
+                }
+                EnvGet(env, "this", 4, f.valA);
+                f.phase = 5;
+                f.idx = 0;
+                f.argBase = I.argTop;
+                hasResult = false;
+                break;
+            }
+            if (f.phase == 6 || f.phase == 7)
+            {
+                Result<void> pr = f.phase == 6 ? PushArg(I, result) : SpreadIntoArgs(I, result);
+                if (!pr)
+                {
+                    failWith(pr.error());
+                    break;
+                }
+                f.idx++;
+                f.phase = 5;
+            }
+            if (f.phase == 5)
+            {
+                if (f.idx < n->kidCount)
+                {
+                    const AstNode* arg = n->kids[f.idx];
+                    if (arg && arg->kind == Ast::Spread)
+                    {
+                        f.phase = 7;
+                        pushChildExpr(arg->a, env);
+                    }
+                    else
+                    {
+                        f.phase = 6;
+                        pushChildExpr(arg, env);
+                    }
+                    break;
+                }
+                const u32 argc = I.argTop - f.argBase;
+                if (f.valB.type != JsType::Function || !f.valB.as.fn)
+                {
+                    I.argTop = f.argBase;
+                    Result<JsValue> te = ThrowTypeError(I, "Super constructor is not a constructor");
+                    failWith(te.error());
+                    break;
+                }
+                JsFunction* pfn = f.valB.as.fn;
+                if (pfn->nativeId != 0)
+                {
+                    Result<JsValue> nr = InvokeNativeFromArgStack(I, pfn, f.valA, f.argBase, argc);
+                    if (!nr)
+                    {
+                        failWith(nr.error());
+                        break;
+                    }
+                    result = nr.value();
+                    f.phase = 9;
+                }
+                else
+                {
+                    if (pfn->fnKind == kFnMethod || (pfn->node && pfn->node->kind == Ast::Arrow))
+                    {
+                        I.argTop = f.argBase;
+                        Result<JsValue> te = ThrowTypeError(I, "Super constructor is not a constructor");
+                        failWith(te.error());
+                        break;
+                    }
+                    if (I.depth >= I.maxDepth)
+                    {
+                        I.argTop = f.argBase;
+                        Result<JsValue> re =
+                            ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
+                        failWith(re.error());
+                        break;
+                    }
+                    const u32 argBase = f.argBase;
+                    Result<Env*> ce2 = BindCallEnv(I, pfn, argc, [&](u32 k) { return ArgAt(I, argBase + k); }, f.valA);
+                    I.argTop = f.argBase;
+                    if (!ce2)
+                    {
+                        failWith(ce2.error());
+                        break;
+                    }
+                    const JsValue inst = f.valA;
+                    f.phase = 9;
+                    Result<EvalFrame*> jf = AllocFrame(I);
+                    if (!jf)
+                    {
+                        failWith(jf.error());
+                        break;
+                    }
+                    EvalFrame* cf = jf.value();
+                    cf->kind = FrameKind::JsCall;
+                    cf->node = pfn->node;
+                    cf->env = ce2.value();
+                    cf->flag = false;
+                    cf->valA = inst;
+                    cf->savedFlow = I.flow;
+                    cf->phase = 1;
+                    I.flow = Flow::Normal;
+                    I.depth++;
+                    pushChildStmt(pfn->node->a, ce2.value());
+                    if (!hasErr && pfn->fnKind == kFnClassBase && ClassHasInstanceFields(pfn->cls) &&
+                        inst.type == JsType::Object)
+                    {
+                        Result<void> fi = PushFieldInit(I, pfn, inst.as.obj);
+                        if (!fi)
+                            failWith(fi.error());
+                        else
+                            hasResult = false;
+                    }
+                    break;
+                }
+            }
+            if (f.phase == 9)
+            {
+                // A parent that returned a different object (e.g. a native
+                // Error constructor): adopt its own properties onto `this`.
+                if (result.type == JsType::Object && result.as.obj && f.valA.type == JsType::Object &&
+                    result.as.obj != f.valA.as.obj)
+                {
+                    JsObject* src = result.as.obj;
+                    JsObject* dst = f.valA.as.obj;
+                    bool oom = false;
+                    for (PropChunk* c = src->head; c && !oom; c = c->next)
+                        for (u32 i = 0; i < PropChunk::kSlots && !oom; ++i)
+                        {
+                            const Prop& pr = c->slots[i];
+                            if (!pr.used || (pr.attrs & kPropAccessor))
+                                continue;
+                            oom = pr.symId ? !ObjSetSym(dst, I.arena, pr.symId, pr.value)
+                                           : !ObjSet(dst, I.arena, pr.key, pr.keyLen, pr.value);
+                        }
+                    if (oom)
+                    {
+                        failWith(ErrorCode::OutOfMemory);
+                        break;
+                    }
+                }
+                // Now the derived class's own instance fields.
+                JsValue cls = JsValue::Undefined();
+                EnvGet(env, "%cls", 4, cls);
+                f.phase = 10;
+                if (cls.type == JsType::Function && f.valA.type == JsType::Object)
+                {
+                    Result<void> fi = PushFieldInit(I, cls.as.fn, f.valA.as.obj);
+                    if (!fi)
+                    {
+                        failWith(fi.error());
+                        break;
+                    }
+                }
+                hasResult = false;
+                break;
+            }
+            completeWith(f.valA); // phase 10
+            break;
+        }
         }
     }
 }
@@ -2319,6 +3566,23 @@ bool NativeStackLow()
 Result<JsValue> GetMember(Interp& I, const JsValue& obj, const char* key, u32 keyLen)
 {
     return GetMemberImpl(I, obj, key, keyLen);
+}
+
+Result<JsValue> SetMember(Interp& I, const JsValue& obj, const char* key, u32 keyLen, const JsValue& v)
+{
+    // Canonical array indices go through the dense element path.
+    u32 idx = 0;
+    if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->isArray && ParseCanonicalArrayIndex(key, keyLen, idx))
+        return WriteIndex(I, obj, JsValue::Int(static_cast<i64>(idx)), v);
+    return WriteMember(I, obj, key, keyLen, v);
+}
+
+Result<JsValue> ToPropertyKeyValue(Interp& I, const JsValue& v)
+{
+    if (v.type == JsType::Symbol)
+        return v;
+    JS_TRY_ASSIGN(JsString * k, ToJsStringResult(I, v));
+    return JsValue::Str(k);
 }
 
 // ----------------------- public eval entry points -----------------------
@@ -2384,24 +3648,11 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
 
     if (I.depth >= I.maxDepth)
         return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
-
-    Env* callEnv = EnvNew(I.arena, fn->closure);
-    if (!callEnv)
-        return Err{ErrorCode::OutOfMemory};
+    if (fn->fnKind == kFnClassBase || fn->fnKind == kFnClassDerived)
+        return ThrowTypeError(I, "Class constructor cannot be invoked without 'new'");
 
     const AstNode* node = fn->node;
-    for (u32 i = 0; i < node->kidCount; ++i)
-    {
-        const AstNode* p = node->kids[i];
-        JsValue v = (i < argc) ? args[i] : JsValue::Undefined();
-        if (!EnvDefine(callEnv, I.arena, p->str, p->strLen, v))
-            return Err{ErrorCode::OutOfMemory};
-    }
-    if (node->kind == Ast::Function && thisVal.type != JsType::Undefined)
-    {
-        if (!EnvDefine(callEnv, I.arena, "this", 4, thisVal))
-            return Err{ErrorCode::OutOfMemory};
-    }
+    JS_TRY_ASSIGN(Env * callEnv, BindCallEnv(I, fn, argc, [&](u32 k) { return args[k]; }, thisVal));
 
     const u32 entryBase = I.frameTop;
     JS_TRY_ASSIGN(EvalFrame * cf, AllocFrame(I));

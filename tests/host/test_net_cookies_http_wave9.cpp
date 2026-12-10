@@ -192,6 +192,11 @@ FramebufferInfo FramebufferGet()
     info.bpp = 32;
     return info;
 }
+
+FramebufferColorLayout FramebufferGetColorLayout()
+{
+    return FramebufferDefaultBgrxLayout();
+}
 } // namespace duetos::drivers::video
 
 namespace duetos::drivers::input

@@ -1,6 +1,7 @@
 #include "net/wireless/test/loopback_driver.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "net/wireless/mlme.h"
 #include "net/wireless/wifi_diag.h"
 #include "util/compiler.h"
@@ -273,7 +274,11 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     if (!ir.has_value())
         return ::duetos::core::Err{ir.error()};
 
-    WirelessDevice proto{};
+    // ~11 KiB (32 scan results with their raw RSN element copies): keep it off
+    // the stack. Boot-time, single-threaded caller.
+    static WirelessDevice proto;
+    static_assert(__is_trivially_copyable(WirelessDevice), "WirelessDevice is zeroed bytewise");
+    duetos::crypto::VolatileZero(&proto, sizeof(proto));
     const char* nm = "wlan-loop";
     for (u32 i = 0; nm[i] != '\0' && i < sizeof(proto.name) - 1; ++i)
         proto.name[i] = nm[i];

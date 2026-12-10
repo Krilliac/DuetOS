@@ -1,0 +1,116 @@
+#pragma once
+
+#include "util/types.h"
+
+/*
+ * DuetOS - minimal flattened-device-tree (DTB v17) reader for the aarch64
+ * bring-up tier.
+ *
+ * Extracts exactly what early boot needs from QEMU `virt` (and any
+ * firmware producing a standard DTB): RAM ranges (/memory), reserved
+ * ranges (/memreserve/ + /reserved-memory children), the PL011 console,
+ * the GIC (v2 or v3) register frames, the generic-timer PPIs, the PSCI
+ * conduit, the CPU list (/cpus), the virtio-mmio transports, the generic
+ * PCIe host bridge ("pci-host-ecam-generic": ECAM window, bus range and
+ * the 32-bit MMIO window from `ranges`) and /chosen/bootargs.
+ *
+ * Ownership: the parser reads the blob in place through the direct map
+ * and copies results into a caller-owned PlatformInfo (no allocation, no
+ * pointers into the blob are retained). Not thread-safe; boot CPU only.
+ * Every read is bounds-checked against the header's totalsize - a
+ * malformed blob yields `false`, never an out-of-range access.
+ */
+
+namespace duetos::arch::aarch64::hw
+{
+
+struct PhysRange
+{
+    u64 base;
+    u64 size;
+};
+
+enum class GicVersion : u8
+{
+    kNone = 0,
+    kV2 = 2,
+    kV3 = 3,
+};
+
+struct VirtioMmioSlot
+{
+    u64 pa;
+    u64 size;
+    u32 intid; // GIC INTID (SPI + 32)
+    bool edge; // interrupt flags: edge (1/2) vs level (4/8)
+};
+
+struct PlatformInfo
+{
+    static constexpr u32 kMaxMem = 8;
+    static constexpr u32 kMaxReserved = 16;
+    static constexpr u32 kMaxCpus = 8;
+    static constexpr u32 kMaxVirtio = 32;
+
+    u64 dtb_pa = 0;
+    u32 dtb_size = 0;
+
+    PhysRange mem[kMaxMem]{};
+    u32 mem_count = 0;
+    PhysRange reserved[kMaxReserved]{};
+    u32 reserved_count = 0;
+    bool reserved_overflow = false;
+
+    u64 uart_pa = 0;
+    bool uart_found = false;
+
+    GicVersion gic_version = GicVersion::kNone;
+    u64 gicd_pa = 0;
+    u64 gicd_size = 0;
+    u64 gic_cpu_pa = 0; // GICv2: GICC frame. GICv3: first GICR frame.
+    u64 gic_cpu_size = 0;
+
+    bool timer_found = false;
+    u32 timer_phys_intid = 30; // EL1 non-secure physical timer (PPI 14)
+    u32 timer_virt_intid = 27; // EL1 virtual timer (PPI 11)
+
+    bool psci_found = false;
+    bool psci_use_hvc = true;
+
+    // /cpus/cpu@N (device_type "cpu"): MPIDR affinity from `reg`, in DTB
+    // order. psci_cpu_on: every listed CPU uses enable-method "psci".
+    u64 cpu_mpidr[kMaxCpus]{};
+    u32 cpu_count = 0;
+    bool cpu_overflow = false;
+    bool cpus_all_psci = true;
+
+    // virtio,mmio transports (QEMU virt: 32 slots, most of them empty).
+    VirtioMmioSlot virtio[kMaxVirtio]{};
+    u32 virtio_count = 0;
+
+    // pci-host-ecam-generic (first one): ECAM config window, bus range,
+    // and the first 32-bit memory window of `ranges` (CPU PA and PCI bus
+    // address; equal on QEMU virt).
+    bool pci_found = false;
+    u64 pci_ecam_pa = 0;
+    u64 pci_ecam_size = 0;
+    u32 pci_bus_start = 0;
+    u32 pci_bus_end = 0;
+    u64 pci_mmio32_pa = 0;
+    u64 pci_mmio32_bus = 0;
+    u64 pci_mmio32_size = 0;
+
+    char bootargs[128]{}; // /chosen/bootargs (NUL-terminated, truncated)
+
+    char model[64]{};
+};
+
+/// True if `dtb_pa` (reached via the direct map) carries the FDT magic and
+/// a plausible header. Does not walk the structure block.
+bool FdtProbe(u64 dtb_pa);
+
+/// Parse the blob at `dtb_pa` into `out`. Returns false on a malformed
+/// blob or when no /memory range was found.
+bool FdtParse(u64 dtb_pa, PlatformInfo* out);
+
+} // namespace duetos::arch::aarch64::hw

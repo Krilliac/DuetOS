@@ -242,6 +242,18 @@ struct BlockSlotTable
         return true;
     }
 
+    /// Runtime capacity change of a live slot (virtio-blk config-change
+    /// interrupt, NVMe namespace resize, ...). Rejects dead/out-of-range
+    /// handles and a zero count. The generation is NOT bumped: the slot
+    /// still names the same device, only its addressable range moved.
+    constexpr bool UpdateCapacity(u32 handle, u64 new_sector_count)
+    {
+        if (!IsAlive(handle) || new_sector_count == 0u)
+            return false;
+        entries[handle].desc.sector_count = new_sector_count;
+        return true;
+    }
+
     constexpr u32 Reattach(u32 prev_handle, const BlockDesc& desc)
     {
         if (!ValidDesc(desc))
@@ -263,6 +275,14 @@ struct BlockSlotTable
 const char* BlockDeviceName(u32 handle);
 u32 BlockDeviceSectorSize(u32 handle);
 u64 BlockDeviceSectorCount(u32 handle);
+/// Update a live device's addressable sector count after the backend
+/// observed a runtime resize. Every later Read/Write/Discard bounds-checks
+/// against the new value (a shrink makes I/O past the new end fail with -1;
+/// partition views keep their own range and fail through the parent's
+/// check). Returns false for a dead handle or `new_sector_count == 0`.
+/// IRQ-safe (takes only the IRQ-saving registry spinlock, never logs), so
+/// a driver may call it straight from its config-change ISR.
+bool BlockDeviceUpdateCapacity(u32 handle, u64 new_sector_count);
 bool BlockDeviceIsWritable(u32 handle);
 
 /// True when `handle` is volatile RAM-backed (ramdisk, RAM-backed partition,

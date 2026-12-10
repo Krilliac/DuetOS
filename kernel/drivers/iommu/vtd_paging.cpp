@@ -605,7 +605,7 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
 ::duetos::core::Result<u16> VtdAssignDeviceDomainWithOps(const PageTableMemOps& ops, VtdPagingState& state,
                                                          VtdDeviceDomain* domains, u32 max_domains, u16 segment, u8 bus,
                                                          u8 dev, u8 func, const UnityRange* all_unity,
-                                                         u32 all_unity_count)
+                                                         u32 all_unity_count, VtdContextChange* change_out)
 {
     if (!OpsValid(ops) || state.root_table_phys == 0ULL || domains == nullptr || max_domains == 0u)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -621,7 +621,11 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         if (domains[i].active)
         {
             if (domains[i].segment == segment && domains[i].bdf == bdf)
+            {
+                if (change_out != nullptr)
+                    *change_out = domains[i].attach_change;
                 return domains[i].domain_id;
+            }
         }
         else if (free_slot == max_domains)
         {
@@ -669,6 +673,7 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
     auto* root = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
     const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
     u64 bus_ctx_phys = rte_lo & kPhysAddrMask;
+    bool root_entry_changed = false;
     if ((rte_lo & kRteLowPresent) == 0ULL || bus_ctx_phys == state.context_table_phys)
     {
         const u64 new_ctx_phys = ops.alloc_frame(ops.ctx);
@@ -686,13 +691,33 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         root[static_cast<u32>(bus) * 2u + 0u] = kRteLowPresent | (new_ctx_phys & kPhysAddrMask);
         root[static_cast<u32>(bus) * 2u + 1u] = 0ULL;
         bus_ctx_phys = new_ctx_phys;
+        root_entry_changed = true;
     }
 
     const u16 dom_id = static_cast<u16>(kFirstIsolatedDomainId + free_slot);
     const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
     auto* bus_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, bus_ctx_phys));
-    bus_ctx[ctx_idx * 2u + 0u] = kCteLowPresent | kCteLowTtUntranslatedSlpt | (iso_root_phys & kPhysAddrMask);
+
+    // Record the outgoing entry: the context cache tags it with the OLD DID,
+    // so only a device-selective flush on that DID (or a global one) drops it.
+    const u64 old_cte_lo = bus_ctx[ctx_idx * 2u + 0u];
+    const u64 old_cte_hi = bus_ctx[ctx_idx * 2u + 1u];
+    VtdContextChange change{};
+    change.source_id = bdf;
+    change.old_present = (old_cte_lo & kCteLowPresent) != 0ULL;
+    change.old_domain_id = static_cast<u16>((old_cte_hi >> kCteHighDomainShift) & 0xFFFFULL);
+    change.new_domain_id = dom_id;
+    change.root_entry_changed = root_entry_changed;
+
+    // Present -> present with a new SSPTPTR and DID: two 8-byte stores could
+    // expose (new root, old DID) to a concurrent hardware fetch and tag the
+    // isolated tables' translations with the shared DID. Go through
+    // not-present instead (Sec. 6.2.2.1 requires each intermediate state to be
+    // self-consistent). Volatile stores keep program order; x86 TSO keeps it
+    // for the coherent hardware walker.
+    bus_ctx[ctx_idx * 2u + 0u] = 0ULL;
     bus_ctx[ctx_idx * 2u + 1u] = AgawCteField(state.agaw_levels) | (static_cast<u64>(dom_id) << kCteHighDomainShift);
+    bus_ctx[ctx_idx * 2u + 0u] = kCteLowPresent | kCteLowTtUntranslatedSlpt | (iso_root_phys & kPhysAddrMask);
 
     VtdDeviceDomain& slot = domains[free_slot];
     slot = VtdDeviceDomain{};
@@ -706,6 +731,9 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
     for (u32 i = 0u; i < dev_unity_count; ++i)
         slot.unity_regions[i] = dev_unity[i];
     slot.mapped_page_count = 0u;
+    slot.attach_change = change;
+    if (change_out != nullptr)
+        *change_out = change;
 
     return dom_id;
 }
@@ -1002,18 +1030,25 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
         return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
 
     ::duetos::core::Result<u16> assign_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    VtdContextChange change{};
     {
         sync::SpinLockGuard guard(g_vtd_paging_lock);
         assign_r = VtdAssignDeviceDomainWithOps(pool.Ops(), g_state, g_domains, kMaxIsolatedDomains, segment, bus, dev,
-                                                func, raw_unity, raw_unity_count);
+                                                func, raw_unity, raw_unity_count, &change);
     }
 
     pool.ReleaseUnused();
     if (!assign_r.has_value())
         return assign_r;
 
-    // Flush context cache + IOTLB AFTER releasing the spinlock.
-    VtdFlushAllIommusDomain(assign_r.value(), /*inv_context=*/true);
+    // Flush AFTER releasing the spinlock (queued when QI is live): the old
+    // entry is cached under its OLD DID, so the flush is device-selective on
+    // that DID (or global after a root split / under CM), plus the new DID.
+    // A failed flush fails the call; the backend domain is kept and a retry
+    // (idempotent per BDF, same recorded change) re-issues the flush.
+    auto flush_r = VtdFlushContextChangeAllIommus(change);
+    if (!flush_r.has_value())
+        return ::duetos::core::Err{flush_r.error()};
     return assign_r.value();
 #else
     (void)bus;
@@ -1062,7 +1097,11 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
     pool.ReleaseUnused();
     // Flush IOTLB on both success and mid-loop rolled-back failure so no stale entries persist.
     if (attempted && dom_id != 0u)
-        VtdFlushAllIommusDomain(dom_id, /*inv_context=*/false);
+    {
+        auto flush_r = VtdFlushAllIommusDomain(dom_id, /*inv_context=*/false);
+        if (map_r.has_value() && !flush_r.has_value())
+            return flush_r;
+    }
     return map_r;
 #else
     (void)bus;
@@ -1107,8 +1146,9 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
 
     if (!unmap_r.has_value())
         return unmap_r;
-    VtdFlushAllIommusDomain(dom_id, /*inv_context=*/false);
-    return {};
+    // A failed IOTLB flush means the device may still reach the unmapped
+    // pages: report it so the caller keeps the buffers alive.
+    return VtdFlushAllIommusDomain(dom_id, /*inv_context=*/false);
 #else
     (void)bus;
     (void)dev;
@@ -1190,7 +1230,11 @@ const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id)
 
     pool.ReleaseUnused();
     if (attempted)
-        VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
+    {
+        auto flush_r = VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
+        if (map_r.has_value() && !flush_r.has_value())
+            return flush_r;
+    }
     return map_r;
 #else
     (void)domain_id;
@@ -1231,8 +1275,7 @@ const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id)
 
     if (!unmap_r.has_value())
         return unmap_r;
-    VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
-    return {};
+    return VtdFlushAllIommusDomain(domain_id, /*inv_context=*/false);
 #else
     (void)domain_id;
     (void)iova;
@@ -1260,8 +1303,15 @@ const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id)
     if (!destroy_r.has_value())
         return destroy_r;
 
-    // Flush hardware context cache + IOTLB BEFORE freeing detached page-table frames.
-    VtdFlushAllIommusDomain(domain_id, /*inv_context=*/true);
+    // Flush hardware context cache + IOTLB BEFORE freeing detached page-table
+    // frames. If the flush fails the hardware may still walk the detached
+    // tree: quarantine (deliberately leak) it and report the error.
+    auto flush_r = VtdFlushAllIommusDomain(domain_id, /*inv_context=*/true);
+    if (!flush_r.has_value())
+    {
+        arch::SerialWrite("[vtd] destroy domain flush FAILED -- quarantining detached SLPT\n");
+        return flush_r;
+    }
     if (detached_root != 0ULL)
         VtdFreeSlptTreeWithOps(KernelMemOps(), detached_root, detached_agaw);
     return {};

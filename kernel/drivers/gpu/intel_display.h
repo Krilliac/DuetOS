@@ -1107,6 +1107,17 @@ u32 GmbusReadEdid(const GpuInfo& g, u32 pin, u8* buf, u32 len);
 // Strictly gated on live Intel BAR0 + verified generation. Returns bytes read.
 u32 DpAuxReadEdid(const GpuInfo& g, u32 ddi_port, u8* buf, u32 len);
 
+// Native AUX DPCD read of `len` (1..16) bytes at `dpcd_addr` (20-bit) on DDI
+// port `ddi_port` (0..4). True iff the sink ACKed and returned exactly `len`
+// bytes. Same gate as DpAuxReadEdid (live Intel BAR0 + verified generation);
+// retries AUX DEFER. Process context (bounded MMIO polling).
+bool DpAuxNativeReadDpcd(const GpuInfo& g, u32 ddi_port, u32 dpcd_addr, u8* buf, u32 len);
+
+// Native AUX DPCD write of `len` (1..16) bytes. True iff the sink ACKed.
+// Same gate and context as DpAuxNativeReadDpcd; callers that must honour
+// intel_safe check IntelSafeModeEnabled() themselves.
+bool DpAuxNativeWriteDpcd(const GpuInfo& g, u32 ddi_port, u32 dpcd_addr, const u8* buf, u32 len);
+
 // Gated probe: walk common PCH GMBUS DDC pins and DP-AUX DDI-A..E ports,
 // read 128 EDID bytes from each, and log valid EDID hits. Real-HW only.
 void IntelDisplayProbe(const GpuInfo& g);

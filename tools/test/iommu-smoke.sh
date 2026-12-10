@@ -24,7 +24,11 @@
 #                     sidecar ISO passing `iommu=intremap` on the Multiboot2
 #                     cmdline (matching tools/qemu/run.sh's DUETOS_EXTRA_CMDLINE
 #                     pattern), and verifies the live `[vtd] intremap enabled`
-#                     + `[iommu] intremap active` sentinels.
+#                     + `[iommu] intremap active` sentinels (intel), or the
+#                     `[amdvi] intremap ioapic id=` + `[amdvi] intremap
+#                     active` + `[iommu] intremap active vendor=amd` sentinels
+#                     (amd: `amd-iommu,intremap=on`; the IOAPIC is remapped
+#                     through its IVRS special-device DeviceID).
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -35,6 +39,13 @@
 #   - With IOMMU_INTREMAP=1 (or IOMMU_VENDOR=intel-intremap): live VT-d IRTA /
 #     SIRTP / QI / IEC / GCMD.IRE activation succeeds against QEMU's emulated
 #     intel-iommu with intremap=on.
+#   - Interrupts still work AFTER the IOMMU (and intremap) came up: the
+#     timer-IRQ heartbeat `[tick-irq] g_ticks=` (printed from the timer
+#     interrupt handler every 5 s of ticks, after LAPIC/IOAPIC init and
+#     scheduler start) must appear AFTER the last IOMMU sentinel line.
+#   - QEMU must end at the wall-clock cap (exit 124: the guest runs with
+#     -no-shutdown, so that is the normal end) or exit 0; any other exit
+#     status (QEMU failed to start, crashed, bad args) is a FAIL.
 #
 # Expected boot-log markers (greppable):
 #     [dmar] present=yes haw=...
@@ -43,6 +54,7 @@
 #     (with IOMMU_INTREMAP=1):
 #     [vtd] intremap enabled irta=...
 #     [iommu] intremap active vendor=intel
+#     [tick-irq] g_ticks=...            (after all of the above)
 
 set -euo pipefail
 
@@ -74,7 +86,16 @@ case "${VENDOR}" in
         IOMMU_DEVICE="amd-iommu"
         EXPECT_LINE="^\[ivrs\] ivhd\[0\] type="
         if [[ "${INTREMAP}" == "1" ]]; then
+            # intremap=on makes QEMU advertise IR and emit the IVHD special
+            # device entry (type 0x48, variety IOAPIC, devid 00:14.0) for the
+            # q35 IOAPIC. The kernel enables an IRT on that DeviceID, routes
+            # every IOAPIC pin through it (RTE index = vector) and reports
+            # full coverage; timer-IRQ delivery after the sentinels proves the
+            # remapped IOAPIC path works.
+            IOMMU_DEVICE="amd-iommu,intremap=on"
             EXTRA_EXPECT_LINES=(
+                "^\[amdvi\] intremap ioapic id=[0-9]+ devid="
+                "^\[amdvi\] intremap active: ioapics="
                 "^\[iommu\] intremap active vendor=amd"
             )
         fi
@@ -155,9 +176,18 @@ fi
 
 LOG="${LOG:-/tmp/iommu-smoke.log}"
 
+# Late-boot liveness marker: printed by the timer IRQ handler
+# (kernel/arch/x86_64/timer.cpp) every 5 s of ticks. It can only appear if
+# interrupt delivery survived IOMMU translation + intremap activation.
+LATE_BOOT_MARKER="\[tick-irq\] g_ticks="
+
 # Note: deliberately a minimal QEMU command — no NVMe / AHCI / xHCI
 # clutter. We only need DMAR/VT-d code path to run, so the smallest
 # possible device set keeps the boot fast and the log focused.
+# The exit status is captured, not discarded: with -no-shutdown the guest
+# never powers off, so `timeout` ending QEMU (124) is the expected outcome;
+# anything else but 0 means QEMU itself failed.
+set +e
 timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -machine q35,accel=kvm:tcg,kernel-irqchip=split \
     -cpu max \
@@ -171,7 +201,16 @@ timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -drive "if=pflash,format=raw,file=${OVMF_VARS}" \
     -drive "file=${BOOT_ISO},index=2,media=cdrom,readonly=on,format=raw" \
     -boot d \
-    > "${LOG}" 2>&1 || true
+    > "${LOG}" 2>&1
+QEMU_RC=$?
+set -e
+
+if [[ "${QEMU_RC}" -ne 0 && "${QEMU_RC}" -ne 124 ]]; then
+    echo "iommu-smoke: FAIL -- qemu exited with status ${QEMU_RC} (expected 124 at the ${TIMEOUT_SECS}s cap)" >&2
+    echo "Last 30 lines of ${LOG}:"
+    tail -30 "${LOG}" >&2
+    exit 1
+fi
 
 if ! grep -qE "${EXPECT_LINE}" "${LOG}"; then
     echo "iommu-smoke: FAIL — no '${EXPECT_LINE}' in boot log" >&2
@@ -180,7 +219,8 @@ if ! grep -qE "${EXPECT_LINE}" "${LOG}"; then
     exit 1
 fi
 
-for extra_pat in "${EXTRA_EXPECT_LINES[@]}"; do
+# ${arr[@]+"${arr[@]}"} keeps `set -u` happy on bash < 4.4 when the array is empty.
+for extra_pat in ${EXTRA_EXPECT_LINES[@]+"${EXTRA_EXPECT_LINES[@]}"}; do
     if ! grep -qE "${extra_pat}" "${LOG}"; then
         echo "iommu-smoke: FAIL — missing intremap sentinel '${extra_pat}' in boot log" >&2
         echo "Last 40 lines of ${LOG}:"
@@ -188,6 +228,24 @@ for extra_pat in "${EXTRA_EXPECT_LINES[@]}"; do
         exit 1
     fi
 done
+
+# Interrupts must still be delivered after the IOMMU came up: require the
+# timer-IRQ heartbeat on a line AFTER the last IOMMU sentinel checked above.
+LAST_SENTINEL_LINE=0
+for pat in "${EXPECT_LINE}" ${EXTRA_EXPECT_LINES[@]+"${EXTRA_EXPECT_LINES[@]}"}; do
+    n="$(grep -nE "${pat}" "${LOG}" | tail -1 | cut -d: -f1 || true)"
+    if [[ -n "${n}" && "${n}" -gt "${LAST_SENTINEL_LINE}" ]]; then
+        LAST_SENTINEL_LINE="${n}"
+    fi
+done
+LATE_LINE="$(grep -nE "${LATE_BOOT_MARKER}" "${LOG}" | tail -1 | cut -d: -f1 || true)"
+if [[ -z "${LATE_LINE}" || "${LATE_LINE}" -le "${LAST_SENTINEL_LINE}" ]]; then
+    echo "iommu-smoke: FAIL -- no '${LATE_BOOT_MARKER}' after the IOMMU sentinels (line ${LAST_SENTINEL_LINE});" \
+        "interrupts did not survive IOMMU/intremap enable, or boot hit the ${TIMEOUT_SECS}s cap first" >&2
+    echo "Last 40 lines of ${LOG}:"
+    tail -40 "${LOG}" >&2
+    exit 1
+fi
 
 if [[ "${INTREMAP}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then
     echo "iommu-smoke: FAIL — crash signature detected during intremap boot" >&2

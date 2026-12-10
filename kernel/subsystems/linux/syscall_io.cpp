@@ -9,7 +9,7 @@
  * file handles tracked in core::Process::linux_fds.
  *
  * write supports both in-bounds (Fat32WriteInPlace) and extending
- * (Fat32AppendAtPath) regions; off > size returns -EINVAL (FAT32
+ * (Fat32AppendAtSlot) regions; off > size returns -EINVAL (FAT32
  * has no sparse-file support yet).
  *
  * read scratches the entire file (4 KiB cap), then slices from
@@ -25,6 +25,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -36,6 +37,7 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/mount.h"
+#include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
 #include "ipc/pipe_pool.h"
 #include "log/klog.h"
@@ -142,13 +144,18 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
         const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
         if (volume == nullptr)
             return FinishRegularIo(&guard, acquired, kEIO);
-        if (offset >= snapshot.size)
-            return FinishRegularIo(&guard, acquired, 0);
-        if (to_read > snapshot.size - offset)
-            to_read = snapshot.size - offset;
         fs::fat32::DirEntry entry{};
         entry.first_cluster = snapshot.first_cluster;
         entry.size_bytes = snapshot.size;
+        // Read the file as it is NOW (another description may have
+        // truncated or regrown it): live chain and size via its slot.
+        if (snapshot.vfs_object != 0 &&
+            !fs::Fat32LiveEntryFor(volume, snapshot.path, snapshot.vfs_object, snapshot.vfs_generation, &entry))
+            return FinishRegularIo(&guard, acquired, kEIO);
+        if (offset >= entry.size_bytes)
+            return FinishRegularIo(&guard, acquired, 0);
+        if (to_read > entry.size_bytes - offset)
+            to_read = entry.size_bytes - offset;
         got = fs::fat32::Fat32ReadAt(volume, &entry, offset, scratch, to_read);
         if (got < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
@@ -328,6 +335,19 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
             size = live_size;
     }
+    // FAT32: name the file by its directory slot + slot generation, never by
+    // the fd's first-cluster / size mirrors -- a truncate or regrow through
+    // another description changes both (the identity stays). The live entry
+    // supplies them; a path that names another file now fails closed.
+    fs::fat32::DirEntry fat_live{};
+    const bool fat_have_live = snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && snapshot.vfs_object != 0;
+    if (fat_have_live)
+    {
+        if (!fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snapshot.vfs_volume), snapshot.path, snapshot.vfs_object,
+                                   snapshot.vfs_generation, &fat_live))
+            return FinishRegularIo(&guard, acquired, kEIO);
+        size = fat_live.size_bytes;
+    }
     u64 offset = position;
     if (!positioned)
     {
@@ -366,6 +386,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         if (rc < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(rc);
+        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
         const u64 final_end = offset + written;
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
@@ -390,12 +411,16 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
                 return FinishRegularIo(&guard, acquired, kEIO);
             dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
         }
+        // A retired node id may belong to another file now: never write it.
+        if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
+            return FinishRegularIo(&guard, acquired, kEIO);
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
         if (st != fs::duetfs::kStatusOk)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(duet_written);
+        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
         const u64 final_end = offset + written;
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
@@ -415,13 +440,17 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     if (fs::fat32::Fat32VolumeIsReadOnly(volume))
         return FinishRegularIo(&guard, acquired, kEROFS);
 
+    // Live chain resolved above (fat_live) for slot-identified fds.
+    const bool have_live = fat_have_live;
+    const u32 live_first_cluster = have_live ? fat_live.first_cluster : snapshot.first_cluster;
+
     u64 written = 0;
     if (offset < size)
     {
         const u64 in_bounds_len = (size - offset < to_copy) ? (size - offset) : to_copy;
         fs::fat32::DirEntry entry{};
-        entry.first_cluster = snapshot.first_cluster;
-        entry.size_bytes = snapshot.size;
+        entry.first_cluster = live_first_cluster;
+        entry.size_bytes = static_cast<u32>(size);
         const i64 count = fs::fat32::Fat32WriteInPlace(volume, &entry, offset, kbuf, in_bounds_len);
         if (count < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
@@ -435,8 +464,10 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     }
 
     bool clear_pending_create = false;
-    bool update_first_cluster = false;
-    u32 first_cluster = snapshot.first_cluster;
+    bool update_first_cluster = live_first_cluster != snapshot.first_cluster;
+    u32 first_cluster = live_first_cluster;
+    bool update_identity = false;
+    core::Process::LinuxFd noted = snapshot; // identity the write is noted under
     if (written < to_copy)
     {
         const u64 extend_len = to_copy - written;
@@ -452,11 +483,31 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
                 {
                     update_first_cluster = true;
                     first_cluster = created.first_cluster;
+                    // The file exists now: adopt its slot identity.
+                    update_identity = true;
+                    noted.vfs_object = created.slot_pos;
+                    noted.vfs_generation = created.slot_gen;
                 }
+            }
+        }
+        else if (have_live)
+        {
+            // By identity, not path: the file may have been renamed (or
+            // unlinked while open) since this fd was opened.
+            count = fs::fat32::Fat32AppendAtSlot(volume, snapshot.vfs_object, snapshot.vfs_generation, kbuf + written,
+                                                 extend_len);
+            // An append to an empty file allocates its first cluster; the
+            // slot identity is unchanged.
+            fs::fat32::DirEntry grown{};
+            if (count >= 0 && fs::fat32::Fat32EntryAtSlot(volume, snapshot.vfs_object, snapshot.vfs_generation, &grown))
+            {
+                update_first_cluster = grown.first_cluster != snapshot.first_cluster;
+                first_cluster = grown.first_cluster;
             }
         }
         else
         {
+            // Legacy descriptor without a slot identity: path-addressed.
             count = fs::fat32::Fat32AppendAtPath(volume, snapshot.path, kbuf + written, extend_len);
         }
         if (count < 0)
@@ -469,6 +520,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         written += static_cast<u64>(count);
     }
 
+    LinuxPageCacheNoteWrite(noted, offset, kbuf, written); // keep file mmaps coherent
     const u64 final_end = offset + written;
     core::LinuxFdRegularMetadataCommit commit{};
     if (clear_pending_create)
@@ -478,9 +530,13 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     }
     commit.update_first_cluster = update_first_cluster;
     commit.first_cluster = first_cluster;
-    commit.update_size = final_end > size;
-    commit.size = static_cast<u32>(commit.update_size ? final_end : size);
-    if ((commit.flags_mask != 0 || commit.update_first_cluster || commit.update_size) &&
+    // Mirror the live size too when another description resized the file.
+    commit.update_size = final_end > size || size != snapshot.size;
+    commit.size = static_cast<u32>(final_end > size ? final_end : size);
+    commit.update_identity = update_identity;
+    commit.vfs_object = noted.vfs_object;
+    commit.vfs_generation = noted.vfs_generation;
+    if ((commit.flags_mask != 0 || commit.update_first_cluster || commit.update_size || commit.update_identity) &&
         !core::LinuxFdCommitRegularMetadataAcquired(process, fd, acquired, &guard, &commit))
         return FinishRegularWrite(process, &guard, acquired, written,
                                   written != 0 ? static_cast<i64>(written) : kEBADF);
@@ -608,6 +664,20 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
     // Pipe-write end → dispatch to kernel pipe pool.
     if (state == 4)
     {
+        // O_NONBLOCK (pipe2 flag or F_SETFL): -EAGAIN instead of blocking
+        // when the ring is full and readers remain. Ready also covers
+        // "no readers" so the write below reports EPIPE without waiting.
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        if (nonblocking && len != 0 && !::duetos::ipc::PipeWriteReady(acquired.snapshot.first_cluster))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEAGAIN;
+        }
         const i64 result = ::duetos::ipc::PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
@@ -696,6 +766,19 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     // Pipe-read end → dispatch to kernel pipe pool.
     if (state == 3)
     {
+        // O_NONBLOCK: -EAGAIN instead of blocking when the ring is empty
+        // and writers remain. Ready also covers "no writers" (EOF -> 0).
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        if (nonblocking && len != 0 && !::duetos::ipc::PipeReadReady(acquired.snapshot.first_cluster))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEAGAIN;
+        }
         const i64 result = ::duetos::ipc::PipeRead(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
@@ -1565,6 +1648,7 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         if (rc < 0)
             return FinishRegularIo(&guard, &acquired, kEIO);
     }
+    LinuxPageCacheNoteTruncate(snapshot, want_end); // grown: mapped readers see the zeroed tail
 
     core::LinuxFdRegularMetadataCommit commit{};
     commit.update_size = true;

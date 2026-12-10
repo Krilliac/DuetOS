@@ -2960,6 +2960,7 @@ static D11_COLD void ctx_fill_stencil_and_rs(ID3D11ContextImpl* self, DxrPipelin
         for (int i = 0; i < 4; ++i)
             pipe->blend.blend_factor[i] = self->current_blend_factor[i];
         pipe->blend.write_mask = self->current_bs->rt_write_mask;
+        pipe->blend.write_mask_explicit = 1;
     }
     if (self->current_rs)
     {
@@ -4785,7 +4786,7 @@ static D11_COLD HRESULT dev_CreateBlendState(ID3D11DeviceImpl* self, const void*
             s->dst_blend_alpha = dba;
         if (bopa)
             s->blend_op_alpha = bopa;
-        s->rt_write_mask = d[36] ? d[36] : 0x0Fu;
+        s->rt_write_mask = d[36]; /* 0 is a real mask: no color writes */
     }
     *out = s;
     return DX_S_OK;

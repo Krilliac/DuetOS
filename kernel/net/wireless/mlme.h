@@ -50,6 +50,8 @@ inline constexpr u16 kReasonInvalidPairwiseCipher = 19;
 inline constexpr u16 kReasonInvalidAkmp = 20;
 inline constexpr u16 kReasonUnsupportedRsnVersion = 21;
 inline constexpr u16 kReasonMicFailure = 14;
+inline constexpr u16 kReasonClass2FromNonAuth = 6;  // Class 2 frame from a non-authenticated STA
+inline constexpr u16 kReasonClass3FromNonAssoc = 7; // Class 3 frame from a non-associated STA
 
 // 802.11 Status Codes (subset). Returned in auth / assoc response.
 inline constexpr u16 kStatusSuccess = 0;
@@ -62,6 +64,41 @@ inline constexpr u16 kStatusInvalidIe = 40;
 inline constexpr u16 kStatusInvalidAkmp = 43;
 inline constexpr u16 kStatusInvalidPairwiseCipher = 42;
 inline constexpr u16 kStatusInvalidGroupCipher = 41;
+inline constexpr u16 kStatusAssocRejectedTemporarily = 30; // try again after the comeback time
+
+// SA Query Action frames (IEEE 802.11-2020 9.6.9 / 11.13). Body: Category (1),
+// Action (1), Transaction Identifier (2).
+inline constexpr u8 kActionCategorySaQuery = 8;
+inline constexpr u8 kSaQueryActionRequest = 0;
+inline constexpr u8 kSaQueryActionResponse = 1;
+inline constexpr u32 kMlmeSaQueryBodyBytes = 4;
+inline constexpr u32 kMlmeSaQueryFrameBytes = 24 + kMlmeSaQueryBodyBytes;
+
+// Timeout Interval element (IEEE 802.11-2020 9.4.2.48): ID 56, length 5,
+// Timeout Interval Type (1), Timeout Interval Value (4, little-endian).
+// Type 3 = association comeback time in TUs.
+inline constexpr u8 kIeTimeoutInterval = 56;
+inline constexpr u8 kIeTimeoutIntervalLen = 5;
+inline constexpr u8 kTimeoutIntervalAssocComeback = 3;
+
+// MLME timer parameters, in milliseconds (1 TU = 1024 us, rounded up).
+// dot11AssociationSAQueryMaximumTimeout = 1000 TU and
+// dot11AssociationSAQueryRetryTimeout = 201 TU (IEEE 802.11-2020 MIB defaults).
+inline constexpr u64 MlmeTuToMsCeil(u64 tu)
+{
+    return (tu * 1024u + 999u) / 1000u;
+}
+inline constexpr u64 kMlmeSaQueryMaxTimeoutMs = MlmeTuToMsCeil(1000u);
+inline constexpr u64 kMlmeSaQueryRetryTimeoutMs = MlmeTuToMsCeil(201u);
+// SAE retransmission (IEEE 802.11-2020 12.4.8.6): t0 = dot11RSNASAERetransPeriod,
+// failure once Sync would exceed dot11RSNASAESync. 40 ms / 5 are the hostapd
+// defaults for these MIB variables.
+inline constexpr u64 kMlmeSaeRetransPeriodMs = 40u;
+inline constexpr u32 kMlmeSaeMaxSync = 5u;
+// Association comeback: honour at most this many status-30 deferrals per
+// attempt, each no longer than this; anything beyond fails the attempt.
+inline constexpr u64 kMlmeAssocComebackMaxMs = 10000u;
+inline constexpr u32 kMlmeAssocComebackMaxCount = 3u;
 
 struct MlmeConnectRequest
 {
@@ -131,7 +168,59 @@ struct MlmeParsedSaeAuth
 
 /// Handle an incoming 802.11 management frame delivered via `WirelessDeliverMgmt`
 /// (drives live WPA3-SAE Commit/Confirm, Association Response, and Deauth).
+///
+/// SAE frames that fail to parse or validate (bad scalar/element, reflected
+/// Commit, wrong-state Commit, Confirm with a bad MAC or replayed counter) are
+/// silently discarded per IEEE 802.11-2020 12.4.8.6: an error is returned for
+/// diagnostics but the SAE protocol instance and `op_state` are left as they
+/// were. Only a local failure (frame build / TX error, anti-clogging retry cap)
+/// moves the device to Failed.
+///
+/// With PMF in effect (`wdev->pmf_active`), an unprotected Deauthentication or
+/// Disassociation (Protected bit clear) is dropped, counted in
+/// `wdev->unprotected_mgmt_drops`, and answered with `PermissionDenied`. When
+/// its reason is 6 or 7 and the STA is Connected, the SA Query procedure
+/// (IEEE 802.11-2020 11.13) is started instead of being ignored: protected SA
+/// Query Requests are sent to the AP and the association is kept only if a
+/// protected SA Query Response echoing one of their transaction identifiers
+/// arrives within `kMlmeSaQueryMaxTimeoutMs` (see `MlmeServiceTimers`).
+/// Protected SA Query Requests from the AP are answered; unprotected SA Query
+/// frames are dropped while PMF is active.
+///
+/// WPA3-SAE retransmission: every Commit/Confirm sent while Authenticating
+/// arms t0 (`kMlmeSaeRetransPeriodMs`); a repeat of the peer's Commit received
+/// in Confirmed re-sends our Commit and Confirm and increments Sync.
+/// An Association Response with status 30 carrying a Timeout Interval
+/// (association comeback) defers and re-sends the Association Request.
 ::duetos::core::Result<void> MlmeHandleMgmtFrame(WirelessDevice* wdev, const WirelessFrameRx& f);
+
+/// Build an SA Query Request/Response Action frame (STA -> AP) with the
+/// Protected bit set: a robust management frame that the driver must protect
+/// with the installed management-frame key before transmission. Returns bytes
+/// written (`kMlmeSaQueryFrameBytes`).
+::duetos::core::Result<u32> MlmeBuildSaQueryFrame(const u8 sta_mac[6], const u8 ap_mac[6], u8 action, u16 trans_id,
+                                                  u8* out, u32 cap);
+
+/// Millisecond clock used for every MLME deadline (kernel: tick count * 10).
+u64 MlmeNowMs();
+
+#if defined(DUETOS_HOST_TEST)
+/// Host tests: replace the MLME clock (nullptr restores the tick clock).
+void MlmeSetClockForTest(u64 (*now_ms)());
+#endif
+
+/// Run the MLME timers of `wdev` at time `now_ms`: SAE t0 retransmission
+/// (Commit in Committed, Confirm in Confirmed; failure once Sync exceeds
+/// `kMlmeSaeMaxSync`), SA Query retries/timeout (timeout tears the association
+/// down via `MlmeDisconnect(kReasonAuthExpired)`), and association comeback
+/// (re-sends the Association Request). Takes the MLME lock; process context.
+void MlmeServiceTimers(WirelessDevice* wdev, u64 now_ms);
+
+/// Kernel: register (once) the 10 ms Low-level cyclic that runs
+/// `MlmeServiceTimers` over every registered device. Called from
+/// `MlmeConnect`; returns false if the cyclic subsystem refused the
+/// registration (retried on the next connect). Host tests: no-op, true.
+bool MlmeEnsureTimerService();
 
 /// Build an Association Request frame body. Includes RSN IE if
 /// `rsn_ie_len > 0`. Returns bytes written.
@@ -146,10 +235,38 @@ struct MlmeParsedSaeAuth
 /// Default RSN IE for WPA2-PSK with CCMP-128. Writes 22 bytes.
 u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap);
 
+/// RSN IE for a PSK association with CCMP-128 group/pairwise, exactly one AKM
+/// (`akm` = Psk 00-0F-AC:2 or PskSha256 00-0F-AC:6). RSN capabilities carry
+/// MFPC (never MFPR) iff `mfp_capable` (the driver verifies protected
+/// management frames, WirelessDeviceOps::verifies_mgmt_protection), so PMF is
+/// negotiated with an AP that advertises MFPC. Writes 22 bytes; returns 0 on
+/// a short buffer or another AKM.
+u32 MlmeBuildPskRsnIe(EapolAkmSuite akm, u8* out, u32 cap, bool mfp_capable);
+
+/// Choose the AKM for an RSN BSS from its full AKM list, as wpa_supplicant
+/// does. SAE whenever the BSS offers it and the driver verifies protected
+/// management frames (`driver_verifies_mgmt_protection`); otherwise, unless
+/// `require_wpa3`, WPA2-PSK: PSK-SHA256 (00-0F-AC:6) only when PMF is
+/// negotiated (PMF-capable driver and BSS MFPC/MFPR set), else PSK
+/// (00-0F-AC:2). A BSS that requires MFP (MFPR=1) is joined only with PMF.
+/// This is how a WPA3 transition-mode BSS is joined by a driver that cannot
+/// do SAE. Errors: InvalidArgument (no RSN element), PermissionDenied
+/// (`require_wpa3` and no SAE offered), Unsupported (SAE-only or
+/// MFP-required BSS on an incapable driver, AKM 6 only without PMF, or no
+/// personal AKM). Pure function.
+::duetos::core::Result<EapolAkmSuite> MlmeSelectRsnAkm(const BeaconParsed& bss, bool driver_verifies_mgmt_protection,
+                                                       bool require_wpa3);
+
 /// RSN IE for WPA3-SAE with CCMP-128 group/pairwise, AKM 00-0F-AC:8 (kAkmSae),
 /// PMF Required|Capable (MFPR|MFPC), and optional 16-byte PMKID list.
 /// Writes 22 bytes without PMKID, or 40 bytes with PMKID. Returns 0 on error.
 u32 MlmeBuildSaeRsnIe(const u8* pmkid_or_null, u8* out, u32 cap);
+
+/// Parse a full RSN IE (`id = 48`, length byte, body) and return its RSN
+/// Capabilities field in `*out_caps`. Walks the variable-length pairwise and
+/// AKM suite lists with bounds checks. Returns false (and leaves `*out_caps`
+/// 0) on a null/short/malformed IE or one that omits the capabilities field.
+bool MlmeRsnIeCapabilities(const u8* ie, u32 ie_len, u16* out_caps);
 
 void MlmeSelfTest();
 

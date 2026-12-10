@@ -5,15 +5,21 @@
 #include "util/string.h"
 #include "web/js/object.h"
 #include "web/js/regexp.h"
+#include "web/js/utf16.h"
 
 /*
  * DuetOS — kernel/web/js: builtin functions and member resolution.
  *
- * GAP: JSON.stringify covers number/string/bool/null/array/flat-object;
- *      nested-object recursion is shallow-bounded by the step budget.
- *      JSON.parse handles the full grammar but returns undefined (rather
- *      than throwing) on malformed input — the engine has no try/catch.
- * GAP: String/Array methods operate on ASCII; no Unicode awareness.
+ * JSON.stringify implements replacer (function or key array), indent
+ * (number or string), toJSON, getters, omission of undefined / function /
+ * symbol members, cycle detection (TypeError) and a nesting cap
+ * (kMaxJsonDepth, RangeError). JSON.parse implements the full grammar,
+ * throws SyntaxError on malformed input, RangeError past
+ * kMaxJsonParseDepth, and supports a reviver.
+ * String methods index by UTF-16 code unit over WTF-8 storage (utf16.h).
+ * GAP: Array/Date/RegExp/Error instances have no subclassable builtin
+ *      prototype objects (see object.h); `class X extends Array` gets a
+ *      plain object instance.
  */
 
 namespace duetos::web::js
@@ -40,6 +46,42 @@ static constexpr u16 kExtArrFindLastIndex = 0x8014u;
 static constexpr u16 kExtObjFromEntries = 0x8020u;
 static constexpr u16 kExtObjHasOwn = 0x8021u;
 static constexpr u16 kExtObjIs = 0x8022u;
+// Hidden destructuring helpers (bound under '%' names the lexer can't produce).
+static constexpr u16 kExtIterToArray = 0x8030u;
+static constexpr u16 kExtReqObj = 0x8031u;
+static constexpr u16 kExtObjRest = 0x8032u;
+static constexpr u16 kExtToKey = 0x8033u;
+// Object reflection API.
+static constexpr u16 kExtObjGetProto = 0x8040u;
+static constexpr u16 kExtObjSetProto = 0x8041u;
+static constexpr u16 kExtObjCreate = 0x8042u;
+static constexpr u16 kExtObjDefProp = 0x8043u;
+static constexpr u16 kExtObjDefProps = 0x8044u;
+static constexpr u16 kExtObjGetOwnDesc = 0x8045u;
+static constexpr u16 kExtObjGetOwnNames = 0x8046u;
+static constexpr u16 kExtObjFreeze = 0x8047u;
+static constexpr u16 kExtObjIsFrozen = 0x8048u;
+static constexpr u16 kExtObjPreventExt = 0x8049u;
+static constexpr u16 kExtObjIsExtensible = 0x804Au;
+static constexpr u16 kExtObjSeal = 0x804Bu;
+static constexpr u16 kExtObjIsSealed = 0x804Cu;
+static constexpr u16 kExtObjIsProtoOf = 0x804Du;
+static constexpr u16 kExtObjPropIsEnum = 0x804Eu;
+// Iteration / array statics.
+static constexpr u16 kExtArrFrom = 0x8050u;
+static constexpr u16 kExtArrOf = 0x8051u;
+static constexpr u16 kExtArrValues = 0x8052u;
+static constexpr u16 kExtArrKeys = 0x8053u;
+static constexpr u16 kExtArrEntries = 0x8054u;
+static constexpr u16 kExtStrIter = 0x8055u;
+static constexpr u16 kExtIterSelf = 0x8056u;
+// String additions.
+static constexpr u16 kExtStrRaw = 0x8060u;
+static constexpr u16 kExtStrFromCodePoint = 0x8061u;
+static constexpr u16 kExtStrCodePointAt = 0x8062u;
+static constexpr u16 kExtStrSubstr = 0x8063u;
+static constexpr u16 kExtSyntaxErrorCtor = 0x8070u;
+static constexpr u16 kExtFnToString = 0x8071u;
 
 // Helper: allocate a JsString and wrap it in JsValue, surfacing OutOfMemory on null.
 static Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n)
@@ -66,6 +108,16 @@ static JsValue NativeFnVal(Interp& I, u16 id, const char* name)
 static JsObject* MakeNamespace(Interp& I)
 {
     return ObjNew(I.arena, false);
+}
+
+// Mark every current own property of `o` non-enumerable (builtin
+// prototype / namespace members are not enumerable in real engines).
+static void MarkAllNonEnum(JsObject* o)
+{
+    for (PropChunk* c = o ? o->head : nullptr; c; c = c->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+            if (c->slots[i].used)
+                c->slots[i].attrs = static_cast<u8>(c->slots[i].attrs | kPropNonEnum);
 }
 
 // Create a plain object carrying Object.prototype as its [[Prototype]].
@@ -228,6 +280,10 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(objectProto, a, "toString", 8, NativeFnVal(I, kObjToString, "toString"));
     ObjSet(objectProto, a, "valueOf", 7, NativeFnVal(I, kObjValueOf, "valueOf"));
     ObjSet(objectProto, a, "hasOwnProperty", 14, NativeFnVal(I, kObjHasOwnProperty, "hasOwnProperty"));
+    ObjSet(objectProto, a, "isPrototypeOf", 13, NativeFnVal(I, kExtObjIsProtoOf, "isPrototypeOf"));
+    ObjSet(objectProto, a, "propertyIsEnumerable", 20, NativeFnVal(I, kExtObjPropIsEnum, "propertyIsEnumerable"));
+    MarkAllNonEnum(objectProto);
+    objectProto->nullProto = true;
     I.objectProto = objectProto;
 
     // Error.prototype (inherits Object.prototype, provides Error.prototype.toString).
@@ -242,6 +298,7 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(errorProto, a, "name", 4, JsValue::Str(errDefName));
     ObjSet(errorProto, a, "message", 7, JsValue::Str(errDefMsg));
     ObjSet(errorProto, a, "toString", 8, NativeFnVal(I, kErrToString, "toString"));
+    MarkAllNonEnum(errorProto);
     I.errorProto = errorProto;
 
     // Well-known Symbol.toPrimitive.
@@ -252,7 +309,15 @@ Result<void> InstallBuiltins(Interp& I)
     symTp->desc = "Symbol.toPrimitive";
     symTp->descLen = 18;
     I.symToPrimitive = symTp;
+    JsSymbol* symIt = a.New<JsSymbol>();
+    if (!symIt)
+        return Err{ErrorCode::OutOfMemory};
+    symIt->id = kSymIterator;
+    symIt->desc = "Symbol.iterator";
+    symIt->descLen = 15;
+    I.symIterator = symIt;
     I.nextSymbolId = 16;
+    I.flowTarget = nullptr;
 
     // Object global, with Object.prototype reachable as a property.
     JsObject* objectCtor = ObjNew(a, false);
@@ -267,7 +332,29 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(objectCtor, a, "hasOwn", 6, NativeFnVal(I, kExtObjHasOwn, "hasOwn"));
     ObjSet(objectCtor, a, "is", 2, NativeFnVal(I, kExtObjIs, "is"));
     ObjSet(objectCtor, a, "assign", 6, NativeFnVal(I, kObjAssign, "assign"));
+    ObjSet(objectCtor, a, "getPrototypeOf", 14, NativeFnVal(I, kExtObjGetProto, "getPrototypeOf"));
+    ObjSet(objectCtor, a, "setPrototypeOf", 14, NativeFnVal(I, kExtObjSetProto, "setPrototypeOf"));
+    ObjSet(objectCtor, a, "create", 6, NativeFnVal(I, kExtObjCreate, "create"));
+    ObjSet(objectCtor, a, "defineProperty", 14, NativeFnVal(I, kExtObjDefProp, "defineProperty"));
+    ObjSet(objectCtor, a, "defineProperties", 16, NativeFnVal(I, kExtObjDefProps, "defineProperties"));
+    ObjSet(objectCtor, a, "getOwnPropertyDescriptor", 24,
+           NativeFnVal(I, kExtObjGetOwnDesc, "getOwnPropertyDescriptor"));
+    ObjSet(objectCtor, a, "getOwnPropertyNames", 19, NativeFnVal(I, kExtObjGetOwnNames, "getOwnPropertyNames"));
+    ObjSet(objectCtor, a, "freeze", 6, NativeFnVal(I, kExtObjFreeze, "freeze"));
+    ObjSet(objectCtor, a, "isFrozen", 8, NativeFnVal(I, kExtObjIsFrozen, "isFrozen"));
+    ObjSet(objectCtor, a, "seal", 4, NativeFnVal(I, kExtObjSeal, "seal"));
+    ObjSet(objectCtor, a, "isSealed", 8, NativeFnVal(I, kExtObjIsSealed, "isSealed"));
+    ObjSet(objectCtor, a, "preventExtensions", 17, NativeFnVal(I, kExtObjPreventExt, "preventExtensions"));
+    ObjSet(objectCtor, a, "isExtensible", 12, NativeFnVal(I, kExtObjIsExtensible, "isExtensible"));
+    MarkAllNonEnum(objectCtor);
     EnvDefine(g, a, "Object", 6, JsValue::Obj(objectCtor));
+
+    // Hidden destructuring helpers (see parser.cpp LowerBinding).
+    EnvDefine(g, a, "%iterToArray", 12, NativeFnVal(I, kExtIterToArray, "iterToArray"));
+    EnvDefine(g, a, "%reqObj", 7, NativeFnVal(I, kExtReqObj, "reqObj"));
+    EnvDefine(g, a, "%objRest", 8, NativeFnVal(I, kExtObjRest, "objRest"));
+    EnvDefine(g, a, "%toKey", 6, NativeFnVal(I, kExtToKey, "toKey"));
+    EnvDefine(g, a, "SyntaxError", 11, NativeFnVal(I, kExtSyntaxErrorCtor, "SyntaxError"));
 
     // Array global constructor (with Array.isArray static resolved on kArrCtor).
     EnvDefine(g, a, "Array", 5, NativeFnVal(I, kArrCtor, "Array"));
@@ -289,6 +376,8 @@ Result<void> InstallBuiltins(Interp& I)
     if (!stringCtor)
         return Err{ErrorCode::OutOfMemory};
     ObjSet(stringCtor, a, "fromCharCode", 12, NativeFnVal(I, kStrFromCharCode, "fromCharCode"));
+    ObjSet(stringCtor, a, "fromCodePoint", 13, NativeFnVal(I, kExtStrFromCodePoint, "fromCodePoint"));
+    ObjSet(stringCtor, a, "raw", 3, NativeFnVal(I, kExtStrRaw, "raw"));
     EnvDefine(g, a, "String", 6, JsValue::Obj(stringCtor));
 
     // console = { log: <native> }
@@ -392,12 +481,30 @@ Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId)
         return ThrowTypeError(I, "Cannot read properties of null");
     if (obj.type == JsType::Undefined)
         return ThrowTypeError(I, "Cannot read properties of undefined");
+    const JsObject* start = nullptr;
     if (obj.type == JsType::Object && obj.as.obj)
+        start = obj.as.obj;
+    else if (obj.type == JsType::Function && obj.as.fn)
+        start = obj.as.fn->props;
+    for (const JsObject* cur = start; cur; cur = cur->proto)
     {
-        JsValue v{};
-        for (const JsObject* cur = obj.as.obj; cur; cur = cur->proto)
-            if (ObjGetSym(cur, symId, v))
-                return v;
+        const Prop* pr = ObjFindOwnSym(cur, symId);
+        if (!pr)
+            continue;
+        if (pr->attrs & kPropAccessor)
+        {
+            if (!pr->getter)
+                return JsValue::Undefined();
+            return CallFunction(I, pr->getter, nullptr, 0, obj);
+        }
+        return pr->value;
+    }
+    if (symId == kSymIterator)
+    {
+        if (obj.type == JsType::String)
+            return NativeFnVal(I, kExtStrIter, "[Symbol.iterator]");
+        if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->isArray)
+            return NativeFnVal(I, kExtArrValues, "values");
     }
     return JsValue::Undefined();
 }
@@ -424,10 +531,23 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
     }
     if (obj.type == JsType::String)
     {
+        u32 sIdx = 0;
+        if (ParseCanonicalIndex(key, keyLen, sIdx))
+        {
+            if (sIdx < JsStrUnitLen(obj.as.str))
+                return JsStrSliceUnits(I, obj.as.str, sIdx, sIdx + 1u);
+            return JsValue::Undefined();
+        }
         if (NameEq(key, keyLen, "length"))
-            return JsValue::Int(obj.as.str ? static_cast<i64>(obj.as.str->len) : 0);
+            return JsValue::Int(static_cast<i64>(JsStrUnitLen(obj.as.str)));
         if (NameEq(key, keyLen, "at"))
             return NativeFnVal(I, kExtStrAt, "at");
+        if (NameEq(key, keyLen, "codePointAt"))
+            return NativeFnVal(I, kExtStrCodePointAt, "codePointAt");
+        if (NameEq(key, keyLen, "substr"))
+            return NativeFnVal(I, kExtStrSubstr, "substr");
+        if (NameEq(key, keyLen, "toString") || NameEq(key, keyLen, "valueOf"))
+            return NativeFnVal(I, kObjValueOf, "valueOf");
         if (NameEq(key, keyLen, "charAt"))
             return NativeFnVal(I, kStrCharAt, "charAt");
         if (NameEq(key, keyLen, "charCodeAt"))
@@ -487,8 +607,81 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             return NativeFnVal(I, kObjValueOf, "valueOf");
         return JsValue::Undefined();
     }
-    if (obj.type == JsType::Function)
+    if (obj.type == JsType::Function && obj.as.fn)
     {
+        JsFunction* fn = obj.as.fn;
+        // Own properties first (prototype, class statics, ad-hoc props), then
+        // the parent class's statics through the props [[Prototype]] chain.
+        for (const JsObject* cur = fn->props; cur; cur = cur->proto)
+        {
+            const Prop* pr = ObjFindOwn(cur, key, keyLen);
+            if (!pr)
+                continue;
+            if (pr->attrs & kPropAccessor)
+                return pr->getter ? CallFunction(I, pr->getter, nullptr, 0, obj)
+                                  : Result<JsValue>{JsValue::Undefined()};
+            return pr->value;
+        }
+        if (NameEq(key, keyLen, "prototype"))
+        {
+            JsObject* po = FunctionPrototypeObject(I, fn);
+            return po ? JsValue::Obj(po) : JsValue::Undefined();
+        }
+        if (NameEq(key, keyLen, "name"))
+        {
+            if (fn->nativeId == 0 && fn->node)
+                return MakeStrVal(I.arena, fn->node->str ? fn->node->str : "", fn->node->str ? fn->node->strLen : 0);
+            if (fn->fnKind == kFnBound && fn->nativeCtx)
+            {
+                const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
+                JS_TRY_ASSIGN(JsValue tn, GetMemberImpl(I, JsValue::Fn(bd->target), "name", 4));
+                JsString* pre = MakeString(I.arena, "bound ", 6);
+                JS_TRY_ASSIGN(JsString * ts, ToJsStringResult(I, tn));
+                if (!pre)
+                    return Err{ErrorCode::OutOfMemory};
+                char* buf = static_cast<char*>(I.arena.Alloc(6u + ts->len + 1u, 1));
+                if (!buf)
+                    return Err{ErrorCode::OutOfMemory};
+                for (u32 i = 0; i < 6; ++i)
+                    buf[i] = pre->data[i];
+                for (u32 i = 0; i < ts->len; ++i)
+                    buf[6 + i] = ts->data[i];
+                return MakeStrVal(I.arena, buf, 6u + ts->len);
+            }
+            return MakeStrVal(I.arena, fn->name ? fn->name : "", fn->name ? StrLenU32(fn->name) : 0);
+        }
+        if (NameEq(key, keyLen, "length"))
+        {
+            if (fn->nativeId == 0 && fn->node)
+                return JsValue::Int(fn->node->numI);
+            if (fn->fnKind == kFnBound && fn->nativeCtx)
+            {
+                const JsBoundFn* bd = static_cast<const JsBoundFn*>(fn->nativeCtx);
+                JS_TRY_ASSIGN(JsValue tl, GetMemberImpl(I, JsValue::Fn(bd->target), "length", 6));
+                const i64 n = (tl.IsNumber() && tl.as.num.isInt ? tl.as.num.ival : 0) - static_cast<i64>(bd->argc);
+                return JsValue::Int(n > 0 ? n : 0);
+            }
+            return JsValue::Int(0);
+        }
+        if (NameEq(key, keyLen, "call"))
+            return NativeFnVal(I, kFnCall, "call");
+        if (NameEq(key, keyLen, "apply"))
+            return NativeFnVal(I, kFnApply, "apply");
+        if (NameEq(key, keyLen, "bind"))
+            return NativeFnVal(I, kFnBind, "bind");
+        if (NameEq(key, keyLen, "toString"))
+            return NativeFnVal(I, kExtFnToString, "toString");
+        if (NameEq(key, keyLen, "hasOwnProperty"))
+            return NativeFnVal(I, kObjHasOwnProperty, "hasOwnProperty");
+        if (fn->nativeId == kArrCtor)
+        {
+            if (NameEq(key, keyLen, "from"))
+                return NativeFnVal(I, kExtArrFrom, "from");
+            if (NameEq(key, keyLen, "of"))
+                return NativeFnVal(I, kExtArrOf, "of");
+        }
+        if (fn->nativeId == kSymbolCtor && NameEq(key, keyLen, "iterator"))
+            return I.symIterator ? JsValue::Sym(I.symIterator) : JsValue::Undefined();
         // Statics on native constructor functions (Date.*, Array.*, Symbol.*).
         if (obj.as.fn && obj.as.fn->nativeId == kDateCtor)
         {
@@ -604,6 +797,9 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
         }
         if (o->isArray)
         {
+            u32 aIdx = 0;
+            if (ParseCanonicalIndex(key, keyLen, aIdx))
+                return aIdx < o->length ? o->elems[aIdx] : JsValue::Undefined();
             if (NameEq(key, keyLen, "length"))
                 return JsValue::Int(static_cast<i64>(o->length));
             if (NameEq(key, keyLen, "push"))
@@ -656,20 +852,45 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return NativeFnVal(I, kArrJoin, "toString");
             if (NameEq(key, keyLen, "valueOf"))
                 return NativeFnVal(I, kObjValueOf, "valueOf");
+            if (NameEq(key, keyLen, "values"))
+                return NativeFnVal(I, kExtArrValues, "values");
+            if (NameEq(key, keyLen, "keys"))
+                return NativeFnVal(I, kExtArrKeys, "keys");
+            if (NameEq(key, keyLen, "entries"))
+                return NativeFnVal(I, kExtArrEntries, "entries");
         }
         // Own property, then walk the prototype chain iteratively. The
-        // loop (never recursion) keeps the native frame flat.
-        JsValue v{};
+        // loop (never recursion) keeps the native frame flat. Accessor
+        // properties run their getter with the ORIGINAL receiver as `this`.
+        auto readProp = [&](const Prop* pr) -> Result<JsValue>
+        {
+            if (pr->attrs & kPropAccessor)
+            {
+                if (!pr->getter)
+                    return JsValue::Undefined();
+                return CallFunction(I, pr->getter, nullptr, 0, obj);
+            }
+            return pr->value;
+        };
         for (const JsObject* cur = o; cur; cur = cur->proto)
-            if (ObjGet(cur, key, keyLen, v))
-                return v;
+            if (const Prop* pr = ObjFindOwn(cur, key, keyLen))
+                return readProp(pr);
+        if (NameEq(key, keyLen, "__proto__"))
+        {
+            if (o->proto)
+                return JsValue::Obj(o->proto);
+            if (o->nullProto || o == I.objectProto || !I.objectProto)
+                return JsValue::Null();
+            return JsValue::Obj(I.objectProto);
+        }
         // Host/namespace objects created via bare ObjNew(arena, false) have
         // proto == nullptr; inherit Object.prototype's toString/valueOf/hasOwnProperty
-        // unless overridden by an own property above.
-        if (o != I.objectProto && o->proto == nullptr && I.objectProto != nullptr)
+        // unless overridden by an own property above (Object.create(null)
+        // objects set nullProto and get no such fallback).
+        if (o != I.objectProto && o->proto == nullptr && !o->nullProto && I.objectProto != nullptr)
         {
-            if (ObjGet(I.objectProto, key, keyLen, v))
-                return v;
+            if (const Prop* pr = ObjFindOwn(I.objectProto, key, keyLen))
+                return readProp(pr);
         }
         return JsValue::Undefined();
     }
@@ -851,11 +1072,110 @@ static Result<JsValue> ConsoleLog(Interp& I, const JsValue* args, u32 argc)
     {
         if (i)
             I.console.PutC(' ');
+        if (args[i].type == JsType::String && args[i].as.str)
+        {
+            // A string prints at its full length (the console buffer is
+            // the only bound), not clipped to the scratch buffer.
+            I.console.Put(args[i].as.str->data, args[i].as.str->len);
+            continue;
+        }
         u32 n = ValueToChars(args[i], buf, static_cast<u32>(sizeof(buf)));
         I.console.Put(buf, n);
     }
     I.console.PutC('\n');
     return JsValue::Undefined();
+}
+
+// ----------------------- UTF-16 string views -----------------------
+//
+// String methods index by UTF-16 code unit (utf16.h maps units to WTF-8
+// bytes). A slice boundary that splits a surrogate pair yields the lone
+// half as a 3-byte WTF-8 sequence; ConcatStrings re-fuses adjacent halves.
+
+// The single code unit `u` as a string (a lone surrogate stays 3 bytes).
+static Result<JsValue> UnitString(Interp& I, u32 u)
+{
+    char buf[4];
+    const u32 n = Wtf8Encode(u, buf);
+    return MakeStrVal(I.arena, buf, n);
+}
+
+// Substring by code-unit range [us, ue) (clamped by the caller).
+Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
+{
+    if (!s || us >= ue)
+        return MakeStrVal(I.arena, "", 0);
+    if (JsStrIsAscii(s))
+        return MakeStrVal(I.arena, s->data + us, ue - us);
+    bool midS = false;
+    bool midE = false;
+    const u32 bs = JsStrUnitToByte(s, us, &midS);
+    const u32 be = JsStrUnitToByte(s, ue, &midE);
+    // Head: a low surrogate when `us` splits a pair; tail: a high one.
+    char head[4];
+    char tail[4];
+    u32 headLen = 0;
+    u32 tailLen = 0;
+    u32 coreS = bs;
+    u32 coreE = be;
+    if (midS)
+    {
+        headLen = Wtf8Encode(JsStrUnitAt(s, us), head);
+        coreS = bs + 4u;
+    }
+    if (midE)
+    {
+        tailLen = Wtf8Encode(JsStrUnitAt(s, ue - 1u), tail);
+        coreE = be;
+    }
+    if (coreE < coreS)
+        coreE = coreS;
+    const u32 total = headLen + (coreE - coreS) + tailLen;
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(total) + 1u, 1));
+    JsString* out = I.arena.New<JsString>();
+    if (!buf || !out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    for (u32 i = 0; i < headLen; ++i)
+        buf[o++] = head[i];
+    for (u32 i = coreS; i < coreE; ++i)
+        buf[o++] = s->data[i];
+    for (u32 i = 0; i < tailLen; ++i)
+        buf[o++] = tail[i];
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
+}
+
+// Unit index -> byte offset for a SEARCH start: a start inside a pair
+// skips to the following sequence (a well-formed needle cannot begin on
+// a low half).
+static u32 SearchStartByte(const JsString* s, u32 u)
+{
+    bool mid = false;
+    const u32 b = JsStrUnitToByte(s, u, &mid);
+    return mid ? b + 4u : b;
+}
+
+// Clamp a relative (possibly negative) unit index into [0, len].
+static u32 ClampRel(i64 v, u32 len)
+{
+    if (v < 0)
+        v += static_cast<i64>(len);
+    if (v < 0)
+        return 0;
+    if (v > static_cast<i64>(len))
+        return len;
+    return static_cast<u32>(v);
+}
+
+static u32 ClampAbs(i64 v, u32 len)
+{
+    if (v < 0)
+        return 0;
+    if (v > static_cast<i64>(len))
+        return len;
+    return static_cast<u32>(v);
 }
 
 static Result<JsValue> StrAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -868,23 +1188,72 @@ static Result<JsValue> StrAt(Interp& I, const JsValue& recv, const JsValue* args
     JS_TRY_ASSIGN(i64 idx, ToIntResult(I, ArgOr(args, argc, 0), posInf, negInf));
     if (posInf || negInf)
         return JsValue::Undefined();
-    const i64 len = static_cast<i64>(s->len);
+    const i64 len = static_cast<i64>(JsStrUnitLen(s));
     if (idx < 0)
         idx += len;
     if (idx < 0 || idx >= len)
         return JsValue::Undefined();
-    char c = s->data[idx];
-    return MakeStrVal(I.arena, &c, 1);
+    return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
 static Result<JsValue> StrCharAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     i64 idx = ToInt(ArgOr(args, argc, 0));
-    if (!s || idx < 0 || idx >= static_cast<i64>(s->len))
+    if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return MakeStrVal(I.arena, "", 0);
-    char c = s->data[idx];
-    return MakeStrVal(I.arena, &c, 1);
+    return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
+}
+
+// Byte-level substring search over [fromByte, len). WTF-8 is
+// self-synchronizing, so a well-formed needle only matches on sequence
+// boundaries. Returns the byte offset or -1.
+static Result<i64> FindBytes(Interp& I, const JsString* s, const JsString* needle, u32 fromByte, bool last,
+                             u32 lastStartByte)
+{
+    if (needle->len > s->len)
+        return static_cast<i64>(-1);
+    const u32 maxStart = s->len - needle->len;
+    u32 work = 0;
+    auto matchAt = [&](u32 i) -> int
+    {
+        for (u32 j = 0; j < needle->len; ++j)
+        {
+            if ((++work & 63u) == 0u && !I.Tick())
+                return -1;
+            if (s->data[i + j] != needle->data[j])
+                return 0;
+        }
+        return 1;
+    };
+    if (!last)
+    {
+        for (u32 i = fromByte; i <= maxStart; ++i)
+        {
+            const int r = matchAt(i);
+            if (r < 0)
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            if (r)
+                return static_cast<i64>(i);
+        }
+        return static_cast<i64>(-1);
+    }
+    u32 start = lastStartByte < maxStart ? lastStartByte : maxStart;
+    for (i64 i = start; i >= 0; --i)
+    {
+        const int r = matchAt(static_cast<u32>(i));
+        if (r < 0)
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        if (r)
+            return i;
+    }
+    return static_cast<i64>(-1);
 }
 
 static Result<JsValue> StrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -894,34 +1263,14 @@ static Result<JsValue> StrIndexOf(Interp& I, const JsValue& recv, const JsValue*
     if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Int(-1);
     const JsString* needle = n.as.str;
-    i64 from = argc >= 2 ? ToInt(args[1]) : 0;
-    if (from < 0)
-        from = 0;
+    const u32 len = JsStrUnitLen(s);
+    const u32 from = ClampAbs(argc >= 2 ? ToInt(args[1]) : 0, len);
     if (needle->len == 0)
-        return JsValue::Int(from <= static_cast<i64>(s->len) ? from : static_cast<i64>(s->len));
-    if (needle->len > s->len || from > static_cast<i64>(s->len - needle->len))
+        return JsValue::Int(static_cast<i64>(from));
+    JS_TRY_ASSIGN(i64 b, FindBytes(I, s, needle, SearchStartByte(s, from), false, 0));
+    if (b < 0)
         return JsValue::Int(-1);
-    u32 work = 0;
-    for (u32 i = static_cast<u32>(from); i + needle->len <= s->len; ++i)
-    {
-        bool eq = true;
-        for (u32 j = 0; j < needle->len; ++j)
-        {
-            if ((++work & 63u) == 0u && !I.Tick())
-            {
-                I.hasPendingThrow = false;
-                return Err{ErrorCode::Timeout};
-            }
-            if (s->data[i + j] != needle->data[j])
-            {
-                eq = false;
-                break;
-            }
-        }
-        if (eq)
-            return JsValue::Int(static_cast<i64>(i));
-    }
-    return JsValue::Int(-1);
+    return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, static_cast<u32>(b))));
 }
 
 static Result<JsValue> StrLastIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -931,35 +1280,21 @@ static Result<JsValue> StrLastIndexOf(Interp& I, const JsValue& recv, const JsVa
     if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Int(-1);
     const JsString* needle = n.as.str;
-    i64 maxStart = static_cast<i64>(s->len) - static_cast<i64>(needle->len);
-    if (maxStart < 0)
+    const u32 len = JsStrUnitLen(s);
+    const u32 nlen = JsStrUnitLen(needle);
+    if (nlen > len)
         return JsValue::Int(-1);
-    i64 from = argc >= 2 ? ToInt(args[1]) : maxStart;
-    if (from > maxStart)
-        from = maxStart;
+    i64 from = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : static_cast<i64>(len);
+    if (from > static_cast<i64>(len - nlen))
+        from = static_cast<i64>(len - nlen);
     if (from < 0)
-        return JsValue::Int(needle->len == 0 ? 0 : -1);
-    u32 work = 0;
-    for (i64 i = from; i >= 0; --i)
-    {
-        bool eq = true;
-        for (u32 j = 0; j < needle->len; ++j)
-        {
-            if ((++work & 63u) == 0u && !I.Tick())
-            {
-                I.hasPendingThrow = false;
-                return Err{ErrorCode::Timeout};
-            }
-            if (s->data[static_cast<u32>(i) + j] != needle->data[j])
-            {
-                eq = false;
-                break;
-            }
-        }
-        if (eq)
-            return JsValue::Int(i);
-    }
-    return JsValue::Int(-1);
+        from = 0;
+    if (needle->len == 0)
+        return JsValue::Int(from);
+    JS_TRY_ASSIGN(i64 b, FindBytes(I, s, needle, 0, true, JsStrUnitToByte(s, static_cast<u32>(from))));
+    if (b < 0)
+        return JsValue::Int(-1);
+    return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, static_cast<u32>(b))));
 }
 
 static Result<JsValue> StrSlice(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -967,20 +1302,10 @@ static Result<JsValue> StrSlice(Interp& I, const JsValue& recv, const JsValue* a
     const JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
-    i64 len = static_cast<i64>(s->len);
-    i64 start = ToInt(ArgOr(args, argc, 0));
-    i64 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : len;
-    if (start < 0)
-        start = len + start;
-    if (end < 0)
-        end = len + end;
-    if (start < 0)
-        start = 0;
-    if (end > len)
-        end = len;
-    if (start >= end)
-        return MakeStrVal(I.arena, "", 0);
-    return MakeStrVal(I.arena, s->data + start, static_cast<u32>(end - start));
+    const u32 len = JsStrUnitLen(s);
+    const u32 start = ClampRel(ToInt(ArgOr(args, argc, 0)), len);
+    const u32 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ClampRel(ToInt(args[1]), len) : len;
+    return JsStrSliceUnits(I, s, start, end);
 }
 
 static Result<JsValue> StrSubstring(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -988,59 +1313,63 @@ static Result<JsValue> StrSubstring(Interp& I, const JsValue& recv, const JsValu
     const JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
-    i64 len = static_cast<i64>(s->len);
-    i64 start = argc >= 1 ? ToInt(args[0]) : 0;
-    i64 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : len;
-    if (start < 0)
-        start = 0;
-    if (end < 0)
-        end = 0;
-    if (start > len)
-        start = len;
-    if (end > len)
-        end = len;
+    const u32 len = JsStrUnitLen(s);
+    u32 start = argc >= 1 ? ClampAbs(ToInt(args[0]), len) : 0;
+    u32 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ClampAbs(ToInt(args[1]), len) : len;
     if (start > end)
     {
-        i64 tmp = start;
+        const u32 tmp = start;
         start = end;
         end = tmp;
     }
-    return MakeStrVal(I.arena, s->data + start, static_cast<u32>(end - start));
+    return JsStrSliceUnits(I, s, start, end);
 }
 
-static Result<JsValue> StrStartsWith(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+// String.prototype.substr(start, length) (Annex B).
+static Result<JsValue> StrSubstr(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    const JsString* s = recv.as.str;
+    if (!s)
+        return MakeStrVal(I.arena, "", 0);
+    const u32 len = JsStrUnitLen(s);
+    const u32 start = ClampRel(ToInt(ArgOr(args, argc, 0)), len);
+    u32 count = len - start;
+    if (argc >= 2 && args[1].type != JsType::Undefined)
+        count = ClampAbs(ToInt(args[1]), len - start);
+    return JsStrSliceUnits(I, s, start, start + count);
+}
+
+static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     JsValue n = ArgOr(args, argc, 0);
-    if (!s || n.type != JsType::String)
+    if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Bool(false);
+    (void)I;
     const JsString* pat = n.as.str;
-    i64 pos = argc >= 2 ? ToInt(args[1]) : 0;
-    if (pos < 0)
-        pos = 0;
+    const u32 pos = SearchStartByte(s, ClampAbs(argc >= 2 ? ToInt(args[1]) : 0, JsStrUnitLen(s)));
     if (static_cast<u64>(pos) + pat->len > s->len)
         return JsValue::Bool(false);
     for (u32 i = 0; i < pat->len; ++i)
-        if (s->data[static_cast<u32>(pos) + i] != pat->data[i])
+        if (s->data[pos + i] != pat->data[i])
             return JsValue::Bool(false);
     return JsValue::Bool(true);
 }
 
-static Result<JsValue> StrEndsWith(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     JsValue n = ArgOr(args, argc, 0);
-    if (!s || n.type != JsType::String)
+    if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Bool(false);
+    (void)I;
     const JsString* pat = n.as.str;
-    i64 endPos = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : static_cast<i64>(s->len);
-    if (endPos < 0)
-        endPos = 0;
-    if (endPos > static_cast<i64>(s->len))
-        endPos = static_cast<i64>(s->len);
-    if (static_cast<i64>(pat->len) > endPos)
+    const u32 len = JsStrUnitLen(s);
+    const u32 endU = (argc >= 2 && args[1].type != JsType::Undefined) ? ClampAbs(ToInt(args[1]), len) : len;
+    const u32 endPos = JsStrUnitToByte(s, endU);
+    if (pat->len > endPos)
         return JsValue::Bool(false);
-    u32 start = static_cast<u32>(endPos) - pat->len;
+    const u32 start = endPos - pat->len;
     for (u32 i = 0; i < pat->len; ++i)
         if (s->data[start + i] != pat->data[i])
             return JsValue::Bool(false);
@@ -1098,53 +1427,207 @@ static Result<JsValue> StrPad(Interp& I, const JsValue& recv, const JsValue* arg
     JS_TRY_ASSIGN(i64 targetLen, ToIntResult(I, ArgOr(args, argc, 0), posInf, negInf));
     if (posInf)
         return ThrowRangeError(I, "Invalid string length", ErrorCode::InvalidArgument);
-    if (negInf || targetLen <= static_cast<i64>(s->len))
+    const u32 sUnits = JsStrUnitLen(s);
+    if (negInf || targetLen <= static_cast<i64>(sUnits))
         return recv;
     if (targetLen > 256 * 1024)
         return ThrowRangeError(I, "Invalid string length", ErrorCode::InvalidArgument);
-    const char* fill = " ";
-    u32 fillLen = 1;
+    const JsString* fill = nullptr;
     if (argc >= 2 && args[1].type != JsType::Undefined)
     {
         JS_TRY_ASSIGN(JsString * fs, ToJsStringResult(I, args[1]));
-        fill = fs->data;
-        fillLen = fs->len;
-    }
-    if (fillLen == 0)
-        return recv;
-    u32 outLen = static_cast<u32>(targetLen);
-    u32 padLen = outLen - s->len;
-    char* buf = static_cast<char*>(I.arena.Alloc(outLen + 1, 1));
-    if (!buf)
-        return Err{ErrorCode::OutOfMemory};
-    u32 o = 0;
-    if (padStart)
-    {
-        for (u32 i = 0; i < padLen; ++i)
-            buf[o++] = fill[i % fillLen];
-        for (u32 i = 0; i < s->len; ++i)
-            buf[o++] = s->data[i];
+        fill = fs;
     }
     else
     {
-        for (u32 i = 0; i < s->len; ++i)
-            buf[o++] = s->data[i];
-        for (u32 i = 0; i < padLen; ++i)
-            buf[o++] = fill[i % fillLen];
+        fill = MakeString(I.arena, " ", 1);
+        if (!fill)
+            return Err{ErrorCode::OutOfMemory};
     }
-    buf[o] = '\0';
-    return MakeStrVal(I.arena, buf, o);
+    const u32 fillUnits = JsStrUnitLen(fill);
+    if (fillUnits == 0)
+        return recv;
+    const u32 padUnits = static_cast<u32>(targetLen) - sUnits;
+    // Whole repetitions of `fill`, then a unit-exact partial copy.
+    const u32 reps = padUnits / fillUnits;
+    JS_TRY_ASSIGN(JsValue partV, JsStrSliceUnits(I, fill, 0, padUnits % fillUnits));
+    const JsString* part = partV.as.str;
+    const u64 padBytes = static_cast<u64>(reps) * fill->len + part->len;
+    const u64 total = padBytes + s->len;
+    if (total > 0x0FFFFFFFu)
+        return ThrowRangeError(I, "Invalid string length", ErrorCode::InvalidArgument);
+    char* buf = static_cast<char*>(I.arena.Alloc(total + 1u, 1));
+    JsString* out = I.arena.New<JsString>();
+    if (!buf || !out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    auto putPad = [&]()
+    {
+        for (u32 r = 0; r < reps; ++r)
+            for (u32 i = 0; i < fill->len; ++i)
+                buf[o++] = fill->data[i];
+        for (u32 i = 0; i < part->len; ++i)
+            buf[o++] = part->data[i];
+    };
+    if (padStart)
+        putPad();
+    for (u32 i = 0; i < s->len; ++i)
+        buf[o++] = s->data[i];
+    if (!padStart)
+        putPad();
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
 }
 
+// String.fromCharCode(...units): each argument is a UTF-16 code unit
+// (ToUint16); an adjacent high+low surrogate pair fuses into one astral
+// code point, a lone half stays a 3-byte WTF-8 sequence.
 static Result<JsValue> StrFromCharCode(Interp& I, const JsValue* args, u32 argc)
 {
-    char* buf = static_cast<char*>(I.arena.Alloc(argc + 1, 1));
-    if (!buf)
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(argc) * 3u + 1u, 1));
+    JsString* out = I.arena.New<JsString>();
+    if (!buf || !out)
         return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
     for (u32 i = 0; i < argc; ++i)
-        buf[i] = static_cast<char>(ToInt(args[i]) & 0xFF);
-    buf[argc] = '\0';
-    return MakeStrVal(I.arena, buf, argc);
+    {
+        u32 u = static_cast<u32>(ToInt(args[i]) & 0xFFFF);
+        if (u >= 0xD800u && u <= 0xDBFFu && i + 1 < argc)
+        {
+            const u32 lo = static_cast<u32>(ToInt(args[i + 1]) & 0xFFFF);
+            if (lo >= 0xDC00u && lo <= 0xDFFFu)
+            {
+                u = 0x10000u + ((u - 0xD800u) << 10) + (lo - 0xDC00u);
+                ++i;
+            }
+        }
+        o += Wtf8Encode(u, buf + o); // astral: 4 bytes for 2 args (<= 6)
+    }
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
+}
+
+// String.fromCodePoint(...cps): RangeError for a non-integer or a value
+// outside 0..0x10FFFF.
+static Result<JsValue> StrFromCodePoint(Interp& I, const JsValue* args, u32 argc)
+{
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(argc) * 4u + 1u, 1));
+    JsString* out = I.arena.New<JsString>();
+    if (!buf || !out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    for (u32 i = 0; i < argc; ++i)
+    {
+        JS_TRY_ASSIGN(JsValue nv, ToNumber(I, args[i]));
+        if (!nv.as.num.isInt || nv.as.num.ival < 0 || nv.as.num.ival > 0x10FFFF)
+            return ThrowRangeError(I, "Invalid code point", ErrorCode::InvalidArgument);
+        o += Wtf8Encode(static_cast<u32>(nv.as.num.ival), buf + o);
+    }
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
+}
+
+// String.prototype.codePointAt(i): the code point starting at unit i (a
+// high surrogate followed by a low one combines), else the unit itself.
+static Result<JsValue> StrCodePointAt(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    (void)I;
+    const JsString* s = recv.as.str;
+    const i64 idx = ToInt(ArgOr(args, argc, 0));
+    const u32 len = JsStrUnitLen(s);
+    if (!s || idx < 0 || idx >= static_cast<i64>(len))
+        return JsValue::Undefined();
+    const u32 u = JsStrUnitAt(s, static_cast<u32>(idx));
+    if (u >= 0xD800u && u <= 0xDBFFu && static_cast<u32>(idx) + 1u < len)
+    {
+        const u32 lo = JsStrUnitAt(s, static_cast<u32>(idx) + 1u);
+        if (lo >= 0xDC00u && lo <= 0xDFFFu)
+            return JsValue::Int(static_cast<i64>(0x10000u + ((u - 0xD800u) << 10) + (lo - 0xDC00u)));
+    }
+    return JsValue::Int(static_cast<i64>(u));
+}
+
+// Simple (1:1) case mapping for Latin-1, Latin Extended-A, Greek and
+// Cyrillic. GAP: other scripts and multi-char expansions (other than
+// U+00DF -> "SS") are left unchanged.
+static u32 MapCase(u32 cp, bool upper)
+{
+    if (cp < 0x80u)
+    {
+        if (upper && cp >= 'a' && cp <= 'z')
+            return cp - 32u;
+        if (!upper && cp >= 'A' && cp <= 'Z')
+            return cp + 32u;
+        return cp;
+    }
+    if (upper)
+    {
+        if ((cp >= 0xE0u && cp <= 0xFEu && cp != 0xF7u))
+            return cp - 0x20u;
+        if (cp == 0xFFu)
+            return 0x178u;
+        if (cp == 0xB5u)
+            return 0x39Cu;
+        if (cp >= 0x100u && cp <= 0x17Fu)
+        {
+            if (cp == 0x131u)
+                return 'I';
+            if (cp == 0x17Fu)
+                return 'S';
+            const bool oddLower = (cp >= 0x139u && cp <= 0x148u) || (cp >= 0x179u && cp <= 0x17Eu);
+            if (cp == 0x130u || cp == 0x138u || cp == 0x149u || cp == 0x178u)
+                return cp;
+            if (oddLower)
+                return (cp & 1u) ? cp : cp - 1u;
+            return (cp & 1u) ? cp - 1u : cp;
+        }
+        if (cp >= 0x3B1u && cp <= 0x3C9u)
+            return cp == 0x3C2u ? 0x3A3u : cp - 0x20u;
+        if (cp >= 0x3ACu && cp <= 0x3AFu)
+            return cp == 0x3ACu ? 0x386u : cp - 0x25u;
+        if (cp == 0x3CCu)
+            return 0x38Cu;
+        if (cp == 0x3CDu || cp == 0x3CEu)
+            return cp - 0x3Fu;
+        if (cp >= 0x430u && cp <= 0x44Fu)
+            return cp - 0x20u;
+        if (cp >= 0x450u && cp <= 0x45Fu)
+            return cp - 0x50u;
+        return cp;
+    }
+    if ((cp >= 0xC0u && cp <= 0xDEu && cp != 0xD7u))
+        return cp + 0x20u;
+    if (cp == 0x178u)
+        return 0xFFu;
+    if (cp >= 0x100u && cp <= 0x17Fu)
+    {
+        if (cp == 0x130u)
+            return 'i';
+        const bool oddLower = (cp >= 0x139u && cp <= 0x148u) || (cp >= 0x179u && cp <= 0x17Eu);
+        if (cp == 0x131u || cp == 0x138u || cp == 0x149u || cp == 0x17Fu)
+            return cp;
+        if (oddLower)
+            return (cp & 1u) ? cp + 1u : cp;
+        return (cp & 1u) ? cp : cp + 1u;
+    }
+    if (cp >= 0x391u && cp <= 0x3A9u && cp != 0x3A2u)
+        return cp + 0x20u;
+    if (cp == 0x386u)
+        return 0x3ACu;
+    if (cp >= 0x388u && cp <= 0x38Au)
+        return cp + 0x25u;
+    if (cp == 0x38Cu)
+        return 0x3CCu;
+    if (cp == 0x38Eu || cp == 0x38Fu)
+        return cp + 0x3Fu;
+    if (cp >= 0x410u && cp <= 0x42Fu)
+        return cp + 0x20u;
+    if (cp >= 0x400u && cp <= 0x40Fu)
+        return cp + 0x50u;
+    return cp;
 }
 
 static Result<JsValue> StrCase(Interp& I, const JsValue& recv, bool upper)
@@ -1152,20 +1635,41 @@ static Result<JsValue> StrCase(Interp& I, const JsValue& recv, bool upper)
     const JsString* s = recv.as.str;
     if (!s)
         return MakeStrVal(I.arena, "", 0);
-    char* buf = static_cast<char*>(I.arena.Alloc(s->len + 1, 1));
-    if (!buf)
+    // Worst case: every byte is U+00DF (2 bytes) -> "SS" (2 bytes); all
+    // other mappings stay within the same UTF-8 length class or shrink
+    // (U+0131 / U+017F -> ASCII), and U+00FF -> U+0178 stays 2 bytes.
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(s->len) + 1u, 1));
+    JsString* out = I.arena.New<JsString>();
+    if (!buf || !out)
         return Err{ErrorCode::OutOfMemory};
-    for (u32 i = 0; i < s->len; ++i)
+    u32 o = 0;
+    for (u32 i = 0; i < s->len;)
     {
-        char c = s->data[i];
-        if (upper && c >= 'a' && c <= 'z')
-            c = static_cast<char>(c - 32);
-        else if (!upper && c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c + 32);
-        buf[i] = c;
+        u32 cp = 0;
+        const u32 n = Wtf8Decode(s->data, s->len, i, cp);
+        if (n == 1 && cp >= 0x80u)
+        {
+            buf[o++] = s->data[i]; // ill-formed byte: copied through
+            ++i;
+            continue;
+        }
+        if (upper && cp == 0xDFu)
+        {
+            buf[o++] = 'S';
+            buf[o++] = 'S';
+        }
+        else
+        {
+            char tmp[4];
+            const u32 m = Wtf8Encode(MapCase(cp, upper), tmp);
+            for (u32 k = 0; k < m; ++k)
+                buf[o++] = tmp[k];
+        }
+        i += n;
     }
-    buf[s->len] = '\0';
-    return MakeStrVal(I.arena, buf, s->len);
+    out->data = buf;
+    out->len = o;
+    return JsValue::Str(out);
 }
 
 // Forward decls for the regex-aware delegations (definitions live in the
@@ -1191,14 +1695,24 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
         // split("") -> each char; split(undefined) -> whole string
         if (sep.type == JsType::String && sep.as.str && sep.as.str->len == 0)
         {
-            for (u32 i = 0; i < s->len; ++i)
+            const bool ascii = JsStrIsAscii(s);
+            const u32 units = JsStrUnitLen(s);
+            for (u32 i = 0; i < units; ++i)
             {
                 if ((i & 63u) == 0u && !I.Tick())
                 {
                     I.hasPendingThrow = false;
                     return Err{ErrorCode::Timeout};
                 }
-                JS_TRY_ASSIGN(JsValue ch, MakeStrVal(I.arena, s->data + i, 1));
+                JsValue ch{};
+                if (ascii)
+                {
+                    JS_TRY_ASSIGN(ch, MakeStrVal(I.arena, s->data + i, 1));
+                }
+                else
+                {
+                    JS_TRY_ASSIGN(ch, UnitString(I, JsStrUnitAt(s, i)));
+                }
                 if (!ArrPush(arr, I.arena, ch))
                     return Err{ErrorCode::OutOfMemory};
             }
@@ -1253,9 +1767,9 @@ static Result<JsValue> StrCharCodeAt(Interp&, const JsValue& recv, const JsValue
 {
     const JsString* s = recv.as.str;
     i64 idx = ToInt(ArgOr(args, argc, 0));
-    if (!s || idx < 0 || idx >= static_cast<i64>(s->len))
+    if (!s || idx < 0 || idx >= static_cast<i64>(JsStrUnitLen(s)))
         return JsValue::Float(Sf32QNaN());
-    return JsValue::Int(static_cast<i64>(static_cast<unsigned char>(s->data[idx])));
+    return JsValue::Int(static_cast<i64>(JsStrUnitAt(s, static_cast<u32>(idx))));
 }
 
 // String.prototype.replace / replaceAll. A regex pattern routes through
@@ -1502,6 +2016,93 @@ static Result<JsValue> StrTrimImpl(Interp& I, const JsValue& recv, bool trimLeft
     return MakeStrVal(I.arena, s->data + start, end - start);
 }
 
+// Nested-array bound for join (each level is one native frame).
+static constexpr u32 kMaxJoinDepth = 32;
+
+// Array.prototype.join core. Converts every element exactly once (ToString
+// can run script via toString / Symbol.toPrimitive, so it must not be
+// repeated), remembers the pieces, then builds the result at its exact
+// length: no fixed cap, no silent truncation. undefined / null elements
+// contribute the empty string. A nested array joins recursively with ",";
+// an array already being joined further up (`visited[0..depth)`, a cyclic
+// reference) contributes the empty string, as every browser does.
+static Result<JsString*> ArrJoinImpl(Interp& I, JsObject* arr, const char* sep, u32 sepLen, const JsObject** visited,
+                                     u32 depth)
+{
+    if (!I.Tick())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    if (depth >= kMaxJoinDepth || NativeStackLow())
+    {
+        Result<JsValue> re = ThrowRangeError(I, "Array nesting too deep to join", ErrorCode::Overflow);
+        return Err{re.error()};
+    }
+    visited[depth] = arr;
+    JsString* res = I.arena.New<JsString>();
+    if (!res)
+        return Err{ErrorCode::OutOfMemory};
+    const u32 count = arr->length;
+    if (count == 0)
+    {
+        res->data = "";
+        res->len = 0;
+        return res;
+    }
+    JsString** parts = I.arena.NewArray<JsString*>(count);
+    if (!parts)
+        return Err{ErrorCode::OutOfMemory};
+    u64 total = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (i)
+            total += sepLen;
+        // A toString callback may have shrunk the array: holes read as empty.
+        if (i >= arr->length)
+            continue;
+        const JsValue el = arr->elems[i];
+        if (el.type == JsType::Undefined || el.type == JsType::Null)
+            continue;
+        if (el.type == JsType::Object && el.as.obj && el.as.obj->isArray)
+        {
+            bool cyclic = false;
+            for (u32 d = 0; d <= depth && !cyclic; ++d)
+                cyclic = (visited[d] == el.as.obj);
+            if (cyclic)
+                continue;
+            JS_TRY_ASSIGN(JsString * nested, ArrJoinImpl(I, el.as.obj, ",", 1, visited, depth + 1));
+            parts[i] = nested;
+        }
+        else
+        {
+            JS_TRY_ASSIGN(JsString * piece, ToJsStringResult(I, el));
+            parts[i] = piece;
+        }
+        if (parts[i])
+            total += parts[i]->len;
+    }
+    if (total >= 0xFFFFFFFFull)
+        return Err{ErrorCode::OutOfMemory};
+    char* out = static_cast<char*>(I.arena.Alloc(total + 1, 1));
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (i)
+            for (u32 k = 0; k < sepLen; ++k)
+                out[o++] = sep[k];
+        if (parts[i])
+            for (u32 k = 0; k < parts[i]->len; ++k)
+                out[o++] = parts[i]->data[k];
+    }
+    out[o] = '\0';
+    res->data = out;
+    res->len = o;
+    return res;
+}
+
 static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
@@ -1514,18 +2115,9 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
         sep = sepStr->data;
         sepLen = sepStr->len;
     }
-    char out[512];
-    const u32 outCap = static_cast<u32>(sizeof(out));
-    u32 o = 0;
-    for (u32 i = 0; i < arr->length && o < outCap; ++i)
-    {
-        if (i)
-            for (u32 k = 0; k < sepLen && o < outCap; ++k)
-                out[o++] = sep[k];
-        if (arr->elems[i].type != JsType::Undefined && arr->elems[i].type != JsType::Null)
-            o += ValueToChars(arr->elems[i], out + o, outCap - o);
-    }
-    return MakeStrVal(I.arena, out, o);
+    const JsObject* visited[kMaxJoinDepth];
+    JS_TRY_ASSIGN(JsString * joined, ArrJoinImpl(I, arr, sep, sepLen, visited, 0));
+    return JsValue::Str(joined);
 }
 
 static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
@@ -2221,126 +2813,334 @@ static Result<JsValue> NumToFixed(Interp& I, const JsValue& recv, const JsValue*
     return MakeStrVal(I.arena, out, o);
 }
 
-// JSON.stringify with cycle detection and bounded nesting depth (max 32).
-static constexpr u32 kMaxJsonDepth = 32;
-
-static Result<u32> JsonStrRec(Interp& I, const JsValue& v, char* out, u32 cap, const JsObject** visited, u32 depth);
-
-static u32 JsonStrEscaped(const JsString* s, char* out, u32 cap)
+// Decimal text of a u32 into buf (no NUL); returns length.
+static u32 U32Dec(u32 v, char* buf)
 {
-    u32 o = 0;
-    if (o < cap)
-        out[o++] = '"';
-    for (u32 i = 0; s && i < s->len && o + 2 < cap; ++i)
+    char rev[12];
+    u32 t = 0;
+    do
     {
-        char c = s->data[i];
-        if (c == '"' || c == '\\')
-        {
-            out[o++] = '\\';
-            out[o++] = c;
-        }
-        else if (c == '\n')
-        {
-            out[o++] = '\\';
-            out[o++] = 'n';
-        }
-        else
-            out[o++] = c;
-    }
-    if (o < cap)
-        out[o++] = '"';
-    return o;
+        rev[t++] = static_cast<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0);
+    u32 n = 0;
+    while (t)
+        buf[n++] = rev[--t];
+    return n;
 }
 
-static Result<u32> JsonStrRec(Interp& I, const JsValue& v, char* out, u32 cap, const JsObject** visited, u32 depth)
+static bool ArrHasKeyStr(const JsObject* arr, const char* k, u32 kl)
 {
+    for (u32 i = 0; arr && i < arr->length; ++i)
+    {
+        const JsValue& e = arr->elems[i];
+        if (e.type == JsType::String && e.as.str && e.as.str->len == kl)
+        {
+            bool eq = true;
+            for (u32 j = 0; j < kl && eq; ++j)
+                eq = e.as.str->data[j] == k[j];
+            if (eq)
+                return true;
+        }
+    }
+    return false;
+}
+
+// JSON.stringify: one pass into a growable arena buffer. toJSON hooks,
+// replacer functions and getters may have side effects, so the result
+// cannot be measured in a dry run first. Nesting is bounded by
+// kMaxJsonDepth (RangeError past it), cycles throw TypeError.
+static constexpr u32 kMaxJsonDepth = 32;
+static constexpr u32 kMaxJsonOutput = 0x0FFFFFFFu; // 256 MiB hard cap
+
+// Output sink. Grows by doubling in the arena (abandoned buffers stay in
+// the bump arena until the realm is torn down: total waste < 1x the
+// final size). `oom` latches on allocation failure / the hard cap.
+struct JsonSink
+{
+    Arena* arena;
+    char* out;
+    u32 cap;
+    u32 len;
+    bool oom;
+
+    bool Reserve(u64 extra)
+    {
+        if (oom)
+            return false;
+        const u64 need = static_cast<u64>(len) + extra;
+        if (need <= cap)
+            return true;
+        if (need > kMaxJsonOutput)
+        {
+            oom = true;
+            return false;
+        }
+        u64 nc = cap ? cap : 256u;
+        while (nc < need)
+            nc *= 2u;
+        if (nc > static_cast<u64>(kMaxJsonOutput) + 1u)
+            nc = static_cast<u64>(kMaxJsonOutput) + 1u;
+        char* nb = static_cast<char*>(arena->Alloc(nc, 1));
+        if (!nb)
+        {
+            oom = true;
+            return false;
+        }
+        for (u32 i = 0; i < len; ++i)
+            nb[i] = out[i];
+        out = nb;
+        cap = static_cast<u32>(nc);
+        return true;
+    }
+    void Put(char c)
+    {
+        if (Reserve(1))
+            out[len++] = c;
+    }
+    void PutN(const char* s, u32 n)
+    {
+        if (!Reserve(n))
+            return;
+        for (u32 i = 0; i < n; ++i)
+            out[len++] = s[i];
+    }
+};
+
+// Per-call stringify state. Stack-owned by JsonStringify; `stack` holds
+// the objects currently being serialized (cycle detection).
+struct JsonCtx
+{
+    Interp& I;
+    JsonSink sink;
+    JsFunction* replacerFn;    // replacer function, or null
+    const JsObject* allowKeys; // replacer array as a list of key strings, or null
+    char gap[10];
+    u32 gapLen;
+    const JsObject* stack[kMaxJsonDepth];
+    u32 depth;
+};
+
+// A JSON string literal: quotes, backslashes and every control character
+// below 0x20 are escaped (RFC 8259 section 7), and a lone surrogate
+// (3-byte WTF-8 ED A0..BF xx) is written as a \uXXXX escape
+// (well-formed JSON.stringify), so the output always parses.
+static void JsonStrEscaped(const char* data, u32 len, JsonSink& sink)
+{
+    static const char kHex[] = "0123456789abcdef";
+    sink.Put('"');
+    for (u32 i = 0; data && i < len; ++i)
+    {
+        const char c = data[i];
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\')
+        {
+            sink.Put('\\');
+            sink.Put(c);
+        }
+        else if (c == '\n')
+            sink.PutN("\\n", 2);
+        else if (c == '\r')
+            sink.PutN("\\r", 2);
+        else if (c == '\t')
+            sink.PutN("\\t", 2);
+        else if (c == '\b')
+            sink.PutN("\\b", 2);
+        else if (c == '\f')
+            sink.PutN("\\f", 2);
+        else if (uc < 0x20)
+        {
+            sink.PutN("\\u00", 4);
+            sink.Put(kHex[uc >> 4]);
+            sink.Put(kHex[uc & 0xF]);
+        }
+        else if (uc == 0xED && i + 2 < len && (static_cast<unsigned char>(data[i + 1]) & 0xE0u) == 0xA0u)
+        {
+            u32 cp = 0;
+            Wtf8Decode(data, len, i, cp);
+            sink.PutN("\\u", 2);
+            sink.Put(kHex[(cp >> 12) & 0xF]);
+            sink.Put(kHex[(cp >> 8) & 0xF]);
+            sink.Put(kHex[(cp >> 4) & 0xF]);
+            sink.Put(kHex[cp & 0xF]);
+            i += 2;
+        }
+        else
+            sink.Put(c);
+    }
+    sink.Put('"');
+}
+
+static void JsonNewline(JsonCtx& c, u32 level)
+{
+    if (!c.gapLen)
+        return;
+    c.sink.Put('\n');
+    for (u32 d = 0; d < level; ++d)
+        c.sink.PutN(c.gap, c.gapLen);
+}
+
+static Result<bool> JsonSerializeProp(JsonCtx& c, const JsValue& holder, JsString* key, JsValue v);
+
+// Own enumerable string keys of `o` in insertion order (the snapshot the
+// spec takes before serializing any member).
+static Result<JsObject*> JsonOwnKeys(Interp& I, const JsObject* o)
+{
+    JsObject* keys = ObjNew(I.arena, true);
+    if (!keys)
+        return Err{ErrorCode::OutOfMemory};
+    for (const PropChunk* ch = o->head; ch; ch = ch->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& pr = ch->slots[i];
+            if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum) || (pr.keyLen && pr.key[0] == '%'))
+                continue;
+            JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
+            if (!ks || !ArrPush(keys, I.arena, JsValue::Str(ks)))
+                return Err{ErrorCode::OutOfMemory};
+        }
+    return keys;
+}
+
+static Result<void> JsonSerializeObject(JsonCtx& c, const JsValue& v)
+{
+    Interp& I = c.I;
+    JsObject* o = v.as.obj;
+    for (u32 d = 0; d < c.depth; ++d)
+        if (c.stack[d] == o)
+        {
+            Result<JsValue> te = ThrowTypeError(I, "Converting circular structure to JSON");
+            return Err{te.error()};
+        }
+    if (NativeStackLow())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    if (c.depth >= kMaxJsonDepth)
+    {
+        Result<JsValue> re = ThrowRangeError(I, "JSON.stringify nesting too deep", ErrorCode::Overflow);
+        return Err{re.error()};
+    }
+    c.stack[c.depth++] = o;
+    const u32 level = c.depth;
+    char ibuf[12];
+    if (o->isArray)
+    {
+        c.sink.Put('[');
+        // Re-read the length each step: a toJSON / replacer may mutate it.
+        for (u32 i = 0; i < o->length; ++i)
+        {
+            if (i)
+                c.sink.Put(',');
+            JsonNewline(c, level);
+            JsString* ks = MakeString(I.arena, ibuf, U32Dec(i, ibuf));
+            if (!ks)
+                return Err{ErrorCode::OutOfMemory};
+            JS_TRY_ASSIGN(bool wrote, JsonSerializeProp(c, v, ks, o->elems[i]));
+            if (!wrote)
+                c.sink.PutN("null", 4);
+        }
+        if (o->length)
+            JsonNewline(c, level - 1);
+        c.sink.Put(']');
+    }
+    else
+    {
+        const JsObject* keys = c.allowKeys;
+        if (!keys)
+        {
+            JS_TRY_ASSIGN(keys, JsonOwnKeys(I, o));
+        }
+        c.sink.Put('{');
+        bool any = false;
+        for (u32 k = 0; k < keys->length; ++k)
+        {
+            JsString* ks = keys->elems[k].as.str;
+            JS_TRY_ASSIGN(JsValue member, GetMember(I, v, ks->data, ks->len));
+            const u32 mark = c.sink.len;
+            if (any)
+                c.sink.Put(',');
+            JsonNewline(c, level);
+            JsonStrEscaped(ks->data, ks->len, c.sink);
+            c.sink.Put(':');
+            if (c.gapLen)
+                c.sink.Put(' ');
+            JS_TRY_ASSIGN(bool wrote, JsonSerializeProp(c, v, ks, member));
+            if (wrote)
+                any = true;
+            else if (!c.sink.oom)
+                c.sink.len = mark; // omitted member: roll the separator/key back
+        }
+        if (any)
+            JsonNewline(c, level - 1);
+        c.sink.Put('}');
+    }
+    --c.depth;
+    if (c.sink.oom)
+        return Err{ErrorCode::OutOfMemory};
+    return {};
+}
+
+// SerializeJSONProperty: writes `v` (after toJSON / replacer) and returns
+// true, or returns false for a value JSON omits (undefined / function /
+// symbol), writing nothing.
+static Result<bool> JsonSerializeProp(JsonCtx& c, const JsValue& holder, JsString* key, JsValue v)
+{
+    Interp& I = c.I;
     if (!I.Tick())
     {
         I.hasPendingThrow = false;
         return Err{ErrorCode::Timeout};
     }
-    if (cap == 0)
-        return 0u;
+    if (v.type == JsType::Object && v.as.obj)
+    {
+        JS_TRY_ASSIGN(JsValue tj, GetMember(I, v, "toJSON", 6));
+        if (tj.IsCallable())
+        {
+            JsValue a[1] = {JsValue::Str(key)};
+            JS_TRY_ASSIGN(v, CallFunction(I, tj.as.fn, a, 1, v));
+        }
+    }
+    if (c.replacerFn)
+    {
+        JsValue a[2] = {JsValue::Str(key), v};
+        JS_TRY_ASSIGN(v, CallFunction(I, c.replacerFn, a, 2, holder));
+    }
     switch (v.type)
     {
     case JsType::Null:
-    case JsType::Undefined:
-    {
-        const char* s = "null";
-        u32 i = 0;
-        for (; s[i] && i < cap; ++i)
-            out[i] = s[i];
-        return i;
-    }
-    case JsType::Boolean:
+        c.sink.PutN("null", 4);
+        return true;
     case JsType::Number:
-        return ValueToChars(v, out, cap);
-    case JsType::String:
-        return JsonStrEscaped(v.as.str, out, cap);
-    case JsType::Object:
+        // JSON has no NaN / Infinity literals: both serialize as null.
+        if (!v.as.num.isInt && (Sf32IsNaN(v.as.num.fval) || Sf32IsInf(v.as.num.fval)))
+        {
+            c.sink.PutN("null", 4);
+            return true;
+        }
+        [[fallthrough]];
+    case JsType::Boolean:
     {
-        JsObject* o = v.as.obj;
-        if (!o)
-            return 0u;
-        for (u32 d = 0; d < depth; ++d)
-        {
-            if (visited[d] == o)
-            {
-                Result<JsValue> te = ThrowTypeError(I, "Converting circular structure to JSON");
-                return Err{te.error()};
-            }
-        }
-        if (NativeStackLow())
-        {
-            I.hasPendingThrow = false;
-            return Err{ErrorCode::Overflow};
-        }
-        if (depth >= kMaxJsonDepth)
-        {
-            Result<JsValue> re = ThrowRangeError(I, "JSON.stringify nesting too deep", ErrorCode::Overflow);
-            return Err{re.error()};
-        }
-        visited[depth] = o;
-        u32 used = 0;
-        if (o->isArray)
-        {
-            out[used++] = '[';
-            for (u32 i = 0; i < o->length && used < cap; ++i)
-            {
-                if (i && used < cap)
-                    out[used++] = ',';
-                JS_TRY_ASSIGN(u32 w, JsonStrRec(I, o->elems[i], out + used, cap - used, visited, depth + 1));
-                used += w;
-            }
-            if (used < cap)
-                out[used++] = ']';
-            return used;
-        }
-        out[used++] = '{';
-        bool first = true;
-        for (PropChunk* c = o->head; c; c = c->next)
-        {
-            for (u32 i = 0; i < PropChunk::kSlots; ++i)
-            {
-                if (!c->slots[i].used || c->slots[i].symId != 0)
-                    continue;
-                if (!first && used < cap)
-                    out[used++] = ',';
-                first = false;
-                JsString tmp{c->slots[i].key, c->slots[i].keyLen};
-                used += JsonStrEscaped(&tmp, out + used, cap - used);
-                if (used < cap)
-                    out[used++] = ':';
-                JS_TRY_ASSIGN(u32 w, JsonStrRec(I, c->slots[i].value, out + used, cap - used, visited, depth + 1));
-                used += w;
-            }
-        }
-        if (used < cap)
-            out[used++] = '}';
-        return used;
+        char tmp[64];
+        const u32 n = ValueToChars(v, tmp, static_cast<u32>(sizeof(tmp)));
+        c.sink.PutN(tmp, n);
+        return true;
     }
+    case JsType::String:
+        JsonStrEscaped(v.as.str ? v.as.str->data : nullptr, v.as.str ? v.as.str->len : 0, c.sink);
+        return true;
+    case JsType::Object:
+        if (!v.as.obj)
+        {
+            c.sink.PutN("null", 4);
+            return true;
+        }
+        JS_TRY(JsonSerializeObject(c, v));
+        return true;
     default:
-        return 0u;
+        // undefined / function / symbol: omitted (null inside arrays).
+        return false;
     }
 }
 
@@ -2393,8 +3193,9 @@ static u32 EncodeUtf8(u32 cp, char* out)
 }
 
 // Recursive-descent JSON reader over a NUL-bounded char span. `pos`
-// walks the input; `ok` clears on any malformed token so the top-level
-// entry can return undefined gracefully (the engine has no exceptions).
+// walks the input; `ok` clears on any failure and the oom / deep /
+// stackLow flags tell JsonParse which error to raise (SyntaxError when
+// none is set).
 static constexpr u32 kMaxJsonParseDepth = 64;
 
 struct JsonReader
@@ -2405,6 +3206,9 @@ struct JsonReader
     u32 pos;
     u32 depth;
     bool ok;
+    bool oom;      // allocation failure (uncatchable OutOfMemory)
+    bool deep;     // nesting past kMaxJsonParseDepth (RangeError)
+    bool stackLow; // native stack guard tripped (uncatchable Overflow)
 
     char Peek() const { return pos < n ? s[pos] : '\0'; }
     char Adv() { return pos < n ? s[pos++] : '\0'; }
@@ -2438,10 +3242,22 @@ static JsValue JsonReadString(JsonReader& r)
     // Caller has verified the opening quote. Decode escapes into the
     // arena; the decoded form is never longer than the source span.
     r.Adv(); // opening quote
-    const u32 maxLen = r.n - r.pos;
-    char* buf = static_cast<char*>(r.I.arena.Alloc(maxLen + 1, 1));
+    // Size the buffer to THIS string's source span (up to its closing
+    // unescaped quote), not to the rest of the document: sizing by the
+    // remaining input made a document with many strings cost O(n^2) arena
+    // and fail (as "malformed") at a few KiB.
+    u32 spanEnd = r.pos;
+    while (spanEnd < r.n && r.s[spanEnd] != '"')
+    {
+        if (r.s[spanEnd] == '\\' && spanEnd + 1 < r.n)
+            ++spanEnd;
+        ++spanEnd;
+    }
+    const u32 maxLen = spanEnd - r.pos;
+    char* buf = static_cast<char*>(r.I.arena.Alloc(static_cast<u64>(maxLen) + 1, 1));
     if (!buf)
     {
+        r.oom = true;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2452,12 +3268,15 @@ static JsValue JsonReadString(JsonReader& r)
         if (c == '"')
         {
             buf[out] = '\0';
-            JsString* js = MakeString(r.I.arena, buf, out);
+            JsString* js = r.I.arena.New<JsString>(); // adopt buf: no second copy
             if (!js)
             {
+                r.oom = true;
                 r.ok = false;
                 return JsValue::Undefined();
             }
+            js->data = buf;
+            js->len = out;
             return JsValue::Str(js);
         }
         if (c == '\\')
@@ -2495,8 +3314,8 @@ static JsValue JsonReadString(JsonReader& r)
                 // surrogate pair (\uD800-\uDBFF followed by \uDC00-\uDFFF)
                 // into the single astral code point it encodes, then emit
                 // UTF-8. A lone / mismatched surrogate is emitted as-is
-                // (3-byte WTF-8) — the engine has no exceptions so the
-                // lenient form is preferable to rejecting the document.
+                // (3-byte WTF-8): a lone UTF-16 code unit, exactly what
+                // the spec's JSON.parse produces.
                 if (r.pos + 4 > r.n)
                 {
                     r.ok = false;
@@ -2585,6 +3404,8 @@ static JsValue JsonReadArray(JsonReader& r)
 {
     if (r.depth >= kMaxJsonParseDepth || NativeStackLow())
     {
+        r.deep = r.depth >= kMaxJsonParseDepth;
+        r.stackLow = !r.deep;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2594,6 +3415,7 @@ static JsValue JsonReadArray(JsonReader& r)
     if (!arr)
     {
         --r.depth;
+        r.oom = true;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2615,6 +3437,7 @@ static JsValue JsonReadArray(JsonReader& r)
         if (!ArrPush(arr, r.I.arena, v))
         {
             --r.depth;
+            r.oom = true;
             r.ok = false;
             return JsValue::Undefined();
         }
@@ -2639,6 +3462,8 @@ static JsValue JsonReadObject(JsonReader& r)
 {
     if (r.depth >= kMaxJsonParseDepth || NativeStackLow())
     {
+        r.deep = r.depth >= kMaxJsonParseDepth;
+        r.stackLow = !r.deep;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2648,6 +3473,7 @@ static JsValue JsonReadObject(JsonReader& r)
     if (!obj)
     {
         --r.depth;
+        r.oom = true;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2690,6 +3516,7 @@ static JsValue JsonReadObject(JsonReader& r)
         if (!ObjSet(obj, r.I.arena, key.as.str->data, key.as.str->len, val))
         {
             --r.depth;
+            r.oom = true;
             r.ok = false;
             return JsValue::Undefined();
         }
@@ -2740,24 +3567,105 @@ static JsValue JsonReadValue(JsonReader& r)
     return JsValue::Undefined();
 }
 
-// JSON.parse(text): returns the parsed value, or undefined on any
-// malformed input (the engine surfaces parse errors as undefined rather
-// than throwing — it has no try/catch). A 𐀀 surrogate pair is
-// combined into its astral code point and emitted as 4-byte UTF-8; a
-// lone surrogate half is emitted as 3-byte WTF-8 (lenient, not rejected).
-static JsValue JsonParse(Interp& I, const JsValue* args, u32 argc)
+// InternalizeJSONProperty (the reviver walk). Recursion depth is bounded
+// by the parsed nesting (kMaxJsonParseDepth) plus whatever the reviver
+// grafts in, so it carries its own cap and a native-stack check.
+static Result<JsValue> JsonInternalize(Interp& I, JsFunction* reviver, const JsValue& holder, JsString* key, u32 depth)
 {
-    JsValue v = ArgOr(args, argc, 0);
-    if (v.type != JsType::String || !v.as.str)
-        return JsValue::Undefined();
-    JsonReader r{I, v.as.str->data, v.as.str->len, 0, 0, true};
+    if (!I.Tick())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    if (NativeStackLow())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    if (depth > 2u * kMaxJsonParseDepth)
+        return ThrowRangeError(I, "JSON.parse reviver nesting too deep", ErrorCode::Overflow);
+    JS_TRY_ASSIGN(JsValue val, GetMember(I, holder, key->data, key->len));
+    if (val.type == JsType::Object && val.as.obj)
+    {
+        JsObject* o = val.as.obj;
+        char ibuf[12];
+        if (o->isArray)
+        {
+            for (u32 i = 0; i < o->length; ++i)
+            {
+                JsString* ks = MakeString(I.arena, ibuf, U32Dec(i, ibuf));
+                if (!ks)
+                    return Err{ErrorCode::OutOfMemory};
+                JS_TRY_ASSIGN(JsValue nv, JsonInternalize(I, reviver, val, ks, depth + 1));
+                // Dense arrays have no holes: a dropped element reads undefined.
+                if (i < o->length && !ArrSet(o, I.arena, i, nv))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+        }
+        else
+        {
+            JS_TRY_ASSIGN(JsObject * keys, JsonOwnKeys(I, o));
+            for (u32 k = 0; k < keys->length; ++k)
+            {
+                JsString* ks = keys->elems[k].as.str;
+                JS_TRY_ASSIGN(JsValue nv, JsonInternalize(I, reviver, val, ks, depth + 1));
+                if (nv.type == JsType::Undefined)
+                    ObjDeleteOwn(o, ks->data, ks->len);
+                else if (!ObjSet(o, I.arena, ks->data, ks->len, nv))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+        }
+    }
+    JsValue a[2] = {JsValue::Str(key), val};
+    return CallFunction(I, reviver, a, 2, holder);
+}
+
+// JSON.parse(text[, reviver]). Malformed input throws a catchable
+// SyntaxError naming the byte offset; nesting past kMaxJsonParseDepth
+// throws RangeError; allocation failure is the uncatchable OutOfMemory.
+// A 𐀀-style surrogate pair is combined into its astral code
+// point (4-byte UTF-8); a lone surrogate half is kept as 3-byte WTF-8,
+// i.e. a lone UTF-16 code unit in the engine's string model.
+static Result<JsValue> JsonParse(Interp& I, const JsValue* args, u32 argc)
+{
+    JS_TRY_ASSIGN(JsString * text, ToJsStringResult(I, ArgOr(args, argc, 0)));
+    JsonReader r{I, text->data, text->len, 0, 0, true, false, false, false};
     JsValue result = JsonReadValue(r);
+    if (r.ok)
+    {
+        r.SkipWs();
+        if (r.pos != r.n) // trailing garbage after the value
+            r.ok = false;
+    }
     if (!r.ok)
-        return JsValue::Undefined();
-    r.SkipWs();
-    if (r.pos != r.n) // trailing garbage after the value
-        return JsValue::Undefined();
-    return result;
+    {
+        if (r.oom)
+            return Err{ErrorCode::OutOfMemory};
+        if (r.stackLow)
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Overflow};
+        }
+        if (r.deep)
+            return ThrowRangeError(I, "JSON.parse nesting too deep", ErrorCode::Overflow);
+        char msg[80];
+        const char* pre =
+            (r.pos >= r.n) ? "Unexpected end of JSON input at position " : "Unexpected token in JSON at position ";
+        u32 m = 0;
+        for (; pre[m]; ++m)
+            msg[m] = pre[m];
+        m += U32Dec(r.pos, msg + m);
+        msg[m] = '\0';
+        return ThrowError(I, "SyntaxError", msg);
+    }
+    const JsValue reviver = ArgOr(args, argc, 1);
+    if (!reviver.IsCallable())
+        return result;
+    JsObject* root = NewPlainObject(I);
+    JsString* emptyKey = MakeString(I.arena, "", 0);
+    if (!root || !emptyKey || !ObjSet(root, I.arena, "", 0, result))
+        return Err{ErrorCode::OutOfMemory};
+    return JsonInternalize(I, reviver.as.fn, JsValue::Obj(root), emptyKey, 0);
 }
 
 // ----------------------- RegExp runtime -----------------------
@@ -2803,8 +3711,31 @@ static Result<JsObject*> AsRegExp(Interp& I, const JsValue& v)
     return reVal.as.obj;
 }
 
-// Build the exec() result array: [whole, group1, group2, ...] plus an
-// `index` property. Unmatched groups become undefined.
+// The `groups` object of a match: { name: capture } (null prototype) for
+// a pattern with named groups, else undefined. `caps` holds the already
+// materialized captures (index g = group g).
+static Result<JsValue> ReBuildGroups(Interp& I, const ReProgram* prog, const JsObject* caps)
+{
+    if (!prog->groupNames)
+        return JsValue::Undefined();
+    JsObject* g = ObjNew(I.arena, false);
+    if (!g)
+        return Err{ErrorCode::OutOfMemory};
+    g->nullProto = true;
+    for (u32 gi = 1; gi < prog->groupCount && gi < kReMaxGroups; ++gi)
+    {
+        if (!prog->groupNames[gi])
+            continue;
+        const JsValue v = gi < caps->length ? caps->elems[gi] : JsValue::Undefined();
+        if (!ObjSet(g, I.arena, prog->groupNames[gi], prog->groupNameLens[gi], v))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    return JsValue::Obj(g);
+}
+
+// Build the exec() result array: [whole, group1, group2, ...] plus
+// `index` (UTF-16 units) and `groups` properties. Unmatched groups become
+// undefined.
 static Result<JsValue> ReBuildMatchArray(Interp& I, const JsString* s, const ReProgram* prog, const ReMatch& m)
 {
     JsObject* arr = ObjNew(I.arena, true);
@@ -2826,7 +3757,10 @@ static Result<JsValue> ReBuildMatchArray(Interp& I, const JsString* s, const ReP
                 return Err{ErrorCode::OutOfMemory};
         }
     }
-    ObjSet(arr, I.arena, "index", 5, JsValue::Int(static_cast<i64>(m.start)));
+    ObjSet(arr, I.arena, "index", 5, JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, m.start))));
+    JS_TRY_ASSIGN(JsValue groups, ReBuildGroups(I, prog, arr));
+    if (!ObjSet(arr, I.arena, "groups", 6, groups))
+        return Err{ErrorCode::OutOfMemory};
     return JsValue::Obj(arr);
 }
 
@@ -2911,7 +3845,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
             return Err{ErrorCode::OutOfMemory};
         if (fnRep)
         {
-            JsValue cbArgs[kReMaxGroups + 2];
+            JsValue cbArgs[kReMaxGroups + 3];
             u32 cbArgc = 0;
             JS_TRY_ASSIGN(JsValue mStr, MakeStrVal(I.arena, s->data + m.start, m.end - m.start));
             cbArgs[cbArgc++] = mStr;
@@ -2926,9 +3860,15 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                 else
                     cbArgs[cbArgc++] = JsValue::Undefined();
             }
-            cbArgs[cbArgc++] = JsValue::Int(static_cast<i64>(m.start));
+            cbArgs[cbArgc++] = JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, m.start)));
             JS_TRY_ASSIGN(JsValue wholeStr, MakeStrVal(I.arena, s->data, s->len));
             cbArgs[cbArgc++] = wholeStr;
+            if (prog->groupNames)
+            {
+                JS_TRY_ASSIGN(JsValue mArr, ReBuildMatchArray(I, s, prog, m));
+                JS_TRY_ASSIGN(JsValue groups, GetMember(I, mArr, "groups", 6));
+                cbArgs[cbArgc++] = groups;
+            }
             Result<JsValue> r = CallFunction(I, repV.as.fn, cbArgs, cbArgc, JsValue::Undefined());
             if (!r)
                 return r;
@@ -2981,6 +3921,36 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
                         }
                         ++i;
                         continue;
+                    }
+                    if (nx == '<' && prog->groupNames)
+                    {
+                        // $<name>: the named capture (empty when unmatched
+                        // or unknown); an unterminated `$<` is literal.
+                        u32 close = i + 2;
+                        while (close < rep->len && rep->data[close] != '>')
+                            ++close;
+                        if (close < rep->len)
+                        {
+                            const char* nm = rep->data + i + 2;
+                            const u32 nl = close - (i + 2);
+                            for (u32 gi = 1; gi < prog->groupCount && gi < kReMaxGroups; ++gi)
+                            {
+                                if (!prog->groupNames[gi] || prog->groupNameLens[gi] != nl)
+                                    continue;
+                                bool eq = true;
+                                for (u32 j = 0; j < nl && eq; ++j)
+                                    eq = prog->groupNames[gi][j] == nm[j];
+                                if (!eq)
+                                    continue;
+                                u32 a = m.caps[2 * gi], b = m.caps[2 * gi + 1];
+                                if (a != kReNoCap && b != kReNoCap && b >= a)
+                                    if (!append(s->data + a, b - a))
+                                        return Err{ErrorCode::OutOfMemory};
+                                break;
+                            }
+                            i = close;
+                            continue;
+                        }
                     }
                 }
                 if (!append(&rc, 1))
@@ -3582,12 +4552,1329 @@ static Result<JsValue> DateToISOString(Interp& I, const JsValue& recv)
     return MakeStrVal(I.arena, buf, o);
 }
 
+// Build JsonCtx::allowKeys from a replacer array: string and number
+// entries become keys (first occurrence wins), everything else is skipped.
+static Result<JsObject*> JsonAllowList(Interp& I, const JsObject* arr)
+{
+    JsObject* keys = ObjNew(I.arena, true);
+    if (!keys)
+        return Err{ErrorCode::OutOfMemory};
+    for (u32 i = 0; i < arr->length; ++i)
+    {
+        const JsValue& e = arr->elems[i];
+        if (e.type != JsType::String && e.type != JsType::Number)
+            continue;
+        JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, e));
+        if (ArrHasKeyStr(keys, ks->data, ks->len))
+            continue;
+        if (!ArrPush(keys, I.arena, JsValue::Str(ks)))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    return keys;
+}
+
 static Result<JsValue> JsonStringify(Interp& I, const JsValue* args, u32 argc)
 {
-    char out[1024];
-    const JsObject* visited[kMaxJsonDepth];
-    JS_TRY_ASSIGN(u32 n, JsonStrRec(I, ArgOr(args, argc, 0), out, static_cast<u32>(sizeof(out)), visited, 0));
-    return MakeStrVal(I.arena, out, n);
+    JsonCtx c{I, JsonSink{&I.arena, nullptr, 0, 0, false}, nullptr, nullptr, {}, 0, {}, 0};
+    const JsValue replacer = ArgOr(args, argc, 1);
+    if (replacer.IsCallable())
+        c.replacerFn = replacer.as.fn;
+    else if (replacer.type == JsType::Object && replacer.as.obj && replacer.as.obj->isArray)
+    {
+        JS_TRY_ASSIGN(JsObject * keys, JsonAllowList(I, replacer.as.obj));
+        c.allowKeys = keys;
+    }
+    const JsValue space = ArgOr(args, argc, 2);
+    if (space.type == JsType::Number)
+    {
+        i64 n = ToInt(space);
+        n = n < 0 ? 0 : (n > 10 ? 10 : n);
+        for (i64 i = 0; i < n; ++i)
+            c.gap[c.gapLen++] = ' ';
+    }
+    else if (space.type == JsType::String && space.as.str)
+    {
+        // First 10 code units; never split a multi-byte sequence.
+        const JsString* sp = space.as.str;
+        u32 units = 0;
+        for (u32 i = 0; i < sp->len && units < 10;)
+        {
+            const u32 n = Wtf8SeqLen(sp->data, sp->len, i);
+            const u32 w = (n == 4) ? 2u : 1u;
+            if (units + w > 10 || c.gapLen + n > sizeof(c.gap))
+                break;
+            for (u32 k = 0; k < n; ++k)
+                c.gap[c.gapLen++] = sp->data[i + k];
+            units += w;
+            i += n;
+        }
+    }
+    JsObject* wrapper = NewPlainObject(I);
+    JsString* emptyKey = MakeString(I.arena, "", 0);
+    const JsValue value = ArgOr(args, argc, 0);
+    if (!wrapper || !emptyKey || !ObjSet(wrapper, I.arena, "", 0, value))
+        return Err{ErrorCode::OutOfMemory};
+    JS_TRY_ASSIGN(bool wrote, JsonSerializeProp(c, JsValue::Obj(wrapper), emptyKey, value));
+    if (c.sink.oom)
+        return Err{ErrorCode::OutOfMemory};
+    if (!wrote)
+        return JsValue::Undefined();
+    if (!c.sink.Reserve(1)) // room for the NUL terminator
+        return Err{ErrorCode::OutOfMemory};
+    c.sink.out[c.sink.len] = '\0';
+    JsString* res = I.arena.New<JsString>();
+    if (!res)
+        return Err{ErrorCode::OutOfMemory};
+    res->data = c.sink.out ? c.sink.out : "";
+    res->len = c.sink.len;
+    return JsValue::Str(res);
+}
+
+// ----------------------- ES2015+ object model helpers -----------------------
+
+JsObject* FunctionProps(Interp& I, JsFunction* fn)
+{
+    if (!fn)
+        return nullptr;
+    if (!fn->props)
+    {
+        fn->props = ObjNew(I.arena, false);
+        if (fn->props)
+            fn->props->nullProto = true;
+    }
+    return fn->props;
+}
+
+JsObject* FunctionPrototypeObject(Interp& I, JsFunction* fn)
+{
+    if (!fn)
+        return nullptr;
+    if (fn->nativeId == kErrorCtor || fn->nativeId == kTypeErrorCtor || fn->nativeId == kRangeErrorCtor ||
+        fn->nativeId == kExtSyntaxErrorCtor)
+        return I.errorProto;
+    if (fn->nativeId != 0 || !fn->node || fn->node->kind == Ast::Arrow || fn->fnKind == kFnMethod)
+        return nullptr;
+    JsObject* props = FunctionProps(I, fn);
+    if (!props)
+        return nullptr;
+    if (const Prop* pr = ObjFindOwn(props, "prototype", 9))
+        return (pr->value.type == JsType::Object) ? pr->value.as.obj : nullptr;
+    JsObject* proto = NewPlainObject(I);
+    if (!proto || !ObjDefine(proto, I.arena, "constructor", 11, JsValue::Fn(fn), kPropNonEnum) ||
+        !ObjDefine(props, I.arena, "prototype", 9, JsValue::Obj(proto), kPropNonEnum))
+        return nullptr;
+    return proto;
+}
+
+// The object whose own properties back `v` (plain object / array / a
+// function's props), or null for primitives.
+static JsObject* PropsOf(Interp& I, const JsValue& v)
+{
+    if (v.type == JsType::Object)
+        return v.as.obj;
+    if (v.type == JsType::Function)
+        return FunctionProps(I, v.as.fn);
+    return nullptr;
+}
+
+// Read an own property slot honouring accessors (receiver = `recv`).
+static Result<JsValue> ReadSlot(Interp& I, const Prop& pr, const JsValue& recv)
+{
+    if (pr.attrs & kPropAccessor)
+    {
+        if (!pr.getter)
+            return JsValue::Undefined();
+        return CallFunction(I, pr.getter, nullptr, 0, recv);
+    }
+    return pr.value;
+}
+
+// Engine-internal keys ('%' prefix, unlexable) never surface to scripts
+// through enumeration / reflection.
+static bool IsHiddenKey(const Prop& pr)
+{
+    return pr.key && pr.keyLen > 0 && pr.key[0] == '%';
+}
+
+static bool ArrHasSym(const JsObject* arr, u32 symId)
+{
+    for (u32 i = 0; arr && i < arr->length; ++i)
+        if (arr->elems[i].type == JsType::Symbol && arr->elems[i].as.sym && arr->elems[i].as.sym->id == symId)
+            return true;
+    return false;
+}
+
+// A one-code-point string slice starting at byte `i` of `s`.
+static Result<JsValue> CodePointStringAt(Interp& I, const JsString* s, u32 i, u32& advance)
+{
+    advance = Wtf8SeqLen(s->data, s->len, i);
+    return MakeStrVal(I.arena, s->data + i, advance);
+}
+
+Result<void> IterOpen(Interp& I, const JsValue& v, IterCursor& c)
+{
+    c = IterCursor{};
+    if (v.type == JsType::Object && v.as.obj && v.as.obj->isArray && !ObjFindOwnSym(v.as.obj, kSymIterator))
+    {
+        c.kind = kIterArray;
+        c.src = v;
+        return {};
+    }
+    if (v.type == JsType::String)
+    {
+        c.kind = kIterString;
+        c.src = v;
+        return {};
+    }
+    if (v.type == JsType::Object || v.type == JsType::Function)
+    {
+        JS_TRY_ASSIGN(JsValue method, GetSymbolMember(I, v, kSymIterator));
+        if (method.IsCallable())
+        {
+            JS_TRY_ASSIGN(JsValue it, CallFunction(I, method.as.fn, nullptr, 0, v));
+            if (it.type != JsType::Object && it.type != JsType::Function)
+            {
+                Result<JsValue> te = ThrowTypeError(I, "Result of the Symbol.iterator method is not an object");
+                return Err{te.error()};
+            }
+            JS_TRY_ASSIGN(JsValue next, GetMember(I, it, "next", 4));
+            c.kind = kIterGeneric;
+            c.iter = it;
+            c.next = next;
+            return {};
+        }
+        if (v.type == JsType::Object && v.as.obj && v.as.obj->hostGet)
+        {
+            JS_TRY_ASSIGN(JsValue len, GetMember(I, v, "length", 6));
+            if (len.IsNumber())
+            {
+                c.kind = kIterArrayLike;
+                c.src = v;
+                return {};
+            }
+        }
+    }
+    Result<JsValue> te = ThrowTypeError(I, "value is not iterable");
+    return Err{te.error()};
+}
+
+Result<bool> IterStep(Interp& I, IterCursor& c, JsValue& out)
+{
+    switch (c.kind)
+    {
+    case kIterArray:
+    {
+        const JsObject* a = c.src.as.obj;
+        if (c.idx >= a->length)
+            return false;
+        out = a->elems[c.idx++];
+        return true;
+    }
+    case kIterString:
+    {
+        const JsString* s = c.src.as.str;
+        if (!s || c.idx >= s->len)
+            return false;
+        u32 adv = 0;
+        JS_TRY_ASSIGN(out, CodePointStringAt(I, s, c.idx, adv));
+        c.idx += adv;
+        return true;
+    }
+    case kIterArrayLike:
+    {
+        JS_TRY_ASSIGN(JsValue len, GetMember(I, c.src, "length", 6));
+        if (!len.IsNumber() || !len.as.num.isInt || static_cast<i64>(c.idx) >= len.as.num.ival)
+            return false;
+        char buf[12];
+        const u32 n = U32Dec(c.idx, buf);
+        JS_TRY_ASSIGN(out, GetMember(I, c.src, buf, n));
+        c.idx++;
+        return true;
+    }
+    case kIterGeneric:
+    {
+        if (!c.next.IsCallable())
+        {
+            Result<JsValue> te = ThrowTypeError(I, "iterator.next is not a function");
+            return Err{te.error()};
+        }
+        JS_TRY_ASSIGN(JsValue res, CallFunction(I, c.next.as.fn, nullptr, 0, c.iter));
+        if (res.type != JsType::Object)
+        {
+            Result<JsValue> te = ThrowTypeError(I, "Iterator result is not an object");
+            return Err{te.error()};
+        }
+        JS_TRY_ASSIGN(JsValue done, GetMember(I, res, "done", 4));
+        if (ToBoolean(done))
+        {
+            c.kind = 0;
+            return false;
+        }
+        JS_TRY_ASSIGN(out, GetMember(I, res, "value", 5));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+Result<void> IterClose(Interp& I, IterCursor& c)
+{
+    if (c.kind != kIterGeneric)
+        return {};
+    c.kind = 0;
+    JS_TRY_ASSIGN(JsValue ret, GetMember(I, c.iter, "return", 6));
+    if (ret.IsCallable())
+        JS_TRY(CallFunction(I, ret.as.fn, nullptr, 0, c.iter));
+    return {};
+}
+
+Result<JsObject*> IterToArray(Interp& I, const JsValue& v)
+{
+    IterCursor c{};
+    JS_TRY(IterOpen(I, v, c));
+    JsObject* out = ObjNew(I.arena, true);
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    for (;;)
+    {
+        if (!I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        JsValue x{};
+        JS_TRY_ASSIGN(bool more, IterStep(I, c, x));
+        if (!more)
+            break;
+        if (!ArrPush(out, I.arena, x))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    return out;
+}
+
+Result<JsObject*> ForInKeys(Interp& I, const JsValue& v)
+{
+    JsObject* keys = ObjNew(I.arena, true);
+    JsObject* seen = ObjNew(I.arena, false);
+    if (!keys || !seen)
+        return Err{ErrorCode::OutOfMemory};
+    char buf[12];
+    if (v.type == JsType::String)
+    {
+        const u32 n = JsStrUnitLen(v.as.str);
+        for (u32 i = 0; i < n; ++i)
+        {
+            JsString* ks = MakeString(I.arena, buf, U32Dec(i, buf));
+            if (!ks || !ArrPush(keys, I.arena, JsValue::Str(ks)))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        return keys;
+    }
+    const JsObject* cur =
+        (v.type == JsType::Object) ? v.as.obj : (v.type == JsType::Function ? v.as.fn->props : nullptr);
+    // Shadowed names are recorded in `seen` even when non-enumerable, so
+    // an own non-enumerable prop hides an enumerable inherited one.
+    for (u32 depth = 0; cur && depth < 256; cur = cur->proto, ++depth)
+    {
+        if (cur->isArray)
+        {
+            for (u32 i = 0; i < cur->length; ++i)
+            {
+                const u32 n = U32Dec(i, buf);
+                if (ObjHas(seen, buf, n))
+                    continue;
+                JsString* ks = MakeString(I.arena, buf, n);
+                if (!ks || !ObjSet(seen, I.arena, buf, n, JsValue::Bool(true)) ||
+                    !ArrPush(keys, I.arena, JsValue::Str(ks)))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+        }
+        for (const PropChunk* c = cur->head; c; c = c->next)
+            for (u32 i = 0; i < PropChunk::kSlots; ++i)
+            {
+                const Prop& pr = c->slots[i];
+                if (!pr.used || pr.symId != 0 || IsHiddenKey(pr) || ObjHas(seen, pr.key, pr.keyLen))
+                    continue;
+                if (!ObjSet(seen, I.arena, pr.key, pr.keyLen, JsValue::Bool(true)))
+                    return Err{ErrorCode::OutOfMemory};
+                if (pr.attrs & kPropNonEnum)
+                    continue;
+                JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
+                if (!ks || !ArrPush(keys, I.arena, JsValue::Str(ks)))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+    }
+    return keys;
+}
+
+Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src, const JsObject* excluded)
+{
+    if (!target || src.type == JsType::Null || src.type == JsType::Undefined)
+        return {};
+    char buf[12];
+    if (src.type == JsType::String)
+    {
+        const JsString* s = src.as.str;
+        u32 unit = 0;
+        for (u32 i = 0; s && i < s->len;)
+        {
+            u32 adv = 0;
+            JS_TRY_ASSIGN(JsValue ch, CodePointStringAt(I, s, i, adv));
+            const u32 n = U32Dec(unit, buf);
+            if (!ArrHasKeyStr(excluded, buf, n) && !ObjSet(target, I.arena, buf, n, ch))
+                return Err{ErrorCode::OutOfMemory};
+            unit += (adv == 4) ? 2u : 1u;
+            i += adv;
+        }
+        return {};
+    }
+    const JsObject* o =
+        (src.type == JsType::Object) ? src.as.obj : (src.type == JsType::Function ? src.as.fn->props : nullptr);
+    if (!o)
+        return {};
+    if (o->isArray)
+    {
+        for (u32 i = 0; i < o->length; ++i)
+        {
+            const u32 n = U32Dec(i, buf);
+            if (ArrHasKeyStr(excluded, buf, n))
+                continue;
+            if (target->isArray)
+            {
+                if (!ArrSet(target, I.arena, i, o->elems[i]))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+            else if (!ObjSet(target, I.arena, buf, n, o->elems[i]))
+                return Err{ErrorCode::OutOfMemory};
+        }
+    }
+    for (const PropChunk* c = o->head; c; c = c->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& pr = c->slots[i];
+            if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                continue;
+            if (pr.symId ? ArrHasSym(excluded, pr.symId) : ArrHasKeyStr(excluded, pr.key, pr.keyLen))
+                continue;
+            JS_TRY_ASSIGN(JsValue val, ReadSlot(I, pr, src));
+            const bool ok =
+                pr.symId ? ObjSetSym(target, I.arena, pr.symId, val) : ObjSet(target, I.arena, pr.key, pr.keyLen, val);
+            if (!ok)
+                return Err{ErrorCode::OutOfMemory};
+        }
+    return {};
+}
+
+Result<bool> HasPropertyOp(Interp& I, const JsValue& obj, const JsValue& key)
+{
+    if (obj.type != JsType::Object && obj.type != JsType::Function)
+    {
+        Result<JsValue> te = ThrowTypeError(I, "Cannot use 'in' operator to search for a key in a non-object");
+        return Err{te.error()};
+    }
+    JS_TRY_ASSIGN(JsValue k, ToPropertyKeyValue(I, key));
+    const JsObject* start = PropsOf(I, obj);
+    if (k.type == JsType::Symbol)
+    {
+        for (const JsObject* cur = start; cur; cur = cur->proto)
+            if (ObjFindOwnSym(cur, k.as.sym->id))
+                return true;
+        if (k.as.sym->id == kSymIterator && obj.type == JsType::Object && obj.as.obj->isArray)
+            return true;
+        return false;
+    }
+    const JsString* ks = k.as.str;
+    if (obj.type == JsType::Object && obj.as.obj->isArray)
+    {
+        u32 idx = 0;
+        if (ParseCanonicalIndex(ks->data, ks->len, idx))
+            return idx < obj.as.obj->length;
+        if (NameEq(ks->data, ks->len, "length"))
+            return true;
+    }
+    for (const JsObject* cur = start; cur; cur = cur->proto)
+        if (ObjFindOwn(cur, ks->data, ks->len))
+            return true;
+    if (obj.type == JsType::Object && obj.as.obj && !obj.as.obj->proto && !obj.as.obj->nullProto && I.objectProto &&
+        ObjFindOwn(I.objectProto, ks->data, ks->len))
+        return true;
+    if (obj.type == JsType::Object && obj.as.obj && obj.as.obj->nullProto)
+        return false;
+    // Builtin members dispatched specially (array methods, function call /
+    // apply, host-object properties) still count as present.
+    JS_TRY_ASSIGN(JsValue v, GetMember(I, obj, ks->data, ks->len));
+    return v.type != JsType::Undefined;
+}
+
+Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor)
+{
+    // The global `Object` is a namespace object here, not a function.
+    if (ctor.type == JsType::Object && ctor.as.obj)
+    {
+        JsValue pv{};
+        if (ObjGet(ctor.as.obj, "prototype", 9, pv) && pv.type == JsType::Object && pv.as.obj == I.objectProto)
+        {
+            if (v.type == JsType::Function)
+                return true;
+            if (v.type != JsType::Object || !v.as.obj)
+                return false;
+            for (const JsObject* cur = v.as.obj; cur; cur = cur->proto)
+                if (cur == I.objectProto || (!cur->proto && !cur->nullProto))
+                    return true;
+            return false;
+        }
+    }
+    if (ctor.type != JsType::Function || !ctor.as.fn)
+    {
+        Result<JsValue> te = ThrowTypeError(I, "Right-hand side of 'instanceof' is not callable");
+        return Err{te.error()};
+    }
+    JsFunction* fn = ctor.as.fn;
+    for (u32 guard = 0; fn->fnKind == kFnBound && fn->nativeCtx && guard < 16; ++guard)
+        fn = static_cast<const JsBoundFn*>(fn->nativeCtx)->target;
+    if (v.type != JsType::Object || !v.as.obj)
+        return false;
+    const JsObject* o = v.as.obj;
+    switch (fn->nativeId)
+    {
+    case kArrCtor:
+        return o->isArray;
+    case kDateCtor:
+        return o->isDate;
+    case kRegExpCtor:
+        return o->regexp != nullptr;
+    case kTypeErrorCtor:
+    case kRangeErrorCtor:
+    case kExtSyntaxErrorCtor:
+    {
+        bool inherits = false;
+        for (const JsObject* cur = o; cur && !inherits; cur = cur->proto)
+            inherits = cur == I.errorProto;
+        if (!inherits)
+            return false;
+        JS_TRY_ASSIGN(JsValue nm, GetMember(I, v, "name", 4));
+        const char* want = fn->nativeId == kTypeErrorCtor    ? "TypeError"
+                           : fn->nativeId == kRangeErrorCtor ? "RangeError"
+                                                             : "SyntaxError";
+        return nm.type == JsType::String && nm.as.str && NameEq(nm.as.str->data, nm.as.str->len, want);
+    }
+    default:
+        break;
+    }
+    const JsObject* proto = FunctionPrototypeObject(I, fn);
+    if (!proto)
+    {
+        if (fn->nativeId != 0)
+            return false;
+        Result<JsValue> te = ThrowTypeError(I, "Function has non-object prototype in instanceof check");
+        return Err{te.error()};
+    }
+    for (const JsObject* cur = o->proto; cur; cur = cur->proto)
+        if (cur == proto)
+            return true;
+    return false;
+}
+
+// ----------------------- iterator objects -----------------------
+
+// State behind an Array / String iterator object's native next().
+// Arena-owned; lives as long as the iterator object.
+struct BuiltinIterState
+{
+    JsValue src;
+    u32 idx; // array: element index; string: byte offset
+    u8 mode; // 0 values, 1 keys, 2 entries
+    bool done;
+};
+
+static Result<JsValue> MakeIterResult(Interp& I, const JsValue& value, bool done)
+{
+    JsObject* r = NewPlainObject(I);
+    if (!r || !ObjSet(r, I.arena, "value", 5, value) || !ObjSet(r, I.arena, "done", 4, JsValue::Bool(done)))
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Obj(r);
+}
+
+static Result<JsValue> BuiltinIterNext(Interp& I, const JsValue&, const JsValue*, u32, void* ctx)
+{
+    BuiltinIterState* st = static_cast<BuiltinIterState*>(ctx);
+    if (!st || st->done)
+        return MakeIterResult(I, JsValue::Undefined(), true);
+    if (st->src.type == JsType::String)
+    {
+        const JsString* s = st->src.as.str;
+        if (!s || st->idx >= s->len)
+        {
+            st->done = true;
+            return MakeIterResult(I, JsValue::Undefined(), true);
+        }
+        u32 adv = 0;
+        JS_TRY_ASSIGN(JsValue ch, CodePointStringAt(I, s, st->idx, adv));
+        st->idx += adv;
+        return MakeIterResult(I, ch, false);
+    }
+    const JsObject* a = st->src.as.obj;
+    if (!a || st->idx >= a->length)
+    {
+        st->done = true;
+        return MakeIterResult(I, JsValue::Undefined(), true);
+    }
+    const u32 i = st->idx++;
+    if (st->mode == 1)
+        return MakeIterResult(I, JsValue::Int(static_cast<i64>(i)), false);
+    if (st->mode == 2)
+    {
+        JsObject* pair = ObjNew(I.arena, true);
+        if (!pair || !ArrPush(pair, I.arena, JsValue::Int(static_cast<i64>(i))) || !ArrPush(pair, I.arena, a->elems[i]))
+            return Err{ErrorCode::OutOfMemory};
+        return MakeIterResult(I, JsValue::Obj(pair), false);
+    }
+    return MakeIterResult(I, a->elems[i], false);
+}
+
+static Result<JsValue> MakeBuiltinIterator(Interp& I, const JsValue& src, u8 mode)
+{
+    BuiltinIterState* st = I.arena.New<BuiltinIterState>();
+    JsObject* it = NewPlainObject(I);
+    JsFunction* next = I.arena.New<JsFunction>();
+    if (!st || !it || !next)
+        return Err{ErrorCode::OutOfMemory};
+    st->src = src;
+    st->mode = mode;
+    next->nativeId = kNativeCallback;
+    next->nativeCall = BuiltinIterNext;
+    next->nativeCtx = st;
+    next->name = "next";
+    if (!ObjDefine(it, I.arena, "next", 4, JsValue::Fn(next), kPropNonEnum) ||
+        !ObjSetSym(it, I.arena, kSymIterator, NativeFnVal(I, kExtIterSelf, "[Symbol.iterator]")))
+        return Err{ErrorCode::OutOfMemory};
+    if (Prop* sp = ObjFindOwnSym(it, kSymIterator))
+        sp->attrs = kPropNonEnum;
+    return JsValue::Obj(it);
+}
+
+// ----------------------- Function.prototype.bind -----------------------
+
+// Native fallback for a bound function reached outside the VM call frame
+// (CallFunction from a builtin such as Array.prototype.map). The VM
+// itself unwraps kFnBound iteratively (interp.cpp Call frame).
+static Result<JsValue> BoundCallThunk(Interp& I, const JsValue&, const JsValue* args, u32 argc, void* ctx)
+{
+    const JsBoundFn* bd = static_cast<const JsBoundFn*>(ctx);
+    if (!bd || !bd->target)
+        return ThrowTypeError(I, "Bound function has no target");
+    const u32 total = bd->argc + argc;
+    JsValue* merged = total ? I.arena.NewArray<JsValue>(total) : nullptr;
+    if (total && !merged)
+        return Err{ErrorCode::OutOfMemory};
+    for (u32 i = 0; i < bd->argc; ++i)
+        merged[i] = bd->args[i];
+    for (u32 i = 0; i < argc; ++i)
+        merged[bd->argc + i] = args[i];
+    return CallFunction(I, bd->target, merged, total, bd->thisVal);
+}
+
+static Result<JsValue> FnBind(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    if (recv.type != JsType::Function || !recv.as.fn)
+        return ThrowTypeError(I, "Bind must be called on a function");
+    JsBoundFn* bd = I.arena.New<JsBoundFn>();
+    JsFunction* bf = I.arena.New<JsFunction>();
+    if (!bd || !bf)
+        return Err{ErrorCode::OutOfMemory};
+    bd->target = recv.as.fn;
+    bd->thisVal = ArgOr(args, argc, 0);
+    bd->argc = argc > 1 ? argc - 1 : 0;
+    if (bd->argc)
+    {
+        bd->args = I.arena.NewArray<JsValue>(bd->argc);
+        if (!bd->args)
+            return Err{ErrorCode::OutOfMemory};
+        for (u32 i = 0; i < bd->argc; ++i)
+            bd->args[i] = args[i + 1];
+    }
+    bf->nativeId = kNativeCallback;
+    bf->nativeCall = BoundCallThunk;
+    bf->nativeCtx = bd;
+    bf->fnKind = kFnBound;
+    bf->name = "bound";
+    return JsValue::Fn(bf);
+}
+
+// ----------------------- Object reflection API -----------------------
+
+static Result<JsValue> RequireObjectArg(Interp& I, const JsValue& v, const char* what)
+{
+    if (v.type != JsType::Object && v.type != JsType::Function)
+        return ThrowTypeError(I, what);
+    return v;
+}
+
+static JsValue ProtoValueOf(Interp& I, const JsValue& v)
+{
+    if (v.type == JsType::Object && v.as.obj)
+    {
+        const JsObject* o = v.as.obj;
+        if (o->proto)
+            return JsValue::Obj(o->proto);
+        if (o->nullProto || o == I.objectProto || o->isArray)
+            return JsValue::Null();
+        return I.objectProto ? JsValue::Obj(I.objectProto) : JsValue::Null();
+    }
+    if (v.type == JsType::Function && v.as.fn && v.as.fn->props)
+    {
+        JsValue parent{};
+        if (ObjGet(v.as.fn->props, "%parent", 7, parent))
+            return parent;
+    }
+    return JsValue::Null();
+}
+
+// Has `desc` an own-or-inherited `key`?
+static Result<bool> DescHas(Interp& I, const JsValue& desc, const char* key, u32 keyLen)
+{
+    JsString* ks = MakeString(I.arena, key, keyLen);
+    if (!ks)
+        return Err{ErrorCode::OutOfMemory};
+    return HasPropertyOp(I, desc, JsValue::Str(ks));
+}
+
+static Result<void> ThrowTypeErrorVoid(Interp& I, const char* msg)
+{
+    Result<JsValue> te = ThrowTypeError(I, msg);
+    return Err{te.error()};
+}
+
+static Result<void> DefinePropertyFromDesc(Interp& I, const JsValue& target, const JsValue& keyV, const JsValue& desc)
+{
+    JS_TRY(RequireObjectArg(I, desc, "Property description must be an object"));
+    JsObject* o = PropsOf(I, target);
+    if (!o)
+        return Err{ErrorCode::OutOfMemory};
+    JS_TRY_ASSIGN(JsValue key, ToPropertyKeyValue(I, keyV));
+    JS_TRY_ASSIGN(bool hasGet, DescHas(I, desc, "get", 3));
+    JS_TRY_ASSIGN(bool hasSet, DescHas(I, desc, "set", 3));
+    JS_TRY_ASSIGN(bool hasValue, DescHas(I, desc, "value", 5));
+    JS_TRY_ASSIGN(bool hasWritable, DescHas(I, desc, "writable", 8));
+    JS_TRY_ASSIGN(bool hasEnum, DescHas(I, desc, "enumerable", 10));
+    JS_TRY_ASSIGN(bool hasConfig, DescHas(I, desc, "configurable", 12));
+    if ((hasGet || hasSet) && (hasValue || hasWritable))
+        return ThrowTypeErrorVoid(
+            I, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+    JsValue getV{}, setV{}, valV{}, wV{}, eV{}, cV{};
+    if (hasGet)
+    {
+        JS_TRY_ASSIGN(getV, GetMember(I, desc, "get", 3));
+    }
+    if (hasSet)
+    {
+        JS_TRY_ASSIGN(setV, GetMember(I, desc, "set", 3));
+    }
+    if (hasValue)
+    {
+        JS_TRY_ASSIGN(valV, GetMember(I, desc, "value", 5));
+    }
+    if (hasWritable)
+    {
+        JS_TRY_ASSIGN(wV, GetMember(I, desc, "writable", 8));
+    }
+    if (hasEnum)
+    {
+        JS_TRY_ASSIGN(eV, GetMember(I, desc, "enumerable", 10));
+    }
+    if (hasConfig)
+    {
+        JS_TRY_ASSIGN(cV, GetMember(I, desc, "configurable", 12));
+    }
+    if ((hasGet && getV.type != JsType::Undefined && !getV.IsCallable()) ||
+        (hasSet && setV.type != JsType::Undefined && !setV.IsCallable()))
+        return ThrowTypeErrorVoid(I, "Getter/setter must be a function");
+
+    Prop* existing = nullptr;
+    if (key.type == JsType::Symbol)
+        existing = ObjFindOwnSym(o, key.as.sym->id);
+    else
+    {
+        u32 idx = 0;
+        if (o->isArray && ParseCanonicalIndex(key.as.str->data, key.as.str->len, idx))
+        {
+            // Dense array elements carry no per-slot attributes: a data
+            // descriptor stores the value; index accessors are a GAP.
+            if (o->frozen)
+                return ThrowTypeErrorVoid(I, "Cannot redefine property");
+            if (hasValue && !ArrSet(o, I.arena, idx, valV))
+                return Err{ErrorCode::OutOfMemory};
+            return {};
+        }
+        existing = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+    }
+    if (existing && (existing->attrs & kPropNonConfig))
+    {
+        // A non-configurable property only allows a value change (or
+        // dropping `writable`) on a writable data property.
+        const bool enumChange = hasEnum && ToBoolean(eV) == ((existing->attrs & kPropNonEnum) != 0);
+        const bool cfgChange = hasConfig && ToBoolean(cV);
+        if (!(existing->attrs & kPropAccessor) && !(existing->attrs & kPropReadOnly) && !hasGet && !hasSet &&
+            !enumChange && !cfgChange)
+        {
+            if (hasValue)
+                existing->value = valV;
+            if (hasWritable && !ToBoolean(wV))
+                existing->attrs = static_cast<u8>(existing->attrs | kPropReadOnly);
+            return {};
+        }
+        return ThrowTypeErrorVoid(I, "Cannot redefine property");
+    }
+    if (!existing && o->nonExtensible)
+        return ThrowTypeErrorVoid(I, "Cannot define property, object is not extensible");
+    // Absent fields default to false for a NEW property, else keep the old.
+    const u8 old = existing ? existing->attrs : static_cast<u8>(kPropNonEnum | kPropReadOnly | kPropNonConfig);
+    u8 attrs = 0;
+    if (hasEnum ? !ToBoolean(eV) : (old & kPropNonEnum) != 0)
+        attrs = static_cast<u8>(attrs | kPropNonEnum);
+    if (hasConfig ? !ToBoolean(cV) : (old & kPropNonConfig) != 0)
+        attrs = static_cast<u8>(attrs | kPropNonConfig);
+    if (hasGet || hasSet)
+    {
+        if (key.type == JsType::Symbol)
+            return {}; // symbol-keyed accessors: GAP (silently ignored)
+        JsFunction* g = hasGet && getV.IsCallable() ? getV.as.fn : nullptr;
+        JsFunction* st = hasSet && setV.IsCallable() ? setV.as.fn : nullptr;
+        if (existing && (existing->attrs & kPropAccessor))
+        {
+            // Explicit `get: undefined` / `set: undefined` clears that half.
+            if (hasGet && !g)
+                existing->getter = nullptr;
+            if (hasSet && !st)
+                existing->setter = nullptr;
+        }
+        else if (existing)
+        {
+            // data -> accessor: drop the old value first.
+            existing->value = JsValue::Undefined();
+        }
+        if (!ObjDefineAccessor(o, I.arena, key.as.str->data, key.as.str->len, g, st, attrs))
+            return Err{ErrorCode::OutOfMemory};
+        return {};
+    }
+    const bool wasAccessor = existing && (existing->attrs & kPropAccessor);
+    if (hasWritable ? !ToBoolean(wV) : (wasAccessor || (old & kPropReadOnly) != 0))
+        attrs = static_cast<u8>(attrs | kPropReadOnly);
+    const JsValue value = hasValue ? valV : (existing && !wasAccessor ? existing->value : JsValue::Undefined());
+    if (key.type == JsType::Symbol)
+    {
+        if (!ObjSetSym(o, I.arena, key.as.sym->id, value))
+            return Err{ErrorCode::OutOfMemory};
+        if (Prop* pr = ObjFindOwnSym(o, key.as.sym->id))
+            pr->attrs = attrs;
+        return {};
+    }
+    if (!ObjDefine(o, I.arena, key.as.str->data, key.as.str->len, value, attrs))
+        return Err{ErrorCode::OutOfMemory};
+    return {};
+}
+
+static Result<void> DefinePropertiesFrom(Interp& I, const JsValue& target, const JsValue& props)
+{
+    JS_TRY(RequireObjectArg(I, props, "Property descriptors must be an object"));
+    const JsObject* po = PropsOf(I, props);
+    for (const PropChunk* c = po ? po->head : nullptr; c; c = c->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& pr = c->slots[i];
+            if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                continue;
+            JS_TRY_ASSIGN(JsValue d, ReadSlot(I, pr, props));
+            JsValue k{};
+            if (pr.symId)
+            {
+                JsSymbol* sym = I.arena.New<JsSymbol>();
+                if (!sym)
+                    return Err{ErrorCode::OutOfMemory};
+                sym->id = pr.symId;
+                k = JsValue::Sym(sym);
+            }
+            else
+            {
+                JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
+                if (!ks)
+                    return Err{ErrorCode::OutOfMemory};
+                k = JsValue::Str(ks);
+            }
+            JS_TRY(DefinePropertyFromDesc(I, target, k, d));
+        }
+    return {};
+}
+
+static Result<JsValue> GetOwnPropertyDescriptor(Interp& I, const JsValue& target, const JsValue& keyV)
+{
+    if (target.type != JsType::Object && target.type != JsType::Function)
+        return JsValue::Undefined();
+    JsObject* o = PropsOf(I, target);
+    JS_TRY_ASSIGN(JsValue key, ToPropertyKeyValue(I, keyV));
+    JsObject* d = NewPlainObject(I);
+    if (!d || !o)
+        return Err{ErrorCode::OutOfMemory};
+    auto setB = [&](const char* k, u32 kl, bool b) { return ObjSet(d, I.arena, k, kl, JsValue::Bool(b)); };
+    const Prop* pr = nullptr;
+    if (key.type == JsType::Symbol)
+        pr = ObjFindOwnSym(o, key.as.sym->id);
+    else
+    {
+        u32 idx = 0;
+        if (o->isArray && ParseCanonicalIndex(key.as.str->data, key.as.str->len, idx))
+        {
+            if (idx >= o->length)
+                return JsValue::Undefined();
+            if (!ObjSet(d, I.arena, "value", 5, o->elems[idx]) || !setB("writable", 8, !o->frozen) ||
+                !setB("enumerable", 10, true) || !setB("configurable", 12, !o->frozen))
+                return Err{ErrorCode::OutOfMemory};
+            return JsValue::Obj(d);
+        }
+        if (o->isArray && NameEq(key.as.str->data, key.as.str->len, "length"))
+        {
+            if (!ObjSet(d, I.arena, "value", 5, JsValue::Int(static_cast<i64>(o->length))) ||
+                !setB("writable", 8, !o->frozen) || !setB("enumerable", 10, false) || !setB("configurable", 12, false))
+                return Err{ErrorCode::OutOfMemory};
+            return JsValue::Obj(d);
+        }
+        pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+    }
+    if (!pr || IsHiddenKey(*pr))
+        return JsValue::Undefined();
+    bool ok = true;
+    if (pr->attrs & kPropAccessor)
+    {
+        ok = ObjSet(d, I.arena, "get", 3, pr->getter ? JsValue::Fn(pr->getter) : JsValue::Undefined()) &&
+             ObjSet(d, I.arena, "set", 3, pr->setter ? JsValue::Fn(pr->setter) : JsValue::Undefined());
+    }
+    else
+    {
+        ok = ObjSet(d, I.arena, "value", 5, pr->value) && setB("writable", 8, !(pr->attrs & kPropReadOnly));
+    }
+    ok = ok && setB("enumerable", 10, !(pr->attrs & kPropNonEnum)) &&
+         setB("configurable", 12, !(pr->attrs & kPropNonConfig));
+    if (!ok)
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Obj(d);
+}
+
+static Result<JsValue> GetOwnPropertyNames(Interp& I, const JsValue& target)
+{
+    JsObject* out = ObjNew(I.arena, true);
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    const JsObject* o = (target.type == JsType::Object)
+                            ? target.as.obj
+                            : (target.type == JsType::Function ? target.as.fn->props : nullptr);
+    char buf[12];
+    if (target.type == JsType::String)
+    {
+        const u32 n = JsStrUnitLen(target.as.str);
+        for (u32 i = 0; i < n; ++i)
+        {
+            JsString* ks = MakeString(I.arena, buf, U32Dec(i, buf));
+            if (!ks || !ArrPush(out, I.arena, JsValue::Str(ks)))
+                return Err{ErrorCode::OutOfMemory};
+        }
+    }
+    if (o && o->isArray)
+    {
+        for (u32 i = 0; i < o->length; ++i)
+        {
+            JsString* ks = MakeString(I.arena, buf, U32Dec(i, buf));
+            if (!ks || !ArrPush(out, I.arena, JsValue::Str(ks)))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        JsString* ls = MakeString(I.arena, "length", 6);
+        if (!ls || !ArrPush(out, I.arena, JsValue::Str(ls)))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    for (const PropChunk* c = o ? o->head : nullptr; c; c = c->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& pr = c->slots[i];
+            if (!pr.used || pr.symId || IsHiddenKey(pr))
+                continue;
+            JsString* ks = MakeString(I.arena, pr.key, pr.keyLen);
+            if (!ks || !ArrPush(out, I.arena, JsValue::Str(ks)))
+                return Err{ErrorCode::OutOfMemory};
+        }
+    return JsValue::Obj(out);
+}
+
+// Object.freeze / seal / preventExtensions (level 2 / 1 / 0).
+static JsValue SetIntegrity(Interp& I, const JsValue& target, int level)
+{
+    JsObject* o = PropsOf(I, target);
+    if (!o)
+        return target;
+    o->nonExtensible = true;
+    if (level >= 1)
+        for (PropChunk* c = o->head; c; c = c->next)
+            for (u32 i = 0; i < PropChunk::kSlots; ++i)
+            {
+                Prop& pr = c->slots[i];
+                if (!pr.used)
+                    continue;
+                pr.attrs = static_cast<u8>(pr.attrs | kPropNonConfig);
+                if (level >= 2 && !(pr.attrs & kPropAccessor))
+                    pr.attrs = static_cast<u8>(pr.attrs | kPropReadOnly);
+            }
+    if (level >= 2 && o->isArray)
+        o->frozen = true;
+    return target;
+}
+
+static bool TestIntegrity(Interp& I, const JsValue& target, int level)
+{
+    JsObject* o = PropsOf(I, target);
+    if (!o)
+        return true; // primitives are frozen / sealed / non-extensible
+    if (!o->nonExtensible)
+        return false;
+    if (level >= 1 && o->isArray && o->length > 0 && !o->frozen)
+        return false;
+    for (const PropChunk* c = o->head; c; c = c->next)
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& pr = c->slots[i];
+            if (!pr.used || IsHiddenKey(pr))
+                continue;
+            if (!(pr.attrs & kPropNonConfig))
+                return false;
+            if (level >= 2 && !(pr.attrs & kPropAccessor) && !(pr.attrs & kPropReadOnly))
+                return false;
+        }
+    return true;
+}
+
+static Result<JsValue> ObjectApi(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    const JsValue a0 = ArgOr(args, argc, 0);
+    const JsValue a1 = ArgOr(args, argc, 1);
+    switch (id)
+    {
+    case kExtObjGetProto:
+        if (a0.type == JsType::Null || a0.type == JsType::Undefined)
+            return ThrowTypeError(I, "Cannot convert undefined or null to object");
+        return ProtoValueOf(I, a0);
+    case kExtObjSetProto:
+    {
+        if (a0.type == JsType::Null || a0.type == JsType::Undefined)
+            return ThrowTypeError(I, "Object.setPrototypeOf called on null or undefined");
+        if (a1.type != JsType::Object && a1.type != JsType::Null)
+            return ThrowTypeError(I, "Object prototype may only be an Object or null");
+        if (a0.type != JsType::Object || !a0.as.obj)
+            return a0;
+        JsObject* o = a0.as.obj;
+        if (a1.type == JsType::Null)
+        {
+            if (o->nonExtensible && (o->proto || !o->nullProto))
+                return ThrowTypeError(I, "Object is not extensible");
+            o->proto = nullptr;
+            o->nullProto = true;
+            return a0;
+        }
+        for (const JsObject* c = a1.as.obj; c; c = c->proto)
+            if (c == o)
+                return ThrowTypeError(I, "Cyclic __proto__ value");
+        if (o->nonExtensible && o->proto != a1.as.obj)
+            return ThrowTypeError(I, "Object is not extensible");
+        o->proto = a1.as.obj;
+        o->nullProto = false;
+        return a0;
+    }
+    case kExtObjCreate:
+    {
+        if (a0.type != JsType::Object && a0.type != JsType::Null)
+            return ThrowTypeError(I, "Object prototype may only be an Object or null");
+        JsObject* o = ObjNew(I.arena, false);
+        if (!o)
+            return Err{ErrorCode::OutOfMemory};
+        if (a0.type == JsType::Null)
+            o->nullProto = true;
+        else
+            o->proto = a0.as.obj;
+        if (a1.type != JsType::Undefined)
+            JS_TRY(DefinePropertiesFrom(I, JsValue::Obj(o), a1));
+        return JsValue::Obj(o);
+    }
+    case kExtObjDefProp:
+        JS_TRY(RequireObjectArg(I, a0, "Object.defineProperty called on non-object"));
+        JS_TRY(DefinePropertyFromDesc(I, a0, a1, ArgOr(args, argc, 2)));
+        return a0;
+    case kExtObjDefProps:
+        JS_TRY(RequireObjectArg(I, a0, "Object.defineProperties called on non-object"));
+        JS_TRY(DefinePropertiesFrom(I, a0, a1));
+        return a0;
+    case kExtObjGetOwnDesc:
+        return GetOwnPropertyDescriptor(I, a0, a1);
+    case kExtObjGetOwnNames:
+        if (a0.type == JsType::Null || a0.type == JsType::Undefined)
+            return ThrowTypeError(I, "Cannot convert undefined or null to object");
+        return GetOwnPropertyNames(I, a0);
+    case kExtObjFreeze:
+        return SetIntegrity(I, a0, 2);
+    case kExtObjSeal:
+        return SetIntegrity(I, a0, 1);
+    case kExtObjPreventExt:
+        return SetIntegrity(I, a0, 0);
+    case kExtObjIsFrozen:
+        return JsValue::Bool(TestIntegrity(I, a0, 2));
+    case kExtObjIsSealed:
+        return JsValue::Bool(TestIntegrity(I, a0, 1));
+    case kExtObjIsExtensible:
+    {
+        const JsObject* o = PropsOf(I, a0);
+        return JsValue::Bool(o && !o->nonExtensible);
+    }
+    case kExtObjIsProtoOf:
+    {
+        if (recv.type != JsType::Object || a0.type != JsType::Object || !a0.as.obj)
+            return JsValue::Bool(false);
+        for (const JsObject* c = a0.as.obj->proto; c; c = c->proto)
+            if (c == recv.as.obj)
+                return JsValue::Bool(true);
+        return JsValue::Bool(recv.as.obj == I.objectProto && !a0.as.obj->proto && !a0.as.obj->nullProto &&
+                             a0.as.obj != I.objectProto);
+    }
+    case kExtObjPropIsEnum:
+    {
+        const JsObject* o = PropsOf(I, recv);
+        if (!o)
+            return JsValue::Bool(false);
+        JS_TRY_ASSIGN(JsValue key, ToPropertyKeyValue(I, a0));
+        if (key.type == JsType::Symbol)
+        {
+            const Prop* pr = ObjFindOwnSym(o, key.as.sym->id);
+            return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum));
+        }
+        u32 idx = 0;
+        if (o->isArray && ParseCanonicalIndex(key.as.str->data, key.as.str->len, idx))
+            return JsValue::Bool(idx < o->length);
+        const Prop* pr = ObjFindOwn(o, key.as.str->data, key.as.str->len);
+        return JsValue::Bool(pr && !(pr->attrs & kPropNonEnum) && !IsHiddenKey(*pr));
+    }
+    default:
+        return Err{ErrorCode::Unsupported};
+    }
+}
+
+// Append `b` (n bytes) to the arena string `acc`, returning the new string.
+static Result<JsString*> AppendBytes(Interp& I, const JsString* acc, const char* b, u32 n)
+{
+    const u64 total = static_cast<u64>(acc->len) + n;
+    if (total > 0x0FFFFFFFu)
+    {
+        Result<JsValue> re = ThrowRangeError(I, "Invalid string length");
+        return Err{re.error()};
+    }
+    char* nb = static_cast<char*>(I.arena.Alloc(total + 1u, 1));
+    if (!nb)
+        return Err{ErrorCode::OutOfMemory};
+    for (u32 k = 0; k < acc->len; ++k)
+        nb[k] = acc->data[k];
+    for (u32 k = 0; k < n; ++k)
+        nb[acc->len + k] = b[k];
+    // Arena memory is zero-filled, so nb[total] is the NUL terminator.
+    JsString* out = I.arena.New<JsString>();
+    if (!out)
+        return Err{ErrorCode::OutOfMemory};
+    out->data = nb;
+    out->len = static_cast<u32>(total);
+    return out;
+}
+
+// String.raw(strings, ...subs)
+static Result<JsValue> StrRaw(Interp& I, const JsValue* args, u32 argc)
+{
+    const JsValue strings = ArgOr(args, argc, 0);
+    if (strings.type != JsType::Object && strings.type != JsType::Function)
+        return ThrowTypeError(I, "Cannot convert undefined or null to object");
+    JS_TRY_ASSIGN(JsValue raw, GetMember(I, strings, "raw", 3));
+    if (raw.type != JsType::Object || !raw.as.obj)
+        return ThrowTypeError(I, "Cannot convert undefined or null to object");
+    JS_TRY_ASSIGN(JsValue lenV, GetMember(I, raw, "length", 6));
+    const i64 n = (lenV.IsNumber() && lenV.as.num.isInt && lenV.as.num.ival > 0) ? lenV.as.num.ival : 0;
+    JsString* acc = MakeString(I.arena, "", 0);
+    if (!acc)
+        return Err{ErrorCode::OutOfMemory};
+    char buf[12];
+    for (i64 i = 0; i < n && i < static_cast<i64>(kMaxArrayIndex); ++i)
+    {
+        JS_TRY_ASSIGN(JsValue seg, GetMember(I, raw, buf, U32Dec(static_cast<u32>(i), buf)));
+        JS_TRY_ASSIGN(JsString * segS, ToJsStringResult(I, seg));
+        JS_TRY_ASSIGN(acc, AppendBytes(I, acc, segS->data, segS->len));
+        if (i + 1 < n && static_cast<u64>(i) + 1u < argc)
+        {
+            JS_TRY_ASSIGN(JsString * sub, ToJsStringResult(I, args[i + 1]));
+            JS_TRY_ASSIGN(acc, AppendBytes(I, acc, sub->data, sub->len));
+        }
+    }
+    return JsValue::Str(acc);
+}
+
+static Result<JsValue> Es6Native(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    const JsValue a0 = ArgOr(args, argc, 0);
+    switch (id)
+    {
+    case kExtIterToArray:
+    {
+        // %iterToArray(v[, limit]): limit = element count of a rest-less
+        // array pattern; the iterator is closed once that many are taken.
+        if (a0.type == JsType::Object && a0.as.obj && a0.as.obj->isArray && !ObjFindOwnSym(a0.as.obj, kSymIterator))
+            return a0;
+        const JsValue lim = ArgOr(args, argc, 1);
+        if (!lim.IsNumber() || !lim.as.num.isInt)
+        {
+            JS_TRY_ASSIGN(JsObject * arr, IterToArray(I, a0));
+            return JsValue::Obj(arr);
+        }
+        IterCursor cur{};
+        JS_TRY(IterOpen(I, a0, cur));
+        JsObject* arr = ObjNew(I.arena, true);
+        if (!arr)
+            return Err{ErrorCode::OutOfMemory};
+        bool done = false;
+        for (i64 k = 0; k < lim.as.num.ival; ++k)
+        {
+            JsValue x{};
+            JS_TRY_ASSIGN(bool more, IterStep(I, cur, x));
+            if (!more)
+            {
+                done = true;
+                break;
+            }
+            if (!ArrPush(arr, I.arena, x))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        if (!done)
+            JS_TRY(IterClose(I, cur));
+        return JsValue::Obj(arr);
+    }
+    case kExtReqObj:
+        if (a0.type == JsType::Null || a0.type == JsType::Undefined)
+            return ThrowTypeError(I, a0.type == JsType::Null ? "Cannot destructure 'null' as it is null."
+                                                             : "Cannot destructure 'undefined' as it is undefined.");
+        return a0;
+    case kExtObjRest:
+    {
+        JsObject* o = NewPlainObject(I);
+        if (!o)
+            return Err{ErrorCode::OutOfMemory};
+        const JsValue ex = ArgOr(args, argc, 1);
+        JS_TRY(CopyDataProperties(I, o, a0, ex.type == JsType::Object ? ex.as.obj : nullptr));
+        return JsValue::Obj(o);
+    }
+    case kExtToKey:
+        return ToPropertyKeyValue(I, a0);
+    case kFnCall:
+        if (recv.type != JsType::Function || !recv.as.fn)
+            return ThrowTypeError(I, "Function.prototype.call called on non-function");
+        return CallFunction(I, recv.as.fn, argc > 1 ? args + 1 : nullptr, argc > 1 ? argc - 1 : 0, a0);
+    case kFnApply:
+    {
+        if (recv.type != JsType::Function || !recv.as.fn)
+            return ThrowTypeError(I, "Function.prototype.apply called on non-function");
+        const JsValue list = ArgOr(args, argc, 1);
+        if (list.type == JsType::Undefined || list.type == JsType::Null)
+            return CallFunction(I, recv.as.fn, nullptr, 0, a0);
+        if (list.type != JsType::Object || !list.as.obj)
+            return ThrowTypeError(I, "CreateListFromArrayLike called on non-object");
+        JsObject* arr = list.as.obj;
+        if (!arr->isArray)
+        {
+            JS_TRY_ASSIGN(arr, IterToArray(I, list));
+        }
+        return CallFunction(I, recv.as.fn, arr->elems, arr->length, a0);
+    }
+    case kFnBind:
+        return FnBind(I, recv, args, argc);
+    case kExtFnToString:
+    {
+        char buf[256];
+        const u32 n = ValueToChars(recv, buf, static_cast<u32>(sizeof(buf)));
+        return MakeStrVal(I.arena, buf, n);
+    }
+    case kExtArrFrom:
+    case kExtArrOf:
+    {
+        JsObject* out = nullptr;
+        if (id == kExtArrOf)
+        {
+            out = ObjNew(I.arena, true);
+            for (u32 i = 0; out && i < argc; ++i)
+                if (!ArrPush(out, I.arena, args[i]))
+                    return Err{ErrorCode::OutOfMemory};
+        }
+        else if (a0.type == JsType::Object && a0.as.obj && !a0.as.obj->isArray && !a0.as.obj->hostGet &&
+                 !ObjFindOwnSym(a0.as.obj, kSymIterator))
+        {
+            // Array-like: { length: n, 0: .., 1: .. }
+            JS_TRY_ASSIGN(JsValue lenV, GetMember(I, a0, "length", 6));
+            JS_TRY_ASSIGN(JsValue lenN, ToNumber(I, lenV));
+            const i64 n = (lenN.IsNumber() && lenN.as.num.isInt) ? lenN.as.num.ival : 0;
+            if (n < 0 || n >= static_cast<i64>(kMaxArrayIndex))
+                return ThrowRangeError(I, "Invalid array length");
+            out = ObjNew(I.arena, true);
+            char buf[12];
+            for (i64 i = 0; out && i < n; ++i)
+            {
+                JS_TRY_ASSIGN(JsValue el, GetMember(I, a0, buf, U32Dec(static_cast<u32>(i), buf)));
+                if (!ArrPush(out, I.arena, el))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+        }
+        else
+        {
+            JS_TRY_ASSIGN(out, IterToArray(I, a0));
+        }
+        if (!out)
+            return Err{ErrorCode::OutOfMemory};
+        const JsValue mapFn = ArgOr(args, argc, 1);
+        if (id == kExtArrFrom && mapFn.IsCallable())
+        {
+            for (u32 i = 0; i < out->length; ++i)
+            {
+                JsValue cargs[2] = {out->elems[i], JsValue::Int(static_cast<i64>(i))};
+                JS_TRY_ASSIGN(out->elems[i], CallFunction(I, mapFn.as.fn, cargs, 2, ArgOr(args, argc, 2)));
+            }
+        }
+        return JsValue::Obj(out);
+    }
+    case kExtArrValues:
+    case kExtArrKeys:
+    case kExtArrEntries:
+        if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->isArray)
+            return ThrowTypeError(I, "Array iterator method called on incompatible receiver");
+        return MakeBuiltinIterator(I, recv, static_cast<u8>(id == kExtArrValues ? 0 : (id == kExtArrKeys ? 1 : 2)));
+    case kExtStrIter:
+        if (recv.type != JsType::String)
+            return ThrowTypeError(I, "String iterator called on incompatible receiver");
+        return MakeBuiltinIterator(I, recv, 0);
+    case kExtIterSelf:
+        return recv;
+    case kExtStrRaw:
+        return StrRaw(I, args, argc);
+    case kExtSyntaxErrorCtor:
+    {
+        const char* emsg = "";
+        if (argc >= 1 && args[0].type != JsType::Undefined)
+        {
+            JS_TRY_ASSIGN(JsString * ms, ToJsStringResult(I, args[0]));
+            emsg = ms->data;
+        }
+        JsValue err = MakeErrorObject(I, "SyntaxError", emsg);
+        if (err.type != JsType::Object)
+            return Err{ErrorCode::OutOfMemory};
+        return err;
+    }
+    default:
+        return ObjectApi(I, id, recv, args, argc);
+    }
 }
 
 // SEC-101: receiver type-confusion guard. The String/Array prototype
@@ -3604,7 +5891,7 @@ static Result<JsValue> JsonStringify(Interp& I, const JsValue* args, u32 argc)
 // (builtins.h) — keep new members inside their group.
 static inline bool IsStringReceiverNative(u16 id)
 {
-    return (id >= kStrCharAt && id <= kStrSearch) || id == kExtStrAt;
+    return (id >= kStrCharAt && id <= kStrSearch) || id == kExtStrAt || id == kExtStrCodePointAt || id == kExtStrSubstr;
 }
 static inline bool IsArrayReceiverNative(u16 id)
 {
@@ -3630,6 +5917,9 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return ThrowTypeError(I, "String method called on incompatible receiver");
     if (IsArrayReceiverNative(id) && (recv.type != JsType::Object || recv.as.obj == nullptr || !recv.as.obj->isArray))
         return ThrowTypeError(I, "Array method called on incompatible receiver");
+    if ((id == kArrPush || id == kArrPop || id == kArrShift || id == kArrUnshift || id == kArrReverse) &&
+        recv.as.obj->frozen)
+        return ThrowTypeError(I, "Cannot modify a frozen array");
     switch (id)
     {
     case kConsoleLog:
@@ -3870,6 +6160,12 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
 
     case kExtStrAt:
         return StrAt(I, recv, args, argc);
+    case kExtStrCodePointAt:
+        return StrCodePointAt(I, recv, args, argc);
+    case kExtStrSubstr:
+        return StrSubstr(I, recv, args, argc);
+    case kExtStrFromCodePoint:
+        return StrFromCodePoint(I, args, argc);
     case kStrCharAt:
         return StrCharAt(I, recv, args, argc);
     case kStrCharCodeAt:
@@ -3974,7 +6270,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             return JsValue::Int(-1);
         JS_TRY_ASSIGN(JsObject * reObj, AsRegExp(I, ArgOr(args, argc, 0)));
         JS_TRY_ASSIGN(ReMatch m, RunRe(I, reObj->regexp->prog, s->data, s->len, 0));
-        return JsValue::Int(m.matched ? static_cast<i64>(m.start) : -1);
+        return JsValue::Int(m.matched ? static_cast<i64>(JsStrByteToUnit(s, m.start)) : -1);
     }
 
     case kReTest:
@@ -4057,7 +6353,12 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         if (argc == 0 || p.type == JsType::Undefined)
             return MakeRegExp(I, "", 0, flags, flagsLen);
         JS_TRY_ASSIGN(JsString * ps, ToJsStringResult(I, p));
-        return MakeRegExp(I, ps->data, ps->len, flags, flagsLen);
+        Result<JsValue> made = MakeRegExp(I, ps->data, ps->len, flags, flagsLen);
+        // A runtime-built pattern that fails to compile is a catchable
+        // SyntaxError (regex LITERALS still fail at parse time).
+        if (!made && made.error() == ErrorCode::InvalidArgument)
+            return ThrowError(I, "SyntaxError", "Invalid regular expression");
+        return made;
     }
 
     case kArrPush:
@@ -4291,15 +6592,15 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kObjValues:
     case kObjEntries:
     {
-        // Object.keys / values / entries(obj): own enumerable properties in
-        // strict insertion order (ChunkSet appends chunks at the tail).
+        // Object.keys / values / entries(obj): own enumerable string-keyed
+        // properties -- array indices / string indices first, then named
+        // props in insertion order. Getters run (values / entries).
         JsObject* result = ObjNew(I.arena, true);
         if (!result)
             return Err{ErrorCode::OutOfMemory};
-        JsValue arg = ArgOr(args, argc, 0);
-        if (arg.type != JsType::Object || !arg.as.obj)
-            return JsValue::Obj(result);
-        JsObject* o = arg.as.obj;
+        const JsValue arg = ArgOr(args, argc, 0);
+        if (arg.type == JsType::Null || arg.type == JsType::Undefined)
+            return ThrowTypeError(I, "Cannot convert undefined or null to object");
         auto pushEntry = [&](const char* k, u32 kl, const JsValue& val) -> bool
         {
             if (id == kObjKeys)
@@ -4319,64 +6620,111 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                 return false;
             return ArrPush(result, I.arena, JsValue::Obj(pair));
         };
-        if (o->isArray)
+        char num[12];
+        if (arg.type == JsType::String && arg.as.str)
         {
-            char num[12];
-            for (u32 i = 0; i < o->length; ++i)
+            const u32 n = JsStrUnitLen(arg.as.str);
+            for (u32 i = 0; i < n; ++i)
             {
-                u32 n = 0;
-                if (i == 0)
-                    num[n++] = '0';
-                else
+                JsValue ch = JsValue::Undefined();
+                if (id != kObjKeys)
                 {
-                    char rev[12];
-                    u32 t = 0;
-                    for (u32 v = i; v; v /= 10)
-                        rev[t++] = static_cast<char>('0' + (v % 10));
-                    while (t)
-                        num[n++] = rev[--t];
+                    JS_TRY_ASSIGN(ch, JsStrSliceUnits(I, arg.as.str, i, i + 1u));
                 }
-                if (!pushEntry(num, n, o->elems[i]))
+                if (!pushEntry(num, U32Dec(i, num), ch))
                     return Err{ErrorCode::OutOfMemory};
             }
+            return JsValue::Obj(result);
         }
-        // Named own string properties (chunks are insertion-ordered; skip Symbols).
-        for (PropChunk* c = o->head; c; c = c->next)
+        const JsObject* o = (arg.type == JsType::Object)                  ? arg.as.obj
+                            : (arg.type == JsType::Function && arg.as.fn) ? arg.as.fn->props
+                                                                          : nullptr;
+        if (!o)
+            return JsValue::Obj(result);
+        if (o->isArray)
+            for (u32 i = 0; i < o->length; ++i)
+                if (!pushEntry(num, U32Dec(i, num), o->elems[i]))
+                    return Err{ErrorCode::OutOfMemory};
+        for (const PropChunk* c = o->head; c; c = c->next)
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
-                if (c->slots[i].used && c->slots[i].symId == 0)
-                    if (!pushEntry(c->slots[i].key, c->slots[i].keyLen, c->slots[i].value))
-                        return Err{ErrorCode::OutOfMemory};
+            {
+                const Prop& pr = c->slots[i];
+                if (!pr.used || pr.symId != 0 || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                    continue;
+                JsValue val = JsValue::Undefined();
+                if (id != kObjKeys)
+                {
+                    JS_TRY_ASSIGN(val, ReadSlot(I, pr, arg));
+                }
+                if (!pushEntry(pr.key, pr.keyLen, val))
+                    return Err{ErrorCode::OutOfMemory};
+            }
         return JsValue::Obj(result);
     }
 
     case kObjAssign:
     {
-        JsValue targetV = ArgOr(args, argc, 0);
-        if (targetV.type != JsType::Object || !targetV.as.obj)
+        // Object.assign(target, ...sources): own enumerable props (string
+        // and symbol keyed) are read with getters and written with [[Set]]
+        // semantics (setters run, read-only props are skipped).
+        const JsValue targetV = ArgOr(args, argc, 0);
+        if (targetV.type == JsType::Null || targetV.type == JsType::Undefined)
+            return ThrowTypeError(I, "Cannot convert undefined or null to object");
+        if (targetV.type != JsType::Object && targetV.type != JsType::Function)
             return targetV;
-        JsObject* target = targetV.as.obj;
+        char num[12];
         for (u32 a = 1; a < argc; ++a)
         {
-            if (args[a].type != JsType::Object || !args[a].as.obj)
+            const JsValue src = args[a];
+            if (src.type == JsType::String && src.as.str)
+            {
+                const u32 n = JsStrUnitLen(src.as.str);
+                for (u32 i = 0; i < n; ++i)
+                {
+                    JS_TRY_ASSIGN(JsValue ch, JsStrSliceUnits(I, src.as.str, i, i + 1u));
+                    JS_TRY(SetMember(I, targetV, num, U32Dec(i, num), ch));
+                }
                 continue;
-            JsObject* src = args[a].as.obj;
-            for (PropChunk* c = src->head; c; c = c->next)
+            }
+            const JsObject* so = (src.type == JsType::Object)                  ? src.as.obj
+                                 : (src.type == JsType::Function && src.as.fn) ? src.as.fn->props
+                                                                               : nullptr;
+            if (!so)
+                continue;
+            if (so->isArray)
+                for (u32 i = 0; i < so->length; ++i)
+                    JS_TRY(SetMember(I, targetV, num, U32Dec(i, num), so->elems[i]));
+            for (const PropChunk* c = so->head; c; c = c->next)
                 for (u32 i = 0; i < PropChunk::kSlots; ++i)
-                    if (c->slots[i].used)
+                {
+                    const Prop& pr = c->slots[i];
+                    if (!pr.used || (pr.attrs & kPropNonEnum) || IsHiddenKey(pr))
+                        continue;
+                    JS_TRY_ASSIGN(JsValue val, ReadSlot(I, pr, src));
+                    if (pr.symId != 0)
                     {
-                        if (c->slots[i].symId != 0)
-                        {
-                            if (!ObjSetSym(target, I.arena, c->slots[i].symId, c->slots[i].value))
-                                return Err{ErrorCode::OutOfMemory};
-                        }
-                        else if (!ObjSet(target, I.arena, c->slots[i].key, c->slots[i].keyLen, c->slots[i].value))
+                        JsObject* to = PropsOf(I, targetV);
+                        if (!to || !ObjSetSym(to, I.arena, pr.symId, val))
                             return Err{ErrorCode::OutOfMemory};
                     }
+                    else
+                    {
+                        JS_TRY(SetMember(I, targetV, pr.key, pr.keyLen, val));
+                    }
+                }
         }
         return targetV;
     }
 
+    case kFnCall:
+    case kFnApply:
+    case kFnBind:
+        return Es6Native(I, id, recv, args, argc);
+
     default:
+        if (id >= kExtIterToArray && id <= kExtFnToString && id != kExtStrFromCodePoint && id != kExtStrCodePointAt &&
+            id != kExtStrSubstr)
+            return Es6Native(I, id, recv, args, argc);
         return Err{ErrorCode::Unsupported};
     }
 }

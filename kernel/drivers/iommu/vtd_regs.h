@@ -154,6 +154,12 @@ inline constexpr u32 kFstsPro = 1U << 7;        // Page Request Overflow (RW1C)
 inline constexpr u32 kFstsFriMask = 0xFFU << 8; // Fault Record Index (RO)
 inline constexpr u32 kFstsFriShift = 8;
 inline constexpr u32 kFstsClearMask = kFstsPfo | kFstsAfo | kFstsApf | kFstsIqe | kFstsIce | kFstsIte | kFstsPro;
+// Queue-error bits are owned by the queued-invalidation path: they halt or
+// abort the invalidation queue and need descriptor-level recovery (VT-d rev
+// 4.1 Sec. 6.5.2.10). Fault-record draining clears only the rest, as Linux
+// dmar_fault() (drivers/iommu/intel/dmar.c) RW1Cs only PFO|PPF|PRO.
+inline constexpr u32 kFstsQueueErrMask = kFstsIqe | kFstsIce | kFstsIte;
+inline constexpr u32 kFstsFaultClearMask = kFstsClearMask & ~kFstsQueueErrMask;
 
 // Fault Event Control Register (FECTL, offset 0x038) — Intel VT-d §10.4.10.
 inline constexpr u32 kFectlIm = 1U << 31; // Interrupt Mask (1 = masked, 0 = unmasked)

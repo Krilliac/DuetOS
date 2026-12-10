@@ -15,6 +15,10 @@
 #include "mm/page.h"
 #include "mm/zone.h"
 
+#if defined(__aarch64__)
+#include "arch/aarch64/cache.h"
+#endif
+
 namespace duetos::mm
 {
 
@@ -112,6 +116,59 @@ void FreeDmaCoherent(const DmaBuffer& buf)
     KLOG_TRACE_V("mm/dma", "FreeDmaCoherent: returned phys", buf.phys);
 }
 
+#if defined(__aarch64__)
+
+namespace
+{
+
+// Clamp [offset, offset+len) to the buffer; returns false if empty.
+bool DmaSyncWindow(const DmaBuffer& buf, u64 offset, u64 len, u8** out_va, u64* out_len)
+{
+    if (buf.virt == nullptr || offset >= buf.bytes || len == 0)
+        return false;
+    const u64 avail = buf.bytes - offset;
+    *out_va = static_cast<u8*>(buf.virt) + offset;
+    *out_len = (len < avail) ? len : avail;
+    return true;
+}
+
+} // namespace
+
+void DmaSyncForDevice(const DmaBuffer& buf, u64 offset, u64 len)
+{
+    // AArch64 DMA masters are not assumed to snoop the CPU caches: clean
+    // every D-cache line of the window to the Point of Coherency (DC CVAC
+    // by CTR_EL0.DminLine stride, then DSB SY) so the device observes the
+    // CPU's writes. Also correct for device-to-memory buffers: no dirty
+    // line can later be evicted on top of the DMA'd data.
+    u8* va = nullptr;
+    u64 n = 0;
+    if (!DmaSyncWindow(buf, offset, len, &va, &n))
+    {
+        asm volatile("dsb sy" ::: "memory");
+        return;
+    }
+    arch::aarch64::DcacheCleanRange(va, n);
+}
+
+void DmaSyncForCpu(const DmaBuffer& buf, u64 offset, u64 len)
+{
+    // Discard any (possibly speculatively refilled) stale lines so CPU
+    // reads observe what the device wrote: DC IVAC for whole lines,
+    // DC CIVAC for partial edge lines (bytes outside the window that
+    // share a line are preserved), then DSB SY.
+    u8* va = nullptr;
+    u64 n = 0;
+    if (!DmaSyncWindow(buf, offset, len, &va, &n))
+    {
+        asm volatile("dsb sy" ::: "memory");
+        return;
+    }
+    arch::aarch64::DcacheInvalidateRange(va, n);
+}
+
+#else
+
 void DmaSyncForDevice(const DmaBuffer& buf, u64 offset, u64 len)
 {
     (void)buf;
@@ -120,8 +177,7 @@ void DmaSyncForDevice(const DmaBuffer& buf, u64 offset, u64 len)
     // x86_64 PCIe is cache-coherent; no clflush / clflushopt is
     // required for the device to observe CPU writes. mfence is the
     // strongest store-store barrier the kernel needs here.
-    // GAP: ARM64 port — replace with `dsb ishst` + per-line `dc cvac`
-    //   over [virt+offset, virt+offset+len) — when AArch64 lands.
+    // (The AArch64 build takes the DC CVAC branch above.)
     asm volatile("mfence" ::: "memory");
 }
 
@@ -132,9 +188,11 @@ void DmaSyncForCpu(const DmaBuffer& buf, u64 offset, u64 len)
     (void)len;
     // Symmetric to DmaSyncForDevice. lfence is sufficient for the
     // CPU to observe DMA-deposited bytes ordered after the device
-    // posted them. See above for the ARM64 GAP.
+    // posted them. (The AArch64 build takes the DC IVAC branch above.)
     asm volatile("lfence" ::: "memory");
 }
+
+#endif
 
 void DmaSelfTest()
 {

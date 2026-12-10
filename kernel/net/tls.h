@@ -72,6 +72,7 @@ inline constexpr u8 kHandshakeServerHello = 2;
 inline constexpr u8 kHandshakeCertificate = 11;
 inline constexpr u8 kHandshakeServerKeyExchange = 12;
 inline constexpr u8 kHandshakeServerHelloDone = 14;
+inline constexpr u8 kHandshakeCertificateStatus = 22; // RFC 6066 sec. 8 (TLS 1.2 OCSP staple)
 inline constexpr u8 kHandshakeClientKeyExchange = 16;
 inline constexpr u8 kHandshakeFinished = 20;
 
@@ -225,6 +226,11 @@ bool TlsParseCertificateLeaf(const u8* body, u32 len, const u8** out_leaf_der, u
 /// Confirm a ServerHelloDone message body is well-formed.
 /// Body must be exactly 0 bytes; the only check is `len == 0`.
 bool TlsParseServerHelloDone(const u8* body, u32 len);
+
+/// Parse a TLS 1.2 CertificateStatus body (RFC 6066 sec. 8): status_type must be
+/// ocsp(1) and the u24-length OCSPResponse must exactly fill the body and be
+/// non-empty. `*out_ocsp_der` aliases `body`. Returns false on any mismatch.
+bool TlsParseCertificateStatus(const u8* body, u32 len, const u8** out_ocsp_der, u32* out_ocsp_len);
 
 /// Build the ClientKeyExchange body for TLS 1.2 ECDHE over X25519
 /// (RFC 8422 §5.7): 1-byte length (0x20) followed by the 32-byte client
@@ -433,6 +439,22 @@ struct Connection
     // hostname matching against the leaf cert's subject CN.
     // Empty -> no enforcement (for testing / opt-out paths).
     char expected_hostname[256];
+
+    // RFC 6066 sec. 8 OCSP stapling (TLS 1.2). `status_request_offered` is set
+    // by the caller AFTER ConnectionStartWithClientHello when its pre-built
+    // ClientHello carries status_request; ConnectionStart never offers it.
+    // A CertificateStatus message is accepted only when we offered AND the
+    // ServerHello echoed an empty status_request extension, at most once,
+    // strictly after Certificate and before ServerKeyExchange /
+    // ServerHelloDone. `ocsp_staple_cb` (optional) receives the DER
+    // OCSPResponse synchronously; returning false aborts the handshake. The
+    // DER pointer aliases hs_reasm and is valid only for the call.
+    bool status_request_offered;
+    bool server_status_request_acked;
+    bool cert_status_seen;
+    using OcspStapleFn = bool (*)(const u8* ocsp_der, u32 ocsp_len, void* ctx);
+    OcspStapleFn ocsp_staple_cb;
+    void* ocsp_staple_ctx;
 
     // Last error message, valid when state == Failed. Pointer
     // into a static literal — never freed.

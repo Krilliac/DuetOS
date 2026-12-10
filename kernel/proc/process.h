@@ -8,6 +8,7 @@
 #include "loader/dll_loader.h"
 #include "proc/authorization_context.h"
 #include "proc/credentials.h"
+#include "proc/linux_sigqueue.h"
 #include "proc/resource_domain.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
@@ -616,6 +617,18 @@ struct Process
         // wrap is forbidden. A closed slot at kLinuxFdGenerationExhausted is
         // permanently retired so no stale receipt can become current again.
         u32 generation;
+        u32 _identity_pad;
+
+        // Regular files on page-cached backends: the backing file object's
+        // full identity (fs/page_cache_identity.h BackingFileIdentity), never
+        // narrowed. `vfs_object` = FAT32 / exFAT directory-slot position, NTFS
+        // full 64-bit MFT reference (sequence number included), ext4 inode,
+        // DuetFS node id; `vfs_generation` = the backend's generation of that
+        // object (FAT32 / exFAT / DuetFS in-memory slot / node generation,
+        // ext4 i_generation, NTFS sequence number). Like first_cluster these
+        // are compatibility mirrors of the shared OFD for regular files.
+        u64 vfs_object;
+        u64 vfs_generation;
     };
     static constexpr u8 kLinuxFdBackingFat32 = 0;
     static constexpr u8 kLinuxFdBackingRamVol = 1;
@@ -887,6 +900,9 @@ struct Process
         u32 duetfs_block_handle; // valid iff kind == DuetFs
         u32 duetfs_node_id;      // valid iff kind == DuetFs
         u64 duetfs_size_bytes;   // valid iff kind == DuetFs
+        // Node generation at open (fs/duetfs.h DuetFsNodeGeneration): node
+        // ids are reused, so every by-id access checks it is still current.
+        u64 duetfs_generation; // valid iff kind == DuetFs
         // NTFS-backed handle. `ntfs_block_handle` identifies the mounted
         // volume (`NtfsVolumeByHandle` / `NtfsVolumeByHandleMutable`);
         // `ntfs_mft_ref` is the resolved MFT record number; `ntfs_size_bytes`
@@ -894,7 +910,10 @@ struct Process
         u32 ntfs_block_handle; // valid iff kind == Ntfs
         u64 ntfs_mft_ref;      // valid iff kind == Ntfs
         u64 ntfs_size_bytes;   // valid iff kind == Ntfs
-        u64 cursor;            // current read position in bytes
+        // MFT sequence number of ntfs_mft_ref at open (its incarnation):
+        // identity = full 64-bit reference; a reused record is another file.
+        u16 ntfs_sequence; // valid iff kind == Ntfs
+        u64 cursor;        // current read position in bytes
         // Canary flag stamped at open / create time when the
         // resolved path matched `security::CanaryMatchesPath` or
         // `CanaryMatchesSuspiciousExtension`. Read on every
@@ -903,6 +922,20 @@ struct Process
         // the write call) still trips the wall. Stamped once at
         // open; never cleared (handles are short-lived).
         bool is_canary;
+        // Granted-access mask (fs/win32_file_access.h): normalized FILE_*
+        // rights with kWin32FileAccessTracked, stamped by SYS_FILE_OPEN
+        // before the row is published and checked on every read / write /
+        // truncate / SetFileTime. 0 = row from a path that predates access
+        // masks (pipes, SYS_FILE_CREATE): not checked. Copied with the row.
+        u32 granted_access;
+        // Share mode (fs/win32_file_access.h kFileShare* | kWin32FileShare-
+        // Tracked) from CreateFile's dwShareMode, stamped by SYS_FILE_OPEN
+        // before the row is published. 0 = untracked (legacy open, pipes,
+        // SYS_FILE_CREATE): shares everything. For a FAT32 row it is
+        // registered with the file identity (fs/win32_fat32_holds.h) by
+        // ProcessPublishWin32FileHandle and released by Detach, so DeleteFile /
+        // MoveFile see it. Copied with the row; never changes while published.
+        u32 share_mode;
         // FAT32 path inside the volume (e.g. "/SUB/FOO.TXT"),
         // captured at open / create time when kind == Fat32. Past-
         // EOF writes route through `Fat32WriteAtPath` which needs
@@ -976,6 +1009,13 @@ struct Process
     // two spinlocks are never nested; no wait, copy, allocation, or backing
     // release occurs under win32_file_lock.
     sched::Mutex win32_file_operation_locks[kWin32HandleCap];
+    // Serializes extended-ring IOCP creation (subsystems/win32/
+    // iocp_syscall.cpp IocpCreateForProcess): the per-process ring-budget
+    // check, the port allocation and its handle-table insert form one
+    // critical section, so two threads of the process cannot both pass the
+    // check against the same table. Sleepable; never taken with a spinlock
+    // held.
+    sched::Mutex iocp_ring_lock;
     // Protects file-row identity and publication only. Backing releases,
     // filesystem I/O, allocation, user copy, and wait-queue work happen after
     // it is released. Pipe operation snapshots rely on the per-slot operation
@@ -1557,12 +1597,54 @@ struct Process
     // (kill / tgkill / synthetic deliveries) and drained by
     // signalfd_read; rt_sigpending also reports it.
     //
-    // v0 only honours the bitmap shape (one pending bit per
-    // signum); real Linux distinguishes queued sigqueue() entries.
+    // The bitmap is the publication source of truth (one bit per signum);
+    // the per-instance siginfo lives in `linux_sigqueue` below. Real-time
+    // signals queue one entry per send and re-publish their bit while
+    // entries remain (ProcessLinuxSignalSend / ProcessLinuxSignalTakeInfo).
     // 64-bit width therefore covers the complete signum 1..64 range.
     // Every access after Process publication goes through the atomic helpers
     // below.  Interrupt masking is not an SMP synchronization primitive.
     u64 linux_pending_signals;
+    // Per-signal siginfo queue (proc/linux_sigqueue.h) and per-thread pending
+    // sets for thread-directed signals (tgkill / tkill / rt_tgsigqueueinfo /
+    // SIGEV_THREAD_ID). Both are guarded by `linux_sigqueue_lock`, a LEAF
+    // lock: never held across user copies, wait-queue wakes, or while taking
+    // any other lock. `linux_rlimit_sigpending_cur` is the RLIMIT_SIGPENDING
+    // soft cap (all-ones sentinel = kernel ceiling kLinuxSigQueueCap); atomic
+    // acquire/release access only.
+    mutable sync::SpinLock linux_sigqueue_lock;
+    LinuxSigQueue linux_sigqueue;
+    LinuxThreadSigPending linux_thread_sigpending[kLinuxThreadSigPendingCap];
+    u64 linux_rlimit_sigpending_cur;
+
+    // Linux process group / session identity. 0 means "not set": the
+    // effective value is then the process's own pid (a kernel-spawned
+    // process is its own group and session leader). fork() copies the
+    // parent's effective values at relation registration. Read/written only
+    // through ProcessLinuxPgid/Sid and ProcessLinuxSetPgid/Sid (atomic).
+    u64 linux_pgid;
+    u64 linux_sid;
+    // Set (release) by the Linux execve commit (LinuxSignalResetForExec);
+    // setpgid(2) on a child that has exec'd fails with EACCES.
+    u8 linux_did_exec;
+    u8 _linux_pgrp_pad[7];
+
+    // CPU-time accounting in scheduler ticks (kSchedTickNs each), charged by
+    // the timer tick to the owning Process of the interrupted task: user vs
+    // system is decided by the task's syscall-service depth. Children totals
+    // accumulate the reaped children's own+children times (Linux
+    // cutime/cstime) when wait4/waitid commits the reap. Atomic access only.
+    u64 linux_cpu_utime_ticks;
+    u64 linux_cpu_stime_ticks;
+    u64 linux_cpu_children_utime_ticks;
+    u64 linux_cpu_children_stime_ticks;
+    // ITIMER_VIRTUAL (user CPU time) / ITIMER_PROF (user+system CPU time).
+    // Deadlines are absolute values on the respective CPU-time axis in ns
+    // (0 = disarmed); guarded by syscall_timer.cpp's g_linux_timer_lock.
+    u64 linux_itimer_virt_deadline_ns;
+    u64 linux_itimer_virt_interval_ns;
+    u64 linux_itimer_prof_deadline_ns;
+    u64 linux_itimer_prof_interval_ns;
     // Monotonic publication identity for signalfd waits. Unlike the pending
     // bitmap predicate, this never moves backwards when a signal is claimed,
     // so raise+claim ABA cannot strand a waiter between its predicate scan and
@@ -1624,17 +1706,78 @@ struct Process
     // ITIMER_REAL slot above and ORs the signal into pending.
     // Cap matches typical glibc usage; eight timers per process is
     // more than any sane workload needs.
+    //
+    // Fields (all guarded by syscall_timer.cpp's g_linux_timer_lock):
+    //   deadline_ns     absolute expiry on the timer's axis; 0 = disarmed.
+    //                   The axis is MonotonicNs for REALTIME / MONOTONIC /
+    //                   BOOTTIME timers and the process (or thread) CPU-time
+    //                   axis in ns for the CPU-time clocks (`clock_kind`).
+    //   interval_ns     auto-rearm period; 0 = one-shot.
+    //   abs_realtime_ns wall-clock deadline of a TIMER_ABSTIME arm on a
+    //                   CLOCK_REALTIME timer (0 otherwise) so clock_settime
+    //                   can re-map it onto the monotonic axis.
+    //   sigval          sigev_value delivered as si_value.
+    //   target_tid      SIGEV_THREAD_ID thread (0 = process-wide).
+    //   cpu_tid         thread whose CPU time drives a THREAD_CPUTIME timer
+    //                   (0 = the process for PROCESS_CPUTIME timers).
+    //   signo           signal raised on expiry.
+    //   overrun         expiries accumulated while the signal is pending.
+    //   overrun_last    overrun reported for the last delivered expiry
+    //                   (timer_getoverrun / si_overrun).
+    //   clock_kind      kLinuxTimerClock* below.
+    //   notify_none     SIGEV_NONE: expire and count, never signal.
+    //   signal_pending  this timer's expiry signal is queued and not yet
+    //                   dequeued; further expiries only bump `overrun`.
     struct LinuxPosixTimer
     {
-        u64 deadline_ns; // 0 = disarmed
-        u64 interval_ns; // 0 = one-shot
-        u32 signo;       // signal to raise on expiry (SIGALRM default)
-        u32 overrun;     // missed-fires count, drained by timer_getoverrun
+        u64 deadline_ns;
+        u64 interval_ns;
+        u64 abs_realtime_ns;
+        u64 sigval;
+        u64 target_tid;
+        u64 cpu_tid;
+        u32 signo;
+        u32 overrun;
+        u32 overrun_last;
         u8 in_use;
+        u8 clock_kind;
+        u8 notify_none;
+        u8 signal_pending;
+        u8 cpu_which; // CPU clocks: 0 PROF (user+sys), 1 VIRT (user), 2 SCHED
         u8 _pad[7];
     };
+    static constexpr u8 kLinuxTimerClockMonotonic = 0;
+    static constexpr u8 kLinuxTimerClockRealtime = 1;
+    static constexpr u8 kLinuxTimerClockProcessCpu = 2;
+    static constexpr u8 kLinuxTimerClockThreadCpu = 3;
     static constexpr u32 kLinuxTimerCap = 8;
     LinuxPosixTimer linux_posix_timers[kLinuxTimerCap];
+    // Lock-free summary of every timer above for the scheduler tick and the
+    // exit-to-user / interruptible-wait checks
+    // (subsystems/linux/linux_exit_work.h LinuxTimerSummary). Published with
+    // relaxed atomic stores under g_linux_timer_lock whenever a deadline
+    // changes; read with relaxed atomic loads from any context. 0 = nothing
+    // armed on that axis.
+    u64 linux_timer_next_real_ns;
+    u64 linux_timer_next_virt_ns;
+    u64 linux_timer_next_prof_ns;
+    u32 linux_timer_thread_cpu_armed;
+    // Per-slot mirror of the armed THREAD_CPUTIME timers for the tick
+    // (LinuxThreadCpuDeadline): driving tid, deadline on that thread's clock
+    // (0 = slot not an armed thread-CPU timer), clock flavour. Same
+    // publication rule as the summary above: relaxed atomic stores under
+    // g_linux_timer_lock, relaxed loads anywhere. A torn read across slots
+    // costs at most one spurious exit-work check or a one-tick delay.
+    u64 linux_timer_thread_cpu_tid[kLinuxTimerCap];
+    u64 linux_timer_thread_cpu_deadline_ns[kLinuxTimerCap];
+    u8 linux_timer_thread_cpu_which[kLinuxTimerCap];
+    // rt_sigsuspend: tid whose temporary mask is installed (0 = none) and
+    // the mask to restore -- by the next delivered handler frame (so
+    // sigreturn restores it) or at that syscall's exit when nothing was
+    // delivered. Guarded by signal_deliver.cpp's g_signal_deliver_lock.
+    u32 _linux_sigsuspend_pad;
+    u64 linux_sigsuspend_tid;
+    u64 linux_sigsuspend_saved_mask;
 
     // Linux parent / wait infrastructure — backs wait4 / waitid /
     // SIGCHLD reaping. A fork reserves one fixed parent-owned relation
@@ -1669,6 +1812,8 @@ struct Process
         u8 exit_signal;    // signal that killed the process; 0 = clean exit
         bool was_signaled; // distinguishes "exited" from "killed by signal"
         u8 _pad[2];
+        u64 utime_ticks; // child's user ticks incl. its reaped children (set at exit)
+        u64 stime_ticks; // child's system ticks incl. its reaped children
     };
     struct LinuxChildRelation
     {
@@ -2467,6 +2612,72 @@ void ProcessLinuxSignalNotifyWaiters(Process* process);
 /// Cancellation remains distinguishable so signalfd read can return -EINTR.
 sched::WaitQueueBlockResult ProcessWaitForLinuxSignalEvent(Process* process, u64 observed_sequence);
 
+// ---- per-signal siginfo queue (proc/linux_sigqueue.h) ----
+// All take `linux_sigqueue_lock` (leaf) internally and wake waiters only
+// after dropping it, so they may be called with g_signal_deliver_lock or
+// g_async_lock held EXCEPT the ones documented as waking (Send, Unclaim),
+// which must be called with no spinlock held.
+
+/// RLIMIT_SIGPENDING soft cap clamped to the queue ceiling.
+u64 ProcessLinuxRlimitSigpendingEffective(const Process* process);
+
+/// Queue one signal instance carrying `info` and publish it. `target_tid`
+/// != 0 makes it thread-directed (only that thread may take it); if the
+/// per-thread table is full it degrades to process-wide. `override_rlimit`
+/// is Linux's `si_code >= 0` rule (kill/tkill/kernel). Standard signals
+/// coalesce while pending. Returns 0, -EAGAIN (rt sigqueue over
+/// RLIMIT_SIGPENDING) or -EINVAL. Wakes signalfd waiters: no spinlock held.
+/// `queued_out` (optional) reports whether an info entry was queued (false
+/// for a coalesced standard signal or a queue-full bare publication).
+i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
+                           bool* queued_out = nullptr);
+
+/// After a successful process-wide ProcessLinuxSignalClaimPending(signum),
+/// remove that instance's queued info. True when info was found. When
+/// `*rearm_out` is true another instance is still queued and the caller
+/// must re-publish the bit (ProcessLinuxSignalRestorePending) once it holds
+/// no spinlock.
+bool ProcessLinuxSignalTakeInfo(Process* process, u32 signum, LinuxSigInfo* info_out, bool* rearm_out);
+
+/// Thread-private pending set of `tid` (thread-directed signals).
+u64 ProcessLinuxThreadSignalPendingSnapshot(const Process* process, u64 tid);
+
+/// Atomically claim one thread-directed instance of `signum` for `tid`
+/// (bit + info under one lock). False when not pending for that thread.
+bool ProcessLinuxThreadSignalClaim(Process* process, u64 tid, u32 signum, LinuxSigInfo* info_out, bool* has_info_out);
+
+/// Roll back a claimed instance (delivery or copy-out failed): re-insert
+/// `info` (nullable) at the queue head and re-publish the bit, in the
+/// thread set when `tid` != 0. Wakes waiters: no spinlock held.
+void ProcessLinuxSignalUnclaim(Process* process, u64 tid, u32 signum, const LinuxSigInfo* info);
+
+/// Thread exit: discard that thread's private pending set and its entries.
+void ProcessLinuxSignalReleaseThread(Process* process, u64 tid);
+
+/// Disposition became SIG_IGN: discard every pending instance of signum
+/// (process bitmap, thread sets, queued info). Linux flush_sigqueue_mask.
+void ProcessLinuxSignalDiscard(Process* process, u32 signum);
+
+// ---- Linux process group / session identity ----
+/// Effective pgid / sid (the process's own pid until set). Acquire loads.
+u64 ProcessLinuxPgid(const Process* process);
+u64 ProcessLinuxSid(const Process* process);
+/// Release-store a new pgid (setpgid). Validation is the caller's job.
+void ProcessLinuxSetPgid(Process* process, u64 pgid);
+/// setsid(): sid = pgid = `sid`.
+void ProcessLinuxSetSession(Process* process, u64 sid);
+
+// ---- Linux CPU-time accounting (scheduler ticks of sched::kSchedTickNs) ----
+struct LinuxCpuTimes
+{
+    u64 utime_ticks;
+    u64 stime_ticks;
+    u64 cutime_ticks; // reaped children (recursively), user
+    u64 cstime_ticks; // reaped children (recursively), system
+};
+/// Relaxed snapshot of the process totals (each field individually atomic).
+void ProcessLinuxCpuTimes(const Process* process, LinuxCpuTimes* out);
+
 /// Human-friendly cap name for diagnostics — returns a static
 /// string or "unknown". Must be safe from any context (no locks,
 /// no allocation).
@@ -2789,6 +3000,14 @@ struct LinuxFdTransfer
     bool owns_devpts_ref;
 };
 
+/// True while a live Linux open file description carries the backing
+/// identity (`object`, `generation`) (LinuxFd::vfs_object / vfs_generation).
+/// Used as the FAT32 open-file probe (fs::fat32::Fat32RegisterIdentityProbe):
+/// FAT32 slot generations are kernel-wide unique, so the pair names one
+/// file. Takes the OFD spinlock briefly; any context that may take a
+/// spinlock. Never holds it across anything else.
+bool LinuxOfdReferencesIdentity(u64 object, u64 generation);
+
 struct LinuxFdDetached
 {
     u32 source_fd;
@@ -2826,6 +3045,11 @@ struct LinuxFdRegularMetadataCommit
     bool update_size;
     u32 first_cluster;
     u32 size;
+    // Replace the backing file identity (vfs_object / vfs_generation), e.g.
+    // after a FAT32 truncate-to-0 retired the old slot generation.
+    bool update_identity;
+    u64 vfs_object;
+    u64 vfs_generation;
 };
 
 /// Build a receipt for a new descriptor. Success adopts `owned_kfile` and,
@@ -2860,7 +3084,8 @@ bool LinuxFdRefreshAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired,
 /// guard. The source Process/numeric fd is deliberately not consulted: close
 /// or reuse cannot cancel an operation that already retained the OFD. Starts
 /// from the receipt snapshot and overlays only OFD-authoritative
-/// PendingCreate, first_cluster, and size; it neither writes a slot mirror nor
+/// PendingCreate, first_cluster, size and the backing identity (vfs_object /
+/// vfs_generation); it neither writes a slot mirror nor
 /// refreshes offset/status flags.
 bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard* guard,
                                    Process::LinuxFd* snapshot_out);

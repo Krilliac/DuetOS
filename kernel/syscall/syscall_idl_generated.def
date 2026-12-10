@@ -238,3 +238,7 @@ DUETOS_NATIVE_SYSCALL(SYS_WIN_CONTROLS_DISPATCH, 236, Dynamic, 0ULL, None, Graph
 DUETOS_NATIVE_SYSCALL(SYS_D2D_CALL, 237, Dynamic, 0ULL, None, Graphics, Pointer)
 DUETOS_NATIVE_SYSCALL(SYS_CHECKPOINT_OP, 238, Dynamic, 0ULL, None, Process, Pointer)
 DUETOS_NATIVE_SYSCALL(SYS_LIVEPATCH_OP, 239, Static, (1ULL << ::duetos::core::kCapDiag) | (1ULL << ::duetos::core::kCapServiceControl), None, System, Pointer)
+DUETOS_NATIVE_SYSCALL(SYS_WIN32_EXT_OP, 240, Dynamic, 0ULL, Dynamic, System, Mixed)
+DUETOS_NATIVE_SYSCALL(SYS_GDI_EXT, 241, Dynamic, 0ULL, Dynamic, Graphics, Mixed)
+DUETOS_NATIVE_SYSCALL(SYS_FILE_READ_AT, 242, Dynamic, 0ULL, Dynamic, Filesystem, Mixed)
+DUETOS_NATIVE_SYSCALL(SYS_FILE_WRITE_AT, 243, Static, (1ULL << ::duetos::core::kCapFsWrite), Dynamic, Filesystem, Mixed)

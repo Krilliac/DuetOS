@@ -68,7 +68,9 @@ class NetRegistryLifecycleContract(unittest.TestCase):
         self.assertLess(shutdown.index("g_nic_count = 0"), shutdown.rindex("NicRegistryState::Stopped"))
 
     def test_modern_virtio_activation_uses_registry_identity_and_slot(self) -> None:
-        probe = body(NET_CPP, "RunVendorProbe")
+        # Match the definition, not the first textual mention (a GAP comment in
+        # E1000BringUp names RunVendorProbe before the function is defined).
+        probe = body(NET_CPP, "bool RunVendorProbe(")
         self.assertIn("VirtioNetBringUpEligible(n.device_id)", probe)
         for field in ("bus", "device", "function"):
             self.assertIn(f"address.{field} = n.{field}", probe)

@@ -15,6 +15,7 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
 #include "fs/exfat_rust/include/exfat_rust.h"
+#include "fs/object_generation.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "util/unicode.h"
@@ -43,7 +44,19 @@ inline constexpr u32 kMaxChainClusters = 65536;
 constinit Volume g_volumes[kMaxVolumes] = {};
 constinit bool g_volume_used[kMaxVolumes] = {};
 constinit ExfatUpcaseTable g_upcase_tables[kMaxVolumes] = {};
+// Per-slot mount epoch (ExfatVolumeEpoch); written under ExfatGuard, read
+// lock-free.
+constinit u64 g_volume_epoch[kMaxVolumes] = {};
 u32 g_volume_count = 0;
+
+void StoreVolumeEpoch(u32 slot, u64 epoch)
+{
+#ifdef DUETOS_HOST_TEST
+    std::atomic_ref<u64>(g_volume_epoch[slot]).store(epoch, std::memory_order_relaxed);
+#else
+    __atomic_store_n(&g_volume_epoch[slot], epoch, __ATOMIC_RELAXED);
+#endif
+}
 
 void RecomputeVolumeHighWater()
 {
@@ -2207,6 +2220,7 @@ bool ExfatVolumeIsReadOnly(const Volume* v)
     }
 
     WalkRootDir(v);
+    StoreVolumeEpoch(slot, NextObjectGeneration());
     g_volume_used[slot] = true;
     RecomputeVolumeHighWater();
 
@@ -2264,6 +2278,7 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
     }
 
     WalkRootDir(v);
+    StoreVolumeEpoch(slot, NextObjectGeneration());
     g_volume_used[slot] = true;
     RecomputeVolumeHighWater();
     if (out_index != nullptr)
@@ -2290,6 +2305,7 @@ bool ExfatForgetVolume(u32 block_handle)
         if (g_volume_used[i] && g_volumes[i].block_handle == block_handle)
         {
             g_volume_used[i] = false;
+            StoreVolumeEpoch(i, 0);
             ByteZero(&g_volumes[i], sizeof(g_volumes[i]));
             ByteZero(&g_upcase_tables[i], sizeof(g_upcase_tables[i]));
             RecomputeVolumeHighWater();
@@ -2309,6 +2325,17 @@ const Volume* ExfatVolumeByIndex(u32 index)
     if (index >= kMaxVolumes || !g_volume_used[index])
         return nullptr;
     return &g_volumes[index];
+}
+
+u64 ExfatVolumeEpoch(u32 index)
+{
+    if (index >= kMaxVolumes)
+        return 0;
+#ifdef DUETOS_HOST_TEST
+    return std::atomic_ref<u64>(g_volume_epoch[index]).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(&g_volume_epoch[index], __ATOMIC_RELAXED);
+#endif
 }
 
 void ExfatScanAll()
@@ -2337,6 +2364,8 @@ void ExfatResetRegistry()
     ByteZero(g_volumes, sizeof(g_volumes));
     ByteZero(g_volume_used, sizeof(g_volume_used));
     ByteZero(g_upcase_tables, sizeof(g_upcase_tables));
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        StoreVolumeEpoch(i, 0);
     g_volume_count = 0;
 }
 #endif

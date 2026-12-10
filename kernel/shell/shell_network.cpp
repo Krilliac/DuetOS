@@ -35,6 +35,7 @@
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/video/console.h"
+#include "net/bluetooth/bt_host.h"
 #include "net/bluetooth/diag.h"
 #include "net/bluetooth/hid.h"
 #include "net/firewall.h"
@@ -2331,10 +2332,165 @@ void BtPrintHidKeyboards()
     }
 }
 
+// "AA:BB:CC:DD:EE:FF" (most significant first, as printed) -> HCI order.
+bool ParseBdAddrText(const char* s, u8 out_lsb_first[6])
+{
+    if (s == nullptr)
+        return false;
+    for (u32 i = 0; i < 6u; ++i)
+    {
+        u32 v = 0;
+        for (u32 k = 0; k < 2u; ++k)
+        {
+            const char c = s[i * 3u + k];
+            u32 d = 0;
+            if (c >= '0' && c <= '9')
+                d = static_cast<u32>(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                d = static_cast<u32>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F')
+                d = static_cast<u32>(c - 'A' + 10);
+            else
+                return false;
+            v = (v << 4) | d;
+        }
+        const char sep = s[i * 3u + 2u];
+        if ((i < 5u && sep != ':') || (i == 5u && sep != '\0'))
+            return false;
+        out_lsb_first[5u - i] = static_cast<u8>(v);
+    }
+    return true;
+}
+
+bool ParseBtHandle(const char* s, u16* out)
+{
+    u64 v = 0;
+    if (!ParseU64Str(s, &v) || v > 0x0EFFu)
+        return false;
+    *out = static_cast<u16>(v);
+    return true;
+}
+
+void BtPrintHost()
+{
+    const auto s = duetos::net::bluetooth::BtHostStatsRead();
+    ConsoleWrite("  host stack: ");
+    if (!s.attached)
+    {
+        ConsoleWriteln("not attached (run `bt probe`)");
+        return;
+    }
+    ConsoleWrite("le_links=");
+    WriteU64Dec(s.le_links);
+    ConsoleWrite(" smp_bonds=");
+    WriteU64Dec(s.smp_bonds);
+    ConsoleWrite(" ssp_bonds=");
+    WriteU64Dec(s.ssp_bonds);
+    ConsoleWrite(" bond_conflicts=");
+    WriteU64Dec(s.bond_conflicts);
+    ConsoleWrite(" hid_untrusted_drops=");
+    WriteU64Dec(duetos::net::bluetooth::BtHidUnauthorizedDrops());
+    ConsoleWriteln("");
+    ConsoleWrite("    hci cmds queued=");
+    WriteU64Dec(s.hci_cmds_queued);
+    ConsoleWrite(" dropped=");
+    WriteU64Dec(s.hci_cmds_dropped);
+    ConsoleWrite(" timeouts=");
+    WriteU64Dec(s.hci_cmd_timeouts);
+    ConsoleWrite(" credits=");
+    WriteU64Dec(s.hci_cmd_credits);
+    ConsoleWriteln("");
+    ConsoleWrite("    le acl ");
+    if (!s.acl_configured)
+    {
+        ConsoleWriteln("buffers unknown (LE Read Buffer Size pending)");
+        return;
+    }
+    ConsoleWrite("frag=");
+    WriteU64Dec(s.acl_fragment_bytes);
+    ConsoleWrite(" credits=");
+    WriteU64Dec(s.acl_credits_free);
+    ConsoleWrite("/");
+    WriteU64Dec(s.acl_credits_total);
+    ConsoleWrite(" sent=");
+    WriteU64Dec(s.acl_packets_sent);
+    ConsoleWrite(" waited=");
+    WriteU64Dec(s.acl_packets_waited);
+    ConsoleWrite(" rejected=");
+    WriteU64Dec(s.acl_pdus_rejected);
+    ConsoleWriteln("");
+}
+
+// `bt connect|confirm|passkey|host`. Returns true if argv[1] was one of
+// them. Pairing answers and new connections admit an input device that
+// can type into the system, so they need admin.
+bool CmdBtHost(u32 argc, char** argv)
+{
+    if (argc < 2)
+        return false;
+    if (StrEq(argv[1], "host"))
+    {
+        BtPrintHost();
+        return true;
+    }
+    if (StrEq(argv[1], "connect"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        duetos::net::bluetooth::LeAddress a{};
+        a.type = (argc >= 4 && StrEq(argv[3], "random")) ? 1u : 0u;
+        if (argc < 3 || !ParseBdAddrText(argv[2], a.addr) ||
+            (argc >= 4 && !StrEq(argv[3], "random") && !StrEq(argv[3], "public")))
+        {
+            ConsoleWriteln("BT: usage: bt connect <AA:BB:CC:DD:EE:FF> [public|random]");
+            return true;
+        }
+        ConsoleWriteln(duetos::net::bluetooth::BtHostConnect(a) ? "BT: connecting (pairing answers: `bt confirm`)"
+                                                                : "BT: connect refused (host not attached / busy)");
+        return true;
+    }
+    if (StrEq(argv[1], "confirm"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        u16 h = 0;
+        const bool yes = argc >= 4 && StrEq(argv[3], "yes");
+        const bool no = argc >= 4 && StrEq(argv[3], "no");
+        if (argc < 4 || !ParseBtHandle(argv[2], &h) || (!yes && !no))
+        {
+            ConsoleWriteln("BT: usage: bt confirm <handle> yes|no");
+            return true;
+        }
+        ConsoleWriteln(duetos::net::bluetooth::BtHostConfirm(h, yes)
+                           ? "BT: answer delivered"
+                           : "BT: no pairing on that handle is waiting for a confirmation");
+        return true;
+    }
+    if (StrEq(argv[1], "passkey"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+        u16 h = 0;
+        u64 pk = 0;
+        if (argc < 4 || !ParseBtHandle(argv[2], &h) || !ParseU64Str(argv[3], &pk) || pk > 999999u)
+        {
+            ConsoleWriteln("BT: usage: bt passkey <handle> <000000-999999>");
+            return true;
+        }
+        ConsoleWriteln(duetos::net::bluetooth::BtHostPasskey(h, static_cast<u32>(pk))
+                           ? "BT: passkey delivered"
+                           : "BT: no pairing on that handle is waiting for a passkey");
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 void CmdBt(u32 argc, char** argv)
 {
+    if (CmdBtHost(argc, argv))
+        return;
     if (argc >= 2 && StrEq(argv[1], "probe"))
     {
         ConsoleWriteln("BT: probing for a USB Bluetooth controller...");
@@ -2439,7 +2595,11 @@ void CmdBt(u32 argc, char** argv)
     BtPrintHidKeyboards();
 
     if (!show_events)
+    {
         ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb)");
+        ConsoleWriteln("  (`bt host` stack state; `bt connect <addr>`, `bt confirm <handle> yes|no`, "
+                       "`bt passkey <handle> <n>` to pair)");
+    }
 }
 
 // ---------------------------------------------------------------------------

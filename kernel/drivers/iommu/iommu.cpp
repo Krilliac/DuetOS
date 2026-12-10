@@ -23,10 +23,14 @@ namespace
 constexpr u16 kFirstUnifiedDomainId = 2u;
 constexpr u32 kMaxAttachedAmdIrTables = 32u;
 
+// Registry slot lifecycle (all transitions under g_domain_registry_lock):
+//   free -> creating (bdf reserved, no handle yet) -> active | free
+//   active -> destroying (claimed by one destroyer) -> free | active (M2)
 struct UnifiedDomainSlot
 {
     bool active = false;
     bool destroying = false;
+    bool creating = false;
     IommuVendor vendor = IommuVendor::None;
     u16 domain_id = 0u;
     u16 backend_domain_id = 0u;
@@ -108,7 +112,7 @@ u16 AllocUnifiedDomainIdLocked()
         bool in_use = false;
         for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
         {
-            if ((g_unified_domains[i].active || g_unified_domains[i].destroying) &&
+            if ((g_unified_domains[i].active || g_unified_domains[i].destroying || g_unified_domains[i].creating) &&
                 g_unified_domains[i].domain_id == candidate)
             {
                 in_use = true;
@@ -119,6 +123,18 @@ u16 AllocUnifiedDomainIdLocked()
             return candidate;
     }
     return 0u;
+}
+
+// Whether interrupt-remapping hardware waits are bounded-polled. Always true
+// in the kernel; host tests choose. Must be called WITHOUT g_ir_lock held.
+bool IrWaitHwReady()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+    return g_host_ir_wait_hw_ready;
+#else
+    return true;
+#endif
 }
 
 inline VtdIrteDeliveryMode ToVtdDeliveryMode(IommuIntrDeliveryMode mode)
@@ -211,6 +227,25 @@ AmdViDeviceDomain* FindHostAmdDomainById(u16 backend_domain_id)
     return nullptr;
 }
 #endif
+
+// True while the vendor backend still tracks `backend_domain_id` as an active
+// isolated domain. Takes the backend's own lock; call without it held.
+bool BackendDomainExists(IommuVendor vendor, u16 backend_domain_id)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+    if (vendor == IommuVendor::Intel)
+        return FindHostVtdDomainById(backend_domain_id) != nullptr;
+    if (vendor == IommuVendor::Amd)
+        return FindHostAmdDomainById(backend_domain_id) != nullptr;
+#else
+    if (vendor == IommuVendor::Intel)
+        return vtd_paging::VtdLookupDeviceDomainById(backend_domain_id) != nullptr;
+    if (vendor == IommuVendor::Amd)
+        return AmdViLookupDeviceDomainById(backend_domain_id) != nullptr;
+#endif
+    return false;
+}
 
 bool StrEq(const char* a, const char* b)
 {
@@ -664,6 +699,7 @@ bool IommuIntrRemapActive()
 
     bool intel_ok = false;
     bool amd_ok = false;
+    bool amd_partial = false; // per-device IRT(s) live, not every IOAPIC remapped (I3)
     ::duetos::core::ErrorCode last_err = ::duetos::core::ErrorCode::Unsupported;
 
     if (v == IommuVendor::Intel || v == IommuVendor::Both)
@@ -686,7 +722,11 @@ bool IommuIntrRemapActive()
         auto r = AmdViEnableIntrRemapAtBoot(wait_hw);
         if (r.has_value())
         {
-            amd_ok = true;
+            // Full coverage only when the backend says so; otherwise the
+            // per-device tables are still attached for their own devices but
+            // IR must not be reported active.
+            amd_ok = AmdViIntrRemapActive();
+            amd_partial = !amd_ok;
             const u32 live_n = AmdViLiveIntrRemapTableCount();
             for (u32 i = 0u; i < live_n; ++i)
             {
@@ -701,14 +741,25 @@ bool IommuIntrRemapActive()
         }
     }
 
+#if !defined(DUETOS_HOST_TEST)
+    if (amd_partial)
+        arch::SerialWrite("[iommu] intremap partial vendor=amd (not every IOAPIC remapped; see the [amdvi] line)\n");
+#endif
+
     if (!intel_ok && !amd_ok)
     {
+        {
 #if defined(DUETOS_HOST_TEST)
-        std::lock_guard<std::mutex> guard(g_ir_lock);
+            std::lock_guard<std::mutex> guard(g_ir_lock);
 #else
-        sync::SpinLockGuard guard(g_ir_lock);
+            sync::SpinLockGuard guard(g_ir_lock);
 #endif
-        g_ir_active = false;
+            g_ir_active = false;
+        }
+        // Partial AMD coverage is not a failure (nothing was rolled back), but
+        // it is not "active" either: Ok with IommuIntrRemapActive() == false.
+        if (amd_partial)
+            return {};
         return ::duetos::core::Err{last_err};
     }
 
@@ -908,27 +959,57 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
 
     const u16 bdf = EncodeBdf(bus, dev, func);
 
-    // Idempotent if this device already owns a unified isolated domain.
+    // First pass (I5): idempotent return for an active domain, Busy while a
+    // destroy or another create owns this (segment, bdf), otherwise RESERVE a
+    // slot as `creating` under g_domain_registry_lock before touching the
+    // backend. The reservation makes the backend assign + registration atomic
+    // with respect to other creators and destroyers of the same device: no
+    // other slot for this bdf can become active or destroying until the
+    // reservation is resolved, so the second pass can never bind a backend
+    // domain that a racing destroyer is tearing down.
+    u32 reserved_index = kIommuMaxDeviceDomains;
     {
 #if defined(DUETOS_HOST_TEST)
         std::lock_guard<std::mutex> guard(g_domain_registry_lock);
 #else
         sync::SpinLockGuard guard(g_domain_registry_lock);
 #endif
+        u32 free_slot = kIommuMaxDeviceDomains;
         for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
         {
-            if (g_unified_domains[i].pci_segment == pci_segment && g_unified_domains[i].bdf == bdf)
+            const UnifiedDomainSlot& s = g_unified_domains[i];
+            const bool in_use = s.active || s.destroying || s.creating;
+            if (in_use && s.pci_segment == pci_segment && s.bdf == bdf)
             {
-                if (g_unified_domains[i].destroying)
-                    return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
-                if (g_unified_domains[i].active)
+                if (s.active)
                 {
-                    *out_domain_id = g_unified_domains[i].domain_id;
+                    *out_domain_id = s.domain_id;
                     return {};
                 }
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
             }
+            if (!in_use && free_slot == kIommuMaxDeviceDomains)
+                free_slot = i;
         }
+        if (free_slot == kIommuMaxDeviceDomains)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        UnifiedDomainSlot& slot = g_unified_domains[free_slot];
+        slot = UnifiedDomainSlot{};
+        slot.creating = true;
+        slot.pci_segment = pci_segment;
+        slot.bdf = bdf;
+        reserved_index = free_slot;
     }
+
+    const auto release_reservation = [reserved_index]()
+    {
+#if defined(DUETOS_HOST_TEST)
+        std::lock_guard<std::mutex> guard(g_domain_registry_lock);
+#else
+        sync::SpinLockGuard guard(g_domain_registry_lock);
+#endif
+        g_unified_domains[reserved_index] = UnifiedDomainSlot{};
+    };
 
     IommuVendor chosen = detected;
     if (chosen == IommuVendor::Both)
@@ -951,14 +1032,26 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
 #else
         std::lock_guard<std::mutex> bguard(g_host_backend_lock);
         if (!g_host_vtd.attached || g_host_vtd.state == nullptr)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-        UnityRange all_unity[kMaxMergeUnityInputs]{};
-        const u32 all_unity_count = CollectHostVtdUnity(all_unity, kMaxMergeUnityInputs);
-        backend_r = vtd_paging::VtdAssignDeviceDomainWithOps(g_host_vtd.ops, *g_host_vtd.state, g_host_vtd.domains,
-                                                             vtd_paging::kMaxIsolatedDomains, pci_segment, bus, dev,
-                                                             func, all_unity, all_unity_count);
-        if (backend_r.has_value())
-            VtdFlushAllIommusDomain(backend_r.value(), /*inv_context=*/true, /*wait_hw_ready=*/false);
+        {
+            backend_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+        else
+        {
+            UnityRange all_unity[kMaxMergeUnityInputs]{};
+            const u32 all_unity_count = CollectHostVtdUnity(all_unity, kMaxMergeUnityInputs);
+            VtdContextChange change{};
+            backend_r = vtd_paging::VtdAssignDeviceDomainWithOps(g_host_vtd.ops, *g_host_vtd.state, g_host_vtd.domains,
+                                                                 vtd_paging::kMaxIsolatedDomains, pci_segment, bus, dev,
+                                                                 func, all_unity, all_unity_count, &change);
+            if (backend_r.has_value())
+            {
+                // Same contract as VtdAssignDeviceDomain: a failed flush fails the
+                // create but keeps the (idempotent) backend domain for a retry.
+                auto flush_r = VtdFlushContextChangeAllIommus(change, /*wait_hw_ready=*/false);
+                if (!flush_r.has_value())
+                    backend_r = ::duetos::core::Err{flush_r.error()};
+            }
+        }
 #endif
     }
     else if (chosen == IommuVendor::Amd)
@@ -968,72 +1061,91 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
 #else
         std::lock_guard<std::mutex> bguard(g_host_backend_lock);
         if (!g_host_amd.attached || g_host_amd.dte_table == nullptr)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-        UnityRange all_unity[kMaxMergeUnityInputs]{};
-        const u32 all_unity_count = CollectHostAmdUnity(all_unity, kMaxMergeUnityInputs);
-        backend_r = AmdViAssignDeviceDomainWithOps(g_host_amd.ops, g_host_amd.dte_table, g_host_amd.dte_entries,
-                                                   g_host_amd.domains, kAmdViMaxIsolatedDomains, pci_segment, bdf,
-                                                   all_unity, all_unity_count);
-        if (backend_r.has_value() && g_host_amd.flush_iommu != nullptr)
         {
-            (void)AmdViCompletePaging(*g_host_amd.flush_iommu, bdf, backend_r.value(), 0ULL, /*invalidate_devtab=*/true,
-                                      /*all_pages=*/true, /*wait_hw_ready=*/false);
+            backend_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+        else
+        {
+            UnityRange all_unity[kMaxMergeUnityInputs]{};
+            const u32 all_unity_count = CollectHostAmdUnity(all_unity, kMaxMergeUnityInputs);
+            backend_r = AmdViAssignDeviceDomainWithOps(g_host_amd.ops, g_host_amd.dte_table, g_host_amd.dte_entries,
+                                                       g_host_amd.domains, kAmdViMaxIsolatedDomains, pci_segment, bdf,
+                                                       all_unity, all_unity_count);
+            if (backend_r.has_value() && g_host_amd.flush_iommu != nullptr)
+            {
+                (void)AmdViCompletePaging(*g_host_amd.flush_iommu, bdf, backend_r.value(), 0ULL,
+                                          /*invalidate_devtab=*/true,
+                                          /*all_pages=*/true, /*wait_hw_ready=*/false);
+            }
         }
 #endif
     }
 
     if (!backend_r.has_value())
+    {
+        release_reservation();
         return ::duetos::core::Err{backend_r.error()};
+    }
 
+    // Second pass: publish the reserved slot. Defensive conflict checks
+    // (unreachable while the reservation invariant holds):
+    //   - another in-use slot for this bdf      -> Busy, roll the backend back;
+    //   - an ACTIVE slot already bound to this backend domain -> Busy, keep
+    //     the backend domain (it belongs to that slot).
+    // A DESTROYING slot carrying the same backend id is not a conflict: the
+    // backend only hands an id out again after that slot's teardown freed it.
     const u16 backend_dom_id = backend_r.value();
     u16 assigned_id = 0u;
+    bool rollback_backend = true;
+    ::duetos::core::ErrorCode fail_code = ::duetos::core::ErrorCode::OutOfMemory;
     {
 #if defined(DUETOS_HOST_TEST)
         std::lock_guard<std::mutex> guard(g_domain_registry_lock);
 #else
         sync::SpinLockGuard guard(g_domain_registry_lock);
 #endif
-        u32 free_slot = kIommuMaxDeviceDomains;
-        for (u32 i = 0u; i < kIommuMaxDeviceDomains; ++i)
+        bool conflict = false;
+        for (u32 i = 0u; i < kIommuMaxDeviceDomains && !conflict; ++i)
         {
-            if (g_unified_domains[i].active)
+            if (i == reserved_index)
+                continue;
+            const UnifiedDomainSlot& s = g_unified_domains[i];
+            const bool in_use = s.active || s.destroying || s.creating;
+            if (in_use && s.pci_segment == pci_segment && s.bdf == bdf)
             {
-                if ((g_unified_domains[i].vendor == chosen &&
-                     g_unified_domains[i].backend_domain_id == backend_dom_id) ||
-                    (g_unified_domains[i].pci_segment == pci_segment && g_unified_domains[i].bdf == bdf))
-                {
-                    *out_domain_id = g_unified_domains[i].domain_id;
-                    return {};
-                }
+                conflict = true;
+                fail_code = ::duetos::core::ErrorCode::Busy;
             }
-            else if (!g_unified_domains[i].destroying && free_slot == kIommuMaxDeviceDomains)
+            else if (s.active && s.vendor == chosen && s.backend_domain_id == backend_dom_id)
             {
-                free_slot = i;
+                conflict = true;
+                rollback_backend = false;
+                fail_code = ::duetos::core::ErrorCode::Busy;
             }
         }
-        if (free_slot < kIommuMaxDeviceDomains)
+        const u16 new_id = conflict ? 0u : AllocUnifiedDomainIdLocked();
+        UnifiedDomainSlot& slot = g_unified_domains[reserved_index];
+        if (new_id != 0u)
         {
-            const u16 new_id = AllocUnifiedDomainIdLocked();
-            if (new_id != 0u)
-            {
-                UnifiedDomainSlot& slot = g_unified_domains[free_slot];
-                slot = UnifiedDomainSlot{};
-                slot.active = true;
-                slot.destroying = false;
-                slot.vendor = chosen;
-                slot.domain_id = new_id;
-                slot.backend_domain_id = backend_dom_id;
-                slot.pci_segment = pci_segment;
-                slot.bdf = bdf;
-                assigned_id = slot.domain_id;
-            }
+            slot.creating = false;
+            slot.active = true;
+            slot.destroying = false;
+            slot.vendor = chosen;
+            slot.domain_id = new_id;
+            slot.backend_domain_id = backend_dom_id;
+            slot.pci_segment = pci_segment;
+            slot.bdf = bdf;
+            assigned_id = new_id;
+        }
+        else
+        {
+            slot = UnifiedDomainSlot{};
         }
     }
 
     if (assigned_id == 0u)
     {
-        // Roll back backend allocation if unified table is exhausted.
-        if (chosen == IommuVendor::Intel)
+        if (rollback_backend && chosen == IommuVendor::Intel)
         {
 #if !defined(DUETOS_HOST_TEST)
             (void)vtd_paging::VtdDestroyDeviceDomain(backend_dom_id, IommuDetachMode::RestoreDefault);
@@ -1047,7 +1159,7 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             }
 #endif
         }
-        else if (chosen == IommuVendor::Amd)
+        else if (rollback_backend && chosen == IommuVendor::Amd)
         {
 #if !defined(DUETOS_HOST_TEST)
             (void)AmdViDestroyDeviceDomain(backend_dom_id, IommuDetachMode::RestoreDefault);
@@ -1061,7 +1173,7 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             }
 #endif
         }
-        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        return ::duetos::core::Err{fail_code};
     }
 
     *out_domain_id = assigned_id;
@@ -1134,7 +1246,12 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
         auto r = vtd_paging::VtdMapDevicePagesWithOps(g_host_vtd.ops, *dom, iova, phys, page_count, read, write);
         if (r.has_value() || r.error() == ::duetos::core::ErrorCode::OutOfMemory)
-            VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+        {
+            auto flush_r =
+                VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+            if (r.has_value() && !flush_r.has_value())
+                return flush_r;
+        }
         return r;
 #endif
     }
@@ -1218,7 +1335,11 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
             return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
         auto r = vtd_paging::VtdUnmapDevicePagesWithOps(g_host_vtd.ops, *dom, iova, page_count);
         if (r.has_value())
-            VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+        {
+            // A failed IOTLB flush means the device may still reach the old
+            // pages: report it so the caller keeps the buffers alive.
+            return VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/false, /*wait_hw_ready=*/false);
+        }
         return r;
 #endif
     }
@@ -1308,8 +1429,11 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
                 slot.backend_domain_id, detach_mode, &detached_root, &detached_agaw);
             if (destroy_r.has_value())
             {
-                VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/true, /*wait_hw_ready=*/false);
-                if (detached_root != 0ULL)
+                auto flush_r =
+                    VtdFlushAllIommusDomain(slot.backend_domain_id, /*inv_context=*/true, /*wait_hw_ready=*/false);
+                if (!flush_r.has_value())
+                    destroy_r = flush_r; // quarantine: hardware may still cache the detached tree
+                else if (detached_root != 0ULL)
                     vtd_paging::VtdFreeSlptTreeWithOps(g_host_vtd.ops, detached_root, detached_agaw);
             }
         }
@@ -1349,13 +1473,28 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
 #endif
     }
 
+    // M2: a backend failure other than NotFound that left the backend domain
+    // in place must not orphan it -- revert the claim (destroying -> active) so
+    // the handle stays usable and a later destroy can retry. When the backend
+    // domain is already gone (NotFound, or a post-detach flush failure) the
+    // slot is released so it can never dangle.
+    const bool keep_slot = !destroy_r.has_value() && destroy_r.error() != ::duetos::core::ErrorCode::NotFound &&
+                           BackendDomainExists(slot.vendor, slot.backend_domain_id);
     {
 #if defined(DUETOS_HOST_TEST)
         std::lock_guard<std::mutex> guard(g_domain_registry_lock);
 #else
         sync::SpinLockGuard guard(g_domain_registry_lock);
 #endif
-        g_unified_domains[claimed_index] = UnifiedDomainSlot{};
+        if (keep_slot)
+        {
+            g_unified_domains[claimed_index].destroying = false;
+            g_unified_domains[claimed_index].active = true;
+        }
+        else
+        {
+            g_unified_domains[claimed_index] = UnifiedDomainSlot{};
+        }
     }
 
     return destroy_r;
@@ -1591,6 +1730,7 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
 
     IommuIntrRemapHandle out{};
     bool allocated_amd = false;
+    bool allocated_vtd = false;
     {
 #if defined(DUETOS_HOST_TEST)
         std::lock_guard<std::mutex> guard(g_ir_lock);
@@ -1645,10 +1785,10 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
                     VtdEncodeRemappableIoapicRte(handle, req.vector, req.level_trigger, req.active_low, req.masked);
             }
             out.x2apic = g_vtd_ir_table->IsX2Apic();
-            return out;
+            allocated_vtd = true;
         }
 
-        if (amd_tbl != nullptr)
+        if (!allocated_vtd && amd_tbl != nullptr)
         {
             AmdViIrteConfig cfg{};
             cfg.remap_en = true;
@@ -1678,6 +1818,30 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
         }
     }
 
+    if (allocated_vtd)
+    {
+        // The IEC may hold a stale copy of this index: invalidate it (queued,
+        // with a wait descriptor) before handing the entry out. On failure the
+        // entry is released again rather than returned half-visible.
+        const bool wait_hw = IrWaitHwReady();
+        auto iec_r = VtdInvalidateIecAll(out.handle, 0u, wait_hw);
+        if (!iec_r.has_value())
+        {
+            {
+#if defined(DUETOS_HOST_TEST)
+                std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+                sync::SpinLockGuard guard(g_ir_lock);
+#endif
+                if (g_vtd_ir_table != nullptr && g_vtd_ir_table->Initialized())
+                    (void)g_vtd_ir_table->FreeSlot(out.handle);
+            }
+            (void)VtdInvalidateIecAll(out.handle, 0u, wait_hw);
+            return ::duetos::core::Err{iec_r.error()};
+        }
+        return out;
+    }
+
     if (allocated_amd)
     {
 #if defined(DUETOS_HOST_TEST)
@@ -1697,14 +1861,21 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
 {
     if (entry.vendor == IommuVendor::Intel)
     {
+        ::duetos::core::Result<void> free_r{};
+        {
 #if defined(DUETOS_HOST_TEST)
-        std::lock_guard<std::mutex> guard(g_ir_lock);
+            std::lock_guard<std::mutex> guard(g_ir_lock);
 #else
-        sync::SpinLockGuard guard(g_ir_lock);
+            sync::SpinLockGuard guard(g_ir_lock);
 #endif
-        if (g_vtd_ir_table == nullptr || !g_vtd_ir_table->Initialized())
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-        return g_vtd_ir_table->FreeSlot(entry.handle);
+            if (g_vtd_ir_table == nullptr || !g_vtd_ir_table->Initialized())
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+            free_r = g_vtd_ir_table->FreeSlot(entry.handle);
+        }
+        if (!free_r.has_value())
+            return free_r;
+        // Drop any cached copy of the now-cleared IRTE (queued IEC + wait).
+        return VtdInvalidateIecAll(entry.handle, 0u, IrWaitHwReady());
     }
 
     if (entry.vendor == IommuVendor::Amd)

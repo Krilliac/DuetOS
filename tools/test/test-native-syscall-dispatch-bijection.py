@@ -254,7 +254,7 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         self.assertEqual(1, len(reported.stdout.splitlines()))
         parsed = json.loads(reported.stdout)
         self.assertTrue(parsed["ok"])
-        self.assertEqual(236, parsed["counts"]["idl"])
+        self.assertEqual(240, parsed["counts"]["idl"])
 
     def test_cli_failure_is_text_by_default_and_json_only_on_report(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -289,16 +289,26 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         report = AUDITOR.audit_repository(ROOT)
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(
-            {"dispatch": 236, "enum": 236, "idl": 236, "implemented": 236, "reserved": 0, "retired": 0},
+            {"dispatch": 240, "enum": 240, "idl": 240, "implemented": 240, "reserved": 0, "retired": 0},
             report["counts"],
         )
         self.assertEqual([176, 177, 178, 179], report["unassigned_numbers"])
-        self.assertEqual(236, sum(report["classification_counts"].values()))
+        self.assertEqual(240, sum(report["classification_counts"].values()))
         cases = {row["name"]: row for row in report["cases"]}
         self.assertEqual("delegated_call", cases["SYS_FILE_OPEN"]["classification"])
         self.assertEqual("subsystems::win32::DoFileOpen", cases["SYS_FILE_OPEN"]["delegate"])
         self.assertEqual("multiplexer", cases["SYS_SOCKET_OP"]["classification"])
         self.assertEqual("inline", cases["SYS_EXIT"]["classification"])
+        # Newest rows: Win32 extension multiplexer (240) and GDI extension (241).
+        self.assertEqual(240, cases["SYS_WIN32_EXT_OP"]["number"])
+        self.assertEqual("subsystems::win32::DoWin32ExtOp", cases["SYS_WIN32_EXT_OP"]["delegate"])
+        self.assertEqual(241, cases["SYS_GDI_EXT"]["number"])
+        self.assertEqual("subsystems::win32::DoGdiExt", cases["SYS_GDI_EXT"]["delegate"])
+        # Positional file transfer rows (242 / 243) for overlapped I/O.
+        self.assertEqual(242, cases["SYS_FILE_READ_AT"]["number"])
+        self.assertEqual("subsystems::win32::DoFileReadAt", cases["SYS_FILE_READ_AT"]["delegate"])
+        self.assertEqual(243, cases["SYS_FILE_WRITE_AT"]["number"])
+        self.assertEqual("subsystems::win32::DoFileWriteAt", cases["SYS_FILE_WRITE_AT"]["delegate"])
 
 
 if __name__ == "__main__":

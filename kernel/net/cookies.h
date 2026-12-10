@@ -126,10 +126,10 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 // Load replaces the in-memory jar with whatever was on disk.
 // Save serialises the current in-memory jar to disk.
 //
-// GAP (disk round-trip): persistence is implemented but only
-// exercised at runtime when a FAT32 volume is available. The boot
-// self-test exercises the in-memory jar only; real FS I/O is not
-// exercised in that path.
+// Both are no-ops when no FAT32 volume is mounted. The boot self-test
+// round-trips the on-disk text format through a memory buffer (it never
+// touches the real COOKIES.TXT); the FAT32 read/write calls themselves
+// are covered by the hosted cookie tests against a mock volume.
 // -----------------------------------------------------------------
 void CookieJarLoad();
 void CookieJarSave();

@@ -42,7 +42,10 @@ enum
 {
     DUETOS_CVT_GROUND = 0,
     DUETOS_CVT_ESCAPE = 1,
-    DUETOS_CVT_CSI = 2
+    DUETOS_CVT_CSI = 2,
+    DUETOS_CVT_ESC_INTER = 3, /* ESC + intermediate byte(s): swallow up to the final */
+    DUETOS_CVT_STRING = 4,    /* OSC / DCS / SOS / PM / APC payload, up to BEL or ST */
+    DUETOS_CVT_STRING_ESC = 5 /* ESC seen inside a string: a backslash completes ST */
 };
 
 typedef struct duetos_cvt_state
@@ -291,14 +294,61 @@ static inline void duetos_cvt_feed(duetos_cvt_state* st, const unsigned char* by
             {
                 st->pstate = DUETOS_CVT_CSI;
             }
+            else if (c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_')
+            {
+                /* OSC / DCS / SOS / PM / APC introducer: the payload
+                 * runs to BEL (OSC only) or ST (ESC backslash) and never
+                 * moves the cursor, so swallow it whole. */
+                st->pstate = DUETOS_CVT_STRING;
+                st->priv = (c == ']') ? 1 : 0; /* priv=1: BEL terminates */
+            }
+            else if (c >= 0x20 && c <= 0x2F)
+            {
+                /* Charset select etc. (ESC ( B): intermediate byte,
+                 * the final byte follows. */
+                st->pstate = DUETOS_CVT_ESC_INTER;
+            }
+            else if (c == 0x1B)
+            {
+                /* ESC ESC: stay in escape state. */
+            }
             else
             {
-                /* Non-CSI escape (charset select, OSC, ...) — drop
-                 * the introducer byte and return to ground. // GAP:
-                 * multi-byte OSC payloads are not skipped, so an
-                 * OSC title string would advance the cursor mirror
-                 * — revisit if a PE workload emits OSC. */
+                /* Two-byte escape (ESC 7, ESC 8, ESC M, ESC =, ...):
+                 * nothing to mirror, return to ground. */
                 duetos_cvt_seq_reset(st);
+            }
+            break;
+        case DUETOS_CVT_ESC_INTER:
+            if (c >= 0x20 && c <= 0x2F)
+            {
+                /* more intermediates */
+            }
+            else
+            {
+                /* final byte (0x30-0x7E) or an abort: sequence over. */
+                duetos_cvt_seq_reset(st);
+            }
+            break;
+        case DUETOS_CVT_STRING:
+            if (c == 0x1B)
+                st->pstate = DUETOS_CVT_STRING_ESC;
+            else if (c == 0x18 || c == 0x1A || (c == 0x07 && st->priv))
+                duetos_cvt_seq_reset(st); /* CAN / SUB abort; BEL ends an OSC */
+            break;
+        case DUETOS_CVT_STRING_ESC:
+            if (c == 0x5C) /* backslash: ST */
+            {
+                duetos_cvt_seq_reset(st); /* ST */
+            }
+            else
+            {
+                /* ESC not followed by a backslash: the string is cut short
+                 * and this byte starts a fresh escape sequence. */
+                duetos_cvt_seq_reset(st);
+                st->pstate = DUETOS_CVT_ESCAPE;
+                if (c != 0x1B)
+                    duetos_cvt_feed(st, &c, 1);
             }
             break;
         case DUETOS_CVT_CSI:

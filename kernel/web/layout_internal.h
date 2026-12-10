@@ -174,6 +174,14 @@ inline ResolvedBorders ResolveBorders(const ComputedStyle& s)
 
 /// Populate a `DisplayCmd::Border` item with per-edge widths/colors and
 /// backward-compatible uniform `borderWidth` + `color` mirrors.
+/// `box-sizing: border-box`: a resolved width/height (or min/max) names the
+/// border box, so the content box is that minus the padding + border `chrome`
+/// along the axis (clamped at 0). content-box styles pass through untouched.
+inline i32 ToContentBox(const ComputedStyle& s, i32 v, i32 chrome)
+{
+    return s.boxSizingBorder ? ClampNonNegPx(SatSub(v, chrome)) : v;
+}
+
 inline void PopulateBorderItem(DisplayItem& it, const ResolvedBorders& rb)
 {
     it.cmd = DisplayCmd::Border;

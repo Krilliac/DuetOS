@@ -20,17 +20,31 @@
  * Object.prototype (installed in builtins.cpp) gives every plain object
  * a real toString/valueOf.
  *
- * GAP: prototypes are read-only here — no __proto__ accessor,
- * Object.create, Object.getPrototypeOf/setPrototypeOf, and only plain
- * objects get a default prototype (arrays/strings/functions still
- * dispatch their methods specially in GetMemberImpl, not via a
- * dedicated Array/String/Function.prototype). No getters/setters or
- * property descriptors. Symbol-keyed properties are supported via
- * Prop::symId (used by Symbol.toPrimitive and computed symbol keys).
+ * Prototypes are mutable (Object.create / getPrototypeOf /
+ * setPrototypeOf / the `__proto__` accessor). Each Prop carries
+ * attribute bits (non-enumerable / read-only / non-configurable) and
+ * may be an ACCESSOR (getter/setter JsFunction pair) instead of a data
+ * slot; GetMemberImpl / WriteMember invoke accessors with the original
+ * receiver as `this`. Symbol-keyed properties are supported via
+ * Prop::symId (Symbol.toPrimitive, Symbol.iterator, computed keys).
+ *
+ * GAP: arrays, strings and functions still dispatch their builtin
+ * methods specially in GetMemberImpl rather than through real
+ * Array/String/Function.prototype objects, so Object.getPrototypeOf on
+ * an array/function yields null and patching a builtin prototype is not
+ * possible.
  */
 
 namespace duetos::web::js
 {
+
+// Prop::attrs bits. Zero (the arena-zeroed default) is an ordinary
+// enumerable, writable, configurable data property, so every existing
+// ObjSet caller keeps its old meaning.
+inline constexpr u8 kPropNonEnum = 1u;   // skipped by for-in / Object.keys / JSON / spread
+inline constexpr u8 kPropReadOnly = 2u;  // data property: writes are silently ignored (sloppy mode)
+inline constexpr u8 kPropNonConfig = 4u; // defineProperty may not redefine it
+inline constexpr u8 kPropAccessor = 8u;  // getter/setter pair; `value` is unused
 
 struct Prop
 {
@@ -39,6 +53,9 @@ struct Prop
     u32 symId; // 0 = string key; >0 = JsSymbol::id
     JsValue value;
     bool used;
+    u8 attrs;           // kProp* bits
+    JsFunction* getter; // kPropAccessor only (nullable)
+    JsFunction* setter; // kPropAccessor only (nullable)
 };
 
 // A chunk of property slots. Objects chain chunks as they grow so we
@@ -87,6 +104,17 @@ struct JsObject
     // creation; member lookup (GetMemberImpl) walks this iteratively.
     JsObject* proto;
 
+    // True when the chain end is DELIBERATE (Object.create(null),
+    // Object.setPrototypeOf(o, null)): suppresses the implicit
+    // Object.prototype fallback GetMemberImpl gives bare ObjNew objects.
+    bool nullProto = false;
+    // Object.preventExtensions / seal / freeze: new properties are
+    // silently rejected by WriteMember.
+    bool nonExtensible = false;
+    // Object.freeze on an array: dense elements (which carry no per-slot
+    // attributes) become read-only and the length is fixed.
+    bool frozen = false;
+
     // Dense array storage. For arrays, elements 0..length-1 live here.
     JsValue* elems;
     u32 length;   // logical array length
@@ -119,6 +147,21 @@ bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out);
 bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v);
 bool ObjHasSym(const JsObject* o, u32 symId);
 JsObject* ObjNew(Arena& a, bool isArray);
+
+// Own-property slot lookup (string / symbol key); nullptr when absent.
+// The slot stays valid for the object's (arena) lifetime.
+Prop* ObjFindOwn(const JsObject* o, const char* key, u32 keyLen);
+Prop* ObjFindOwnSym(const JsObject* o, u32 symId);
+// Define (or redefine) an own DATA property with explicit attrs.
+bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v, u8 attrs);
+// Define (or merge into) an own ACCESSOR property. A null getter/setter
+// keeps the existing half when the property is already an accessor
+// (so `get x` and `set x` in one literal combine).
+bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFunction* getter, JsFunction* setter,
+                       u8 attrs);
+// Remove an own string-keyed property (slot is freed for reuse).
+// Returns true when a property was removed.
+bool ObjDeleteOwn(JsObject* o, const char* key, u32 keyLen);
 
 // ---- array helpers ----
 bool ArrPush(JsObject* arr, Arena& a, const JsValue& v);

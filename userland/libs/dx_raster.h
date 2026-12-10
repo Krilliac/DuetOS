@@ -658,7 +658,8 @@ typedef struct DxrBlendState
     UINT dst_blend_alpha;
     UINT blend_op_alpha;
     float blend_factor[4];
-    BYTE write_mask; /* 0 defaults to 0x0Fu (RGBA) */
+    BYTE write_mask;          /* 0 defaults to 0x0Fu (RGBA) unless write_mask_explicit */
+    BYTE write_mask_explicit; /* nonzero: write_mask is honoured as-is, so 0 = no color writes */
 } DxrBlendState;
 
 typedef struct DxrPipelineState
@@ -851,7 +852,9 @@ static DXR_COLD DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD
     float sg = dxbc_clamp01(src->c[1]);
     float sb = dxbc_clamp01(src->c[2]);
     float sa = dxbc_clamp01(src->c[3]);
-    BYTE wmask = (bs && bs->write_mask != 0u) ? bs->write_mask : (BYTE)0x0Fu;
+    BYTE wmask = (BYTE)0x0Fu;
+    if (bs && (bs->write_mask_explicit || bs->write_mask != 0u))
+        wmask = bs->write_mask;
     DWORD out_px;
     if (!bs || !bs->enable)
     {

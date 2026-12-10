@@ -20,10 +20,12 @@
 #include "net/http.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "net/tls_revocation.h"
 #include "net/tls_socket.h"
 #include "net/x509_verify.h"
 #include "sched/sched.h"
 #include "time/timekeeper.h"
+#include "util/string.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/favicon.h"
@@ -198,6 +200,10 @@ struct State
     // `fetch_in_flight` to decide what to paint.
     char fetch_url[kUrlCap];
     volatile bool fetch_in_flight;
+    // Stop request for the in-flight navigation (the toolbar's stop X).
+    // CompositorLock-protected: set by ClickReload, cleared by StartFetch,
+    // read by the fetch worker under the lock before it commits a response.
+    bool stop_requested;
 
     // Interactive scripting handle. Each RenderPage of an HTML page
     // (re)creates ONE retained JS context bound to the freshly-parsed
@@ -624,6 +630,15 @@ duetos::web::priv::PrivBind g_priv_bind{};
 // The dialog is chrome-drawn + chrome-handled (the page cannot suppress or
 // satisfy it).
 constinit bool g_priv_confirm = false;
+// Arm-state epoch, CompositorLock-protected: bumped on every arm / disarm
+// (PrivArm, PrivDisarm, StartFetch's navigation auto-disarm). PrivFetchExec
+// drops CompositorLock across its network I/O and compares this on re-lock,
+// so a kill switch that lands mid-fetch keeps the response from the page.
+constinit u32 g_priv_epoch = 0;
+// A disarm whose sandboxed Reload() was refused because a navigation or a
+// brokered fetch owned fetch_in_flight. CompositorLock-protected; BrowserTick
+// performs the reload once the token is free.
+constinit bool g_priv_reload_pending = false;
 // Full-width warning ribbon height, painted under the toolbar ONLY while
 // armed (no layout shift when disarmed — chrome is byte-for-byte as today).
 constexpr u32 kPrivRibbonH = 22U;
@@ -1770,18 +1785,26 @@ i64 NowUnix()
 // net::x509::Verify wants the same shape plus a wall-clock. The two
 // chain-parameter triples line up 1:1, so we forward them verbatim and
 // supply NowUnix() for the validity window. This verifies the server's
-// full chain against x509's embedded trust store — which now carries
-// real, widely-trusted roots (DigiCert, Amazon, ISRG/Let's Encrypt,
-// GlobalSign, Go Daddy, AffirmTrust; see x509_verify.h), so a
-// real-internet leaf that chains to one of those roots is accepted.
+// full chain against x509's embedded trust store — the Mozilla NSS / CCADB
+// server-auth root set generated from certdata.txt by
+// tools/build/gen-root-store.py (x509_root_store_generated.h, with NSS
+// distrust-after dates; see x509_verify.h), so a real-internet leaf that
+// chains to a publicly trusted server-auth root is accepted.
 //
-// GAP: NOT full PKI. Verification covers signature + chain-to-embedded-
-//      root (depth <= 2: leaf + one intermediate) + hostname (SAN/CN
-//      with leftmost wildcard) + validity window. It does NOT do CRL/
-//      OCSP revocation (a revoked-but-unexpired cert still verifies),
-//      name constraints, or EKU/KU policy, and the embedded root set is
-//      a hand-picked subset of the CCADB program — sites chaining to any
-//      other root fail closed. See x509_verify.h for the precise list.
+// net::x509::Verify enforces signatures, chain-to-embedded-root (depth <= 4:
+// leaf + up to 3 intermediates), hostname (SAN/CN), validity windows,
+// basicConstraints, keyUsage, EKU serverAuth and nameConstraints.
+//
+// Revocation runs after this verifier accepts a chain, in the checker that
+// InstallTlsVerifierOnce() installs (net/tls_revocation.h): stapled OCSP
+// (TLS 1.2 CertificateStatus / TLS 1.3 status_request), then online OCSP or
+// a CRL over plain HTTP, with a bounded verdict cache. Revoked and RFC 7633
+// must-staple violations abort the handshake; no usable answer soft-fails.
+// GAP: revocation covers the LEAF only -- intermediates are not checked,
+//      a PSK-resumed handshake carries no certificate (NotChecked), and an
+//      online fetch blocks the fetch thread for up to the fetcher's DNS +
+//      receive timeouts. Trust is the NSS server-auth bit only; there is no
+//      further per-purpose filtering of the root set.
 // Extract SHA-256(SubjectPublicKeyInfo DER TLV) from an X.509 certificate's
 // raw DER bytes. Works identically across RSA, ECDSA, and Ed25519 leaves.
 bool ExtractLeafSpkiPin(const u8* leaf_der, u32 leaf_len, priv::SpkiPin* out)
@@ -1869,6 +1892,45 @@ void InstallTlsVerifierOnce()
         return;
     installed = true;
     net::tls::TlsSocketSetVerifier(BrowserCertVerify, nullptr);
+    // Stapled + online OCSP / CRL revocation checks on every full handshake
+    // whose chain BrowserCertVerify accepted (net/tls_revocation.h).
+    net::tls::TlsRevocationInstallDefault();
+}
+
+// Log + surface the revocation verdict of one HTTPS handshake. Called on
+// both the success and the failure path of OpenTransport: a revoked or
+// must-staple-violating leaf aborts the handshake, so the failure path is
+// where those verdicts show up.
+void ReportTlsRevocation(const char* host, const net::tls::TlsRevocationInfo& info)
+{
+    using net::tls::TlsRevocationState;
+    TlsRevocationStatus shown = TlsRevocationStatus::NotChecked;
+    switch (info.state)
+    {
+    case TlsRevocationState::NotChecked:
+        shown = TlsRevocationStatus::NotChecked;
+        break;
+    case TlsRevocationState::Good:
+        shown = TlsRevocationStatus::Good;
+        break;
+    case TlsRevocationState::Revoked:
+    case TlsRevocationState::MustStapleViolation:
+        shown = TlsRevocationStatus::Revoked;
+        break;
+    case TlsRevocationState::Unknown:
+    case TlsRevocationState::Unavailable:
+        shown = TlsRevocationStatus::Unknown;
+        break;
+    }
+    if (info.state != TlsRevocationState::NotChecked && info.state != TlsRevocationState::Good)
+    {
+        const char* const shown_host = (host != nullptr) ? host : "?";
+        KLOG_WARN_S("apps/browser", "TLS revocation check did not pass", "host", shown_host);
+        KLOG_WARN_S("apps/browser", "TLS revocation verdict", "state", net::tls::TlsRevocationStateName(info.state));
+        if (info.reason != nullptr)
+            KLOG_WARN_S("apps/browser", "TLS revocation verdict", "reason", info.reason);
+    }
+    BrowserSetTlsRevocationStatus(shown);
 }
 
 // ---------------------------------------------------------------
@@ -1971,6 +2033,9 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
             g_last_verified_host[0] = '\0';
         }
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
+        // st->tls.revocation is valid on both outcomes (a revoked leaf is a
+        // handshake failure); read it before st is freed.
+        ReportTlsRevocation(host, st->tls.revocation);
         if (sock < 0)
         {
             mm::KFree(st);
@@ -2221,11 +2286,33 @@ FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u1
     return FetchStatus::Ok;
 }
 
+// Release the fetch_in_flight ownership token. Every reader that acts on the
+// flag (StartFetch's check-then-set, the click / timer / image-kick gates)
+// runs under CompositorLock, so the worker clears it under the same lock:
+// the clear is ordered after every write the worker made to the page state
+// it owned, and can never interleave with a gate's check-then-act.
+void ReleaseFetchInFlight()
+{
+    duetos::drivers::video::CompositorLock();
+    g_state.fetch_in_flight = false;
+    duetos::drivers::video::CompositorUnlock();
+}
+
+// Fetch worker: has the user clicked the stop X since this navigation began?
+// The flag is written under CompositorLock (ClickReload), so read it there.
+bool NavStopRequested()
+{
+    duetos::drivers::video::CompositorLock();
+    const bool stop = g_state.stop_requested;
+    duetos::drivers::video::CompositorUnlock();
+    return stop;
+}
+
 void FetchWorker(void* arg_v)
 {
     const char* url = static_cast<const char*>(arg_v);
     DoFetch(url);
-    g_state.fetch_in_flight = false;
+    ReleaseFetchInFlight();
     sched::SchedExit();
 }
 
@@ -2511,9 +2598,22 @@ void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
     StrAppend(out, cap, combinedPath);
 }
 
-// Fetch + decode the image at `url` into the image arena, returning its
-// PaintImage (rgba==nullptr on failure). Sniffs PNG vs JPEG by magic.
-duetos::web::PaintImage DecodeImage(const char* url)
+// Cached decode for an absolute image URL (nullptr = not cached). A hit may be
+// a remembered failure (img.rgba == nullptr).
+const ImageCacheEntry* ImageCacheFind(const char* abs)
+{
+    for (u32 i = 0; i < g_images.count; ++i)
+    {
+        if (g_images.entries[i].used && StrEqI(g_images.entries[i].url, abs))
+            return &g_images.entries[i];
+    }
+    return nullptr;
+}
+
+// Fetch + decode the image at `url` into `arena`, returning its PaintImage
+// (rgba==nullptr on failure; pixels are w*h*4 RGBA8888 bytes inside `arena`).
+// Sniffs PNG vs JPEG by magic. Network I/O: never call under CompositorLock.
+duetos::web::PaintImage DecodeImage(const char* url, duetos::web::PngArena& arena)
 {
     duetos::web::PaintImage out{};
     u8* raw = static_cast<u8*>(mm::KMalloc(kHttpResponseCap));
@@ -2533,7 +2633,7 @@ duetos::web::PaintImage DecodeImage(const char* url)
     if (raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47)
     {
         duetos::web::PngImage png{};
-        if (duetos::web::PngDecode(raw, got, g_images.arena, &png))
+        if (duetos::web::PngDecode(raw, got, arena, &png))
         {
             out.rgba = png.pixels;
             out.w = png.width;
@@ -2543,7 +2643,7 @@ duetos::web::PaintImage DecodeImage(const char* url)
     else if (raw[0] == 0xFF && raw[1] == 0xD8)
     {
         duetos::web::JpegImage jpg{};
-        if (duetos::web::JpegDecode(raw, got, g_images.arena, &jpg))
+        if (duetos::web::JpegDecode(raw, got, arena, &jpg))
         {
             out.rgba = jpg.pixels;
             out.w = jpg.width;
@@ -2569,19 +2669,203 @@ duetos::web::PaintImage ImageProviderFn(const char* src, u32 /*srcLen*/, void* /
     if (abs[0] == '\0')
         return none;
 
-    for (u32 i = 0; i < g_images.count; ++i)
-    {
-        if (g_images.entries[i].used && StrEqI(g_images.entries[i].url, abs))
-            return g_images.entries[i].img;
-    }
+    if (const ImageCacheEntry* hit = ImageCacheFind(abs))
+        return hit->img;
     if (g_images.count >= kImageCacheCap)
         return none; // cache full — placeholder
 
     ImageCacheEntry& e = g_images.entries[g_images.count++];
     StrCopyCap(e.url, sizeof(e.url), abs);
-    e.img = DecodeImage(abs);
+    e.img = DecodeImage(abs, g_images.arena);
     e.used = true;
     return e.img;
+}
+
+// ---------------------------------------------------------------
+// Deferred image loading (compositor-context paths).
+//
+// DrawBody and every relayout driven from the compositor (JS timers via
+// BrowserTick, click/mouseup handlers, dock reflow) run under CompositorLock,
+// so they must never reach FetchUrl (blocking DNS + HTTP/TLS). They paint
+// through ImageLookupFn, which is a pure cache lookup: a miss is recorded in
+// g_img_queue and a placeholder is painted. BrowserTick (also under the lock)
+// hands the queue to a "browser-img" worker. The worker has its OWN ownership
+// token (g_img_in_flight), so an image batch never blocks navigation, clicks
+// or JS timers (all gated on fetch_in_flight only). It fetches + decodes into
+// a private arena with no lock held, then publishes each entry under
+// CompositorLock -- copying the pixels into g_images.arena -- and flags
+// g_img_arrived so the next BrowserTick recomposes.
+//
+// Cancellation: every navigation (StartFetch) and every image-cache reset
+// (RenderPage) bumps g_img_gen under the lock. The worker re-checks its
+// batch's generation under the lock before each fetch and before each
+// publish, so a result fetched for a page that is no longer current is
+// discarded instead of landing in the new page's cache.
+//
+// Ownership: g_img_queue, g_images (entries/count/arena/page_url),
+// g_img_in_flight, g_img_gen and g_img_job_gen are touched only under
+// CompositorLock (RenderPage runs under it too: DoFetch takes the lock around
+// it). g_img_job is written by KickImageFetch (lock held, g_img_in_flight
+// false -> true) and then owned exclusively by the worker until it clears
+// g_img_in_flight.
+// ---------------------------------------------------------------
+struct ImageFetchQueue
+{
+    char urls[kImageCacheCap][kUrlCap];
+    u32 count;
+};
+constinit ImageFetchQueue g_img_queue = {};
+constinit ImageFetchQueue g_img_job = {};
+bool g_img_arrived = false;   // CompositorLock-protected
+bool g_img_in_flight = false; // CompositorLock-protected: image-worker ownership token
+u32 g_img_gen = 0;            // CompositorLock-protected: bumped by navigation / cache reset
+u32 g_img_job_gen = 0;        // CompositorLock-protected: g_img_gen the running batch was cut at
+
+// Caller holds CompositorLock. Drop every queued miss and invalidate any batch
+// the image worker is running, so results it fetched for the previous page are
+// discarded at publish instead of entering the new page's cache.
+void ImageFetchCancelLocked()
+{
+    ++g_img_gen;
+    g_img_queue.count = 0;
+}
+
+// Record an uncached absolute image URL for the worker. Bounded by the cache
+// capacity (anything beyond it would be a placeholder anyway).
+void ImageQueueMiss(const char* abs)
+{
+    if (g_images.count + g_img_queue.count >= kImageCacheCap)
+        return;
+    for (u32 i = 0; i < g_img_queue.count; ++i)
+    {
+        if (StrEqI(g_img_queue.urls[i], abs))
+            return;
+    }
+    StrCopyCap(g_img_queue.urls[g_img_queue.count], kUrlCap, abs);
+    ++g_img_queue.count;
+}
+
+// Paint-time ImageProvider for compositor-context painting: cache lookup
+// only, never network I/O. Caller holds CompositorLock.
+duetos::web::PaintImage ImageLookupFn(const char* src, u32 /*srcLen*/, void* /*ctx*/)
+{
+    duetos::web::PaintImage none{};
+    if (src == nullptr || src[0] == '\0')
+        return none;
+    char abs[kUrlCap];
+    ResolveUrl(g_images.page_url, src, abs, sizeof(abs));
+    if (abs[0] == '\0')
+        return none;
+    if (const ImageCacheEntry* e = ImageCacheFind(abs))
+        return e->img;
+    // While a navigation owns fetch_in_flight the painted page is about to be
+    // replaced (RenderPage resets the queue and queues the new page's images
+    // itself), so its misses are not worth fetching.
+    if (!g_state.fetch_in_flight)
+        ImageQueueMiss(abs);
+    return none;
+}
+
+// Caller holds CompositorLock. True while `url` is still wanted by the current
+// page: the batch is not stale, the cache has room, and nobody cached it yet.
+enum class ImageJobVerdict : u8
+{
+    Fetch,
+    Skip,
+    Stop,
+};
+ImageJobVerdict ImageJobCheckLocked(const char* url)
+{
+    if (g_img_job_gen != g_img_gen || g_images.count >= kImageCacheCap)
+        return ImageJobVerdict::Stop;
+    return (ImageCacheFind(url) == nullptr) ? ImageJobVerdict::Fetch : ImageJobVerdict::Skip;
+}
+
+void ImageFetchWorker(void* /*arg*/)
+{
+    // Private decode arena (reset per image): the decoders bump-allocate with
+    // no lock held, so they must never touch g_images.arena, which RenderPage
+    // resets and the publisher below allocates from under the lock.
+    u8* scratch = static_cast<u8*>(mm::KMalloc(kImageArenaBytes));
+    if (scratch == nullptr)
+        KLOG_WARN("apps/browser", "image worker: no decode arena; batch dropped (placeholders stay)");
+    for (u32 i = 0; scratch != nullptr && i < g_img_job.count; ++i)
+    {
+        const char* url = g_img_job.urls[i];
+        duetos::drivers::video::CompositorLock();
+        const ImageJobVerdict before = ImageJobCheckLocked(url);
+        duetos::drivers::video::CompositorUnlock();
+        if (before == ImageJobVerdict::Stop)
+            break;
+        if (before == ImageJobVerdict::Skip)
+            continue;
+        // Network + decode with no lock held.
+        duetos::web::PngArena decode_arena(scratch, kImageArenaBytes);
+        const duetos::web::PaintImage img = DecodeImage(url, decode_arena);
+        duetos::drivers::video::CompositorLock();
+        const ImageJobVerdict after = ImageJobCheckLocked(url);
+        if (after == ImageJobVerdict::Fetch)
+        {
+            // rgba==nullptr => remembered failure, never refetched (also when
+            // the shared arena has no room left for the pixels).
+            duetos::web::PaintImage pub{};
+            if (img.rgba != nullptr)
+            {
+                const u64 bytes = static_cast<u64>(img.w) * static_cast<u64>(img.h) * 4u;
+                u8* dst = (bytes <= kImageArenaBytes) ? g_images.arena.Alloc(static_cast<u32>(bytes)) : nullptr;
+                if (dst != nullptr)
+                {
+                    memcpy(dst, img.rgba, static_cast<decltype(sizeof(0))>(bytes));
+                    pub.rgba = dst;
+                    pub.w = img.w;
+                    pub.h = img.h;
+                }
+            }
+            ImageCacheEntry& e = g_images.entries[g_images.count];
+            StrCopyCap(e.url, sizeof(e.url), url);
+            e.img = pub;
+            e.used = true;
+            ++g_images.count;
+            g_img_arrived = true;
+        }
+        duetos::drivers::video::CompositorUnlock();
+        if (after == ImageJobVerdict::Stop)
+            break;
+    }
+    mm::KFree(scratch);
+    duetos::drivers::video::CompositorLock();
+    g_img_job.count = 0;
+    g_img_in_flight = false;
+    duetos::drivers::video::CompositorUnlock();
+    sched::SchedExit();
+}
+
+// Caller holds CompositorLock. Hand any queued image misses to a worker,
+// unless a navigation owns fetch_in_flight (its RenderPage replaces the queue)
+// or a previous image batch still owns g_img_in_flight.
+void KickImageFetch()
+{
+    if (g_img_queue.count == 0 || g_state.fetch_in_flight || g_img_in_flight)
+        return;
+    u32 n = 0;
+    for (u32 i = 0; i < g_img_queue.count; ++i)
+    {
+        if (ImageCacheFind(g_img_queue.urls[i]) == nullptr)
+            StrCopyCap(g_img_job.urls[n++], kUrlCap, g_img_queue.urls[i]);
+    }
+    g_img_queue.count = 0;
+    g_img_job.count = n;
+    if (n == 0)
+        return;
+    g_img_in_flight = true;
+    g_img_job_gen = g_img_gen;
+    if (!sched::SchedCreate(ImageFetchWorker, nullptr, "browser-img").created)
+    {
+        // No worker: drop this batch (placeholders stay) rather than wedge
+        // image loading with g_img_in_flight stuck true.
+        g_img_job.count = 0;
+        g_img_in_flight = false;
+    }
 }
 
 // Concatenate every <style> element's text into `out` (recursive walk),
@@ -2760,7 +3044,23 @@ void BuildLinkRects(const char* page_url)
 // Uses g_images.page_url (set by RenderPage) for link resolution, so the
 // page URL need not be re-threaded. Returns false only if layout itself
 // fails (arena exhaustion).
-bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
+//
+// `images`: ImagePrewarm::Sync resolves + fetches + decodes every <img> up
+// front — ONLY for callers that hold no lock (the boot self-tests).
+// RenderPage from DoFetch / the welcome page runs under CompositorLock and
+// uses ImagePrewarm::Queue (the page's images go straight to the browser-img
+// worker). Every other caller (click / mouseup / JS timer / dock reflow) uses
+// the default ImagePrewarm::Defer: no network I/O here; uncached images are
+// queued at paint time by ImageLookupFn and loaded by the browser-img worker
+// (see KickImageFetch).
+enum class ImagePrewarm : u8
+{
+    Defer, // misses are queued at paint time by ImageLookupFn
+    Sync,  // fetch + decode every image now (no lock held: boot self-tests)
+    Queue, // queue every uncached image for the browser-img worker now
+};
+
+bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images = ImagePrewarm::Defer)
 {
     if (doc == nullptr)
         return false;
@@ -2808,13 +3108,32 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
     if (dl == nullptr)
         return false;
 
-    // Pre-warm the image cache (resolve + decode every ImageBox up front)
-    // so the ImageProvider is a pure cache lookup at PAINT time and DrawBody
-    // never does network I/O under the compositor lock.
-    for (u32 i = 0; i < dl->count; ++i)
+    // Pre-warm the image cache (resolve + decode every ImageBox up front) on
+    // the fetch worker only. DrawBody paints through the lookup-only
+    // ImageLookupFn, so it never does network I/O under the compositor lock;
+    // a deferred relayout's new images are queued by that lookup instead.
+    if (images == ImagePrewarm::Sync)
     {
-        if (dl->items[i].cmd == duetos::web::DisplayCmd::ImageBox)
-            ImageProviderFn(dl->items[i].src, dl->items[i].srcLen, nullptr);
+        for (u32 i = 0; i < dl->count; ++i)
+        {
+            if (dl->items[i].cmd == duetos::web::DisplayCmd::ImageBox)
+                ImageProviderFn(dl->items[i].src, dl->items[i].srcLen, nullptr);
+        }
+    }
+    else if (images == ImagePrewarm::Queue)
+    {
+        // Under CompositorLock (RenderPage from DoFetch / the welcome page):
+        // no network I/O, just hand the page's images to the worker.
+        for (u32 i = 0; i < dl->count; ++i)
+        {
+            const auto& it = dl->items[i];
+            if (it.cmd != duetos::web::DisplayCmd::ImageBox || it.src == nullptr || it.src[0] == '\0')
+                continue;
+            char abs[kUrlCap];
+            ResolveUrl(g_images.page_url, it.src, abs, sizeof(abs));
+            if (abs[0] != '\0' && ImageCacheFind(abs) == nullptr)
+                ImageQueueMiss(abs);
+        }
     }
 
     g_state.render_dl = dl;
@@ -2909,7 +3228,14 @@ void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
 // render arena (so click-time handler mutations persist); styles + layout
 // go in the resettable layout arena via RelayoutFromDoc. `page_url` drives
 // relative <img src> resolution.
-void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
+//
+// Every live caller holds CompositorLock and passes ImagePrewarm::Queue (DoFetch
+// takes the lock around this call; the welcome page renders from input
+// handlers), so the painter, the click / JS-timer paths and the image worker
+// never observe a half-built page. Only the boot self-tests call it unlocked
+// (default ImagePrewarm::Sync, before any browser worker exists).
+void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
+                ImagePrewarm images = ImagePrewarm::Sync)
 {
     const i32 restore_scroll = g_pending_restore_scroll_y;
     g_pending_restore_scroll_y = 0;
@@ -2933,6 +3259,9 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     g_images.count = 0;
     g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
     StrCopyCap(g_images.page_url, sizeof(g_images.page_url), page_url);
+    // Misses queued against the previous page are stale, and so is any image
+    // batch still running for it (its results are discarded at publish).
+    ImageFetchCancelLocked();
 
     // Allocate or look up this tab's PERSISTENT DOM arena. Fail closed on OOM
     // rather than aliasing slot 0's static buffer across another live tab.
@@ -2977,6 +3306,9 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
                 g_priv_confirm = false;
             }
         }
+        // Timers set by page scripts are measured from "now" on the same
+        // millisecond clock BrowserTick is later fed with.
+        duetos::web::JsDomContextSetClock(ctx, duetos::time::MonotonicNs() / 1000000ull);
         RunScripts(ctx, doc);
         duetos::web::JsDomContextConsumeDirty(ctx);
         g_state.page_ctx = ctx;
@@ -2984,7 +3316,7 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     }
 
     // Style + lay out the (post-script) DOM into this tab's layout arena.
-    if (!RelayoutFromDoc(doc, viewport_w))
+    if (!RelayoutFromDoc(doc, viewport_w, images))
     {
         duetos::web::JsDomContextDestroyForTab(tab_id);
         g_state.page_ctx = nullptr;
@@ -3117,6 +3449,14 @@ void DoFetch(const char* url)
         return;
     }
 
+    if (NavStopRequested())
+    {
+        StatusSet("Stopped");
+        mm::KFree(raw);
+        SaveActiveTabRuntime(active_tab_id);
+        return;
+    }
+
     g_state.status_code = code;
     g_state.truncated = truncated;
     g_state.page_redirected = redirected;
@@ -3171,21 +3511,41 @@ void DoFetch(const char* url)
     // Keep the RAW HTML in g_state.body so Save writes the actual page
     // source, and render the page through the full pipeline (parse ->
     // style -> script -> layout -> display list) for DrawBody to paint.
-    u32 keep = got;
-    if (keep >= kBodyCap)
-        keep = kBodyCap - 1;
-    for (u32 i = 0; i < keep; ++i)
-        g_state.body[i] = static_cast<char>(raw[i]);
-    g_state.body[keep] = '\0';
-    g_state.body_len = keep;
+    //
+    // Publish under CompositorLock: RenderPage rewrites g_state's page fields
+    // (DOM / JS context, display list, link table, scroll) and the image cache,
+    // which the painter, the click / JS-timer paths and the image worker read
+    // under the same lock. Parse + script + layout are CPU-bound and bounded
+    // (JS step budget, fixed arenas) -- the same work the click path already
+    // does under this lock. No network I/O happens inside: the page's images
+    // are queued for the browser-img worker (ImagePrewarm::Queue).
+    duetos::drivers::video::CompositorLock();
+    const bool stopped = g_state.stop_requested;
+    if (!stopped)
+    {
+        u32 keep = got;
+        if (keep >= kBodyCap)
+            keep = kBodyCap - 1;
+        for (u32 i = 0; i < keep; ++i)
+            g_state.body[i] = static_cast<char>(raw[i]);
+        g_state.body[keep] = '\0';
+        g_state.body_len = keep;
 
-    // Viewport width for layout: the window content width minus the
-    // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
-    // nothing — it paints this display list at the live scroll offset.
-    const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
-    RenderPage(g_state.body, g_state.body_len, effective_url, vw);
+        // Viewport width for layout: the window content width minus the
+        // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
+        // nothing — it paints this display list at the live scroll offset.
+        const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
+        RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue);
+    }
+    duetos::drivers::video::CompositorUnlock();
 
     mm::KFree(raw);
+    if (stopped)
+    {
+        StatusSet("Stopped");
+        SaveActiveTabRuntime(active_tab_id);
+        return;
+    }
 
     // Fetch and decode live 16x16 favicon (<link rel="icon"> or fallback
     // /favicon.ico) on the fetch worker thread (never under CompositorLock).
@@ -3323,7 +3683,8 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 
     // Background = the browser client tone (0xRRGGBBAA, opaque).
     const u32 bg_rgba = (bg << 8) | 0xFFu;
-    duetos::web::PaintToWindow(*g_state.render_dl, g_canvas, canvas_w, canvas_h, g_state.scroll_y, pm, ImageProviderFn,
+    // Lookup-only provider: DrawBody runs under CompositorLock.
+    duetos::web::PaintToWindow(*g_state.render_dl, g_canvas, canvas_w, canvas_h, g_state.scroll_y, pm, ImageLookupFn,
                                nullptr, cx, cy + top_reserved, bg_rgba);
 
     // Focus outline: when a link is keyboard-focused, stroke a 2px box
@@ -3552,6 +3913,7 @@ void PrivBindingTeardownCurrent() {}
 // caller (the reconfirm-confirm path) on PrivArmAffordanceVisible().
 void PrivArm()
 {
+    ++g_priv_epoch;
     g_priv.Arm(duetos::security::privilege::DefaultArmScope());
     // Build the bind from the live arm-state tab + the persistent boot config
     // roots, then install window.duetos.* onto the page's JS global env. The
@@ -3600,6 +3962,7 @@ void PrivDisarm()
     if (!g_priv.IsArmed())
         return;
     g_priv.Disarm();
+    ++g_priv_epoch;
     g_priv_confirm = false;
     PrivBindingTeardownCurrent();
     // Re-render sandboxed: re-fetch the current page so the rebuilt JS
@@ -3607,7 +3970,12 @@ void PrivDisarm()
     // is aborted by the cap scope being cleared above (the broker re-checks
     // PrivTab.scope on every call — an empty scope fails closed).
     arch::SerialWrite("[priv] disarmed (kill/ribbon): re-rendering sandboxed\n");
-    Reload();
+    // A navigation or a parked brokered fetch (PrivFetchExec) owns
+    // fetch_in_flight, so Reload() would be refused: re-render once it is free.
+    if (g_state.fetch_in_flight)
+        g_priv_reload_pending = true;
+    else
+        Reload();
 }
 
 // ---------------------------------------------------------------
@@ -4011,7 +4379,10 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     for (u32 i = 0; i < 3U; ++i)
     {
         const Rect r = g_omni.NavRect(i, tb);
-        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : true);
+        // Reload is live when there is a page to reload; while a navigation
+        // is in flight it is the stop X (ClickReload stops the fetch).
+        const bool canReload = g_state.fetch_in_flight || g_state.history_idx != 0;
+        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : canReload);
         const bool hov = enabled && g_hover_omni.kind == OmniHitKind::Nav && g_hover_omni.navIndex == i;
         if (hov)
             duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, pal.panel);
@@ -4022,7 +4393,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         else if (i == 1)
             DrawGlyphArrowRight(gx, midY, fg);
         else if (g_state.fetch_in_flight)
-            DrawGlyphCloseX(gx, midY, 4, pal.accent_amber);
+            DrawGlyphCloseX(gx, midY, 4, g_state.stop_requested ? pal.ink_dim : pal.accent_amber);
         else
             DrawGlyphReload(gx, midY, fg);
     }
@@ -4833,7 +5204,7 @@ void RenderWelcomePage()
         vw = (cw > sbw) ? cw - sbw : cw;
     }
 
-    RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw);
+    RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw, ImagePrewarm::Queue);
     SyncActiveTabFromState("Welcome to DuetOS");
 }
 
@@ -4966,6 +5337,7 @@ void StartFetch(const char* url)
     if (g_priv.IsArmed() && !still_priv)
     {
         g_priv.OnNavigation(false);
+        ++g_priv_epoch;
         PrivBindingTeardownCurrent();
         g_priv_confirm = false;
         arch::SerialWrite("[priv] auto-disarm on navigation off privileged origin\n");
@@ -4981,8 +5353,18 @@ void StartFetch(const char* url)
     g_state.url_len = StrLen(g_state.url);
     SyncActiveTabFromState(nullptr);
     StrCopyCap(g_state.fetch_url, kUrlCap, url);
+    // Callers hold CompositorLock (keyboard / mouse / double-click handlers),
+    // so this check-then-set cannot interleave with another StartFetch,
+    // KickImageFetch, or a worker's ReleaseFetchInFlight. The navigation
+    // cancels the previous page's image loads (they publish nothing now).
+    ImageFetchCancelLocked();
+    g_state.stop_requested = false;
     g_state.fetch_in_flight = true;
-    sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch");
+    if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch").created)
+    {
+        g_state.fetch_in_flight = false;
+        StatusSet("Fetch failed: could not start worker");
+    }
 }
 
 // ---------------------------------------------------------------
@@ -5303,6 +5685,14 @@ void ClickForward()
 
 void ClickReload()
 {
+    // While a navigation is in flight the button is the stop X: a click asks
+    // the fetch worker to discard the response instead of committing it (it
+    // checks under CompositorLock, which this click handler holds).
+    if (g_state.fetch_in_flight)
+    {
+        g_state.stop_requested = true;
+        return;
+    }
     Reload();
 }
 
@@ -5677,28 +6067,56 @@ bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 r
 
 } // namespace
 
-// Privileged net.fetch executor (Phase 2b). DEFINED here, not in priv_exec.cpp,
-// because it reuses this TU's file-static OpenTransport / CloseTransport /
-// RedirectConnect TLS machinery — the SAME page-fetch transport a normal page
-// load uses (spec §13.6: "the same net stack + policy as a page fetch").
-// Declared in apps/browser/priv_exec.h; registered on g_priv_bind at arm time.
-// The anonymous-namespace helpers above remain visible here for the rest of the
-// TU, so this external-linkage definition can call them unqualified.
-bool PrivFetchExec(const duetos::web::priv::FetchReq& req, duetos::web::priv::FetchRes* out, void* /*ctx*/)
+// Helpers for the privileged net.fetch executor below. The anonymous-namespace
+// helpers above remain visible here for the rest of the TU, so the
+// external-linkage PrivFetchExec can call them unqualified.
+namespace
 {
-    if (out == nullptr || req.url == nullptr)
-        return false;
-    out->status = 0;
-    out->bodyLen = 0;
-    out->ok = false;
 
-    bool https = false;
-    char host[256];
-    u16 port = 0;
-    char path[1024];
-    if (!net::http::ParseUrl(req.url, &https, host, sizeof(host), &port, path, sizeof(path)) || host[0] == '\0')
-        return false;
+// What PrivFetchExec must find unchanged when it re-takes CompositorLock.
+struct PrivFetchPark
+{
+    bool took_token;                       // fetch_in_flight was free and is ours to release
+    u32 epoch;                             // g_priv_epoch at park time
+    u32 tab_id;                            // active tab at park time
+    duetos::web::JsDomContext* page_ctx;   // g_state.page_ctx at park time
+    duetos::web::JsDomContext* active_ctx; // JsDomContextActive() at park time
+};
 
+// Caller holds CompositorLock. Freeze the page for the unlocked network window:
+// take the fetch_in_flight token unless a navigation already owns it (a page-load
+// script runs inside that navigation's RenderPage). Every page-touching path --
+// clicks, keys, JS timers, navigation, tab new/close/switch, arming -- is gated
+// on that token, so no other JS runs and nothing destroys the context, DOM or
+// arenas the suspended script is executing in until PrivFetchUnpark.
+PrivFetchPark PrivFetchParkLocked()
+{
+    PrivFetchPark p{};
+    p.took_token = !g_state.fetch_in_flight;
+    g_state.fetch_in_flight = true;
+    p.epoch = g_priv_epoch;
+    p.tab_id = ActiveTabHandleId();
+    p.page_ctx = g_state.page_ctx;
+    p.active_ctx = duetos::web::JsDomContextActive();
+    return p;
+}
+
+// Caller holds CompositorLock again. Release the token if it was ours, then
+// re-validate everything the suspended script depends on. False => the arm
+// state, tab or JS context changed while unlocked; the response must not reach
+// the page.
+bool PrivFetchUnparkLocked(const PrivFetchPark& p)
+{
+    if (p.took_token)
+        g_state.fetch_in_flight = false;
+    return p.epoch == g_priv_epoch && g_priv.IsArmed() && p.tab_id == ActiveTabHandleId() &&
+           p.page_ctx == g_state.page_ctx && p.active_ctx == duetos::web::JsDomContextActive();
+}
+
+// Network half of PrivFetchExec: no lock held, touches no browser page state.
+bool PrivFetchTransport(const duetos::web::priv::FetchReq& req, bool https, const char* host, u16 port,
+                        const char* path, duetos::web::priv::FetchRes* out)
+{
     net::http::HttpTransport transport{};
     i32 sock = -1;
     TlsState* tls = nullptr;
@@ -5737,6 +6155,56 @@ bool PrivFetchExec(const duetos::web::priv::FetchReq& req, duetos::web::priv::Fe
     out->bodyLen = result.body_len;
     out->ok = ok && result.error == net::http::HttpError::None;
     return out->ok;
+}
+
+} // namespace
+
+// Privileged net.fetch executor (Phase 2b). DEFINED here, not in priv_exec.cpp,
+// because it reuses this TU's file-static OpenTransport / CloseTransport /
+// RedirectConnect TLS machinery — the SAME page-fetch transport a normal page
+// load uses (spec §13.6: "the same net stack + policy as a page fetch").
+// Declared in apps/browser/priv_exec.h; registered on g_priv_bind at arm time.
+//
+// LOCKING: the net.fetch native runs inside page JS, and every JS entry (a
+// page-load script in RenderPage, a click / key handler, a JS timer) runs under
+// CompositorLock. The JS engine has no Promise, so the call stays synchronous,
+// but the network I/O never runs under the lock: the page is parked on the
+// fetch_in_flight token (PrivFetchParkLocked), CompositorLock is dropped for
+// the transport and re-taken, and the arm epoch / tab / JS context are
+// re-validated (PrivFetchUnparkLocked) before the response may reach the page.
+// `req` strings and `out->body` belong to the suspended native's frame / heap,
+// not to page state, so they stay valid while unlocked.
+bool PrivFetchExec(const duetos::web::priv::FetchReq& req, duetos::web::priv::FetchRes* out, void* /*ctx*/)
+{
+    if (out == nullptr || req.url == nullptr)
+        return false;
+    out->status = 0;
+    out->bodyLen = 0;
+    out->ok = false;
+
+    bool https = false;
+    char host[256];
+    u16 port = 0;
+    char path[1024];
+    if (!net::http::ParseUrl(req.url, &https, host, sizeof(host), &port, path, sizeof(path)) || host[0] == '\0')
+        return false;
+
+    const PrivFetchPark park = PrivFetchParkLocked();
+    duetos::drivers::video::CompositorUnlock();
+    const bool ok = PrivFetchTransport(req, https, host, port, path, out);
+    duetos::drivers::video::CompositorLock();
+    if (!PrivFetchUnparkLocked(park))
+    {
+        // Disarmed (kill switch), or the page changed: drop the response.
+        if (out->body != nullptr && out->bodyLen != 0u)
+            duetos::crypto::VolatileZero(out->body, out->bodyLen);
+        out->status = 0;
+        out->bodyLen = 0;
+        out->ok = false;
+        KLOG_WARN("apps/browser", "brokered fetch: arm state or page changed while unlocked; response dropped");
+        return false;
+    }
+    return ok;
 }
 
 void BrowserInit(WindowHandle handle)
@@ -7529,7 +7997,10 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             if (yes.Contains(cx, cy))
             {
                 g_priv_confirm = false;
-                if (PrivArmAffordanceVisible()) // re-check at confirm time
+                // Re-check at confirm time. Never arm while fetch_in_flight:
+                // a parked brokered fetch (PrivFetchExec) has a script
+                // suspended on the live context, which must not be rebound.
+                if (PrivArmAffordanceVisible() && !g_state.fetch_in_flight)
                     PrivArm();
             }
             else
@@ -7830,9 +8301,60 @@ bool BrowserConfigureRemoteAssistantFromSealed(const duetos::u8* envelope, dueto
                                               nullptr);
 }
 
+bool BrowserTick(duetos::u64 now_ms)
+{
+    // Caller holds CompositorLock. Same gate as the click path: while a
+    // navigation worker runs it owns the page being replaced, so a timer
+    // callback's DOM mutation must wait. (An image batch does not block this:
+    // it only touches the image cache, under this lock.)
+    if (g_state.fetch_in_flight)
+        return false;
+    // A kill switch landed while fetch_in_flight was owned: re-render sandboxed now.
+    if (g_priv_reload_pending)
+    {
+        g_priv_reload_pending = false;
+        Reload();
+        return true;
+    }
+    // Images the browser-img worker published since the last tick: repaint.
+    bool repaint = g_img_arrived;
+    g_img_arrived = false;
+    if (g_state.page_ctx != nullptr && g_state.page_doc != nullptr &&
+        duetos::web::JsDomContextRunTimers(g_state.page_ctx, now_ms) != 0 &&
+        duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+    {
+        // Deferred images: never network I/O under the compositor lock.
+        (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w, ImagePrewarm::Defer);
+        SaveActiveTabRuntime(ActiveTabHandleId());
+        repaint = true;
+    }
+    // Misses queued by the last paint (ImageLookupFn) go to the worker.
+    KickImageFetch();
+    return repaint;
+}
+
 void BrowserTeardownRemoteAssistant()
 {
     AssistantRemoteTeardown();
+}
+
+namespace
+{
+volatile u8 g_tls_revocation = static_cast<u8>(TlsRevocationStatus::NotChecked);
+} // namespace
+
+void BrowserSetTlsRevocationStatus(TlsRevocationStatus status)
+{
+    g_tls_revocation = static_cast<u8>(status);
+    if (status == TlsRevocationStatus::Revoked)
+        StatusSet("TLS: server certificate is REVOKED");
+    else if (status == TlsRevocationStatus::Unknown)
+        StatusSet("TLS: certificate revocation status unknown");
+}
+
+TlsRevocationStatus BrowserTlsRevocation()
+{
+    return static_cast<TlsRevocationStatus>(g_tls_revocation);
 }
 
 } // namespace duetos::apps::browser

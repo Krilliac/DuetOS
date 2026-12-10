@@ -259,6 +259,12 @@ struct LivepatchSysConfig
     u64 kcfi_exec_window_size = 0ULL;
     LivepatchQuiescenceSamplerFn quiescence_sampler = nullptr;
     void* quiescence_ctx = nullptr;
+    /// Trampoline verifier for StageAndCommit. Null (production) selects the
+    /// KCFI validator on the engine's registry, whose kernel `.text` bounds
+    /// are re-pinned from the boot-time global bounds on every apply; a
+    /// non-null hook exists only for self-tests whose fixtures are not real
+    /// kernel `.text`.
+    livepatch::KpatchTrampolineVerifier trampoline_verifier{};
 };
 
 /// Read-only status snapshot for shell `livepatch status` and diagnostics.

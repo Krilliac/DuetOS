@@ -279,7 +279,18 @@ i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexe
     return -1;
 }
 
+// LinuxSchedOnTaskExit (syscall_sched.cpp) also drops the exiting thread's
+// private signal queue and per-thread POSIX timers; neither subsystem
+// (proc/process.cpp, linux/syscall_timer.cpp) is linked into this fixture,
+// which only exercises the RT run-queue side of task exit.
+void ProcessLinuxSignalReleaseThread(Process*, u64) {}
+
 } // namespace duetos::core
+
+namespace duetos::subsystems::linux::internal
+{
+void LinuxTimerOnThreadExit(::duetos::core::Process*, u64) {}
+} // namespace duetos::subsystems::linux::internal
 
 namespace duetos::sched
 {

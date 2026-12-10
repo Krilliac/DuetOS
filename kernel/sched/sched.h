@@ -389,6 +389,52 @@ class ScopedTaskCancellationDeferral
     bool active_;
 };
 
+/// Scheduler tick length in nanoseconds (kTickHz = 100). CPU-time
+/// accounting (utime/stime, CPU-time clocks and ITIMER_VIRTUAL/PROF) has
+/// this granularity.
+inline constexpr u64 kSchedTickNs = 10'000'000ULL;
+
+/// RAII scope placed by a syscall dispatcher around its handler switch:
+/// while any scope is open on the current process-backed task, timer ticks
+/// are charged as system time (Linux stime) instead of user time. Owning
+/// task only (never crosses tasks); nests; inert for kernel-only tasks.
+/// Without a scope every process tick is user time.
+class ScopedSyscallServiceAccounting
+{
+  public:
+    ScopedSyscallServiceAccounting();
+    ~ScopedSyscallServiceAccounting();
+
+    ScopedSyscallServiceAccounting(const ScopedSyscallServiceAccounting&) = delete;
+    ScopedSyscallServiceAccounting& operator=(const ScopedSyscallServiceAccounting&) = delete;
+
+  private:
+    Task* task_;
+};
+
+/// User / system CPU ticks of the current task (0 for kernel-only tasks).
+void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out);
+
+/// Exit-to-user work bits a task's timer tick can set for it (Linux
+/// TIF_NOTIFY_RESUME shape). kTaskUserWorkTimers: an interval / POSIX timer
+/// of the task's process is due (subsystems/linux/linux_exit_work.h).
+inline constexpr u32 kTaskUserWorkTimers = 1u << 0;
+
+/// Atomically take (read and clear) the current task's exit-to-user work
+/// bits. 0 before SchedInit or for no current task. Owning task only.
+u32 SchedCurrentTaskTakeUserWork();
+
+/// Send a reschedule IPI to every OTHER CPU whose current task belongs to
+/// `process`, so a thread running there in ring 3 takes an IRQ and passes
+/// its exit-to-user work check now (cross-CPU signal publication). Takes
+/// g_sched_lock briefly; call with it NOT held. Any context where
+/// WaitQueueWakeAll is legal. No-op before the BSP scheduler is installed.
+void SchedKickCpusRunningProcess(const core::Process* process);
+
+/// User / system CPU ticks of live process-backed task `tid`. False when no
+/// such live task exists. Takes g_sched_lock.
+bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out);
+
 /// Consume the one initial cancellation deferral owned by every user Task.
 /// All ring-0 -> ring-3 entry stubs call this before disabling interrupts or
 /// changing segment/GS state. If termination arrived before first entry, the
@@ -456,6 +502,12 @@ void OnApTimerTick();
 
 /// Pointer to the currently-executing task. Never null after SchedInit.
 Task* CurrentTask();
+
+/// True while the current task owns at least one internal (kernel) Mutex.
+/// Only the task itself acquires or releases its own mutexes (a hand-off
+/// installs ownership on a blocked waiter), so the answer is stable for
+/// the caller. False before SchedInit. Any context; no lock taken.
+bool CurrentTaskOwnsInternalMutex();
 
 /// Opaque identity of the currently-executing task. Monotonically
 /// assigned at SchedCreate and never reused — the boot task is 0, then

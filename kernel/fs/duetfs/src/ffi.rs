@@ -637,6 +637,48 @@ pub unsafe extern "C" fn duetfs_unlink_path(
     }
 }
 
+/// Hard-link count of `node_id` (0 for an unused node). Lets the kernel
+/// tell the unlink of a node's last name (the id becomes reusable) from the
+/// unlink of one of several hard links.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_node_link_count(
+    desc: *const DuetFsDevice,
+    node_id: u32,
+    out_link_count: *mut u32,
+) -> c_uint {
+    if out_link_count.is_null()
+        || !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_link_count, 1)])
+        || !unsafe { ffi_write_optional(out_link_count, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.read_node(node_id) {
+        Ok(node) => {
+            let count = if node.kind == NODE_KIND_UNUSED {
+                0
+            } else {
+                node.link_count
+            };
+            if !unsafe { ffi_write_optional(out_link_count, count) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
 /// # Safety
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.

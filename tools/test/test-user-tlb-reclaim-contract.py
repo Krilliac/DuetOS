@@ -94,12 +94,15 @@ class UserTlbReclaimContractTest(unittest.TestCase):
         )
         detach = unmap.index("DetachUserPageByIndexLocked(as, found)")
         shootdown = unmap.index("TlbShootdownAddr(as, retired.virt)")
-        free_leaf = unmap.index("FreeFrame(retired.frame)")
+        # Owned frames may be COW/page-cache shared: retirement drops this
+        # AS's reference (mm/page_ref.h) and must still follow the shootdown.
+        free_leaf = unmap.index("RetireOwnedFrame(retired.frame, retired.pte)")
         free_tables = unmap.index("ReleaseRetiredPageTables(retired.page_tables)")
         self.assertLess(detach, shootdown)
         self.assertLess(shootdown, free_leaf)
         self.assertLess(shootdown, free_tables)
         self.assertNotIn("FreeFrame(", unmap[:shootdown])
+        self.assertNotIn("RetireOwnedFrame(", unmap[:shootdown])
         self.assertNotIn("ReleaseRetiredPageTables(", unmap[:shootdown])
 
         helper = source_between(

@@ -19,6 +19,7 @@
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
 #include "fs/ramfs.h"
+#include "fs/win32_fat32_holds.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -34,6 +35,7 @@
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
+#include "subsystems/win32/file_iocp.h"
 #include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/window_syscall.h"
@@ -851,6 +853,13 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     __atomic_store_n(&p->linux_signal_event_sequence, 0, __ATOMIC_RELAXED);
     p->linux_signal_wq.head = nullptr;
     p->linux_signal_wq.tail = nullptr;
+    // Siginfo queue + per-thread pending sets start empty (memset above);
+    // the leaf lock gets the same explicit unlocked state as the CWD lock.
+    p->linux_sigqueue_lock.next_ticket = 0;
+    p->linux_sigqueue_lock.now_serving = 0;
+    p->linux_sigqueue_lock.owner_cpu = 0xFFFFFFFFu;
+    p->linux_sigqueue_lock.class_id = sync::kLockClassUnclassified;
+    __atomic_store_n(&p->linux_rlimit_sigpending_cur, 0xFFFFFFFFFFFFFFFFull, __ATOMIC_RELEASE);
     // Rlimit soft caps default to "no cap below kernel hard
     // ceiling"; setrlimit/prlimit64 lower these and fd-alloc /
     // clone honour them.
@@ -1363,6 +1372,18 @@ bool ProcessPublishWin32FileHandle(Process* owner, const Process::Win32FileReser
     if (encoded_handle == 0)
         return false;
 
+    // A FAT32 row is a holder of its file incarnation (fs/win32_fat32_holds.h):
+    // registered before the row becomes visible so a concurrent DeleteFile /
+    // MoveFile / unlink sees it, withdrawn again if publication fails. A full
+    // registry refuses the open (fail closed) rather than leave a handle the
+    // FAT32 forward/orphan tracking cannot see.
+    const bool fat32_row = candidate.kind == Process::FsBackingKind::Fat32;
+    if (fat32_row && !fs::Win32Fat32HoldAcquire(candidate.fat32_entry.slot_pos, candidate.fat32_entry.slot_gen,
+                                                candidate.share_mode))
+    {
+        return false;
+    }
+
     bool published = false;
     const u32 slot = static_cast<u32>(util::MaskedIndex(reservation.slot, Process::kWin32HandleCap));
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_file_lock);
@@ -1377,6 +1398,8 @@ bool ProcessPublishWin32FileHandle(Process* owner, const Process::Win32FileReser
 
     if (published)
         *handle_out = encoded_handle;
+    else if (fat32_row)
+        fs::Win32Fat32HoldRelease(candidate.fat32_entry.slot_pos, candidate.fat32_entry.slot_gen, candidate.share_mode);
     return published;
 }
 
@@ -1421,6 +1444,11 @@ bool ProcessDetachWin32FileHandle(Process* owner, u64 handle, Process::Win32File
         detached = true;
     }
     sync::SpinLockRelease(owner->win32_file_lock, flags);
+    // The row is gone: it no longer holds its FAT32 file. Callers that free
+    // an orphaned chain afterwards (fs::routing::CloseForProcess) reap.
+    if (detached && detached_out->kind == Process::FsBackingKind::Fat32)
+        fs::Win32Fat32HoldRelease(detached_out->fat32_entry.slot_pos, detached_out->fat32_entry.slot_gen,
+                                  detached_out->share_mode);
     return detached;
 }
 
@@ -2280,6 +2308,12 @@ Process* QueueLinuxParentExit(Process* child)
             relation.exit.exit_code = child->linux_exit_code;
             relation.exit.was_signaled = child->linux_was_signaled;
             relation.exit.exit_signal = child->linux_exit_signal;
+            // Linux cutime/cstime: the child's own CPU time plus the totals
+            // of the children it reaped, credited to this parent at reap.
+            relation.exit.utime_ticks = __atomic_load_n(&child->linux_cpu_utime_ticks, __ATOMIC_RELAXED) +
+                                        __atomic_load_n(&child->linux_cpu_children_utime_ticks, __ATOMIC_RELAXED);
+            relation.exit.stime_ticks = __atomic_load_n(&child->linux_cpu_stime_ticks, __ATOMIC_RELAXED) +
+                                        __atomic_load_n(&child->linux_cpu_children_stime_ticks, __ATOMIC_RELAXED);
             relation.state = Process::LinuxChildRelationState::Exited;
             AdvanceLinuxChildEventLocked(parent);
             published = true;
@@ -2554,6 +2588,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     if (observable_exit)
     {
         ::duetos::subsystems::win32::SockIocpDetachProcess(p->pid);
+        ::duetos::subsystems::win32::FileIocpDetachProcess(p->pid);
         ::duetos::net::SocketReleaseByOwner(p->pid);
     }
 
@@ -2677,11 +2712,18 @@ bool ProcessRegisterLinuxChildRelation(Process* parent, Process* child, u64 chil
                 relation.exit.exit_code = 0;
                 relation.exit.exit_signal = 0;
                 relation.exit.was_signaled = false;
+                relation.exit.utime_ticks = 0;
+                relation.exit.stime_ticks = 0;
                 relation.claim_token = 0;
                 relation.state = Process::LinuxChildRelationState::Live;
                 ++parent->linux_child_relation_count;
                 child->linux_parent = parent;
                 child->linux_parent_pid = parent->pid;
+                // fork(2): the child joins the parent's process group and
+                // session. The child is still Private, so plain stores are
+                // published by the scheduler publication that follows.
+                __atomic_store_n(&child->linux_pgid, ProcessLinuxPgid(parent), __ATOMIC_RELEASE);
+                __atomic_store_n(&child->linux_sid, ProcessLinuxSid(parent), __ATOMIC_RELEASE);
                 AdvanceLinuxChildEventLocked(parent);
                 registered = true;
                 break;
@@ -2819,6 +2861,10 @@ bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token)
             {
                 continue;
             }
+            // Reap commits the child's CPU time into the parent's
+            // children totals (Linux: wait_task_zombie -> cutime/cstime).
+            __atomic_fetch_add(&parent->linux_cpu_children_utime_ticks, relation.exit.utime_ticks, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&parent->linux_cpu_children_stime_ticks, relation.exit.stime_ticks, __ATOMIC_RELAXED);
             ClearLinuxChildRelationLocked(parent, relation);
             committed = true;
             break;
@@ -2999,6 +3045,10 @@ void WakeLinuxSignalReaders(Process* process)
     sched::WaitQueueWakeAll(&process->linux_signal_wq);
     if (interrupts_were_enabled)
         arch::Sti();
+    // A thread of this process running on another CPU in ring 3 would only
+    // notice the new signal on its next tick: kick it so its IRQ return path
+    // delivers now (linux_exit_work.h).
+    sched::SchedKickCpusRunningProcess(process);
 }
 
 } // namespace
@@ -3064,6 +3114,232 @@ sched::WaitQueueBlockResult ProcessWaitForLinuxSignalEvent(Process* process, u64
         return sched::WaitQueueBlockTimeoutCancellable(&process->linux_signal_wq, 1);
     return sched::WaitQueueBlockIfSequenceUnchangedCancellable(
         &process->linux_signal_wq, &process->linux_signal_event_sequence, observed_sequence);
+}
+
+// ---------------------------------------------------------------------------
+// Linux per-signal siginfo queue + per-thread pending sets.
+//
+// Lock order: callers may hold g_signal_deliver_lock or g_async_lock when
+// they take `linux_sigqueue_lock` (a leaf). Every wake (RaisePending /
+// RestorePending / NotifyWaiters) runs after the leaf is dropped.
+// ---------------------------------------------------------------------------
+
+u64 ProcessLinuxRlimitSigpendingEffective(const Process* process)
+{
+    if (process == nullptr)
+        return kLinuxSigQueueCap;
+    const u64 cap = __atomic_load_n(&process->linux_rlimit_sigpending_cur, __ATOMIC_ACQUIRE);
+    return cap > kLinuxSigQueueCap ? kLinuxSigQueueCap : cap;
+}
+
+i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
+                           bool* queued_out)
+{
+    constexpr i64 kEagain = -11;
+    constexpr i64 kEinval = -22;
+    if (queued_out != nullptr)
+        *queued_out = false;
+    const u64 bit = ProcessLinuxSignalBit(info.signo);
+    if (target == nullptr || bit == 0)
+        return kEinval;
+    const u64 rlimit = ProcessLinuxRlimitSigpendingEffective(target);
+    bool thread_directed = false;
+    {
+        // Admission and publication are one step under the leaf lock: a
+        // concurrent sender of the same standard signal must observe the
+        // bit (or the thread-set bit) this send sets, or it would queue a
+        // second siginfo instance and the signal would be delivered twice.
+        sync::SpinLockGuard guard(target->linux_sigqueue_lock);
+        bool already = false;
+        if (target_tid != 0)
+        {
+            already =
+                (LinuxThreadSigPendingGet(target->linux_thread_sigpending, kLinuxThreadSigPendingCap, target_tid) &
+                 bit) != 0;
+        }
+        else
+        {
+            already = (__atomic_load_n(&target->linux_pending_signals, __ATOMIC_ACQUIRE) & bit) != 0;
+        }
+        const LinuxSigAdmit admit =
+            LinuxSigQueueAdmit(target->linux_sigqueue, info.signo, already, rlimit, override_rlimit);
+        if (admit == LinuxSigAdmit::Again)
+            return kEagain;
+        if (target_tid != 0)
+        {
+            thread_directed =
+                LinuxThreadSigPendingSet(target->linux_thread_sigpending, kLinuxThreadSigPendingCap, target_tid, bit);
+        }
+        if (admit == LinuxSigAdmit::Queue)
+        {
+            LinuxSigQueueEntry entry{};
+            entry.info = info;
+            entry.target_tid = thread_directed ? target_tid : 0;
+            const bool pushed = LinuxSigQueuePush(&target->linux_sigqueue, entry);
+            if (queued_out != nullptr)
+                *queued_out = pushed;
+        }
+        // Per-thread table full (or process-directed): publish process-wide
+        // while still holding the leaf (an atomic OR; consumers clear it
+        // with their own CAS and take the siginfo under this lock).
+        if (!thread_directed)
+            __atomic_fetch_or(&target->linux_pending_signals, bit, __ATOMIC_RELEASE);
+    }
+    // Wakes (signalfd / epoll / sigwait readers) run with no spinlock held.
+    // The thread set is not part of the process bitmap; its waiters still
+    // need the publication sequence to advance, exactly like a bit raise.
+    ProcessLinuxSignalNotifyWaiters(target);
+    return 0;
+}
+
+bool ProcessLinuxSignalTakeInfo(Process* process, u32 signum, LinuxSigInfo* info_out, bool* rearm_out)
+{
+    if (rearm_out != nullptr)
+        *rearm_out = false;
+    if (process == nullptr || ProcessLinuxSignalBit(signum) == 0)
+        return false;
+    LinuxSigTakeResult r{};
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        r = LinuxSigQueueTake(&process->linux_sigqueue, signum, 0, info_out);
+    }
+    if (rearm_out != nullptr)
+        *rearm_out = r.more;
+    return r.found;
+}
+
+u64 ProcessLinuxThreadSignalPendingSnapshot(const Process* process, u64 tid)
+{
+    if (process == nullptr || tid == 0)
+        return 0;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    return LinuxThreadSigPendingGet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid);
+}
+
+bool ProcessLinuxThreadSignalClaim(Process* process, u64 tid, u32 signum, LinuxSigInfo* info_out, bool* has_info_out)
+{
+    if (has_info_out != nullptr)
+        *has_info_out = false;
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || tid == 0 || bit == 0)
+        return false;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    if ((LinuxThreadSigPendingGet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid) & bit) == 0)
+        return false;
+    const LinuxSigTakeResult r = LinuxSigQueueTake(&process->linux_sigqueue, signum, tid, info_out);
+    // Bit and info move together under the leaf lock: the bit stays set
+    // while another queued instance for this thread remains.
+    if (!r.more)
+        (void)LinuxThreadSigPendingClear(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+    if (has_info_out != nullptr)
+        *has_info_out = r.found;
+    return true;
+}
+
+void ProcessLinuxSignalUnclaim(Process* process, u64 tid, u32 signum, const LinuxSigInfo* info)
+{
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || bit == 0)
+        return;
+    bool thread_restored = false;
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        if (tid != 0)
+        {
+            thread_restored =
+                LinuxThreadSigPendingSet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+        }
+        if (info != nullptr)
+        {
+            LinuxSigQueueEntry entry{};
+            entry.info = *info;
+            entry.target_tid = thread_restored ? tid : 0;
+            // A standard signal coalesces: if a sender queued a fresh
+            // instance after the claim, that one stays the single pending
+            // instance. Otherwise re-insert at the head; refused when
+            // concurrent senders filled the queue -- never evict their
+            // siginfo, the bit below still re-publishes this instance.
+            const bool coalesced = !LinuxSigIsRealtime(signum) &&
+                                   LinuxSigQueueCountFor(process->linux_sigqueue, signum, entry.target_tid) != 0;
+            if (!coalesced)
+                (void)LinuxSigQueuePushFront(&process->linux_sigqueue, entry);
+        }
+        // Publish under the leaf, like ProcessLinuxSignalSend, so a
+        // concurrent standard-signal sender coalesces with this instance.
+        if (!thread_restored)
+            __atomic_fetch_or(&process->linux_pending_signals, bit, __ATOMIC_RELEASE);
+    }
+    ProcessLinuxSignalNotifyWaiters(process);
+}
+
+void ProcessLinuxSignalReleaseThread(Process* process, u64 tid)
+{
+    if (process == nullptr || tid == 0)
+        return;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    (void)LinuxSigQueueDropThread(&process->linux_sigqueue, tid);
+    LinuxThreadSigPendingRelease(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid);
+}
+
+void ProcessLinuxSignalDiscard(Process* process, u32 signum)
+{
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || bit == 0)
+        return;
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        (void)LinuxSigQueueDropSigno(&process->linux_sigqueue, signum);
+        for (u32 i = 0; i < kLinuxThreadSigPendingCap; ++i)
+        {
+            const u64 tid = process->linux_thread_sigpending[i].tid;
+            if (tid != 0)
+                (void)LinuxThreadSigPendingClear(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+        }
+    }
+    (void)ProcessLinuxSignalClaimPending(process, signum);
+}
+
+u64 ProcessLinuxPgid(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    const u64 pgid = __atomic_load_n(&process->linux_pgid, __ATOMIC_ACQUIRE);
+    return pgid != 0 ? pgid : process->pid;
+}
+
+u64 ProcessLinuxSid(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    const u64 sid = __atomic_load_n(&process->linux_sid, __ATOMIC_ACQUIRE);
+    return sid != 0 ? sid : process->pid;
+}
+
+void ProcessLinuxSetPgid(Process* process, u64 pgid)
+{
+    if (process != nullptr && pgid != 0)
+        __atomic_store_n(&process->linux_pgid, pgid, __ATOMIC_RELEASE);
+}
+
+void ProcessLinuxSetSession(Process* process, u64 sid)
+{
+    if (process == nullptr || sid == 0)
+        return;
+    __atomic_store_n(&process->linux_sid, sid, __ATOMIC_RELEASE);
+    __atomic_store_n(&process->linux_pgid, sid, __ATOMIC_RELEASE);
+}
+
+void ProcessLinuxCpuTimes(const Process* process, LinuxCpuTimes* out)
+{
+    if (out == nullptr)
+        return;
+    *out = LinuxCpuTimes{};
+    if (process == nullptr)
+        return;
+    out->utime_ticks = __atomic_load_n(&process->linux_cpu_utime_ticks, __ATOMIC_RELAXED);
+    out->stime_ticks = __atomic_load_n(&process->linux_cpu_stime_ticks, __ATOMIC_RELAXED);
+    out->cutime_ticks = __atomic_load_n(&process->linux_cpu_children_utime_ticks, __ATOMIC_RELAXED);
+    out->cstime_ticks = __atomic_load_n(&process->linux_cpu_children_stime_ticks, __ATOMIC_RELAXED);
 }
 
 bool ProcessReserveMmapRange(Process* process, u64 size_bytes, u64* base_out)
@@ -5170,6 +5446,10 @@ struct OpenFileDescription
     u8 _regular_pad[3];
     u32 first_cluster;
     u32 size;
+    // Backing file identity (LinuxFd::vfs_object / vfs_generation), shared so
+    // a dup/fork sibling observes an identity refresh (FAT32 truncate-to-0).
+    u64 vfs_object;
+    u64 vfs_generation;
     // Sleepable I/O/position serialization. Never acquire while holding
     // g_ofd_lock or a Process fd spinlock. A retained receipt pins this OFD
     // while a caller sleeps on or holds the mutex.
@@ -5182,7 +5462,8 @@ sync::SpinLock g_ofd_lock{};
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
 // g_ofd_lock.
-u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size)
+u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
+                   u64 vfs_generation)
 {
     for (u32 i = 0; i < kOfdPoolCap; ++i)
     {
@@ -5194,6 +5475,8 @@ u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_clu
             g_ofd_pool[i].regular_flags = static_cast<u8>(regular_flags & Process::kLinuxFdFlagPendingCreate);
             g_ofd_pool[i].first_cluster = first_cluster;
             g_ofd_pool[i].size = size;
+            g_ofd_pool[i].vfs_object = vfs_object;
+            g_ofd_pool[i].vfs_generation = vfs_generation;
             return static_cast<u16>(i + 1);
         }
     }
@@ -5234,6 +5517,8 @@ void OfdReleaseLocked(u16 ofd)
         d.regular_flags = 0;
         d.first_cluster = 0;
         d.size = 0;
+        d.vfs_object = 0;
+        d.vfs_generation = 0;
     }
 }
 
@@ -5320,6 +5605,25 @@ i32 LinuxFdFindLowestLocked(Process* p, u32 lo, i32 excluded = -1)
     return -1;
 }
 
+} // namespace
+
+bool LinuxOfdReferencesIdentity(u64 object, u64 generation)
+{
+    if (object == 0)
+        return false;
+    sync::SpinLockGuard guard(g_ofd_lock);
+    for (u32 i = 0; i < kOfdPoolCap; ++i)
+    {
+        const OpenFileDescription& d = g_ofd_pool[i];
+        if (d.refcount != 0 && d.vfs_object == object && d.vfs_generation == generation)
+            return true;
+    }
+    return false;
+}
+
+namespace
+{
+
 void LinuxFdReleaseOfd(u16 ofd)
 {
     if (ofd == 0)
@@ -5337,6 +5641,8 @@ void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Pro
         static_cast<u8>((snapshot->flags & ~Process::kLinuxFdFlagPendingCreate) | description.regular_flags);
     snapshot->first_cluster = description.first_cluster;
     snapshot->size = description.size;
+    snapshot->vfs_object = description.vfs_object;
+    snapshot->vfs_generation = description.vfs_generation;
 }
 
 OpenFileDescription* LinuxFdGuardDescriptionLocked(const LinuxFdIoGuard* guard)
@@ -5460,7 +5766,8 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
                 *acquired = candidate;
                 return false;
             }
-            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size);
+            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size,
+                                           slot.vfs_object, slot.vfs_generation);
             if (ofd != 0)
             {
                 slot.ofd = ofd;
@@ -5576,7 +5883,8 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
     if (payload.state != 1)
     {
         sync::SpinLockGuard guard(g_ofd_lock);
-        ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size);
+        ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
+                             payload.vfs_object, payload.vfs_generation);
         if (ofd == 0)
             return false;
     }
@@ -6028,6 +6336,8 @@ bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxF
             static_cast<u8>((candidate.flags & ~Process::kLinuxFdFlagPendingCreate) | description->regular_flags);
         candidate.first_cluster = description->first_cluster;
         candidate.size = description->size;
+        candidate.vfs_object = description->vfs_object;
+        candidate.vfs_generation = description->vfs_generation;
     }
     *snapshot_out = candidate;
     return true;
@@ -6085,6 +6395,8 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
     u8 regular_flags = 0;
     u32 first_cluster = 0;
     u32 size = 0;
+    u64 vfs_object = 0;
+    u64 vfs_generation = 0;
     {
         sync::SpinLockGuard ofd_guard(g_ofd_lock);
         OpenFileDescription* description = LinuxFdGuardDescriptionLocked(guard);
@@ -6096,9 +6408,16 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
             description->first_cluster = commit->first_cluster;
         if (commit->update_size)
             description->size = commit->size;
+        if (commit->update_identity)
+        {
+            description->vfs_object = commit->vfs_object;
+            description->vfs_generation = commit->vfs_generation;
+        }
         regular_flags = description->regular_flags;
         first_cluster = description->first_cluster;
         size = description->size;
+        vfs_object = description->vfs_object;
+        vfs_generation = description->vfs_generation;
     }
 
     // close(2) removes the descriptor, not an operation already holding the
@@ -6114,6 +6433,8 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
             slot.flags = static_cast<u8>((slot.flags & ~Process::kLinuxFdFlagPendingCreate) | regular_flags);
             slot.first_cluster = first_cluster;
             slot.size = size;
+            slot.vfs_object = vfs_object;
+            slot.vfs_generation = vfs_generation;
         }
     }
     return true;
@@ -6725,7 +7046,8 @@ bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_f
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(lf.generation, &next_generation))
             return false;
-        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size);
+        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size, lf.vfs_object,
+                                       lf.vfs_generation);
         if (ofd == 0)
         {
             ofd_exhausted = true;

@@ -544,9 +544,21 @@ constexpr duetos::u32 CaptureRingRead(AudioCaptureRingState* st, const duetos::i
 /// the buffer has been populated.
 ///
 /// Returns `NotReady` if no HDA controller is registered or the
-/// HDA driver hasn't been brought up; `OutOfMemory` if the DMA
-/// allocation fails; `InvalidArgument` from the underlying HDA
-/// arm path if the controller advertises no output streams.
+/// HDA driver hasn't been brought up; `Busy` if the HdaPcm layer
+/// (drivers/audio/hda_pcm.h) currently owns the codec output route
+/// (hda::HdaClaimRoute; CaptureInit does the same for the input route
+/// and Shutdown / CaptureShutdown release after the SD halts);
+/// `OutOfMemory` if the DMA allocation fails; `InvalidArgument` from
+/// the underlying HDA arm path if the controller advertises no output
+/// streams.
+///
+/// GAP (review W3): this backend still programs its own BDL / ring /
+/// stream descriptor instead of running on the HdaPcm layer's
+/// period-structured ring (IOC-driven service, underrun zero-fill).
+/// Porting it means replacing the cursor-table mixer's direct ring
+/// writes, StreamPos() / LPIB consumers, the HDMI re-route path and the
+/// capture ring with HdaPcm handles; until then the two are kept apart
+/// by route arbitration only.
 ::duetos::core::Result<void> Init();
 
 /// True iff Init configured an audible DAC→pin codec path. When

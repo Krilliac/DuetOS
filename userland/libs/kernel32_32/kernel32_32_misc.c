@@ -768,19 +768,28 @@ __declspec(dllexport) BOOL __stdcall VirtualProtect(void* lpAddress, DWORD dwSiz
     return 1;
 }
 
+/* Per-handle transfer locks, kernel32_32_fs.c / kernel32_32_fileio.h. */
+extern void Duet32FileIoLock(unsigned h);
+extern void Duet32FileIoUnlock(unsigned h);
+
 __declspec(dllexport) BOOL __stdcall SetEndOfFile(HANDLE hFile)
 {
     const unsigned h_raw = (unsigned)(unsigned long)hFile;
     /* Resolve current file position in 32-bit userland before calling
      * SYS_FILE_TRUNCATE (232) so 32-bit zero-extension never turns -1
-     * into 0x00000000FFFFFFFF. */
+     * into 0x00000000FFFFFFFF. Under the handle's lock, so the position
+     * is not one an overlapped transfer on another thread parked the
+     * cursor at. */
+    Duet32FileIoLock(h_raw);
     int cur = duet_syscall3(23 /* SYS_FILE_SEEK */, h_raw, 0u, 1u /* SEEK_CUR */);
     if (cur < 0)
     {
+        Duet32FileIoUnlock(h_raw);
         SetLastError(6 /* ERROR_INVALID_HANDLE */);
         return 0;
     }
     int rc = duet_syscall2(232 /* SYS_FILE_TRUNCATE */, h_raw, (unsigned)cur);
+    Duet32FileIoUnlock(h_raw);
     if (rc != 0)
     {
         SetLastError(5 /* ERROR_ACCESS_DENIED */);
@@ -1209,7 +1218,17 @@ __declspec(dllexport) BOOL __stdcall DeleteFileA(const char* lpFileName)
     char norm[260];
     unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
     int rc = duet_syscall2(143 /* SYS_FILE_UNLINK */, (unsigned)(unsigned long)norm, len);
-    return rc >= 0 ? 1 : 0;
+    if (rc >= 0)
+        return 1;
+    /* NTSTATUS -> Win32: a handle holds the file without FILE_SHARE_DELETE,
+     * access denied, otherwise not found. */
+    if ((unsigned)rc == 0xC0000043u)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned)rc == 0xC0000022u)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
+    return 0;
 }
 
 typedef struct
@@ -1431,16 +1450,19 @@ __declspec(dllexport) void* __stdcall MapViewOfFile(HANDLE hFileMappingObject, D
         return (void*)0;
     if (sl->hfile != (HANDLE)-1 && Duet32IsFileHandle(sl->hfile))
     {
-        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, (unsigned)(unsigned long)sl->hfile, dwFileOffsetLow, 0u);
+        const unsigned hf = (unsigned)(unsigned long)sl->hfile;
+        Duet32FileIoLock(hf);
+        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, dwFileOffsetLow, 0u);
         unsigned total = 0;
         while (total < sz)
         {
-            int n = duet_syscall3(21 /* SYS_FILE_READ */, (unsigned)(unsigned long)sl->hfile,
-                                  (unsigned)(unsigned long)((unsigned char*)mem + total), sz - total);
+            int n = duet_syscall3(21 /* SYS_FILE_READ */, hf, (unsigned)(unsigned long)((unsigned char*)mem + total),
+                                  sz - total);
             if (n <= 0)
                 break;
             total += (unsigned)n;
         }
+        Duet32FileIoUnlock(hf);
     }
     return mem;
 }
@@ -1606,7 +1628,12 @@ __declspec(dllexport) HANDLE __stdcall CreateIoCompletionPort(HANDLE FileHandle,
     int created_here = 0;
     if (iocp == (HANDLE)0)
     {
-        const int kh = duet_syscall0(159 /* SYS_IOCP_CREATE */);
+        /* Windows completion queues are effectively unbounded; ask for a
+         * 256-packet ring (SYS_WIN32_EXT_OP op 11, IocpCreateEx) and fall
+         * back to the default 32-packet SYS_IOCP_CREATE on older kernels. */
+        int kh = duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 11u /* kWin32ExtIocpCreateEx */, 256u);
+        if (kh <= 0)
+            kh = duet_syscall0(159 /* SYS_IOCP_CREATE */);
         if (kh > 0)
         {
             iocp = (HANDLE)(unsigned long)(unsigned)kh;
@@ -1636,6 +1663,23 @@ __declspec(dllexport) HANDLE __stdcall CreateIoCompletionPort(HANDLE FileHandle,
 
     const unsigned fh_raw = (unsigned)(unsigned long)FileHandle;
     const unsigned iocp_raw = (unsigned)(unsigned long)iocp;
+    if (Duet32IsFileHandle(FileHandle) && duet32_is_kernel_iocp_handle(iocp_raw))
+    {
+        /* File handle: SYS_WIN32_EXT_OP op 13, FileIocpAssociate. Later
+         * overlapped ReadFile / WriteFile successes queue packets here. */
+        const int bind_rv = duet_syscall4(240 /* SYS_WIN32_EXT_OP */, 13u /* kWin32ExtFileIocpAssociate */, fh_raw,
+                                          iocp_raw, CompletionKey);
+        if (bind_rv != 0)
+        {
+            if (created_here)
+                (void)duet_syscall1(162 /* SYS_IOCP_CLOSE */, iocp_raw);
+            SetLastError(bind_rv == (int)0xC000009Au   ? 1450u /* ERROR_NO_SYSTEM_RESOURCES */
+                         : bind_rv == (int)0xC000000Du ? 87u   /* ERROR_INVALID_PARAMETER (already associated) */
+                                                       : 6u /* ERROR_INVALID_HANDLE */);
+            return (HANDLE)0;
+        }
+        return iocp;
+    }
     if (fh_raw != 0xFFFFFFFFu && fh_raw < 256u && (ExistingCompletionPort != (HANDLE)0 || fh_raw != 0u) &&
         duet32_is_kernel_iocp_handle(iocp_raw))
     {
@@ -1658,11 +1702,14 @@ __declspec(dllexport) BOOL __stdcall PostQueuedCompletionStatus(HANDLE Completio
     const unsigned raw = (unsigned)(unsigned long)CompletionPort;
     if (duet32_is_kernel_iocp_handle(raw))
     {
-        const int rv = duet_syscall4(213 /* SYS_IOCP_POST */, raw, dwNumberOfBytesTransferred, dwCompletionKey,
-                                     (unsigned)(unsigned long)lpOverlapped);
+        /* SYS_WIN32_EXT_OP op 12, IocpPostEx: distinguishes a full ring
+         * (STATUS_INSUFFICIENT_RESOURCES) from a bad handle. */
+        const int rv =
+            duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 12u /* kWin32ExtIocpPostEx */, raw, dwNumberOfBytesTransferred,
+                          dwCompletionKey, (unsigned)(unsigned long)lpOverlapped);
         if (rv == 0)
             return 1;
-        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        SetLastError(rv == (int)0xC000009Au ? 1450u /* ERROR_NO_SYSTEM_RESOURCES */ : 6u /* ERROR_INVALID_HANDLE */);
         return 0;
     }
     const int slot = duet32_iocp_fallback_slot(CompletionPort);
@@ -2035,35 +2082,8 @@ __declspec(dllexport) BOOL __stdcall GetExitCodeProcess(HANDLE hProcess, DWORD* 
     return 1;
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileTime(HANDLE hFile, DWORD* lpCreation, DWORD* lpAccess, DWORD* lpWrite)
-{
-    (void)hFile;
-    if (lpCreation)
-    {
-        lpCreation[0] = 0xDC9E0000u;
-        lpCreation[1] = 0x01DA43B5u;
-    }
-    if (lpAccess)
-    {
-        lpAccess[0] = 0xDC9E0000u;
-        lpAccess[1] = 0x01DA43B5u;
-    }
-    if (lpWrite)
-    {
-        lpWrite[0] = 0xDC9E0000u;
-        lpWrite[1] = 0x01DA43B5u;
-    }
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall SetFileTime(HANDLE hFile, const void* c, const void* a, const void* w)
-{
-    (void)hFile;
-    (void)c;
-    (void)a;
-    (void)w;
-    return 1;
-}
+/* GetFileTime / SetFileTime live in kernel32_32_fs.c (kernel timestamp
+ * overlay via SYS_WIN32_EXT_OP). */
 
 __declspec(dllexport) DWORD __stdcall GetFullPathNameA(const char* lpFileName, DWORD nBufferLength, char* lpBuffer,
                                                        char** lpFilePart)

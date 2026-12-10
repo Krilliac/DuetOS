@@ -101,10 +101,14 @@ typedef HANDLE (*cc_create_win_a_fn)(DWORD, const char*, const char*, DWORD, int
 typedef HANDLE (*cc_create_win_w_fn)(DWORD, const wchar_t16*, const wchar_t16*, DWORD, int, int, int, int, HANDLE,
                                      HANDLE, HANDLE, void*);
 typedef HANDLE (*cc_load_icon_w_fn)(HANDLE, const wchar_t16*);
+typedef BOOL (*cc_get_scroll_info_fn)(HANDLE, int, void*);
+typedef int (*cc_set_scroll_info_fn)(HANDLE, int, const void*, BOOL);
 
 static cc_create_win_a_fn g_cc_create_win_a = (cc_create_win_a_fn)0;
 static cc_create_win_w_fn g_cc_create_win_w = (cc_create_win_w_fn)0;
 static cc_load_icon_w_fn g_cc_load_icon_w = (cc_load_icon_w_fn)0;
+static cc_get_scroll_info_fn g_cc_get_scroll_info = (cc_get_scroll_info_fn)0;
+static cc_set_scroll_info_fn g_cc_set_scroll_info = (cc_set_scroll_info_fn)0;
 
 static unsigned cc_rd16(const unsigned char* p)
 {
@@ -188,6 +192,10 @@ static void cc_resolve_user32(void)
         g_cc_create_win_w = (cc_create_win_w_fn)cc_user32_export("CreateWindowExW");
     if (!g_cc_load_icon_w)
         g_cc_load_icon_w = (cc_load_icon_w_fn)cc_user32_export("LoadIconW");
+    if (!g_cc_get_scroll_info)
+        g_cc_get_scroll_info = (cc_get_scroll_info_fn)cc_user32_export("GetScrollInfo");
+    if (!g_cc_set_scroll_info)
+        g_cc_set_scroll_info = (cc_set_scroll_info_fn)cc_user32_export("SetScrollInfo");
 }
 
 #define COMCTL_IMAGELIST_BASE 0x494D4C00ULL
@@ -612,11 +620,21 @@ __declspec(dllexport) BOOL ImageList_DragMove(int x, int y)
     return 1;
 }
 
+/* Flat scroll bars are not drawn by this comctl32 (as in comctl32 v6),
+ * so the FlatSB_* entry points behave like the standard user32 scroll
+ * APIs and forward to them. user32 owns the routing: kernel-backed
+ * state for top-level windows, its local record for child windows
+ * (userland-only handles the kernel controls dispatcher denies). The
+ * direct kernel call below is only the fallback for a process where
+ * user32.dll cannot be resolved; no child window can exist there. */
 __declspec(dllexport) BOOL FlatSB_GetScrollInfo(HANDLE wnd, int bar, void* si)
 {
     struct comctl_scrollinfo* dst = (struct comctl_scrollinfo*)si;
     if (!wnd || !dst || dst->cbSize < (unsigned int)sizeof(*dst) || bar < 0 || bar > 2)
         return 0;
+    cc_resolve_user32();
+    if (g_cc_get_scroll_info)
+        return g_cc_get_scroll_info(wnd, bar, si);
     struct comctl_win_controls_req req;
     cc_zero_mem(&req, (unsigned int)sizeof(req));
     req.abi_version = CC_WIN_CTRL_ABI_VERSION;
@@ -640,10 +658,12 @@ __declspec(dllexport) BOOL FlatSB_GetScrollInfo(HANDLE wnd, int bar, void* si)
 
 __declspec(dllexport) int FlatSB_SetScrollInfo(HANDLE wnd, int bar, void* si, BOOL redraw)
 {
-    (void)redraw;
     const struct comctl_scrollinfo* src = (const struct comctl_scrollinfo*)si;
     if (!wnd || !src || src->cbSize < (unsigned int)sizeof(*src) || bar < 0 || bar > 2)
         return 0;
+    cc_resolve_user32();
+    if (g_cc_set_scroll_info)
+        return g_cc_set_scroll_info(wnd, bar, si, redraw);
     struct comctl_scrollinfo cur;
     cur.cbSize = (unsigned int)sizeof(cur);
     cur.fMask = 0x17u; /* SIF_ALL */

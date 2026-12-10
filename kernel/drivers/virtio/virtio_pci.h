@@ -315,6 +315,30 @@ bool VirtioQueueReprogram(VirtioPciLayout* L, VirtioQueue* q);
 /// 0 so the caller degrades gracefully to polling.
 u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queue_count, void (*handler)());
 
+/// Route the device-global configuration-change notification at MSI-X table
+/// entry `msix_entry` via common_cfg `msix_config` (virtio 1.0 §4.1.4.3,
+/// §4.1.5.1.2). Returns false when the device answers the readback with
+/// `kVirtioMsiNoVector` (refused). `kVirtioMsiNoVector` parks the route.
+/// NOTE: `VirtioQueueMsixVectorSet` re-parks msix_config, so a driver must
+/// route its queues first and the config vector after.
+bool VirtioConfigMsixVectorSet(VirtioPciLayout* L, u16 msix_entry);
+
+/// Bind MSI-X table entry `msix_entry` (normally
+/// `virtio_irq_contract::kConfigMsixEntry`, after the queues' entry 0) to
+/// `handler` and route config-change notifications at it. Must run after
+/// `VirtioBindQueuesMsix` and BEFORE `VirtioMarkDriverOk`. On any failure
+/// (table too small, vector pool exhausted, device refusal) the route is
+/// parked, the IDT vector released, and 0 returned: the driver then simply
+/// never sees config changes.
+u8 VirtioBindConfigMsix(VirtioPciLayout* L, u16 msix_entry, void (*handler)());
+
+/// Read a 64-bit device-config field at `offset` as two 32-bit reads,
+/// retrying (bounded) until `config_generation` is unchanged across the
+/// read (virtio 1.0 §2.4.1 / §4.1.4.3.1). IRQ-safe (MMIO reads only).
+/// False when the layout has no device_cfg, the offset is out of range, or
+/// the generation never settled.
+bool VirtioReadDeviceCfg64(const VirtioPciLayout* L, u32 offset, u64* out);
+
 /// Publish one descriptor (or chain) into the queue and notify the
 /// device. `desc_head` is the queue-index slot of the chain's head
 /// descriptor; the caller is responsible for populating
@@ -383,6 +407,61 @@ constexpr MsixBindDecision EvaluateMsixBind(bool msix_cap_bound, u8 bound_vector
         .release_idt_vector = false,
         .unroute_partial_queues = false,
     };
+}
+
+// Config-change MSI-X routing: queues share table entry 0, the
+// device-global config-change notification gets entry 1.
+inline constexpr u16 kConfigMsixEntry = 1u;
+inline constexpr u32 kConfigGenerationMaxAttempts = 8u;
+
+/// Device-config access used by `ReadConfigU64Stable` (MMIO in the kernel,
+/// a fake in host tests).
+struct ConfigReadOps
+{
+    u8 (*generation)(void* ctx);
+    u32 (*read32)(void* ctx, u32 offset);
+    void* ctx;
+};
+
+/// virtio 1.0 §2.4.1: re-read until `config_generation` matches before and
+/// after the two 32-bit halves. Bounded by `max_attempts`; false when the
+/// generation never settled or `ops` is incomplete.
+constexpr bool ReadConfigU64Stable(const ConfigReadOps& ops, u32 offset, u32 max_attempts, u64* out)
+{
+    if (ops.generation == nullptr || ops.read32 == nullptr || out == nullptr)
+        return false;
+    for (u32 attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        const u8 before = ops.generation(ops.ctx);
+        const u32 lo = ops.read32(ops.ctx, offset);
+        const u32 hi = ops.read32(ops.ctx, offset + 4u);
+        const u8 after = ops.generation(ops.ctx);
+        if (before == after)
+        {
+            *out = (static_cast<u64>(hi) << 32) | lo;
+            return true;
+        }
+    }
+    return false;
+}
+
+enum class CapacityChange : u8
+{
+    Unchanged,
+    Grew,
+    Shrank,
+    Invalid, // zero (device going away / mid-reset) or all-ones (surprise removal)
+};
+
+/// Classify a re-read virtio-blk capacity against the registered one. Only
+/// Grew / Shrank are applied to the block layer.
+constexpr CapacityChange EvaluateCapacityChange(u64 registered, u64 reread)
+{
+    if (reread == 0u || reread == ~u64{0})
+        return CapacityChange::Invalid;
+    if (reread == registered)
+        return CapacityChange::Unchanged;
+    return reread > registered ? CapacityChange::Grew : CapacityChange::Shrank;
 }
 
 enum class ChunkWakeAction : u8

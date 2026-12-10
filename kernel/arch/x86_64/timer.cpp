@@ -562,6 +562,71 @@ void StartPitPeriodicTickFallback()
                             "scheduler tick switched to IOAPIC-routed PIT ch0 periodic");
 }
 
+// One 10 ms window of THIS CPU's LAPIC against the reference clock the
+// BSP calibration selected. Only the shared, read-only references are
+// usable from an AP: HPET main counter and ACPI PM Timer can be sampled
+// by any number of CPUs at once. PIT ch2 cannot (a single one-shot
+// device whose gate/count the BSP programs), and CPUID / synthetic
+// sources measure nothing. Returns 0 when no AP-safe reference exists
+// or the window failed. Same window length as the BSP's, so any
+// systematic read-latency bias is identical on both sides.
+u32 MeasureCurrentCpuLapicTicksPer10Ms(TimerCalibSource bsp_source)
+{
+    CalibSample s = {};
+    if (bsp_source == TimerCalibSource::Hpet)
+    {
+        s = MeasureWindowHpet();
+    }
+    else if (bsp_source == TimerCalibSource::AcpiPmTimer)
+    {
+        s = MeasureWindowPmTimer();
+    }
+    return s.ok ? s.lapic_ticks : 0u;
+}
+
+// Per-CPU LAPIC rate for the calling AP. Runs with IRQs masked so an
+// interrupt between the reference-clock read and the LAPIC start (or
+// inside the poll loop) cannot stretch one window; the second sample
+// rejects any residual skew (SMI, hypervisor preemption) because the
+// two would then disagree. Restores the caller's IF state.
+u32 CalibrateLapicTicksOnCurrentAp(u32 bsp_ticks)
+{
+    const TimerCalibSource src = g_calibration.lapic_source;
+    if (src != TimerCalibSource::Hpet && src != TimerCalibSource::AcpiPmTimer)
+    {
+        return bsp_ticks;
+    }
+
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    const bool irqs_were_on = (ReadRflags() & kRflagsIf) != 0;
+    Cli();
+    const u32 a = MeasureCurrentCpuLapicTicksPer10Ms(src);
+    const u32 b = MeasureCurrentCpuLapicTicksPer10Ms(src);
+    if (irqs_were_on)
+    {
+        Sti();
+    }
+
+    bool own = false;
+    const u32 chosen = TimerSelectPerCpuLapicTicks(bsp_ticks, a, b, &own);
+    if (own)
+    {
+        SerialLineGuard guard;
+        SerialWrite("[arch/timer] cpu=");
+        SerialWriteHex(cpu::CurrentCpuIdOrBsp());
+        SerialWrite(" own lapic_ticks/10ms=");
+        SerialWriteHex(chosen);
+        SerialWrite(" bsp=");
+        SerialWriteHex(bsp_ticks);
+        SerialWrite(" (per-CPU LAPIC rate differs from BSP)\n");
+    }
+    else if (a == 0u || b == 0u || !TimerRatesWithinTolerance(a, b, kTimerPerCpuLapicTolerancePct))
+    {
+        KLOG_ONCE_WARN("arch/timer", "AP LAPIC re-measurement failed or noisy - using BSP calibration");
+    }
+    return chosen;
+}
+
 } // namespace
 
 void TimerInit()
@@ -691,7 +756,14 @@ void LapicTimerStartOnCurrent()
         return;
     }
     KASSERT(g_lapic_ticks_per_period != 0, "arch/timer", "LapicTimerStartOnCurrent before TimerInit");
-    const u64 ticks_per_kernel_tick = (g_lapic_ticks_per_period * 1000) / (kCalibrationMs * kTickFrequencyHz);
+    // BSP (cpu_id 0): TimerInit just measured this very LAPIC, reuse it.
+    // AP: measure this CPU's own LAPIC (package / bus-clock variance).
+    u64 ticks_per_period = g_lapic_ticks_per_period;
+    if (cpu::CurrentCpuIdOrBsp() != 0u)
+    {
+        ticks_per_period = CalibrateLapicTicksOnCurrentAp(static_cast<u32>(g_lapic_ticks_per_period));
+    }
+    const u64 ticks_per_kernel_tick = (ticks_per_period * 1000) / (kCalibrationMs * kTickFrequencyHz);
     LapicWrite(kLapicRegTimerDivide, kLapicTimerDivBy16);
     LapicWrite(kLapicRegLvtTimer, kLvtTimerPeriodicBit | kTimerVector);
     LapicWrite(kLapicRegTimerInit, static_cast<u32>(ticks_per_kernel_tick));

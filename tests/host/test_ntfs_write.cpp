@@ -31,6 +31,7 @@
 #include "fs/ntfs_rust/include/ntfs_rust.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
+#include "page_cache_identity_probe.h"
 #include "sched/sched.h"
 #include "util/unicode.h"
 
@@ -545,6 +546,40 @@ void TestDeleteAndSystemRecordProtections()
     EXPECT_EQ(NtfsLookupPath(*v, "/dir", &miss).error(), core::ErrorCode::NotFound);
 }
 
+// Fix A3: a deleted MFT record reused by a new file carries a new sequence
+// number; the page-cache identity is the full 64-bit reference, so a mapping
+// of the old file never aliases the new one (the 32-bit record alone did).
+void TestReusedRecordSequenceDoesNotAlias()
+{
+    ResetHostEnv();
+    auto r = NtfsCreateOwnedVolumeInRam("seq", 1024, 512, 1, 1024, 1024);
+    EXPECT_TRUE(static_cast<bool>(r));
+    Volume* v = NtfsVolumeByHandleMutable(r.value());
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+    const u32 handle = r.value();
+
+    u64 old_ref = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/old.txt", false, &old_ref)));
+    DirEntry old_de{};
+    EXPECT_TRUE(static_cast<bool>(NtfsLookupPath(*v, "/old.txt", &old_de)));
+    EXPECT_TRUE(static_cast<bool>(NtfsDeleteFile(*v, "/old.txt")));
+
+    u64 new_ref = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/new.txt", false, &new_ref)));
+    EXPECT_EQ(new_ref, old_ref); // the record was reused
+    DirEntry new_de{};
+    EXPECT_TRUE(static_cast<bool>(NtfsLookupPath(*v, "/new.txt", &new_de)));
+
+    const u16 old_seq = a3probe::NtfsSequenceOf(old_de);
+    const u16 new_seq = a3probe::NtfsSequenceOf(new_de);
+    EXPECT_TRUE(old_seq != new_seq);
+    EXPECT_FALSE(a3probe::IdEq(a3probe::NtfsId(handle, old_ref, old_seq), a3probe::NtfsId(handle, new_ref, new_seq)));
+    // Same incarnation: the identity is stable.
+    EXPECT_TRUE(a3probe::IdEq(a3probe::NtfsId(handle, new_ref, new_seq), a3probe::NtfsId(handle, new_ref, new_seq)));
+}
+
 void TestRenameCrossDirCaseOverwriteAndCycleRefusal()
 {
     ResetHostEnv();
@@ -890,6 +925,7 @@ int main()
     TestCreateLookupWritePromoteAndGapZeroFill();
     TestTruncateGrowShrinkDemoteAndClusterLeakCheck();
     TestDeleteAndSystemRecordProtections();
+    TestReusedRecordSequenceDoesNotAlias();
     TestRenameCrossDirCaseOverwriteAndCycleRefusal();
     TestDirectoryI30SpillToIndxBlocksAndDeleteReclaim();
     TestLogFileJournalAndRollbackOnErrors();

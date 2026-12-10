@@ -706,11 +706,21 @@
         {
           "register": "rsi",
           "kind": "size",
-          "description": "path-length cap (caller-supplied to bound the CopyFromUser)"
+          "description": "path-length cap (caller-supplied to bound the CopyFromUser); bit 31 set means rdx carries dwDesiredAccess, bit 30 set means r10 carries dwShareMode"
+        },
+        {
+          "register": "rdx",
+          "kind": "flags",
+          "description": "Win32 dwDesiredAccess, read only when rsi bit 31 is set; normalized into the handle's granted-access mask (legacy callers without the bit get read and write data)"
+        },
+        {
+          "register": "r10",
+          "kind": "flags",
+          "description": "Win32 dwShareMode (FILE_SHARE_READ/WRITE/DELETE), read only when rsi bit 30 is set; stored as the handle's share mode (legacy callers without the bit share everything). A FAT32 file held without FILE_SHARE_DELETE makes SYS_FILE_UNLINK / SYS_FILE_RENAME fail with STATUS_SHARING_VIOLATION"
         }
       ],
       "returns": "an opaque positive Win32 file handle: low tag bits 0 through 11 are 0x100 through 0x10F and the non-zero slot generation occupies bits 12 through 30",
-      "summary": "SYS_FILE_OPEN: rdi = user pointer to NUL-terminated ASCII path, rsi = path-length cap (caller-supplied to bound the CopyFromUser). Returns an opaque positive Win32 file handle: low tag bits 0 through 11 are 0x100 through 0x10F and the non-zero slot generation occupies bits 12 through 30. Returns u64(-1) on any failure (cap missing, path out of jail, not a file, no free slot, bad user pointer). Gat"
+      "summary": "SYS_FILE_OPEN: rdi = user pointer to NUL-terminated ASCII path, rsi = path-length cap (caller-supplied to bound the CopyFromUser; bit 31 set = rdx carries dwDesiredAccess, bit 30 set = r10 carries dwShareMode), rdx = dwDesiredAccess, r10 = dwShareMode. Reads, writes, truncation and SetFileTime on the handle are checked against the granted-access mask; FILE_SHARE_DELETE is enforced for DeleteFile / MoveFile of FAT32 files. Returns an opaque positive Win32 file handle: low tag bits 0 through 11 are 0x100 through 0x10F and the non-zero slot generation occupies bits 12 through 30. Returns u64(-1) on any failure (cap missing, path out of jail, not a file, no free slot, bad user pointer). Gat"
     },
     {
       "number": 21,
@@ -9079,6 +9089,219 @@
         "enabled": true,
         "profile": "pointer"
       }
+    },
+    {
+      "name": "SYS_WIN32_EXT_OP",
+      "number": 240,
+      "summary": "SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32 compatibility ops (64-bit file seek, file timestamps, window owner/title read-back, thread timers, keyboard layout tables, own-thread liveness, atomic signal-and-wait, IOCP create-with-capacity / post-with-full-status, file-handle IOCP association and overlapped file completion packets). Op table and per-op registers: kernel/subsystems/win32/compat_ext_syscall.h.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "op (kWin32Ext* in compat_ext_syscall.h)"
+        },
+        {
+          "register": "rsi",
+          "kind": "scalar",
+          "description": "op-specific: file handle / HWND / timer id / tid / layout selector / signal handle"
+        },
+        {
+          "register": "rdx",
+          "kind": "user_pointer",
+          "description": "op-specific: user in/out buffer, interval ms, or wait handle"
+        },
+        {
+          "register": "r10",
+          "kind": "scalar",
+          "description": "op-specific: whence / buffer capacity / timeout ms / completion key / bytes transferred"
+        },
+        {
+          "register": "r8",
+          "kind": "scalar",
+          "description": "op-specific: OVERLAPPED* (opaque, IocpPostEx) / NTSTATUS (FileIocpComplete)"
+        }
+      ],
+      "returns": "op-specific result; u64(-1) (or 0 where the op documents it) on bad argument, faulting user pointer, or denied capability",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/subsystems/win32/compat_ext_syscall.cpp",
+        "rationale": "Per-op policy: file ops act on the caller's own handles (SetTimes requires kCapFsWrite); window ops answer foreign windows only for kCapDebug or same-ResourceDomain callers; timers, liveness and waits are scoped to the caller's process and handle rights."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "kernel/subsystems/win32/compat_ext_syscall.cpp",
+        "rationale": "SignalAndWait resolves kobject handles with kHandleRightSignal / kHandleRightWait; file handles resolve through the caller's own Win32 file table."
+      },
+      "trace": {
+        "category": "system",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      }
+    },
+    {
+      "name": "SYS_GDI_EXT",
+      "number": 241,
+      "summary": "SYS_GDI_EXT - register-multiplexed window GDI display-list ops: per-window clip region (1), brush fill of a rect / ellipse / polygon with pattern tiles and ROP2 (2), styled / wide pen strokes (3), ternary-ROP blit (4), scaled / rotated text runs (5) and composed client pixel read-back (6). Argument blocks: kernel/subsystems/win32/gdi_ext_abi.h.",
+      "status": "implemented",
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "op (kGdiExtOp* in gdi_ext_abi.h)"
+        },
+        {
+          "register": "rsi",
+          "kind": "handle",
+          "description": "HWND of the target window (memory-DC handles are rejected)"
+        },
+        {
+          "register": "rdx",
+          "kind": "user_pointer",
+          "description": "user pointer to the op's GdiExt* argument block"
+        },
+        {
+          "register": "r10",
+          "kind": "size",
+          "description": "byte size of the argument block, must equal sizeof the op's struct"
+        }
+      ],
+      "returns": "1 on success, 0 on a bad argument, faulting user pointer, foreign window or exhausted display list; op 6 returns the COLORREF or 0xFFFFFFFF (CLR_INVALID)",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "Open to any process, scoped to windows the caller owns: DoGdiExt resolves the HWND through the same ownership check as the other SYS_GDI_* window draws."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "The HWND is decoded and ownership-checked by the handler; no HandleTable object is involved."
+      },
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      }
+    },
+    {
+      "number": 242,
+      "name": "SYS_FILE_READ_AT",
+      "status": "implemented",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "delegated handler",
+        "rationale": "The delegated typed-handle lookup enforces rights after hostile token decoding."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "handle",
+          "description": "opaque positive Win32 file handle (as SYS_FILE_READ)"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_buffer",
+          "description": "user dst buffer"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte count cap (at most 4096 per call)"
+        },
+        {
+          "register": "r10",
+          "kind": "scalar",
+          "description": "file offset bits 0 through 31 (upper half of the register must be zero)"
+        },
+        {
+          "register": "r8",
+          "kind": "scalar",
+          "description": "file offset bits 32 through 63 (upper half of the register must be zero)"
+        }
+      ],
+      "returns": "bytes copied (0 at or past EOF) on success, u64(-1) on failure (closed handle, pipe, bad user pointer, malformed offset halves)",
+      "summary": "SYS_FILE_READ_AT: positional ReadFile for OVERLAPPED.Offset. rdi = handle, rsi = user dst buffer, rdx = byte count cap, r10/r8 = offset low/high 32 bits. Reads at the offset without using or moving the per-handle cursor, so concurrent positional reads on one handle need no user-mode seek lock. Returns bytes copied, 0 at EOF, u64(-1) on failure. Pipes fail."
+    },
+    {
+      "number": 243,
+      "name": "SYS_FILE_WRITE_AT",
+      "status": "implemented",
+      "authorization": {
+        "mode": "static",
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "delegated handler",
+        "rationale": "The delegated typed-handle lookup enforces rights after hostile token decoding."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "handle",
+          "description": "opaque positive Win32 file handle (as SYS_FILE_WRITE)"
+        },
+        {
+          "register": "rsi",
+          "kind": "user_pointer",
+          "description": "user pointer to source bytes"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "byte count (at most 4096 per call)"
+        },
+        {
+          "register": "r10",
+          "kind": "scalar",
+          "description": "file offset bits 0 through 31 (upper half of the register must be zero)"
+        },
+        {
+          "register": "r8",
+          "kind": "scalar",
+          "description": "file offset bits 32 through 63 (upper half of the register must be zero)"
+        }
+      ],
+      "returns": "bytes written on success, u64(-1) on failure (bad handle, pipe, offset past EOF, bad user pointer, I/O failure, missing cap)",
+      "summary": "SYS_FILE_WRITE_AT: positional WriteFile for OVERLAPPED.Offset. rdi = handle, rsi = user source pointer, rdx = byte count, r10/r8 = offset low/high 32 bits. The offset may equal but not exceed the current size (no holes); the write may grow the file. The per-handle cursor is neither used nor moved. Requires kCapFsWrite. Returns bytes written or u64(-1)."
     }
   ]
 }

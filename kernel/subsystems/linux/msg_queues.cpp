@@ -537,7 +537,14 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return kEIDRM;
         }
-        if (q.count != kMqMsgsPerQueue && stage.len <= q.max_qbytes && q.cur_bytes <= q.max_qbytes - stage.len)
+        // A message larger than the whole queue budget can never fit; refuse
+        // it instead of parking the sender on write_wq indefinitely.
+        if (LinuxValidateMsgsndSize(stage.len, kMqMaxMsgBytes, q.max_qbytes) != 0)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return -22; // -EINVAL
+        }
+        if (q.count != kMqMsgsPerQueue && q.cur_bytes <= q.max_qbytes - stage.len)
         {
             q.ring[q.head] = stage;
             q.head = (q.head + 1) % kMqMsgsPerQueue;
@@ -622,7 +629,10 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
             q.rtime = now_sec;
             q.lrpid = static_cast<i32>(p->pid);
             WaitSequencePublishLocked(&q.wait_sequence);
-            sched::WaitQueueWakeOne(&q.write_wq);
+            // Wake every sender (Linux ss_wakeup): senders wait for different
+            // byte counts, so a single woken sender whose message still does
+            // not fit would re-park and strand one that now fits.
+            sched::WaitQueueWakeAll(&q.write_wq);
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             break;
         }

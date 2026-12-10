@@ -15,10 +15,12 @@ project(DuetOS
     LANGUAGES C CXX ASM
     DESCRIPTION "DuetOS — from-scratch x86_64 OS with native PE execution")
 
-# Pinned by the active preset. Today x86_64 is the only value; aarch64 lands
-# behind its own preset + toolchain file when that tier opens up.
+# Pinned by the active preset. x86_64 is the primary tier. aarch64 is the
+# QEMU-virt bring-up tier (aarch64-* presets + cmake/toolchains/
+# aarch64-kernel.cmake); it only builds kernel/arch/aarch64/CMakeLists.txt
+# and returns before the x86_64 kernel / UEFI / userland trees below.
 set(DUETOS_ARCH "x86_64" CACHE STRING "Target architecture")
-if(NOT DUETOS_ARCH STREQUAL "x86_64")
+if(NOT DUETOS_ARCH STREQUAL "x86_64" AND NOT DUETOS_ARCH STREQUAL "aarch64")
     message(FATAL_ERROR "Unsupported DUETOS_ARCH: ${DUETOS_ARCH}")
 endif()
 
@@ -392,6 +394,16 @@ message(STATUS "  LTO                  : ${DUETOS_LTO}")
 # Added BEFORE kernel/ so the kernel's ramfs embed-blob step can
 # depend on ${DUETOS_UEFI_EFI} (cached after this subdirectory is
 # processed) without a forward-reference.
+#
+# aarch64 bring-up tier: everything above (flavor defines, git build
+# info, klog floors) is arch-neutral and shared; everything below is the
+# x86_64 kernel / UEFI loader / userland / QEMU-x86 harness. The aarch64
+# kernel has its own explicit source list and stops here.
+if(DUETOS_ARCH STREQUAL "aarch64")
+    add_subdirectory(kernel/arch/aarch64)
+    return()
+endif()
+
 add_subdirectory(boot/uefi)
 
 add_subdirectory(kernel)

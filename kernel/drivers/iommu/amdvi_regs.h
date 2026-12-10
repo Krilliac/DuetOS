@@ -210,8 +210,11 @@ inline constexpr u64 kDteQ2Iv = 1ULL << 0;          // IV (Interrupt Map Valid, 
 inline constexpr u64 kDteQ2InitPass = 1ULL << 56;   // InitPass (bit 184)
 inline constexpr u64 kDteQ2ExtIntPass = 1ULL << 57; // EIntPass (bit 185)
 inline constexpr u64 kDteQ2NmiPass = 1ULL << 58;    // NMIPass (bit 186)
-inline constexpr u64 kDteQ2Lint0Pass = 1ULL << 61;  // Lint0Pass (bit 189)
-inline constexpr u64 kDteQ2Lint1Pass = 1ULL << 62;  // Lint1Pass (bit 190)
+// Lint0Pass / Lint1Pass are DTE bits 190 / 191; bits 189:188 are IntCtl
+// (Linux drivers/iommu/amd/amd_iommu_types.h: DEV_ENTRY_LINT0_PASS 0xbe,
+// DEV_ENTRY_LINT1_PASS 0xbf, DTE_IRQ_REMAP_INTCTL (2ULL << 60) in data[2]).
+inline constexpr u64 kDteQ2Lint0Pass = 1ULL << 62; // Lint0Pass (bit 190)
+inline constexpr u64 kDteQ2Lint1Pass = 1ULL << 63; // Lint1Pass (bit 191)
 
 struct alignas(32) AmdViDte
 {

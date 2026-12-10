@@ -85,18 +85,23 @@ struct IocpPort
     sched::Mutex inner;
     sched::Condvar not_empty;
 
-    // Fixed-cap inline ring. v0 doesn't need a heap-allocated
-    // variable-depth queue — every realistic Win32 IOCP user
-    // pulls completions fast enough that 32 in-flight is
-    // sufficient. A real workload that fills the queue gets a
-    // STATUS_TOO_MANY_OPENED_FILES back through `IocpTryPost`,
-    // which the caller can surface to user mode.
+    // Ring storage. The default ring is the inline `slots` array
+    // (kCapacity packets); `IocpCreateWithCapacity` can give a port a
+    // larger heap-allocated ring (`ext_slots`, owned, freed by the
+    // KObject destroy callback) of up to kMaxCapacity packets. A full
+    // ring refuses the post (`IocpPost` -> Full) and counts it in
+    // `full_rejects`; the Win32 layer surfaces that as
+    // STATUS_INSUFFICIENT_RESOURCES instead of a generic failure.
     static constexpr u32 kCapacity = 32;
+    static constexpr u32 kMaxCapacity = 4096;
     IocpCompletion slots[kCapacity];
-    u32 head;              // Next post slot.
-    u32 tail;              // Next pop slot.
-    u32 count;             // 0..kCapacity.
-    u32 association_count; // # of file handles associated, for diag.
+    IocpCompletion* ext_slots; // nullptr unless capacity > kCapacity
+    u32 capacity;              // effective ring size; 0 (zero-init) == kCapacity
+    u64 full_rejects;          // posts refused because the ring was full
+    u32 head;                  // Next post slot.
+    u32 tail;                  // Next pop slot.
+    u32 count;                 // 0..kCapacity.
+    u32 association_count;     // # of file handles associated, for diag.
     /// True after `IocpClose` ran. `IocpWait` wakes blocked
     /// consumers when this flips and returns `Closed` from then on.
     /// The current Win32 ABI keeps its legacy no-packet mapping;
@@ -121,6 +126,78 @@ enum class IocpWaitResult : u8
     Failed,
 };
 
+/// Effective ring size of `port`: `capacity` when it is backed by
+/// storage (inline up to kCapacity, `ext_slots` above), else kCapacity.
+/// Never exceeds the storage actually present.
+inline u32 IocpEffectiveCapacity(const IocpPort* port)
+{
+    const u32 cap = port->capacity;
+    if (cap == 0 || cap > IocpPort::kMaxCapacity)
+        return IocpPort::kCapacity;
+    if (cap > IocpPort::kCapacity && port->ext_slots == nullptr)
+        return IocpPort::kCapacity;
+    return cap;
+}
+
+/// Ring-memory budget for heap-backed (extended) rings. Only rings above
+/// IocpPort::kCapacity allocate a separate `ext_slots` array, so only those
+/// are charged, by their packet count:
+///   - globally, across every live port, at most kIocpGlobalRingBudget
+///     packets (x sizeof(IocpCompletion) = 32 B -> 4 MiB);
+///   - per process, the extended rings reachable from that process's handle
+///     table plus the new one may not exceed kIocpProcessRingBudget packets
+///     (512 KiB), checked by IocpCreateForProcess.
+/// The default inline port is not charged: its size is fixed and the number
+/// of ports a process can hold is bounded by its handle table.
+inline constexpr u64 kIocpGlobalRingBudget = 131072;
+inline constexpr u64 kIocpProcessRingBudget = 16384;
+
+/// Packets of `capacity` that count against the ring budgets (0 for an
+/// inline ring).
+constexpr u32 IocpRingChargeFor(u32 capacity)
+{
+    return (capacity > IocpPort::kCapacity) ? capacity : 0u;
+}
+
+/// Global ledger of charged extended-ring packets. Not thread-safe on its
+/// own: the kernel guards the instance in iocp.cpp with a leaf spinlock.
+struct IocpRingLedger
+{
+    u64 charged;
+
+    /// Charge `entries` if the total stays within `limit`. Zero always fits.
+    constexpr bool TryCharge(u32 entries, u64 limit)
+    {
+        if (entries == 0)
+            return true;
+        if (charged > limit || entries > limit - charged)
+            return false;
+        charged += entries;
+        return true;
+    }
+
+    constexpr void Uncharge(u32 entries) { charged = (entries > charged) ? 0 : charged - entries; }
+};
+
+/// Per-process admission: `existing` packets already charged to rings the
+/// process holds, plus `requested`, must stay within `limit`.
+constexpr bool IocpProcessRingAllowed(u64 existing, u32 requested, u64 limit)
+{
+    return requested == 0 || (existing <= limit && requested <= limit - existing);
+}
+
+/// Packets currently charged to the global ledger (diagnostics / tests).
+u64 IocpRingChargedTotal();
+
+/// Outcome of `IocpPost`: only Posted mutates the ring.
+enum class IocpPostResult : u8
+{
+    Posted,
+    Full,    // ring at capacity; `full_rejects` incremented
+    Closed,  // port closed
+    Invalid, // null port
+};
+
 /// Initialise the fixed ring and its scheduler synchronization fields.
 /// A quiescent port may be re-used after `Close` by initializing it again.
 void IocpInit(IocpPort* port);
@@ -130,6 +207,10 @@ void IocpInit(IocpPort* port);
 /// the failure to user mode as STATUS_TOO_MANY_OPENED_FILES /
 /// similar). Memory-safe from any kernel context.
 bool IocpTryPost(IocpPort* port, const IocpCompletion& c);
+
+/// `IocpTryPost` with the refusal reason, so a caller can tell a full
+/// queue (back-pressure: STATUS_INSUFFICIENT_RESOURCES) from a dead port.
+IocpPostResult IocpPost(IocpPort* port, const IocpCompletion& c);
 
 /// Drain one completion from the queue (FIFO). Returns false if
 /// no completion is available. Non-blocking; pairs with
@@ -171,6 +252,14 @@ void IocpClose(IocpPort* port);
 /// release. Returns `Err{ErrorCode::OutOfMemory}` on heap
 /// exhaustion. Safe from any kernel context once kheap is online.
 ::duetos::core::Result<IocpPort*> IocpCreate();
+
+/// `IocpCreate` with a configurable ring size. `capacity == 0` selects
+/// the default (kCapacity, inline); values up to kMaxCapacity are
+/// accepted (above kCapacity the ring is a separate kernel-heap array);
+/// larger values fail with InvalidArgument. OutOfMemory on heap
+/// exhaustion or when an extended ring would exceed kIocpGlobalRingBudget
+/// (the charge is returned by the destroy callback).
+::duetos::core::Result<IocpPort*> IocpCreateWithCapacity(u32 capacity);
 
 /// Boot-time self-test. Posts a small batch of completions,
 /// drains them, asserts FIFO order + no leaks. Panics on any

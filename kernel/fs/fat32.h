@@ -72,6 +72,20 @@ struct DirEntry
     u32 size_bytes;    // size field; 0 for directories
     u16 mtime_date;    // FAT write-date word (bytes 24-25): bits 15-9=year-1980, 8-5=month, 4-0=day
     u16 mtime_time;    // FAT write-time word (bytes 22-23): bits 15-11=hour, 10-5=min, 4-0=sec/2
+    // Directory-slot identity of the entry (in-memory only, never on disk).
+    // `slot_pos` = absolute byte position of the entry's SFN record inside
+    // the partition (sector LBA * bytes_per_sector + offset in sector); never
+    // 0 for a decoded entry because LBA 0 is the boot sector. 0 for the
+    // synthesized root entry. `slot_gen` = the volume's in-memory generation
+    // of that slot when the entry was decoded: every slot allocation and
+    // slot free (create / delete / rename / rmdir) moves it to a fresh,
+    // never-reused value (see Fat32SlotGeneration); truncate does not (the
+    // file keeps its slot and identity, only its chain changes).
+    // Together they identify one file incarnation for the page cache and
+    // fd / handle identity; first_cluster does not (a freed chain is reused
+    // by other files, an empty file has none).
+    u64 slot_pos;
+    u64 slot_gen;
 };
 
 struct Volume
@@ -357,6 +371,72 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);
+
+/// Outcome of an identity-checked FAT32 mutation.
+enum class Fat32CheckedStatus : u8
+{
+    Ok,      // identity matched and the operation was applied
+    Stale,   // `path` is gone or names another file: NOTHING was modified
+    IoError, // identity matched but the operation failed (or bad arguments)
+};
+
+/// Truncate (or zero-extend) the regular file at `path` to `new_size` iff it
+/// is still the file incarnation (`slot_pos`, `slot_gen`); `slot_pos == 0`
+/// skips the identity check (path-based truncate(2)). The identity check, the
+/// truncate and the read-back of the live entry all run under ONE hold of the
+/// volume's `Fat32VolumeGuard`, so a concurrent rename / unlink / recreate
+/// cannot slip between check and truncate (the check-then-truncate race of
+/// the open(O_TRUNC) / ftruncate callers). On `Ok`, `*out_before` (optional)
+/// is the entry that was truncated and `*out_after` (optional) the live entry
+/// after the truncate (same slot identity; size == new_size; first_cluster ==
+/// 0 when new_size == 0). Directories return `Stale`. Thread-safe: takes the
+/// volume lock (recursive for the owning task).
+Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64 slot_pos, u64 slot_gen, u64 new_size,
+                                        DirEntry* out_before, DirEntry* out_after);
+
+/// Probe: does any open description / handle / mapping still reference the
+/// file incarnation (`slot_pos`, `slot_gen`)? Slot generations are
+/// kernel-wide unique, so the pair names one file on one volume. Called with
+/// the volume's Fat32VolumeGuard held: must not touch FAT32 or sleep on I/O
+/// (a short spinlock-protected scan is fine).
+using Fat32IdentityInUseFn = bool (*)(u64 slot_pos, u64 slot_gen);
+
+/// Register an identity probe (at most 4; idempotent per function). Returns
+/// false when the registry is full. Registration is boot-time; lookups are
+/// lock-free.
+bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn);
+
+/// Live entry of the file incarnation (`slot_pos`, `slot_gen`) WITHOUT a
+/// path walk: a direct read of its directory record, validated by the slot
+/// generation. POSIX semantics for open files: a file renamed since (the
+/// rename moved its record; a forward maps the identity to the new record)
+/// or unlinked since while still referenced (an orphan: record gone, chain
+/// kept until the last holder is gone) still resolves. `out->slot_pos /
+/// slot_gen` are the identity asked for (holders keep one identity for the
+/// file's life); `out->name` is the 8.3 name (empty for an orphan). False
+/// when the incarnation is gone. Takes the volume lock.
+bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out);
+
+/// Identity-addressed append / resize (no path): the same semantics as
+/// Fat32AppendAtPath / Fat32TruncateAtPath on the file incarnation
+/// (`slot_pos`, `slot_gen`), following renames and orphans like
+/// Fat32EntryAtSlot. -1 when the incarnation is gone or on I/O error.
+i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* buf, u64 len);
+i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_size);
+
+/// Drop forwards nobody references and free the chains of unlinked files
+/// nobody references any more (lazy: holders release without calling into
+/// FAT32; the next close / unlink / rename on the volume reaps). No-op when
+/// nothing is tracked (one relaxed load). Task context, no spinlock held.
+void Fat32ReapUnreferenced(const Volume* v);
+
+/// True iff `pred` holds for the live incarnation (`slot_pos`, `slot_gen`)
+/// itself or for an older identity a rename forward maps to it (a holder
+/// keeps the identity it opened, so after a rename it is known only by the
+/// old one). `pred` follows the Fat32IdentityInUseFn contract: it runs under
+/// the volume lock and must not touch FAT32 or sleep. Used by the Win32
+/// share-delete check (fs/win32_fat32_holds.h). Takes the volume lock.
+bool Fat32IdentityMatchesWithForwards(const Volume* v, u64 slot_pos, u64 slot_gen, Fat32IdentityInUseFn pred);
 
 /// Path-resolved write that grows the cluster chain when `offset
 /// + len` exceeds the file's current size. Returns bytes written

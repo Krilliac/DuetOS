@@ -574,15 +574,25 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize);
 // every task in target via SchedKillByProcess and stamps
 // linux_was_signaled / linux_exit_signal on the process so the
 // parent's wait4 surfaces the right wstatus. SIG_IGN drops the
-// signal. User handlers are pushed onto linux_pending_signals so
-// signalfd / rt_sigpending can observe them, but no in-process
-// trampoline runs (sub-GAP: real handler delivery requires a
-// signal-frame builder + sigreturn). Returns 0 on success;
+// signal. User handlers are pushed onto linux_pending_signals;
+// LinuxSignalCheckAndDeliver (signal_deliver.cpp) later builds the
+// rt_sigframe and runs the handler on the syscall return path, and
+// signalfd / rt_sigpending observe the same bit. Returns 0 on success;
 // signum out of range returns -EINVAL.
 //
 // Safe to call from any kernel context — IRQ-off bracketed
 // internally for the bitmap mutation.
 i64 LinuxSignalDeliver(core::Process* target, u32 signum);
+
+// Same chokepoint with explicit siginfo (sigqueue / tgkill / timers /
+// SIGCHLD). `target_tid` != 0 queues on that thread's private pending set;
+// `override_rlimit` is Linux's si_code >= 0 rule. Returns 0, -EPERM,
+// -EINVAL, or -EAGAIN (rt signal over RLIMIT_SIGPENDING). Must be called
+// with no spinlock held (wakes signalfd readers). `queued_out` (optional)
+// reports whether the info was queued (false when SIG_IGN dropped it, a
+// standard signal coalesced, or the queue was full).
+i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
+                           bool* queued_out = nullptr);
 
 // True iff signum has a fatal default action (SIGTERM / SIGKILL /
 // SIGINT / SIGABRT / SIGSEGV / SIGFPE / SIGBUS / SIGHUP / SIGQUIT /
@@ -630,6 +640,12 @@ i64 DoAdjtimex(u64 user_buf);
 // printing, log timestamping). Monotonic readers should keep using
 // NowNs() directly.
 i64 LinuxRealtimeOffsetNs();
+
+// Current CLOCK_REALTIME reading in ns since the Unix epoch (RTC plus the
+// settimeofday offset; falls back to NowNs() if the RTC is unreadable).
+// Used by syscall_timer.cpp to convert TIMER_ABSTIME CLOCK_REALTIME
+// deadlines onto the monotonic axis the timer table runs on.
+u64 LinuxRealtimeNowNs();
 
 // Scheduler-policy handlers (syscall_sched.cpp). v0 has one real
 // scheduler (round-robin kernel threads) and BSP-only SMP, so
@@ -754,6 +770,15 @@ i64 DoRseq(u64 rseq, u64 rseq_len, u64 flags, u64 sig);
 // ITIMER_REAL deadline has elapsed, raises SIGALRM so the
 // signal-deliver pass picks it up on this same syscall return.
 void LinuxAlarmCheckAndRaise(::duetos::core::Process* p);
+
+// Thread exit (syscall_timer.cpp): unlatch POSIX timers whose
+// SIGEV_THREAD_ID instance died with `tid` and stop thread-CPU timers on it.
+void LinuxTimerOnThreadExit(::duetos::core::Process* p, u64 tid);
+
+// clock_settime / settimeofday / adjtimex wall-clock step (syscall_timer.cpp):
+// re-map every armed TIMER_ABSTIME CLOCK_REALTIME POSIX timer (Linux
+// clock_was_set). Call with no lock held.
+void LinuxTimerClockWasSet();
 
 // SysV SHM exit-time drain (sysv_ipc.cpp) — called from ProcessRelease.
 // Drops the refcount DoShmat took for every attachment the process still

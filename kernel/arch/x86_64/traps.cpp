@@ -71,6 +71,8 @@
 #include "proc/process.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/win32/vmap_syscall.h"
 #include "subsystems/win32/seh_dispatch.h"
 #include "arch/x86_64/smp.h"
@@ -312,6 +314,13 @@ constinit u64 g_irq_nest_depth_per_cpu[acpi::kMaxCpus] = {};
 // interrupted task with a live hard-IRQ frame on its stack, so that depth must
 // travel with the task while the CPU runs something else at depth 0.
 constinit u64 g_hard_irq_nest_depth_per_cpu[acpi::kMaxCpus] = {};
+
+// Per-CPU depth of live NMI / #DF / #MC frames (the IST-stack vectors). These
+// can interrupt ANY context -- including one with IF=0 that holds no
+// classified lock -- and do not bump the hard-IRQ depth, so code that would
+// enable interrupts or sleep (the #PF resolver window) must check this too.
+// Never travels with a task: an IST handler never schedules.
+constinit u64 g_nmi_ist_depth_per_cpu[acpi::kMaxCpus] = {};
 
 // Per-CPU ring of recent kernel-mode interrupted RIPs. TrapDispatch
 // pushes frame->rip on every kernel-mode ((cs & 3) == 0) dispatch — the
@@ -791,6 +800,12 @@ u64 HardIrqNestDepth()
 {
     return HardIrqNestSlot();
 }
+u64 NmiIstNestDepth()
+{
+    const u32 id = ::duetos::cpu::CurrentCpuIdOrBsp();
+    const u32 idx = (id < acpi::kMaxCpus) ? id : 0u;
+    return __atomic_load_n(&g_nmi_ist_depth_per_cpu[idx], __ATOMIC_RELAXED);
+}
 u64 HardIrqNestDepthRaw()
 {
     return HardIrqNestSlot();
@@ -1139,6 +1154,33 @@ static u32 VectorToUserNtStatus(u64 vector, bool sample_live_fp = false)
 
 extern "C" void TrapDispatch(TrapFrame* frame)
 {
+    // NMI / #DF / #MC run on IST stacks and may interrupt any context. Track
+    // their nesting first thing so everything below (and anything it calls,
+    // e.g. a #PF taken inside the handler) can refuse to enable interrupts or
+    // sleep. The non-returning exits (halt / panic) skip the decrement, which
+    // is harmless: that CPU never schedules again.
+    struct NmiIstScope
+    {
+        u64* slot;
+        explicit NmiIstScope(u64 vector)
+            : slot((vector == 2 || vector == 8 || vector == 18)
+                       ? &g_nmi_ist_depth_per_cpu[::duetos::cpu::CurrentCpuIdOrBsp() < acpi::kMaxCpus
+                                                      ? ::duetos::cpu::CurrentCpuIdOrBsp()
+                                                      : 0u]
+                       : nullptr)
+        {
+            if (slot != nullptr)
+                __atomic_fetch_add(slot, 1, __ATOMIC_RELAXED);
+        }
+        ~NmiIstScope()
+        {
+            if (slot != nullptr)
+                __atomic_fetch_sub(slot, 1, __ATOMIC_RELAXED);
+        }
+        NmiIstScope(const NmiIstScope&) = delete;
+        NmiIstScope& operator=(const NmiIstScope&) = delete;
+    } nmi_ist_scope(frame->vector);
+
     // Diagnostic: snapshot the iretq-frame RIP at entry so the
     // RAII guard below can detect a mid-handler scribble. The five
     // dispatcher-site validators (sched/trampoline, sync/rcu,
@@ -1266,10 +1308,24 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         const ::duetos::u64 wr_hi17 = wr_rip >> 47;
         const bool wr_noncanon = (wr_hi17 != 0ULL && wr_hi17 != 0x1FFFFULL);
         const bool wr_wild = (wr_rip == 0ULL) || (wr_rip == ~0ULL) || wr_noncanon;
-        static volatile ::duetos::u32 s_wild_rip_forensic_done = 0;
-        if (kmode && wr_wild && s_wild_rip_forensic_done == 0)
+        // First-fault claim is a CAS, not check-then-set: two CPUs taking a
+        // wild kernel RIP at once would otherwise both pass the check and
+        // interleave (tear) the one-shot record on the UART. Exactly one
+        // CPU wins and emits; a loser halts silently (the winner has
+        // already set panic mode, and a wild RIP cannot do useful work).
+        static ::duetos::u32 s_wild_rip_forensic_done = 0;
+        if (kmode && wr_wild)
         {
-            s_wild_rip_forensic_done = 1;
+            ::duetos::u32 wr_expected = 0;
+            if (!__atomic_compare_exchange_n(&s_wild_rip_forensic_done, &wr_expected, 1u, false, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_ACQUIRE))
+            {
+                for (;;)
+                    asm volatile("cli; hlt");
+            }
+        }
+        if (kmode && wr_wild)
+        {
             asm volatile("cli");
             arch::SerialEnterPanicMode();
             PanicInProgressMark();
@@ -1413,6 +1469,27 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             ::duetos::core::PanicWithValue("arch/traps", "runaway trap recursion (fault loop)", g_tight_recursion);
         }
     }
+
+    // Exit-to-user work (Linux exit_to_user_mode_loop shape, see
+    // subsystems/linux/linux_exit_work.h). Declared FIRST so it runs LAST:
+    // after the cancellation boundary below (a killed task never gets here),
+    // the IRQ-depth / RIP-integrity scopes and the IRQ-tail reschedule, i.e.
+    // in plain task context on the way back to ring 3. Raises due interval /
+    // POSIX timers and delivers a pending signal by rewriting `frame`, as the
+    // syscall-return path does. Skipped for the int 0x80 gate (its dispatcher
+    // already ran that delivery) and for NMI / #DF / #MC, which must not
+    // re-enter signal or scheduler state.
+    struct ExitToUserWorkScope
+    {
+        TrapFrame* f;
+        bool armed;
+        ~ExitToUserWorkScope()
+        {
+            if (armed)
+                ::duetos::subsystems::linux::internal::LinuxExitToUserMode(f);
+        }
+    } exit_to_user_work{frame, (frame->cs & 3) == 3 && frame->vector != 0x80 && frame->vector != 2 &&
+                                   frame->vector != 8 && frame->vector != 18};
 
     // A user-origin trap is a cooperative cancellation boundary. Construct
     // this before every other dispatcher guard so IRQ depth, RIP-integrity,
@@ -1943,6 +2020,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     if ((frame->vector == 14 || frame->vector == 13) && (frame->cs & 3) == 0)
     {
         const ::duetos::debug::ExtableEntry* hit = ::duetos::debug::KernelExtableFindEntry(frame->rip);
+        if (hit != nullptr && frame->vector == 14 &&
+            ::duetos::mm::UserPageFaultTryResolve(ReadCr2(), frame->error_code) ==
+                ::duetos::mm::UserFaultResult::Handled)
+        {
+            return; // user-copy hit a COW / not-yet-filled file page: fixed, retry the access
+        }
         if (hit != nullptr)
         {
             SerialWrite("[extable] recovered kernel trap vec=");
@@ -2079,6 +2162,18 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             // Temporal-W^X flip completed (RW+NX <-> RX) with SMP TLB shootdown —
             // iretq retries the faulting instruction fetch or write cleanly.
             return;
+        }
+        const ::duetos::mm::UserFaultResult fault = ::duetos::mm::UserPageFaultTryResolve(cr2, frame->error_code);
+        if (fault == ::duetos::mm::UserFaultResult::Handled)
+        {
+            return; // COW broken or file page filled; OOM falls through to the kill path
+        }
+        if (fault == ::duetos::mm::UserFaultResult::SigBus &&
+            ::duetos::subsystems::linux::internal::LinuxSignalForceFault(
+                frame, ::duetos::subsystems::linux::internal::kLinuxSigbus,
+                ::duetos::subsystems::linux::internal::kLinuxBusAdrerr, cr2))
+        {
+            return; // SIGBUS (BUS_ADRERR, si_addr = cr2) handler frame built
         }
 
         const auto stack_verdict = ::duetos::core::UserStackServiceFault(cr2, frame->error_code, frame->rsp);

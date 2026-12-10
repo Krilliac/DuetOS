@@ -1009,6 +1009,16 @@ struct SymTableCtx
     u32 count;
 };
 
+// The synthetic target/arena VAs used here are not kernel `.text`, so the
+// production KCFI trampoline validator (default when no hook is set) refuses
+// them. Bundles that must commit inject this accepting verifier; the
+// validator itself and the refusal path are covered by
+// test_livepatch_trampoline_wiring_wave26.
+KcfiTrampolineVerdict AcceptTrampolineForTest(void*, u64, u64, u32) noexcept
+{
+    return KcfiTrampolineVerdict::Valid;
+}
+
 bool ResolveFromTable(void* ctx, const char* name, u64* out_va)
 {
     const auto* tbl = static_cast<const SymTableCtx*>(ctx);
@@ -1333,6 +1343,7 @@ void TestElfValidationAndRelocBoundsRejection()
         opts.target_backing_count = 1u;
         opts.kcfi_reg = reg.get();
         opts.symbol_resolver = {ResolveFromTable, &sym_ctx};
+        opts.trampoline_verifier = {AcceptTrampolineForTest, nullptr};
 
         KpatchTransaction tx{};
         EXPECT_EQ(StageAndCommitKpatchBundle(bundle.data(), static_cast<u64>(bundle.size()), opts, arena, *ledger, &tx),
@@ -1403,6 +1414,7 @@ void TestKcfiAndQuiescenceRollback()
     opts.trusted_pubkey = pub1;
     opts.mem_ops = &ops;
     opts.kcfi_reg = reg.get();
+    opts.trampoline_verifier = {AcceptTrampolineForTest, nullptr};
 
     // Case A: RequireKcfi flag with null kcfi_reg -> KcfiRequired.
     {
@@ -1429,6 +1441,7 @@ void TestKcfiAndQuiescenceRollback()
         short_opts.target_backings = one_backing;
         short_opts.target_backing_count = 1u; // bundle has 2 patches
         short_opts.kcfi_reg = reg.get();
+        short_opts.trampoline_verifier = {AcceptTrampolineForTest, nullptr};
 
         wx.history.clear();
         KpatchTransaction tx{};
@@ -1641,6 +1654,7 @@ void TestMultiPatchApplyRelocateAndRevert()
     opts.kcfi_module_id = 0x7777u;
     opts.kcfi_reg = reg.get();
     opts.symbol_resolver = {ResolveFromTable, &sym_ctx};
+    opts.trampoline_verifier = {AcceptTrampolineForTest, nullptr};
 
     KpatchTransaction tx{};
     EXPECT_EQ(StageAndCommitKpatchBundle(bundle.data(), static_cast<u64>(bundle.size()), opts, arena, *ledger, &tx),
@@ -1747,6 +1761,201 @@ void TestMultiPatchApplyRelocateAndRevert()
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Trampoline verification wiring: the production default verifier
+//    (KcfiRegistry::VerifyLivepatchTrampoline on the apply registry) runs
+//    before any target byte is written; refusal rolls everything back.
+// ---------------------------------------------------------------------------
+
+// Stand-in for the kernel's readable image `.text` mapping (the KCFI seam
+// only needs it present; the validator never reads `.text`).
+bool ReadFakeKernelText(u64, u8*, u32, void*) noexcept
+{
+    return false;
+}
+
+// Replacement object shaped like a real patch: `fn0` at offset 16 with the
+// 4-byte KCFI prologue word (`prologue_hash`) right in front of it.
+std::vector<u8> BuildTrampolineElf(u32 prologue_hash)
+{
+    ElfBuildSpec spec{};
+    spec.text_bytes.assign(48u, 0x90u);
+    for (u32 i = 0u; i < 12u; ++i)
+    {
+        spec.text_bytes[i] = 0xCCu;
+    }
+    KcfiEncodePrologueHash(prologue_hash, spec.text_bytes.data() + 12u);
+    spec.text_bytes[16] = 0xC3u;
+    spec.syms.push_back({"fn0", kElfStbGlobal, kElfSttFunc, 2u, 16ULL, 32ULL});
+    spec.include_rela = false;
+    return BuildElf64Object(spec);
+}
+
+void TestTrampolineVerificationWiring()
+{
+    u8 pub1[32] = {};
+    test_ed25519::PublicKey(kSeed1, pub1);
+
+    constexpr u64 kTextStart = 0xFFFFFFFF80700000ULL;
+    constexpr u64 kTextEnd = 0xFFFFFFFF80800000ULL;
+    constexpr u64 kT0 = 0xFFFFFFFF80701000ULL;      // patch site in .text
+    constexpr u64 kTOut = kTextEnd + 0x1000ULL;     // patch site past .text
+    constexpr u64 kArenaVa = 0xFFFFFFFF80900000ULL; // staged code, outside .text
+    constexpr u64 kReplVa = kArenaVa + 16ULL;
+    const u32 h0 = KcfiTypeHashString("i32(u64)");
+    const u32 h_other = KcfiTypeHashString("void(void*)");
+    const u8 orig0[kLivePatchJmpSize] = {0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u};
+
+    auto make_bundle = [&](u64 site, u32 prologue_hash)
+    {
+        const std::vector<KpatchPatchDesc> descs = {
+            MakePatchDesc(401u, 1u, "sys::TrampFn", site, 16ULL, 32u, h0, 32u, orig0)};
+        return BuildSignedBundle(kSeed1, kKpatchFlagRequireKcfi, descs, BuildTrampolineElf(prologue_hash));
+    };
+    const std::vector<u8> good = make_bundle(kT0, h0);
+    const std::vector<u8> bad_prologue = make_bundle(kT0, h_other);
+    const std::vector<u8> site_out = make_bundle(kTOut, h0);
+
+    struct Run
+    {
+        KpatchStatus status;
+        bool committed;
+        bool target_untouched;
+        bool replacement_registered;
+        bool arena_unpinned;
+        KpatchArenaProt prot;
+        u64 jmp_dest;
+        KcfiTrampolineRejectionStats stats;
+    };
+    auto apply = [&](const std::vector<u8>& bundle, u64 site, bool pin_bounds) -> Run
+    {
+        auto reg = std::make_unique<KcfiRegistry>();
+        auto ledger = std::make_unique<LivePatchLedger>();
+        reg->Reset(KcfiMode::Enforce);
+        EXPECT_TRUE(reg->SetExecutableWindow(kTextStart, (kArenaVa + 0x1000ULL) - kTextStart));
+        EXPECT_TRUE(reg->RegisterTarget(site, h0, 10u, true));
+        if (pin_bounds)
+        {
+            EXPECT_TRUE(reg->SetKernelTextBounds(kTextStart, kTextEnd));
+        }
+
+        MockTargets mem{};
+        mem.count = 1u;
+        mem.vas[0] = site;
+        std::memcpy(mem.bufs[0], orig0, kLivePatchJmpSize);
+        const LivePatchMemoryOps ops{MockReadBytes, MockWriteBytes, &mem};
+
+        u8 arena_buf[64] = {};
+        WxRecorder wx{};
+        KpatchCodeArena arena{};
+        arena.backing = arena_buf;
+        arena.base_va = kArenaVa;
+        arena.byte_capacity = static_cast<u32>(sizeof(arena_buf));
+        arena.set_prot = RecordWxProt;
+        arena.prot_ctx = &wx;
+
+        const u64 quiet_rips[1] = {0xFFFFFFFF80100000ULL};
+        KpatchApplyOptions opts{};
+        opts.trusted_pubkey = pub1;
+        opts.mem_ops = &ops;
+        opts.active_rips = quiet_rips;
+        opts.active_rip_count = 1u;
+        opts.kcfi_module_id = 0x7777u;
+        opts.kcfi_reg = reg.get();
+        // No trampoline_verifier: the production default must run.
+
+        KpatchTransaction tx{};
+        Run r{};
+        r.status =
+            StageAndCommitKpatchBundle(bundle.data(), static_cast<u64>(bundle.size()), opts, arena, *ledger, &tx);
+        r.committed = tx.committed;
+        r.target_untouched = std::memcmp(mem.bufs[0], orig0, kLivePatchJmpSize) == 0;
+        r.replacement_registered = reg->LookupTarget(kReplVa) != nullptr;
+        r.arena_unpinned = reg->LivepatchArena().backing == nullptr && reg->LivepatchArena().size == 0ULL;
+        r.prot = arena.prot;
+        r.jmp_dest = 0ULL;
+        (void)LivePatchDecodeJmpRel32(site, mem.bufs[0], &r.jmp_dest);
+        r.stats = reg->TrampolineStats();
+        return r;
+    };
+    auto expect_refused = [](const Run& r)
+    {
+        EXPECT_EQ(r.status, KpatchStatus::TrampolineRejected);
+        EXPECT_FALSE(r.committed);
+        EXPECT_TRUE(r.target_untouched);
+        EXPECT_FALSE(r.replacement_registered);
+        EXPECT_TRUE(r.arena_unpinned);
+        EXPECT_EQ(r.prot, KpatchArenaProt::Unmapped);
+        EXPECT_EQ(r.stats.accepted, 0ULL);
+    };
+
+    KcfiHostTestSetImageText(kTextStart, kTextEnd, ReadFakeKernelText, nullptr);
+
+    // --- Kernel built without KCFI (the real build today) -------------------
+    KcfiHostTestOverridePrologueHash(true, false);
+
+    // (a) Bounds never pinned: refused, nothing written, full rollback.
+    Run r = apply(good, kT0, false);
+    expect_refused(r);
+    EXPECT_EQ(r.stats.outside_text_rejections, 1ULL);
+
+    // (b) Real-shaped patch: site in .text, replacement in the staged arena
+    //     (outside .text). Accepted end to end with only the prologue-hash
+    //     comparison skipped, and recorded as such.
+    r = apply(good, kT0, true);
+    EXPECT_EQ(r.status, KpatchStatus::Ok);
+    EXPECT_TRUE(r.committed);
+    EXPECT_FALSE(r.target_untouched);
+    EXPECT_TRUE(r.replacement_registered);
+    EXPECT_TRUE(r.arena_unpinned);
+    EXPECT_EQ(r.prot, KpatchArenaProt::ReadExecute);
+    EXPECT_EQ(r.jmp_dest, kReplVa);
+    EXPECT_EQ(r.stats.accepted, 1ULL);
+    EXPECT_EQ(r.stats.accepted_without_prologue_hash, 1ULL);
+    EXPECT_EQ(r.stats.rejected, 0ULL);
+
+    // The skipped comparison is the only relaxation: a mismatched prologue
+    // word still passes without KCFI ...
+    r = apply(bad_prologue, kT0, true);
+    EXPECT_EQ(r.status, KpatchStatus::Ok);
+    EXPECT_EQ(r.stats.accepted_without_prologue_hash, 1ULL);
+
+    // (c) ... but a patch site outside .text is refused.
+    r = apply(site_out, kTOut, true);
+    expect_refused(r);
+    EXPECT_EQ(r.stats.outside_text_rejections, 1ULL);
+
+    // --- Kernel built with KCFI: the full prologue-hash check applies ------
+    KcfiHostTestOverridePrologueHash(true, true);
+
+    // (d) Matching prologue word in front of the staged replacement: accepted.
+    r = apply(good, kT0, true);
+    EXPECT_EQ(r.status, KpatchStatus::Ok);
+    EXPECT_TRUE(r.committed);
+    EXPECT_EQ(r.jmp_dest, kReplVa);
+    EXPECT_EQ(r.stats.accepted, 1ULL);
+    EXPECT_EQ(r.stats.accepted_without_prologue_hash, 0ULL);
+    EXPECT_TRUE(r.arena_unpinned);
+
+    // (e) Wrong prologue hash: refused with full rollback.
+    r = apply(bad_prologue, kT0, true);
+    expect_refused(r);
+    EXPECT_EQ(r.stats.prologue_hash_rejections, 1ULL);
+
+    KcfiHostTestOverridePrologueHash(false, false);
+
+    EXPECT_STREQ(KpatchStatusName(KpatchStatus::TrampolineRejected), "TrampolineRejected");
+
+    // Boot wiring: the global bounds come from the image `.text` span.
+    EXPECT_TRUE(KcfiBootSetKernelTextBounds());
+    const KcfiKernelTextBounds b = KcfiGetKernelTextBounds();
+    EXPECT_EQ(b.text_start, kTextStart);
+    EXPECT_EQ(b.text_end, kTextEnd);
+
+    KcfiHostTestSetImageText(0ULL, 0ULL, nullptr, nullptr);
+    EXPECT_FALSE(KcfiBootSetKernelTextBounds());
+}
+
+// ---------------------------------------------------------------------------
 // 6. Boot / host self-test serial verification
 // ---------------------------------------------------------------------------
 
@@ -1767,6 +1976,7 @@ int main()
     TestElfValidationAndRelocBoundsRejection();
     TestKcfiAndQuiescenceRollback();
     TestMultiPatchApplyRelocateAndRevert();
+    TestTrampolineVerificationWiring();
     TestSelfTestSerialOutput();
     return duetos_host_test::finish_main("livepatch_elf_wave21");
 }

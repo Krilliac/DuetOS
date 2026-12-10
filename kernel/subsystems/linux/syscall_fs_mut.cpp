@@ -16,6 +16,7 @@
  */
 
 #include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "fs/duetfs.h"
@@ -24,6 +25,7 @@
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
 #include "fs/mount.h"
+#include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
@@ -129,6 +131,19 @@ bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* ou
     return CopyMutPath(out_sub, mapped.backend_path);
 }
 
+// Index of `v` in the FAT32 volume table (the Linux fd `vfs_volume` value);
+// 0 when not found (the boot volume).
+u32 Fat32VolumeIndexOf(const fs::fat32::Volume* v)
+{
+    const u32 n = fs::fat32::Fat32VolumeCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (fs::fat32::Fat32Volume(i) == v)
+            return i;
+    }
+    return 0;
+}
+
 const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256])
 {
     out_leaf[0] = '\0';
@@ -200,8 +215,8 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
         if (dev.read == nullptr)
             return kEIO;
-        const u32 st = fs::duetfs::duetfs_unlink_path(&dev, reinterpret_cast<const u8*>(duet_sub),
-                                                      static_cast<usize>(MutPathLen(duet_sub) + 1));
+        const u32 st = fs::duetfs::DuetFsUnlinkPathTracked(&dev, duet_handle, reinterpret_cast<const u8*>(duet_sub),
+                                                           static_cast<usize>(MutPathLen(duet_sub) + 1));
         if (st == fs::duetfs::kStatusNotFound)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
@@ -338,7 +353,8 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
             return kENOENT;
         if (probe.kind != fs::duetfs::kKindDir)
             return kENOTDIR;
-        const u32 st = fs::duetfs::duetfs_unlink_path(&dev, reinterpret_cast<const u8*>(duet_sub), plen);
+        const u32 st =
+            fs::duetfs::DuetFsUnlinkPathTracked(&dev, duet_handle, reinterpret_cast<const u8*>(duet_sub), plen);
         if (st == fs::duetfs::kStatusDirNotEmpty)
             return kENOTEMPTY;
         if (st != fs::duetfs::kStatusOk)
@@ -435,9 +451,10 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
                                           &probe) == fs::duetfs::kStatusOk)
                 return kEEXIST;
         }
-        const u32 st = fs::duetfs::duetfs_rename(
-            &dev, reinterpret_cast<const u8*>(old_duet_sub), static_cast<usize>(MutPathLen(old_duet_sub) + 1),
-            reinterpret_cast<const u8*>(new_duet_sub), static_cast<usize>(MutPathLen(new_duet_sub) + 1));
+        const u32 st = fs::duetfs::DuetFsRenameTracked(&dev, old_duet_h, reinterpret_cast<const u8*>(old_duet_sub),
+                                                       static_cast<usize>(MutPathLen(old_duet_sub) + 1),
+                                                       reinterpret_cast<const u8*>(new_duet_sub),
+                                                       static_cast<usize>(MutPathLen(new_duet_sub) + 1));
         if (st == fs::duetfs::kStatusNotFound)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
@@ -567,7 +584,11 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kEACCES;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return kEACCES;
-        return fs::RamVolTruncate(rv_abs, length) ? 0 : kEIO;
+        if (!fs::RamVolTruncate(rv_abs, length))
+            return kEIO;
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), rv_abs,
+                                         length);
+        return 0;
     }
 
     u32 duet_handle = 0;
@@ -587,9 +608,13 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kENOENT;
         if (probe.kind != fs::duetfs::kKindFile)
             return kEISDIR;
-        return fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length)) == fs::duetfs::kStatusOk
-                   ? 0
-                   : kEIO;
+        if (fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length)) != fs::duetfs::kStatusOk)
+            return kEIO;
+        fs::PageCacheNoteBackingTruncate(
+            fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
+                                  fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
+            duet_sub, length);
+        return 0;
     }
 
     char leaf[256];
@@ -602,9 +627,20 @@ i64 DoTruncate(u64 user_path, u64 length)
         return kEACCES;
     if (::duetos::security::PersistenceCheck(leaf, "truncate"))
         return kEACCES;
-    const i64 rc = fs::fat32::Fat32TruncateAtPath(v, leaf, length);
-    if (rc < 0)
+    // The page-cache identity is the slot + generation (unchanged by the
+    // truncate). It is captured under the same volume-lock hold as the
+    // truncate, so it always names the file that was actually truncated.
+    fs::fat32::DirEntry before{};
+    const auto st = fs::fat32::Fat32TruncateChecked(v, leaf, 0, 0, length, &before, nullptr);
+    if (st == fs::fat32::Fat32CheckedStatus::Stale)
+    {
+        // Nothing was modified; classify the errno only.
+        fs::fat32::DirEntry probe{};
+        return (fs::fat32::Fat32LookupPath(v, leaf, &probe) && (probe.attributes & 0x10) != 0) ? kEISDIR : kENOENT;
+    }
+    if (st != fs::fat32::Fat32CheckedStatus::Ok)
         return kEIO;
+    fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(Fat32VolumeIndexOf(v), before), leaf, length);
     return 0;
 }
 
@@ -647,6 +683,11 @@ i64 DoFtruncate(u64 fd, u64 length)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
+    core::LinuxFdRegularMetadataCommit identity_commit{};
+    // OFD-authoritative backing state (a dup/fork sibling may have refreshed
+    // the identity since the acquire snapshot).
+    core::Process::LinuxFd fresh = acquired.snapshot;
+    (void)core::LinuxFdRefreshRetainedRegular(&acquired, &guard, &fresh);
     if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
         if (fs::routing::IsKernelPrivateRamVolPath(acquired.snapshot.path) ||
@@ -660,8 +701,11 @@ i64 DoFtruncate(u64 fd, u64 length)
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
         const auto dev = fs::duetfs::DeviceForMountHandle(acquired.snapshot.vfs_volume);
-        if (dev.read == nullptr || fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster,
-                                                               static_cast<u32>(length)) != fs::duetfs::kStatusOk)
+        // A retired node id may belong to another file now: never touch it.
+        if (dev.read == nullptr ||
+            fs::duetfs::DuetFsNodeGeneration(fresh.vfs_volume, fresh.first_cluster) != fresh.vfs_generation ||
+            fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length)) !=
+                fs::duetfs::kStatusOk)
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
@@ -677,12 +721,40 @@ i64 DoFtruncate(u64 fd, u64 length)
             core::LinuxFdAcquiredRelease(&acquired);
             return kENOENT;
         }
-        const i64 rc = fs::fat32::Fat32TruncateAtPath(v, acquired.snapshot.path, length);
-        if (rc < 0)
+        // Truncate the fd's file by its identity (slot + generation), never
+        // by path: the file may have been renamed or unlinked while open
+        // (POSIX: ftruncate still applies to it), and a file that replaced
+        // it at the path is never touched. Resolution and truncate are one
+        // volume-lock hold (Fat32TruncateAtSlot). A descriptor without an
+        // identity keeps the path-checked form.
+        fs::fat32::DirEntry after{};
+        bool ok = false;
+        if (fresh.vfs_object != 0)
+        {
+            ok = fs::fat32::Fat32TruncateAtSlot(v, fresh.vfs_object, fresh.vfs_generation, length) >= 0 &&
+                 fs::fat32::Fat32EntryAtSlot(v, fresh.vfs_object, fresh.vfs_generation, &after);
+        }
+        else
+        {
+            ok = fs::fat32::Fat32TruncateChecked(v, fresh.path, 0, 0, length, nullptr, &after) ==
+                 fs::fat32::Fat32CheckedStatus::Ok;
+        }
+        if (!ok)
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
+        }
+        // The identity is unchanged by a truncate (even to 0); refresh this
+        // description's first-cluster mirror to the live chain (every other
+        // description resolves the live entry on use).
+        if (fresh.vfs_object != 0 && after.slot_pos == fresh.vfs_object)
+        {
+            identity_commit.update_identity = true;
+            identity_commit.vfs_object = after.slot_pos;
+            identity_commit.vfs_generation = after.slot_gen;
+            identity_commit.update_first_cluster = true;
+            identity_commit.first_cluster = after.first_cluster;
         }
     }
     else
@@ -691,9 +763,11 @@ i64 DoFtruncate(u64 fd, u64 length)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEROFS;
     }
+    // Mappings of the file see the new size (and zeros past it) at once.
+    LinuxPageCacheNoteTruncate(fresh, length);
     // Commit the shared OFD size; the exact live slot mirror is refreshed only
     // if close/reuse has not replaced this descriptor generation.
-    core::LinuxFdRegularMetadataCommit commit{};
+    core::LinuxFdRegularMetadataCommit commit = identity_commit;
     commit.update_size = true;
     commit.size = static_cast<u32>(length);
     const bool committed =

@@ -353,6 +353,40 @@ using DirVisitor = bool (*)(const DirEntry& e, void* ctx);
 // EOC, or visitor stop) and false on I/O error.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx);
 
+// Directory-slot generations (DirEntry::slot_pos / slot_gen).
+//
+// One table per volume slot (VolumeSlotIndex), holding the generation of
+// every directory slot touched since mount; an untouched slot reads the
+// volume's per-mount base. Every value comes from NextObjectGeneration()
+// (fs/object_generation.h: kernel-wide, never repeats, never 0), so a
+// generation handed out once -- on any volume, in any mount -- is never
+// handed out again. Hence a cached
+// identity whose slot was freed or reallocated can never match the live slot
+// again (retired, never reused). Freeing a file's chain (truncate to 0) does
+// NOT bump: the file keeps its slot, so its identity -- and every open fd /
+// mapping of it -- stays valid; a file reusing the clusters has another
+// slot or slot generation. Entries are never
+// removed: the table grows (KMalloc) with the number of distinct slots
+// mutated since mount. If growth fails, the whole volume is retired instead
+// (new base past every issued generation, table cleared) -- coherence of old
+// identities is lost, aliasing is still impossible.
+//
+// Caller holds `Fat32VolumeGuard(&v)` (or owns the slot during probe /
+// forget). `slot_pos == 0` (synthesized root) always reads / bumps to 0.
+u64 Fat32SlotGeneration(const Volume& v, u64 slot_pos);
+// Record that slot `slot_pos` was allocated or freed (create, delete, the
+// delete half of rename). Returns the slot's new generation.
+u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos);
+// Absolute byte position of a directory record (`DirEntry::slot_pos`).
+inline u64 Fat32SlotPosition(const Volume& v, u64 sector_lba, u32 off_in_sec)
+{
+    return sector_lba * u64(v.bytes_per_sector) + u64(off_in_sec);
+}
+// Drop `v`'s slot table (mount / unmount / format): the next use reseeds the
+// base from the global counter, so the new mount's identities can never
+// equal the old mount's. Caller holds the mount guard + slot guard.
+void Fat32SlotGenerationReset(const Volume* v);
+
 // Refill a Volume's cached root snapshot. Both the read side
 // (Fat32Probe) and the write side (every mutator that touches the
 // root directory) call this to keep Fat32FindInRoot's snapshot

@@ -34,11 +34,14 @@
 #endif
 
 #include "host_test_helper.h"
+#include "proc/linux_sigqueue.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "subsystems/linux/signal_source_rules.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
 using namespace duetos;
 using namespace duetos::subsystems::linux::internal;
@@ -494,6 +497,677 @@ void TestMsealValidationCoalescingAndEnforcement()
     EXPECT_EQ(LinuxMsealRecordRange(&cap_tbl, 50u, 0x900000ULL, 4096ULL), 0);
 }
 
+void TestSigaltstackAutodisarmReportAndOverflow()
+{
+    constexpr u64 kNormalRsp = 0x00007FFFFFFFE000ULL;
+    constexpr u64 kAltBase = 0x0000700000200000ULL;
+    constexpr u64 kAltSize = 4096ULL;
+    constexpr u64 kFrameSize = 752ULL;
+    const i32 autodisarm = static_cast<i32>(kLinuxSsAutodisarm);
+
+    // Old ss_flags carry the stored SS_AUTODISARM (Linux: sas_ss_flags | flags).
+    LinuxStackT state{0, kLinuxSsDisable, 0, 0};
+    LinuxStackT armed{kAltBase, autodisarm, 0, kAltSize};
+    EXPECT_EQ(LinuxSigaltstackValidateAndUpdate(&state, kNormalRsp, &armed, nullptr), 0);
+    LinuxStackT old_ss{};
+    EXPECT_EQ(LinuxSigaltstackValidateAndUpdate(&state, kNormalRsp, nullptr, &old_ss), 0);
+    EXPECT_EQ(old_ss.ss_flags, autodisarm);
+    EXPECT_EQ(LinuxSigaltstackValidateAndUpdate(&state, kAltBase + 2048ULL, nullptr, &old_ss), 0);
+    EXPECT_EQ(old_ss.ss_flags, kLinuxSsOnstack | autodisarm);
+    // SS_DISABLE | SS_AUTODISARM is stored and reported back verbatim.
+    LinuxStackT disable_ad{0, kLinuxSsDisable | autodisarm, 0, 0};
+    LinuxStackT scratch = state;
+    EXPECT_EQ(LinuxSigaltstackValidateAndUpdate(&scratch, kNormalRsp, &disable_ad, nullptr), 0);
+    EXPECT_EQ(LinuxSigaltstackValidateAndUpdate(&scratch, kNormalRsp, nullptr, &old_ss), 0);
+    EXPECT_EQ(old_ss.ss_flags, kLinuxSsDisable | autodisarm);
+
+    // The saved uc_stack carries SS_AUTODISARM so rt_sigreturn can re-arm.
+    LinuxSignalDeliveryLayout layout{};
+    EXPECT_TRUE(LinuxResolveSignalDeliveryStack(kNormalRsp, kLinuxSaOnstackFlag, state, kFrameSize, &layout));
+    EXPECT_TRUE(layout.used_altstack);
+    EXPECT_FALSE(layout.altstack_overflow);
+    EXPECT_EQ(layout.uc_stack.ss_flags, kLinuxSsOnstack | autodisarm);
+
+    // Nested delivery near the bottom of the altstack would run below ss_sp:
+    // Linux forces SIGSEGV instead of writing past the altstack.
+    const u64 deep_rsp = kAltBase + 512ULL;
+    EXPECT_TRUE(LinuxIsOnAltstack(state, deep_rsp));
+    EXPECT_FALSE(LinuxResolveSignalDeliveryStack(deep_rsp, kLinuxSaOnstackFlag, state, kFrameSize, &layout));
+    EXPECT_TRUE(layout.altstack_overflow);
+    // Same without SA_ONSTACK: the overflow check keys on "already on altstack".
+    EXPECT_FALSE(LinuxResolveSignalDeliveryStack(deep_rsp, 0, state, kFrameSize, &layout));
+    EXPECT_TRUE(layout.altstack_overflow);
+    // A nested frame that still fits stays on the altstack.
+    EXPECT_TRUE(
+        LinuxResolveSignalDeliveryStack(kAltBase + kAltSize - 64ULL, kLinuxSaOnstackFlag, state, kFrameSize, &layout));
+    EXPECT_FALSE(layout.altstack_overflow);
+    EXPECT_TRUE(layout.retaddr_va >= kAltBase);
+
+    // Entering an altstack that cannot hold the frame also forces SIGSEGV.
+    LinuxStackT small{kAltBase, 0, 0, kLinuxMinSigStkSz};
+    EXPECT_FALSE(LinuxResolveSignalDeliveryStack(kNormalRsp, kLinuxSaOnstackFlag, small, 4096ULL, &layout));
+    EXPECT_TRUE(layout.altstack_overflow);
+
+    // A plain bad caller RSP off the altstack is a deferral, not an overflow.
+    EXPECT_FALSE(LinuxResolveSignalDeliveryStack(256ULL, 0, state, kFrameSize, &layout));
+    EXPECT_FALSE(layout.altstack_overflow);
+}
+
+u32 CountAltSlots(const LinuxAltStackTable& t)
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kLinuxAltStackTableCap; ++i)
+    {
+        if (t.slots[i].in_use)
+            ++n;
+    }
+    return n;
+}
+
+void TestAltstackTableForkDisarmAndEviction()
+{
+    static LinuxAltStackTable t{};
+    t = LinuxAltStackTable{};
+    constexpr u64 kNormalRsp = 0x00007FFFFFFFE000ULL;
+    constexpr u64 kAltBase = 0x0000700000200000ULL;
+    constexpr u64 kAltSize = 8192ULL;
+    constexpr u64 kParent = 100;
+    constexpr u64 kChild = 200;
+    const i32 autodisarm = static_cast<i32>(kLinuxSsAutodisarm);
+
+    // Parent thread installs an altstack; fork copies it to the child's
+    // inherited (tid 0) entry.
+    LinuxStackT ss{kAltBase, 0, 0, kAltSize};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kParent, 7, kNormalRsp, &ss, nullptr), 0);
+    EXPECT_TRUE(LinuxAltStackInheritForFork(&t, kParent, 7, kChild));
+    EXPECT_EQ(LinuxAltStackLookup(&t, kChild, 9).ss_sp, kAltBase);
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 1u);
+
+    // A thread with no own slot reports the inherited stack in old_ss.
+    LinuxStackT old_ss{};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 9, kNormalRsp, nullptr, &old_ss), 0);
+    EXPECT_EQ(old_ss.ss_sp, kAltBase);
+    EXPECT_EQ(old_ss.ss_size, kAltSize);
+    EXPECT_EQ(old_ss.ss_flags, 0);
+
+    // The on-altstack EPERM check runs against the inherited stack and
+    // allocates nothing.
+    LinuxStackT other{kAltBase + 0x10000ULL, 0, 0, kAltSize};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 11, kAltBase + 4096ULL, &other, &old_ss), -1);
+    EXPECT_EQ(old_ss.ss_flags, kLinuxSsOnstack);
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 1u);
+    // Validation failures allocate nothing either.
+    LinuxStackT tiny{kAltBase, 0, 0, 16ULL};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 11, kNormalRsp, &tiny, nullptr), -12);
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 1u);
+
+    // SS_DISABLE in one child thread is per-thread: a disabled marker shadows
+    // the inherited entry for that thread only.
+    LinuxStackT disable{0, kLinuxSsDisable, 0, 0};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 9, kNormalRsp, &disable, &old_ss), 0);
+    EXPECT_EQ(old_ss.ss_sp, kAltBase);
+    EXPECT_FALSE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 9)));
+    EXPECT_TRUE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 10)));
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 2u);
+
+    // Without an inherited entry, SS_DISABLE frees the thread's slot.
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kParent, 7, kNormalRsp, &disable, nullptr), 0);
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kParent), 0u);
+
+    // Thread exit frees only that thread's slot.
+    LinuxAltStackReleaseThread(&t, kChild, 9);
+    EXPECT_TRUE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 9)));
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 1u);
+    LinuxAltStackReleaseThread(&t, kChild, 0); // never the inherited entry
+    EXPECT_EQ(LinuxAltStackCountPid(&t, kChild), 1u);
+
+    // SS_AUTODISARM delivery disarms only the delivering thread, and
+    // rt_sigreturn re-arms it from the saved uc_stack.
+    LinuxStackT armed{kAltBase + 0x20000ULL, autodisarm, 0, kAltSize};
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 12, kNormalRsp, &armed, nullptr), 0);
+    LinuxAltStackDisarm(&t, kChild, 12);
+    EXPECT_FALSE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 12)));
+    EXPECT_TRUE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 13)));
+    LinuxStackT saved{armed.ss_sp, kLinuxSsOnstack | autodisarm, 0, kAltSize};
+    LinuxAltStackRestoreOnSigreturn(&t, kChild, 12, armed.ss_sp + 4096ULL, saved);
+    const LinuxStackT rearmed = LinuxAltStackLookup(&t, kChild, 12);
+    EXPECT_EQ(rearmed.ss_sp, armed.ss_sp);
+    EXPECT_EQ(rearmed.ss_flags, autodisarm);
+    // A saved uc_stack without SS_AUTODISARM leaves the state alone.
+    LinuxAltStackDisarm(&t, kChild, 12);
+    LinuxStackT plain{armed.ss_sp, kLinuxSsOnstack, 0, kAltSize};
+    LinuxAltStackRestoreOnSigreturn(&t, kChild, 12, kNormalRsp, plain);
+    EXPECT_FALSE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 12)));
+    // A thread using the inherited entry gets a per-thread disabled marker.
+    LinuxAltStackDisarm(&t, kChild, 14);
+    EXPECT_FALSE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 14)));
+    EXPECT_TRUE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, kChild, 15)));
+
+    // Rollback of a committed update restores the thread's own slot exactly.
+    const LinuxAltStackOwnSnapshot snap = LinuxAltStackSnapshotOwn(&t, kChild, 16);
+    EXPECT_FALSE(snap.had_slot);
+    EXPECT_EQ(LinuxAltStackSigaltstack(&t, kChild, 16, kNormalRsp, &other, nullptr), 0);
+    LinuxAltStackRestoreOwn(&t, kChild, 16, snap);
+    EXPECT_EQ(LinuxAltStackFindIndex(&t, kChild, 16), kLinuxAltStackTableCap);
+
+    // Exhaustion: four processes, each at its per-pid cap with an enabled
+    // inherited entry plus live disabled markers, fill the table.
+    t = LinuxAltStackTable{};
+    const u32 procs = kLinuxAltStackTableCap / kLinuxAltStackPerPidCap;
+    for (u32 pi = 0; pi < procs; ++pi)
+    {
+        const u64 pid = 1000u + pi;
+        LinuxAltStackSlot* inh = LinuxAltStackFindOrAlloc(&t, pid, 0);
+        EXPECT_TRUE(inh != nullptr);
+        if (inh != nullptr)
+            inh->ss = ss;
+        for (u64 tid = 1; tid < kLinuxAltStackPerPidCap; ++tid)
+            LinuxAltStackDisarm(&t, pid, tid);
+        EXPECT_EQ(LinuxAltStackCountPid(&t, pid), kLinuxAltStackPerPidCap);
+    }
+    EXPECT_EQ(CountAltSlots(t), kLinuxAltStackTableCap);
+    // Per-pid cap: no further slot for pid 1000.
+    EXPECT_TRUE(LinuxAltStackFindOrAlloc(&t, 1000u, 500u) == nullptr);
+    // Full table: another process gets nothing and evicts nobody.
+    EXPECT_TRUE(LinuxAltStackFindOrAlloc(&t, 2000u, 5u) == nullptr);
+    EXPECT_FALSE(LinuxAltStackInheritForFork(&t, 1000u, 500u, 2000u));
+    EXPECT_FALSE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, 1000u, 3u)));
+    EXPECT_TRUE(LinuxAltStackIsEnabled(LinuxAltStackLookup(&t, 1000u, 500u)));
+    EXPECT_EQ(CountAltSlots(t), kLinuxAltStackTableCap);
+    // Freeing a slot lets the other process allocate.
+    LinuxAltStackReleaseThread(&t, 1000u, 3u);
+    EXPECT_TRUE(LinuxAltStackFindOrAlloc(&t, 2000u, 5u) != nullptr);
+
+    // Only a redundant slot of the SAME pid is recycled at the per-pid cap.
+    t = LinuxAltStackTable{};
+    for (u64 tid = 1; tid <= kLinuxAltStackPerPidCap; ++tid)
+        EXPECT_EQ(LinuxAltStackSigaltstack(&t, 3000u, tid, kNormalRsp, &ss, nullptr), 0);
+    EXPECT_TRUE(LinuxAltStackFindOrAlloc(&t, 3000u, 99u) == nullptr);
+    const u32 stale = LinuxAltStackFindIndex(&t, 3000u, 4u);
+    t.slots[stale].ss = LinuxAltStackDisabled(); // redundant: nothing to shadow
+    LinuxAltStackSlot* recycled = LinuxAltStackFindOrAlloc(&t, 3000u, 99u);
+    EXPECT_TRUE(recycled == &t.slots[stale]);
+    EXPECT_EQ(LinuxAltStackCountPid(&t, 3000u), kLinuxAltStackPerPidCap);
+
+    LinuxAltStackClearProcess(&t, 3000u);
+    EXPECT_EQ(CountAltSlots(t), 0u);
+}
+
+void TestMsealForkCopyAndFailClosedOverflow()
+{
+    static LinuxMsealTable table{};
+    table = LinuxMsealTable{};
+    EXPECT_EQ(LinuxMsealRecordRange(&table, 10u, 0x100000ULL, 8192ULL), 0);
+    EXPECT_EQ(LinuxMsealRecordRange(&table, 10u, 0x400000ULL, 4096ULL), 0);
+
+    // Overflowing queries fail closed for a process with seals ...
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0x1000ULL, ~u64{0}));
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0xFFFFFFFFFFFFF000ULL, 0x2000ULL));
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0xFFFFFFFFFFFFF800ULL, 0x7FFULL + 0x800ULL));
+    // ... and stay false for a process with none.
+    EXPECT_FALSE(LinuxMsealRangeOverlaps(&table, 11u, 0x1000ULL, ~u64{0}));
+
+    // fork copies every sealed range to the child; the parent keeps its own.
+    EXPECT_EQ(LinuxMsealCopyProcess(&table, 10u, 20u), 0);
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 20u, 0x101000ULL, 4096ULL));
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 20u, 0x400000ULL, 4096ULL));
+    EXPECT_FALSE(LinuxMsealRangeOverlaps(&table, 20u, 0x200000ULL, 4096ULL));
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0x100000ULL, 4096ULL));
+    // Releasing the child leaves the parent sealed.
+    LinuxMsealClearProcess(&table, 20u);
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0x400000ULL, 4096ULL));
+
+    // Bad pids and the no-seal case.
+    EXPECT_EQ(LinuxMsealCopyProcess(&table, 10u, 10u), -22);
+    EXPECT_EQ(LinuxMsealCopyProcess(&table, 0u, 20u), -22);
+    EXPECT_EQ(LinuxMsealCopyProcess(&table, 30u, 31u), 0);
+    EXPECT_FALSE(LinuxMsealRangeOverlaps(&table, 31u, 0x100000ULL, 4096ULL));
+
+    // Not enough free rows: ENOMEM, all-or-nothing (no child rows, parent intact).
+    u32 used = 2;
+    u64 filler_pid = 500u;
+    u32 filler_in_pid = 0;
+    u64 filler_base = 0x10000000ULL;
+    while (used < kLinuxMsealTableCap - 1u)
+    {
+        EXPECT_EQ(LinuxMsealRecordRange(&table, filler_pid, filler_base, 4096ULL), 0);
+        filler_base += 0x4000ULL;
+        ++used;
+        if (++filler_in_pid == kLinuxMsealPerPidCap)
+        {
+            filler_in_pid = 0;
+            ++filler_pid;
+        }
+    }
+    EXPECT_EQ(LinuxMsealCopyProcess(&table, 10u, 20u), -12);
+    EXPECT_FALSE(LinuxMsealRangeOverlaps(&table, 20u, 0x100000ULL, 4096ULL));
+    EXPECT_FALSE(LinuxMsealRangeOverlaps(&table, 20u, 0x400000ULL, 4096ULL));
+    EXPECT_TRUE(LinuxMsealRangeOverlaps(&table, 10u, 0x400000ULL, 4096ULL));
+}
+
+void TestMsgsndSizeGate()
+{
+    EXPECT_EQ(LinuxValidateMsgsndSize(0u, 1024u, 16384u), 0);
+    EXPECT_EQ(LinuxValidateMsgsndSize(1024u, 1024u, 16384u), 0);
+    EXPECT_EQ(LinuxValidateMsgsndSize(1025u, 1024u, 16384u), -22); // > MSGMAX
+    EXPECT_EQ(LinuxValidateMsgsndSize(512u, 1024u, 512u), 0);
+    EXPECT_EQ(LinuxValidateMsgsndSize(513u, 1024u, 512u), -22); // > msg_qbytes: can never fit
+    EXPECT_EQ(LinuxValidateMsgsndSize(1u, 1024u, 0u), -22);
+}
+
+void TestTimerClockAndSigeventRules()
+{
+    LinuxCpuClockId c{};
+    EXPECT_EQ(LinuxTimerClassifyClock(0, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Realtime);
+    EXPECT_EQ(LinuxTimerClassifyClock(1, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+    EXPECT_EQ(LinuxTimerClassifyClock(7, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+    // Upper 32 bits are ignored (clockid_t is an int).
+    EXPECT_EQ(LinuxTimerClassifyClock(0xFFFFFFFF00000001ULL, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+    // CPU-time clocks are timer clocks now (static and dynamic forms).
+    EXPECT_EQ(LinuxTimerClassifyClock(2, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::ProcessCpu);
+    EXPECT_EQ(c.which, kLinuxCpuClockSched);
+    EXPECT_EQ(c.id, 0u);
+    EXPECT_EQ(LinuxTimerClassifyClock(3, &c), 0);
+    EXPECT_TRUE(c.kind == LinuxClockKind::ThreadCpu);
+    // Raw/coarse, alarm, TAI and clock-fd (which == 3) ids stay rejected.
+    const u64 rejected[] = {4, 5, 6, 8, 9, 11, 0xFFFFFFFFULL /* -1: which 3 */};
+    for (u64 r : rejected)
+        EXPECT_EQ(LinuxTimerClassifyClock(r, &c), -22);
+
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevNone, 0), 0);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevSignal, 10), 0);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevThread, 34), 0);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevThreadId, 64), 0);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevSignal, 0), -22);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevSignal, 65), -22);
+    EXPECT_EQ(LinuxTimerValidateNotify(kLinuxSigevSignal, -1), -22);
+    EXPECT_EQ(LinuxTimerValidateNotify(3, 10), -22);
+
+    // Absolute wall-clock deadline -> monotonic.
+    EXPECT_EQ(LinuxTimerAbsRealtimeToMono(1'700'000'005'000'000'000ULL, 1'700'000'000'000'000'000ULL, 1000ULL),
+              5'000'001'000ULL);
+    EXPECT_EQ(LinuxTimerAbsRealtimeToMono(5ULL, 10ULL, 77ULL), 77ULL); // past: fire now
+    EXPECT_EQ(LinuxTimerAbsRealtimeToMono(5ULL, 10ULL, 0ULL), 1ULL);   // never 0 (= disarmed)
+    EXPECT_EQ(LinuxTimerAbsRealtimeToMono(~0ULL, 0ULL, 10ULL), ~0ULL); // saturates
+    // clock_settime stepping the wall clock 3 s forward pulls an absolute
+    // deadline 3 s earlier on the monotonic axis.
+    EXPECT_EQ(LinuxTimerRealtimeRearm(110ULL, 103ULL, 50ULL), 57ULL);
+    EXPECT_EQ(LinuxTimerRealtimeRearm(110ULL, 200ULL, 50ULL), 50ULL); // stepped past: fire now
+}
+
+void TestCpuClockEncoding()
+{
+    // Round-trip of the dynamic clockid encoding (MAKE_PROCESS_CPUCLOCK).
+    for (u64 id : {1ULL, 42ULL, 4096ULL})
+    {
+        for (u8 which : {kLinuxCpuClockProf, kLinuxCpuClockVirt, kLinuxCpuClockSched})
+        {
+            for (bool perthread : {false, true})
+            {
+                const i32 enc = LinuxMakeCpuClockId(id, perthread, which);
+                EXPECT_TRUE(enc < 0);
+                const LinuxCpuClockId d = LinuxDecodeCpuClock(static_cast<u64>(static_cast<u32>(enc)));
+                EXPECT_TRUE(d.kind == (perthread ? LinuxClockKind::ThreadCpu : LinuxClockKind::ProcessCpu));
+                EXPECT_EQ(d.which, which);
+                EXPECT_EQ(d.id, id);
+            }
+        }
+    }
+    // glibc's clock_getcpuclockid(0) form: id 0 -> the caller.
+    const LinuxCpuClockId self = LinuxDecodeCpuClock(static_cast<u64>(static_cast<u32>(LinuxMakeCpuClockId(0, false, 2))));
+    EXPECT_TRUE(self.kind == LinuxClockKind::ProcessCpu);
+    EXPECT_EQ(self.id, 0u);
+    EXPECT_TRUE(LinuxDecodeCpuClock(0).kind == LinuxClockKind::Invalid);
+    EXPECT_TRUE(LinuxDecodeCpuClock(1).kind == LinuxClockKind::Invalid);
+
+    // VIRT = user time only; PROF and SCHED = user + system.
+    EXPECT_EQ(LinuxCpuClockValueNs(kLinuxCpuClockVirt, 3, 5, 10), 30u);
+    EXPECT_EQ(LinuxCpuClockValueNs(kLinuxCpuClockProf, 3, 5, 10), 80u);
+    EXPECT_EQ(LinuxCpuClockValueNs(kLinuxCpuClockSched, 3, 5, 10), 80u);
+    EXPECT_EQ(LinuxCpuClockValueNs(kLinuxCpuClockProf, ~0ULL / 2, ~0ULL / 2, 10), ~0ULL); // saturates
+}
+
+void TestTimerExpiryOverrun()
+{
+    // One-shot: fires once and disarms.
+    LinuxTimerExpiry e = LinuxTimerExpire(100, 0, 150, 0, false, false);
+    EXPECT_EQ(e.next_deadline, 0u);
+    EXPECT_TRUE(e.raise_signal);
+    EXPECT_EQ(e.overrun, 0u);
+    // Periodic, 3 periods elapsed, nothing pending: one signal, 2 overruns.
+    e = LinuxTimerExpire(100, 10, 125, 0, false, false);
+    EXPECT_EQ(e.next_deadline, 130u);
+    EXPECT_TRUE(e.raise_signal);
+    EXPECT_EQ(e.overrun, 2u);
+    // Previous instance still queued: no new signal, every expiry is overrun.
+    e = LinuxTimerExpire(130, 10, 130, 2, true, false);
+    EXPECT_TRUE(!e.raise_signal);
+    EXPECT_EQ(e.overrun, 3u);
+    EXPECT_EQ(e.next_deadline, 140u);
+    // SIGEV_NONE: re-arms, never signals, never accumulates overrun.
+    e = LinuxTimerExpire(100, 10, 155, 0, false, true);
+    EXPECT_TRUE(!e.raise_signal);
+    EXPECT_EQ(e.overrun, 0u);
+    EXPECT_EQ(e.next_deadline, 160u);
+    // Overrun caps at INT_MAX.
+    e = LinuxTimerExpire(1, 1, 0x200000000ULL, 0, true, false);
+    EXPECT_EQ(e.overrun, 0x7FFFFFFFu);
+}
+
+void TestSigQueueAdmissionAndOrder()
+{
+    using namespace duetos::core;
+    LinuxSigQueue q{};
+    // Standard signal: first send queues, a second while pending coalesces.
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 10, false, 100, true) == LinuxSigAdmit::Queue);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 10, true, 100, true) == LinuxSigAdmit::Coalesced);
+    // RT signals queue every instance, FIFO, with their payloads.
+    for (u64 v = 1; v <= 3; ++v)
+    {
+        EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, v > 1, 100, false) == LinuxSigAdmit::Queue);
+        LinuxSigQueueEntry entry{};
+        entry.info.signo = 40;
+        entry.info.code = kLinuxSiQueueCode;
+        entry.info.value = v;
+        EXPECT_TRUE(LinuxSigQueuePush(&q, entry));
+    }
+    LinuxSigQueueEntry other{};
+    other.info.signo = 41;
+    other.target_tid = 7; // thread-directed
+    EXPECT_TRUE(LinuxSigQueuePush(&q, other));
+    EXPECT_EQ(LinuxSigQueueCountFor(q, 40, 0), 3u);
+    EXPECT_EQ(LinuxSigQueueCountFor(q, 41, 0), 0u);
+    EXPECT_EQ(LinuxSigQueueCountFor(q, 41, 7), 1u);
+
+    LinuxSigInfo out{};
+    LinuxSigTakeResult r = LinuxSigQueueTake(&q, 40, 0, &out);
+    EXPECT_TRUE(r.found && r.more);
+    EXPECT_EQ(out.value, 1u);
+    // Delivery failed: the instance goes back to the head, so it is retaken.
+    LinuxSigQueueEntry back{};
+    back.info = out;
+    LinuxSigQueuePushFront(&q, back);
+    r = LinuxSigQueueTake(&q, 40, 0, &out);
+    EXPECT_EQ(out.value, 1u);
+    r = LinuxSigQueueTake(&q, 40, 0, &out);
+    EXPECT_EQ(out.value, 2u);
+    r = LinuxSigQueueTake(&q, 40, 0, &out);
+    EXPECT_TRUE(r.found && !r.more);
+    EXPECT_EQ(out.value, 3u);
+    r = LinuxSigQueueTake(&q, 40, 0, &out);
+    EXPECT_TRUE(!r.found);
+    EXPECT_EQ(LinuxSigQueueDropThread(&q, 7), 1u);
+    EXPECT_EQ(q.count, 0u);
+
+    // RLIMIT_SIGPENDING: an rt sigqueue over the limit is -EAGAIN; kill()
+    // (override) still publishes, without info once the limit is hit.
+    LinuxSigQueueEntry filler{};
+    filler.info.signo = 35;
+    EXPECT_TRUE(LinuxSigQueuePush(&q, filler));
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, false, 1, false) == LinuxSigAdmit::Again);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, false, 1, true) == LinuxSigAdmit::Queue);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 10, false, 1, false) == LinuxSigAdmit::NoInfo);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, false, 0, false) == LinuxSigAdmit::Again);
+    // Hard capacity: override sends degrade to a bare bit.
+    while (LinuxSigQueuePush(&q, filler))
+    {
+    }
+    EXPECT_EQ(q.count, kLinuxSigQueueCap);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, false, ~0ULL, true) == LinuxSigAdmit::NoInfo);
+    EXPECT_TRUE(LinuxSigQueueAdmit(q, 40, false, ~0ULL, false) == LinuxSigAdmit::Again);
+    // PushFront on a full queue refuses: a rollback never drops another
+    // queued instance's siginfo to make room (the caller still restores the
+    // pending bit, so the rolled-back signal is delivered without info).
+    LinuxSigQueueEntry head{};
+    head.info.signo = 50;
+    LinuxSigQueuePushFront(&q, head);
+    EXPECT_EQ(q.count, kLinuxSigQueueCap);
+    EXPECT_EQ(q.entries[0].info.signo, 35u);
+    EXPECT_EQ(LinuxSigQueueDropSigno(&q, 35), kLinuxSigQueueCap);
+    EXPECT_EQ(q.count, 0u);
+}
+
+void TestThreadPendingTable()
+{
+    using namespace duetos::core;
+    LinuxThreadSigPending table[kLinuxThreadSigPendingCap] = {};
+    const u32 cap = kLinuxThreadSigPendingCap;
+    EXPECT_EQ(LinuxThreadSigPendingGet(table, cap, 5), 0u);
+    EXPECT_TRUE(LinuxThreadSigPendingSet(table, cap, 5, LinuxSigQueueBit(10)));
+    EXPECT_TRUE(LinuxThreadSigPendingSet(table, cap, 5, LinuxSigQueueBit(12)));
+    EXPECT_EQ(LinuxThreadSigPendingGet(table, cap, 5), LinuxSigQueueBit(10) | LinuxSigQueueBit(12));
+    EXPECT_TRUE(LinuxThreadSigPendingClear(table, cap, 5, LinuxSigQueueBit(10)));
+    EXPECT_TRUE(!LinuxThreadSigPendingClear(table, cap, 5, LinuxSigQueueBit(10)));
+    EXPECT_TRUE(LinuxThreadSigPendingClear(table, cap, 5, LinuxSigQueueBit(12)));
+    EXPECT_EQ(table[0].tid, 0u); // empty set frees the slot
+    for (u64 tid = 1; tid <= cap; ++tid)
+        EXPECT_TRUE(LinuxThreadSigPendingSet(table, cap, tid, LinuxSigQueueBit(1)));
+    EXPECT_TRUE(!LinuxThreadSigPendingSet(table, cap, cap + 1, LinuxSigQueueBit(1))); // full -> process-wide
+    LinuxThreadSigPendingRelease(table, cap, 3);
+    EXPECT_EQ(LinuxThreadSigPendingGet(table, cap, 3), 0u);
+    EXPECT_TRUE(LinuxThreadSigPendingSet(table, cap, cap + 1, LinuxSigQueueBit(1)));
+    EXPECT_TRUE(!LinuxThreadSigPendingSet(table, cap, 0, LinuxSigQueueBit(1))); // tid 0 is never a thread
+}
+
+void TestQueuedSiginfoAndSignalfdLayout()
+{
+    LinuxSiginfoT si{};
+    si.si_signo = 40;
+    LinuxSiginfoApplyQueued(&si, kLinuxSiQueue, 123, 0, 0, 0xAABBCCDD11223344ULL, 0);
+    EXPECT_EQ(si.si_code, kLinuxSiQueue);
+    EXPECT_EQ(si.fields.kill.si_pid, 123);
+    EXPECT_EQ(si.fields.kill.si_sigval, 0xAABBCCDD11223344ULL);
+    // Timer: _timer {si_tid, si_overrun, si_sigval}.
+    LinuxSiginfoApplyQueued(&si, kLinuxSiTimer, 4, 0, 0, 77, 9);
+    EXPECT_EQ(si.fields.kill.si_pid, 4);
+    EXPECT_EQ(si.fields.kill.si_uid, 9u);
+    EXPECT_EQ(si.fields.kill.si_sigval, 77u);
+    // SIGCHLD with CLD_EXITED carries si_status in the third slot.
+    si.si_signo = static_cast<i32>(kLinuxSigchld);
+    LinuxSiginfoApplyQueued(&si, kLinuxCldExited, 55, 0, 3, 0, 0);
+    EXPECT_EQ(si.fields.kill.si_pid, 55);
+    EXPECT_EQ(si.fields.kill.si_sigval, 3u);
+
+    u8 rec[128];
+    auto rd32 = [&](u32 off) {
+        u32 v = 0;
+        std::memcpy(&v, rec + off, sizeof(v));
+        return v;
+    };
+    std::memset(rec, 0xEE, sizeof(rec));
+    LinuxFillSignalfdSiginfo(rec, 40, true, 0, kLinuxSiQueue, 123, 0, 0, 0x0000000500000006ULL, 0);
+    EXPECT_EQ(rd32(kLinuxSsiSignoOff), 40u);
+    EXPECT_EQ(rd32(kLinuxSsiCodeOff), static_cast<u32>(kLinuxSiQueue));
+    EXPECT_EQ(rd32(kLinuxSsiPidOff), 123u);
+    EXPECT_EQ(rd32(kLinuxSsiIntOff), 6u);
+    EXPECT_EQ(rd32(kLinuxSsiPtrOff), 6u);
+    EXPECT_EQ(rd32(kLinuxSsiPtrOff + 4U), 5u);
+    LinuxFillSignalfdSiginfo(rec, 34, true, 0, kLinuxSiTimer, 2, 0, 0, 8, 11);
+    EXPECT_EQ(rd32(kLinuxSsiTidOff), 2u);
+    EXPECT_EQ(rd32(kLinuxSsiOverrunOff), 11u);
+    EXPECT_EQ(rd32(kLinuxSsiPidOff), 0u);
+    LinuxFillSignalfdSiginfo(rec, 14, false, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT_EQ(rd32(kLinuxSsiCodeOff), static_cast<u32>(kLinuxSiKernel));
+    EXPECT_EQ(rd32(kLinuxSsiPidOff), 0u);
+}
+
+void TestKillPidForms()
+{
+    u64 out = 0;
+    EXPECT_TRUE(LinuxKillResolveTarget(42, 7, &out) == LinuxKillForm::Single);
+    EXPECT_EQ(out, 42u);
+    EXPECT_TRUE(LinuxKillResolveTarget(0, 7, &out) == LinuxKillForm::Group);
+    EXPECT_EQ(out, 7u);
+    EXPECT_TRUE(LinuxKillResolveTarget(-42, 7, &out) == LinuxKillForm::Group);
+    EXPECT_EQ(out, 42u);
+    EXPECT_TRUE(LinuxKillResolveTarget(-1, 7, &out) == LinuxKillForm::Broadcast);
+    EXPECT_TRUE(LinuxKillResolveTarget(static_cast<i64>(1ULL << 63), 7, &out) == LinuxKillForm::Invalid);
+
+    EXPECT_TRUE(!LinuxKillBroadcastIncludes(1, 9, true)); // init
+    EXPECT_TRUE(!LinuxKillBroadcastIncludes(9, 9, true)); // self
+    EXPECT_TRUE(!LinuxKillBroadcastIncludes(5, 9, false));
+    EXPECT_TRUE(LinuxKillBroadcastIncludes(5, 9, true));
+
+    LinuxKillFold none{};
+    EXPECT_EQ(none.Result(), -3);
+    LinuxKillFold denied{};
+    denied.Add(-1);
+    EXPECT_EQ(denied.Result(), -1);
+    denied.Add(0);
+    EXPECT_EQ(denied.Result(), 0); // any success wins
+}
+
+void TestSetpgidSetsidRules()
+{
+    // Caller 10 in session 10; child 11 (parent 10, same session, no exec).
+    LinuxPgrpTarget child{11, 10, 10, false};
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, child, 11, false), 0);  // own new group
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, child, 10, true), 0);   // existing group in session
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, child, 99, false), -1); // no such group in session
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, child, -5, false), -22);
+    LinuxPgrpTarget execd{11, 10, 10, true};
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, execd, 11, false), -13);
+    LinuxPgrpTarget stranger{12, 3, 10, false};
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, stranger, 12, false), -3);
+    LinuxPgrpTarget other_session{11, 10, 20, false};
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, other_session, 11, false), -1);
+    LinuxPgrpTarget leader{10, 1, 10, false};
+    EXPECT_EQ(LinuxSetpgidCheck(10, 10, leader, 10, false), -1); // session leader
+    EXPECT_EQ(LinuxSetsidCheck(true), -1);
+    EXPECT_EQ(LinuxSetsidCheck(false), 0);
+}
+
+void TestMsealRequiresMappedRange()
+{
+    // Pages [0x100000, 0x104000) are mapped except 0x102000.
+    auto present = [](u64 va) { return va >= 0x100000ULL && va < 0x104000ULL && va != 0x102000ULL; };
+    EXPECT_EQ(LinuxMsealCheckRangeMapped(0x100000ULL, 0x2000ULL, 1024u, present), 0);
+    EXPECT_EQ(LinuxMsealCheckRangeMapped(0x100000ULL, 0x4000ULL, 1024u, present), -12); // gap
+    EXPECT_EQ(LinuxMsealCheckRangeMapped(0x103000ULL, 0x2000ULL, 1024u, present), -12); // runs past end
+    EXPECT_EQ(LinuxMsealCheckRangeMapped(0x100000ULL, 0x2000ULL, 1u, present), -12);    // over probe bound
+}
+
+void TestSignalFrameFpuLayoutAndValidation()
+{
+    constexpr u64 kNormalRsp = 0x00007FFFFFFFE000ULL;
+    constexpr u64 kAltBase = 0x0000700000200000ULL;
+    constexpr u64 kFrameSize = 1296ULL;
+    constexpr u64 kAvxMask = kLinuxXfeatureFp | kLinuxXfeatureSse | kLinuxXfeatureAvx;
+
+    // Image sizes: FXSAVE 512; XSAVE x87+SSE 576; +AVX 832; MAGIC2 adds 4.
+    EXPECT_EQ(LinuxFpuXstateSize(false, 0, 2696u), 512u);
+    EXPECT_EQ(LinuxFpuXstateSize(true, kLinuxXfeatureFp | kLinuxXfeatureSse, 2696u), 576u);
+    EXPECT_EQ(LinuxFpuXstateSize(true, kAvxMask, 2696u), 832u);
+    EXPECT_EQ(LinuxFpuXstateSize(true, kAvxMask | 0xE0ULL, 2696u), 2696u); // AVX-512: CPU-reported size
+    EXPECT_EQ(LinuxFpuSigframeBytes(true, 832u), 836u);
+    EXPECT_EQ(LinuxFpuSigframeBytes(false, 512u), 512u);
+
+    // glibc ucontext_t tail: LinuxUcontextT + tail == 968 bytes.
+    EXPECT_EQ(sizeof(LinuxUcontextT) + sizeof(LinuxUcontextGlibcTail), 968u);
+    EXPECT_EQ(offsetof(LinuxMcontextT, fpstate), 184u);
+
+    // Layout: FPU area 64-aligned above the frame, frame below it, all under
+    // the red zone; on the altstack the whole delivery must fit.
+    LinuxStackT disabled{0, kLinuxSsDisable, 0, 0};
+    LinuxSignalDeliveryLayout layout{};
+    EXPECT_TRUE(LinuxResolveSignalDeliveryStackFpu(kNormalRsp - 8ULL, 0, disabled, kFrameSize, 836u, 64u, &layout));
+    EXPECT_EQ(layout.fpstate_va % 64ULL, 0u);
+    EXPECT_TRUE(layout.fpstate_va + 836ULL <= kNormalRsp - 8ULL - kLinuxSignalRedZone);
+    EXPECT_TRUE(layout.frame_va + kFrameSize <= layout.fpstate_va);
+    EXPECT_EQ(layout.frame_va % 16ULL, 0u);
+    EXPECT_EQ(layout.retaddr_va, layout.frame_va - 8ULL);
+    // Frame-only form reports no FPU area.
+    EXPECT_TRUE(LinuxResolveSignalDeliveryStack(kNormalRsp, 0, disabled, kFrameSize, &layout));
+    EXPECT_EQ(layout.fpstate_va, 0u);
+    // Bad alignment argument is refused.
+    EXPECT_FALSE(LinuxResolveSignalDeliveryStackFpu(kNormalRsp, 0, disabled, kFrameSize, 836u, 48u, &layout));
+    // A 2 KiB altstack holds the frame but not frame + xstate: forced SIGSEGV.
+    LinuxStackT small{kAltBase, 0, 0, 2048ULL};
+    EXPECT_TRUE(
+        LinuxResolveSignalDeliveryStackFpu(kNormalRsp, kLinuxSaOnstackFlag, small, kFrameSize, 0u, 16u, &layout));
+    EXPECT_FALSE(
+        LinuxResolveSignalDeliveryStackFpu(kNormalRsp, kLinuxSaOnstackFlag, small, kFrameSize, 836u, 64u, &layout));
+    EXPECT_TRUE(layout.altstack_overflow);
+    LinuxStackT big{kAltBase, 0, 0, 8192ULL};
+    EXPECT_TRUE(
+        LinuxResolveSignalDeliveryStackFpu(kNormalRsp, kLinuxSaOnstackFlag, big, kFrameSize, 836u, 64u, &layout));
+    EXPECT_TRUE(layout.used_altstack);
+    EXPECT_TRUE(layout.retaddr_va >= kAltBase);
+    EXPECT_TRUE(layout.fpstate_va + 836ULL <= kAltBase + 8192ULL);
+
+    // fpstate pointer checks.
+    EXPECT_TRUE(LinuxFpuUserFpstateVaOk(0x7000001000ULL, 64, 836));
+    EXPECT_FALSE(LinuxFpuUserFpstateVaOk(0, 64, 836));
+    EXPECT_FALSE(LinuxFpuUserFpstateVaOk(0x7000001010ULL, 64, 836)); // 16- but not 64-aligned
+    EXPECT_TRUE(LinuxFpuUserFpstateVaOk(0x7000001010ULL, 16, 512));
+    EXPECT_FALSE(LinuxFpuUserFpstateVaOk(kLinuxUserHalfLimit - 512ULL, 64, 836)); // runs past user half
+    EXPECT_FALSE(LinuxFpuUserFpstateVaOk(kLinuxUserHalfLimit, 64, 64));
+
+    // Delivery stamps _fpx_sw_bytes + MAGIC2; sigreturn recognises the image.
+    static u8 img[kLinuxFpuBufCap];
+    std::memset(img, 0, sizeof(img));
+    LinuxFpStoreU32(img + kLinuxFpMxcsrOffset, 0x1F80u);
+    LinuxFpStoreU64(img + kLinuxXsaveHeaderOffset, kAvxMask);
+    LinuxFpuStampSwBytes(img, 832u, kAvxMask);
+    EXPECT_EQ(LinuxFpLoadU32(img + 464), kLinuxFpXstateMagic1);
+    EXPECT_EQ(LinuxFpLoadU32(img + 468), 836u);
+    EXPECT_EQ(LinuxFpLoadU64(img + 472), kAvxMask);
+    EXPECT_EQ(LinuxFpLoadU32(img + 480), 832u);
+    EXPECT_EQ(LinuxFpLoadU32(img + 832), kLinuxFpXstateMagic2);
+    EXPECT_EQ(LinuxFpuUserXstateCopySize(img, true, 832u), 832u);
+    EXPECT_EQ(LinuxFpuUserXstateCopySize(img, false, 832u), 0u); // FXSAVE kernel: legacy only
+    EXPECT_EQ(LinuxFpuUserXstateCopySize(img, true, 576u), 0u);  // larger than this CPU's image
+    LinuxFpStoreU32(img + 480, 512u);                            // below the XSAVE minimum
+    EXPECT_EQ(LinuxFpuUserXstateCopySize(img, true, 832u), 0u);
+    LinuxFpStoreU32(img + 480, 832u);
+    LinuxFpStoreU32(img + 464, 0u); // no MAGIC1
+    EXPECT_EQ(LinuxFpuUserXstateCopySize(img, true, 832u), 0u);
+    LinuxFpStoreU32(img + 464, kLinuxFpXstateMagic1);
+
+    // Valid full image passes; xfeatures outside sw.xfeatures go to init.
+    EXPECT_TRUE(
+        LinuxFpuSanitizeRestoreImage(img, 832u, true, kAvxMask, 0xFFFFu, true, kLinuxXfeatureFp | kLinuxXfeatureSse));
+    EXPECT_EQ(LinuxFpLoadU64(img + kLinuxXsaveHeaderOffset), kLinuxXfeatureFp | kLinuxXfeatureSse);
+
+    // Every XRSTOR #GP condition is refused.
+    LinuxFpStoreU64(img + kLinuxXsaveHeaderOffset, kAvxMask | (1ULL << 9)); // XSTATE_BV beyond XCR0
+    EXPECT_FALSE(LinuxFpuSanitizeRestoreImage(img, 832u, true, kAvxMask, 0xFFFFu, true, kAvxMask));
+    LinuxFpStoreU64(img + kLinuxXsaveHeaderOffset, kAvxMask);
+    LinuxFpStoreU64(img + kLinuxXsaveHeaderOffset + 8, 1ULL << 63); // compacted XCOMP_BV
+    EXPECT_FALSE(LinuxFpuSanitizeRestoreImage(img, 832u, true, kAvxMask, 0xFFFFu, true, kAvxMask));
+    LinuxFpStoreU64(img + kLinuxXsaveHeaderOffset + 8, 0);
+    img[kLinuxXsaveHeaderOffset + 40] = 1; // reserved header byte
+    EXPECT_FALSE(LinuxFpuSanitizeRestoreImage(img, 832u, true, kAvxMask, 0xFFFFu, true, kAvxMask));
+    img[kLinuxXsaveHeaderOffset + 40] = 0;
+    LinuxFpStoreU32(img + kLinuxFpMxcsrOffset, 0x1F80u | 0x10000u); // MXCSR reserved bit
+    EXPECT_FALSE(LinuxFpuSanitizeRestoreImage(img, 832u, true, kAvxMask, 0xFFFFu, true, kAvxMask));
+    EXPECT_TRUE(LinuxFpuSanitizeRestoreImage(img, 512u + 64u, true, kAvxMask, 0xFFFFu, false, 0));
+    // FXSAVE-only restore masks MXCSR (Linux) and rebuilds the header.
+    EXPECT_EQ(LinuxFpLoadU32(img + kLinuxFpMxcsrOffset), 0x1F80u);
+    EXPECT_EQ(LinuxFpLoadU64(img + kLinuxXsaveHeaderOffset), kLinuxXfeatureFp | kLinuxXfeatureSse);
+    EXPECT_EQ(LinuxFpLoadU64(img + kLinuxXsaveHeaderOffset + 8), 0u);
+    LinuxFpStoreU32(img + kLinuxFpMxcsrOffset, 0xFFFFFFFFu);
+    EXPECT_TRUE(LinuxFpuSanitizeRestoreImage(img, 512u, false, 0, 0xFFBFu, false, 0));
+    EXPECT_EQ(LinuxFpLoadU32(img + kLinuxFpMxcsrOffset), 0xFFBFu);
+    // Undersized staging is refused.
+    EXPECT_FALSE(LinuxFpuSanitizeRestoreImage(img, 512u, true, kAvxMask, 0xFFFFu, true, kAvxMask));
+
+    // Init image and MXCSR_MASK default.
+    LinuxFpuBuildInitImage(img, 576u);
+    EXPECT_EQ(img[0], 0x7Fu);
+    EXPECT_EQ(img[1], 0x03u);
+    EXPECT_EQ(LinuxFpLoadU32(img + kLinuxFpMxcsrOffset), 0x1F80u);
+    EXPECT_EQ(LinuxFpLoadU64(img + kLinuxXsaveHeaderOffset), 0u);
+    EXPECT_EQ(LinuxFpuMxcsrMask(img), kLinuxDefaultMxcsrMask);
+    LinuxFpStoreU32(img + kLinuxFpMxcsrMaskOffset, 0xFFFFu);
+    EXPECT_EQ(LinuxFpuMxcsrMask(img), 0xFFFFu);
+}
+
 } // namespace
 
 int main()
@@ -503,5 +1177,19 @@ int main()
     TestSiginfoAndUcontextAbiAndRoundTrip();
     TestSigaltstackAndSaOnstackDelivery();
     TestMsealValidationCoalescingAndEnforcement();
+    TestSigaltstackAutodisarmReportAndOverflow();
+    TestAltstackTableForkDisarmAndEviction();
+    TestMsealForkCopyAndFailClosedOverflow();
+    TestMsgsndSizeGate();
+    TestSignalFrameFpuLayoutAndValidation();
+    TestMsealRequiresMappedRange();
+    TestTimerClockAndSigeventRules();
+    TestKillPidForms();
+    TestCpuClockEncoding();
+    TestTimerExpiryOverrun();
+    TestSigQueueAdmissionAndOrder();
+    TestThreadPendingTable();
+    TestQueuedSiginfoAndSignalfdLayout();
+    TestSetpgidSetsidRules();
     return duetos_host_test::finish_main("linux_ipc_signal_depth_wave25");
 }

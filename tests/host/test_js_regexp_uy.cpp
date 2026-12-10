@@ -629,7 +629,9 @@ void TestJsEngineIntegration()
     CHECK_JS_ERR("/\\u{}/u;", ErrorCode::InvalidArgument);
     CHECK_JS_ERR("/a/yy;", ErrorCode::InvalidArgument);
     CHECK_JS_ERR("/a/uu;", ErrorCode::InvalidArgument);
-    CHECK_JS_ERR("new RegExp('a', 'gg');", ErrorCode::InvalidArgument);
+    // A runtime-built RegExp with bad flags is a catchable SyntaxError (JS ES6
+    // lane: builtins.cpp kRegExpCtor), unlike the parse-time literal cases above.
+    CHECK_JS("let r = 'none'; try { new RegExp('a', 'gg'); } catch (e) { r = e.name; } r;", "SyntaxError");
 }
 
 } // namespace

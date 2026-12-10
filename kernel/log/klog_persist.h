@@ -9,7 +9,11 @@
  * producer queue and a process-context writer that routes Info+
  * lines to per-area FAT32 logs. Run once after the FAT32 probe,
  * then flush on the 1 Hz UI tick so a long-uptime log reflects
- * the current queue within roughly a second.
+ * the current queue within roughly a second. Install also starts
+ * the `klog-drain` worker, which drains early whenever a burst
+ * pushes the queue past its high-water mark (see
+ * log/klog_persist_policy.h); consecutive identical lines are
+ * coalesced into one record plus a repeat count.
  *
  * Cross-boot retention: on install, KERNEL.LOG ages to KERNEL.0,
  * the existing KERNEL.<i> archive chain shifts down one slot, and
@@ -42,8 +46,9 @@ bool KlogPersistFlush();
 /// live FAT32 volume.
 bool KlogPersistInstalled();
 
-/// Number of persistence records dropped because the bounded producer queue
-/// was full. The serial and in-memory klog copies remain authoritative.
+/// Number of log lines lost from persistence because the bounded producer
+/// queue was full (coalesced repeats are not counted: they are recorded as a
+/// repeat count). The serial and in-memory klog copies remain authoritative.
 u64 KlogPersistDroppedLines();
 
 /// Boot self-test: emits a known marker, flushes, reads back

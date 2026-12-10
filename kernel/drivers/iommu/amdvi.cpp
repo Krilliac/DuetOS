@@ -2,6 +2,8 @@
 
 #include "drivers/iommu/amdvi_regs.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "acpi/acpi.h"
+#include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "drivers/iommu/ivrs.h"
@@ -39,7 +41,24 @@ constinit bool g_paging_initialized = false;
 
 constinit AmdViIntrRemapTable g_live_amd_ir_tables[kAmdViMaxLiveIrTables]{};
 constinit u32 g_live_amd_ir_table_count = 0u;
-constinit bool g_amd_ir_active = false;
+constinit bool g_amd_ir_active = false;  // every MADT IOAPIC remapped (HPET raises no IRQs)
+constinit bool g_amd_ir_partial = false; // per-device IRT(s) live, not every IOAPIC remapped
+
+// IOAPIC remapping state (AmdViEnableIoapicRemapWithIds / the RTE hook).
+// Guarded by g_amd_ioapic_lock: kernel IRQ-disabling spinlock (the hook may
+// run on any CPU; its critical section is a bounded table update plus bounded
+// command-buffer completion waits, no allocation).
+constinit AmdViIoapicRemap g_amd_ioapic_remap[kAmdViMaxRemappedIoapics]{};
+constinit u32 g_amd_ioapic_remap_count = 0u;
+constinit bool g_amd_ioapic_wait_hw = true; // completion-wait policy for the RTE hook's invalidations
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_amd_ioapic_lock;
+using AmdIoapicLockGuard = std::lock_guard<std::mutex>;
+#else
+constinit sync::SpinLock g_amd_ioapic_lock{};
+using AmdIoapicLockGuard = sync::SpinLockGuard;
+#endif
+constinit u32 g_amd_irt_quarantined = 0u;
 
 #if defined(DUETOS_HOST_TEST)
 constexpr u64 kHostAmdIrtBaseFakePhys = 0x0000000048000000ULL;
@@ -2211,6 +2230,23 @@ bool AmdViIntrRemapTable::IsAllocated(u16 index) const
     return AllocContiguous(1u);
 }
 
+::duetos::core::Result<void> AmdViIntrRemapTable::ReserveSlot(u16 index)
+{
+    if (!initialized_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (static_cast<u32>(index) >= capacity_)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (IsAllocated(index))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    alloc_bitmap_[static_cast<u32>(index) / 64u] |= (1ULL << (static_cast<u32>(index) % 64u));
+    if (mode_ == AmdViIrteMode::Legacy4B)
+        entries_4b_[index] = 0u;
+    else
+        entries_16b_[index] = AmdViIrte16B{};
+    ++allocated_count_;
+    return {};
+}
+
 ::duetos::core::Result<u16> AmdViIntrRemapTable::AllocContiguous(u32 count)
 {
     if (!initialized_)
@@ -2373,13 +2409,57 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
     return true;
 }
 
+namespace
+{
+
+// Re-issue INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE +
+// COMPLETION_WAIT for `device_id` on one unit after its DTE was restored, so
+// the IOMMU drops any cached copy of the rolled-back DTE and its IRTEs.
+// Returns true iff every command was queued and (with `wait_hw_ready`) the
+// completion wait fired.
+bool ReflushRestoredDte(AmdViIommuInfo& info, u16 device_id, bool wait_hw_ready)
+{
+    if (!AmdViEnqueueCommand(info, amdvi::MakeCmdInvalidateDevtabEntry(device_id)))
+        return false;
+    return AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready).has_value();
+}
+
+// Free an IRT frame only when the hardware provably dropped every reference
+// to it; otherwise leak it on purpose (a later reuse while the IOMMU still
+// caches the old DTE/IRTEs would be a hardware use-after-free).
+void ReleaseOrQuarantineIrt(u64 irt_phys, u16 device_id, bool quiesced)
+{
+    if (quiesced)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        mm::FreeFrame(irt_phys);
+#endif
+        return;
+    }
+    ++g_amd_irt_quarantined;
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialWrite("[amdvi] intremap rollback could not re-invalidate devid=");
+    SerialWriteHex64(device_id);
+    arch::SerialWrite(" -- quarantining irt=");
+    SerialWriteHex64(irt_phys);
+    arch::SerialWrite("\n");
+#else
+    (void)irt_phys;
+    (void)device_id;
+#endif
+}
+
+} // namespace
+
 ::duetos::core::Result<void> AmdViEnableIntrRemapForDeviceWithOps(AmdViIommuInfo& info, amdvi::AmdViDte* dte_table,
                                                                   u32 dte_entries, u16 device_id, void* irt_virt,
                                                                   u64 irt_phys, u32 num_entries, bool use_16b_ga,
                                                                   bool require_x2apic, AmdViIntrRemapTable* out_table,
-                                                                  bool wait_hw_ready)
+                                                                  bool wait_hw_ready, bool* irt_quiesced_out)
 {
     using namespace amdvi;
+    if (irt_quiesced_out != nullptr)
+        *irt_quiesced_out = true; // nothing references irt_phys until the DTE is written
 
     // 1. Strictly fail closed with ZERO DTE or command-ring writes if IR unsupported.
     if (!AmdViInterruptRemapReady(info, require_x2apic, use_16b_ga))
@@ -2410,18 +2490,22 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
 
     // 4. Flush cached DTE + Interrupt Remapping Table via Command Buffer
     //    (INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE + COMPLETION_WAIT).
+    //    The IOMMU may fetch the new DTE from memory at any time after the
+    //    write above, so every failure path restores the DTE AND re-issues the
+    //    invalidations before the caller may reuse `irt_phys`.
+    ::duetos::core::Result<void> inv_r{};
     if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(device_id)))
-    {
-        dte_table[device_id] = saved_dte;
-        out_table->Reset();
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    }
+        inv_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    else
+        inv_r = AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready);
 
-    auto inv_r = AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready);
     if (!inv_r.has_value())
     {
         dte_table[device_id] = saved_dte;
         out_table->Reset();
+        const bool quiesced = ReflushRestoredDte(info, device_id, wait_hw_ready);
+        if (irt_quiesced_out != nullptr)
+            *irt_quiesced_out = quiesced;
         return inv_r;
     }
 
@@ -2485,26 +2569,29 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
 #endif
 
     const AmdViDte saved_dte = dte_table[device_id];
+    bool unit0_quiesced = true;
     auto en_r = AmdViEnableIntrRemapForDeviceWithOps(g_iommus[0], dte_table, dte_entries, device_id, irt_virt, irt_phys,
                                                      num_entries, use_16b_ga, /*require_x2apic=*/false,
-                                                     &g_live_amd_ir_tables[slot], wait_hw_ready);
+                                                     &g_live_amd_ir_tables[slot], wait_hw_ready, &unit0_quiesced);
     if (!en_r.has_value())
     {
-#if !defined(DUETOS_HOST_TEST)
-        mm::FreeFrame(irt_phys);
-#endif
+        ReleaseOrQuarantineIrt(irt_phys, device_id, unit0_quiesced);
         return en_r;
     }
 
     for (u32 i = 1u; i < g_iommu_count; ++i)
     {
         ::duetos::core::ErrorCode fail_err = ::duetos::core::ErrorCode::Ok;
+        // Unit i "received a command" once INVALIDATE_DEVTAB_ENTRY was queued:
+        // from then on it may have refetched the new DTE and must be re-flushed.
+        bool unit_i_received = false;
         if (!AmdViEnqueueCommand(g_iommus[i], MakeCmdInvalidateDevtabEntry(device_id)))
         {
             fail_err = ::duetos::core::ErrorCode::BadState;
         }
         else
         {
+            unit_i_received = true;
             auto extra_r = AmdViInvalidateInterruptTable(g_iommus[i], device_id, wait_hw_ready);
             if (!extra_r.has_value())
                 fail_err = extra_r.error();
@@ -2513,30 +2600,23 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
         {
             dte_table[device_id] = saved_dte;
             g_live_amd_ir_tables[slot].Reset();
-            // Flush every previously updated unit's DTE/IRT caches before
-            // releasing `irt_phys`; if any rollback invalidation fails,
-            // quarantine the frame rather than risking hardware UAF.
+            // Re-invalidate the restored DTE on every unit that saw a command
+            // (0..i-1, plus i itself if its devtab invalidation was queued)
+            // before releasing `irt_phys`; if any re-invalidation fails,
+            // quarantine the frame rather than risk a hardware UAF.
             bool all_flushed = true;
-            for (u32 prev = 0u; prev < i; ++prev)
+            const u32 last = unit_i_received ? i : i - 1u;
+            for (u32 u = 0u; u <= last; ++u)
             {
-                const bool dev_ok = AmdViEnqueueCommand(g_iommus[prev], MakeCmdInvalidateDevtabEntry(device_id));
-                const bool irt_ok =
-                    dev_ok && AmdViInvalidateInterruptTable(g_iommus[prev], device_id, wait_hw_ready).has_value();
-                if (!irt_ok)
+                if (!ReflushRestoredDte(g_iommus[u], device_id, wait_hw_ready))
                     all_flushed = false;
             }
-#if !defined(DUETOS_HOST_TEST)
-            if (all_flushed)
-                mm::FreeFrame(irt_phys);
-#else
-            (void)all_flushed;
-#endif
+            ReleaseOrQuarantineIrt(irt_phys, device_id, all_flushed);
             return ::duetos::core::Err{fail_err};
         }
     }
 
     ++g_live_amd_ir_table_count;
-    g_amd_ir_active = true;
 
 #if !defined(DUETOS_HOST_TEST)
     (void)IommuAttachAmdViIntrRemapTable(&g_live_amd_ir_tables[slot]);
@@ -2562,12 +2642,279 @@ bool AmdViInterruptRemapReady(const AmdViIommuInfo& info, bool require_x2apic, b
             return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    return AmdViEnableIntrRemapForDevice(g_iommus[0].device_id, kAmdViDefaultIrteEntries, wait_hw_ready);
+    auto r = AmdViEnableIntrRemapForDevice(g_iommus[0].device_id, kAmdViDefaultIrteEntries, wait_hw_ready);
+    if (!r.has_value())
+        return r;
+
+#if !defined(DUETOS_HOST_TEST)
+    // IOAPICs: one IRT per IVRS special-device DeviceID, then the RTE hook so
+    // every pin IoApicRoute programs is translated (index = vector) with the
+    // IRTE written and invalidated while the pin is masked. IOAPICs are not
+    // mapped yet at this point of boot (IoApicInit runs later and masks every
+    // pin), so the hook installation converts nothing; if they were, it would
+    // convert every routed pin (mask -> translate -> restore mask state).
+    u8 ids[kAmdViMaxRemappedIoapics]{};
+    const u64 madt_n = acpi::IoApicCount();
+    const u32 n_ioapics = madt_n > kAmdViMaxRemappedIoapics ? kAmdViMaxRemappedIoapics : static_cast<u32>(madt_n);
+    for (u32 i = 0u; i < n_ioapics; ++i)
+        ids[i] = acpi::IoApic(i).id;
+    IvrsSpecialDevice specials[kIvrsMaxSpecialDevices]{};
+    u32 n_specials = 0u;
+    for (u32 i = 0u; i < IvrsSpecialDeviceCount() && n_specials < kIvrsMaxSpecialDevices; ++i)
+    {
+        if (const IvrsSpecialDevice* sd = IvrsSpecialDeviceAt(i); sd != nullptr)
+            specials[n_specials++] = *sd;
+    }
+    const u32 covered = AmdViEnableIoapicRemapWithIds(ids, n_ioapics, specials, n_specials, wait_hw_ready);
+    bool hook_ok = covered > 0u && arch::IoApicSetRteRemapHook(&AmdViIoapicRteRemapHook);
+    if (covered > 0u && !hook_ok)
+        arch::SerialWrite("[amdvi] intremap: IOAPIC RTE hook refused an already-routed pin; RTEs restored\n");
+    g_amd_ir_active = hook_ok && madt_n > 0u && covered == madt_n && madt_n <= kAmdViMaxRemappedIoapics;
+    g_amd_ir_partial = !g_amd_ir_active;
+    if (g_amd_ir_active)
+    {
+        arch::SerialWrite("[amdvi] intremap active: ioapics=");
+        SerialWriteDec(covered);
+        arch::SerialWrite(" (HPET raises no interrupts here)\n");
+    }
+    else
+    {
+        arch::SerialWrite("[amdvi] intremap partial: devid=");
+        SerialWriteHex64(g_iommus[0].device_id);
+        arch::SerialWrite(" ioapics covered=");
+        SerialWriteDec(hook_ok ? covered : 0u);
+        arch::SerialWrite("/");
+        SerialWriteDec(static_cast<u32>(madt_n));
+        arch::SerialWrite(" (ivrs special devices=");
+        SerialWriteDec(n_specials);
+        arch::SerialWrite(")\n");
+    }
+#else
+    g_amd_ir_partial = !g_amd_ir_active;
+#endif
+    return {};
+}
+
+::duetos::core::Result<void> AmdViTranslateIoapicRte(AmdViIoapicRemap& st, u32 pin, u64 compat_rte, u64* out_rte)
+{
+    if (!st.active || st.table == nullptr || !st.table->Initialized() || out_rte == nullptr ||
+        pin >= kAmdViIoapicMaxPins)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    // Compatibility-format RTE fields (Intel 82093AA IOAPIC RTE layout).
+    const u8 vector = static_cast<u8>(compat_rte & 0xFFULL);
+    const u8 delivery = static_cast<u8>((compat_rte >> 8u) & 0x7ULL);
+    const bool logical = ((compat_rte >> 11u) & 1ULL) != 0ULL;
+    const u8 dest = static_cast<u8>((compat_rte >> 56u) & 0xFFULL);
+    if (vector < 0x10u || static_cast<u32>(vector) >= st.table->Capacity())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    AmdViIrteConfig cfg{};
+    cfg.remap_en = true;
+    if (delivery == 0u)
+        cfg.int_type = AmdViIntType::Fixed;
+    else if (delivery == 1u)
+        cfg.int_type = AmdViIntType::Arbitrated;
+    else
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    cfg.logical_dest = logical;
+    cfg.dest_apic_id = dest;
+    cfg.vector = vector;
+
+    bool shared = false;
+    for (u32 p = 0u; p < kAmdViIoapicMaxPins; ++p)
+    {
+        if (p != pin && st.pin_vector[p] == vector)
+        {
+            shared = true;
+            break;
+        }
+    }
+
+    if (shared)
+    {
+        // Another pin already routes through IRTE[vector]: identical routing
+        // is fine, anything else would silently re-route that pin.
+        auto cur = st.table->ReadSlot(vector);
+        if (!cur.has_value())
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        const AmdViIrteConfig& c = cur.value();
+        if (!c.remap_en || c.int_type != cfg.int_type || c.logical_dest != cfg.logical_dest ||
+            c.dest_apic_id != cfg.dest_apic_id || c.vector != cfg.vector || c.guest_mode || c.rq_eoi)
+        {
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        }
+    }
+    else
+    {
+        if (st.table->IsAllocated(vector))
+        {
+            // Allocated but not by any of our pins other than (possibly) this
+            // one: owned by a non-IOAPIC allocation through the facade.
+            if (st.pin_vector[pin] != vector)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        }
+        else
+        {
+            auto res_r = st.table->ReserveSlot(vector);
+            if (!res_r.has_value())
+                return res_r;
+        }
+        auto prog_r = st.table->ProgramSlot(vector, cfg);
+        if (!prog_r.has_value())
+        {
+            if (st.pin_vector[pin] != vector)
+                (void)st.table->FreeSlot(vector);
+            return prog_r;
+        }
+    }
+
+    const u8 old = st.pin_vector[pin];
+    st.pin_vector[pin] = vector;
+    if (old != 0u && old != vector)
+    {
+        bool old_used = false;
+        for (u32 p = 0u; p < kAmdViIoapicMaxPins; ++p)
+        {
+            if (st.pin_vector[p] == old)
+            {
+                old_used = true;
+                break;
+            }
+        }
+        if (!old_used)
+            (void)st.table->FreeSlot(old);
+    }
+
+    // Index = data[10:0] = (delivery << 8) | vector: force delivery Fixed and
+    // physical destination mode so the index is exactly `vector`.
+    *out_rte = compat_rte & ~((0x7ULL << 8u) | (1ULL << 11u));
+    return {};
+}
+
+u32 AmdViEnableIoapicRemapWithIds(const u8* ioapic_ids, u32 ioapic_count, const IvrsSpecialDevice* specials,
+                                  u32 special_count, bool wait_hw_ready)
+{
+    if (ioapic_ids == nullptr || ioapic_count == 0u)
+        return 0u;
+    {
+        AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+        g_amd_ioapic_wait_hw = wait_hw_ready;
+    }
+    u32 covered = 0u;
+    for (u32 i = 0u; i < ioapic_count && i < kAmdViMaxRemappedIoapics; ++i)
+    {
+        u16 devid = 0u;
+        if (!AmdViMatchSpecialDeviceId(specials, special_count, IvrsSpecialDeviceVariety::IoApic, ioapic_ids[i],
+                                       &devid))
+        {
+            continue;
+        }
+        if (!AmdViEnableIntrRemapForDevice(devid, kAmdViDefaultIrteEntries, wait_hw_ready).has_value())
+            continue;
+        AmdViIntrRemapTable* tbl = nullptr;
+        for (u32 t = 0u; t < g_live_amd_ir_table_count; ++t)
+        {
+            if (g_live_amd_ir_tables[t].Initialized() && g_live_amd_ir_tables[t].DeviceId() == devid)
+            {
+                tbl = &g_live_amd_ir_tables[t];
+                break;
+            }
+        }
+        if (tbl == nullptr)
+            continue;
+
+        AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+        AmdViIoapicRemap* st = nullptr;
+        for (u32 k = 0u; k < g_amd_ioapic_remap_count; ++k)
+        {
+            if (g_amd_ioapic_remap[k].active && g_amd_ioapic_remap[k].ioapic_id == ioapic_ids[i])
+                st = &g_amd_ioapic_remap[k];
+        }
+        if (st == nullptr)
+        {
+            if (g_amd_ioapic_remap_count >= kAmdViMaxRemappedIoapics)
+                continue;
+            st = &g_amd_ioapic_remap[g_amd_ioapic_remap_count++];
+            *st = AmdViIoapicRemap{};
+        }
+        st->active = true;
+        st->ioapic_id = ioapic_ids[i];
+        st->device_id = devid;
+        st->table = tbl;
+        ++covered;
+#if !defined(DUETOS_HOST_TEST)
+        arch::SerialWrite("[amdvi] intremap ioapic id=");
+        SerialWriteDec(ioapic_ids[i]);
+        arch::SerialWrite(" devid=");
+        SerialWriteHex64(devid);
+        arch::SerialWrite("\n");
+#endif
+    }
+    return covered;
+}
+
+bool AmdViIoapicRteRemapHook(u8 ioapic_id, u32 pin, u64 compat_rte, u64* out_rte)
+{
+    if (out_rte == nullptr)
+        return false;
+    AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+    AmdViIoapicRemap* st = nullptr;
+    for (u32 k = 0u; k < g_amd_ioapic_remap_count; ++k)
+    {
+        if (g_amd_ioapic_remap[k].active && g_amd_ioapic_remap[k].ioapic_id == ioapic_id)
+        {
+            st = &g_amd_ioapic_remap[k];
+            break;
+        }
+    }
+    if (st == nullptr)
+    {
+        // Not covered: DTE IV=0 forwards its interrupts unremapped.
+        *out_rte = compat_rte;
+        return true;
+    }
+    if (!AmdViTranslateIoapicRte(*st, pin, compat_rte, out_rte).has_value())
+        return false;
+    // The IRTE must be visible to every unit before the caller unmasks.
+    bool flushed = true;
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (!g_iommus[i].enabled)
+            continue;
+        if (!AmdViInvalidateInterruptTable(g_iommus[i], st->device_id, g_amd_ioapic_wait_hw).has_value())
+            flushed = false;
+    }
+    return flushed;
+}
+
+u32 AmdViRemappedIoapicCount()
+{
+    AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+    u32 n = 0u;
+    for (u32 k = 0u; k < g_amd_ioapic_remap_count; ++k)
+    {
+        if (g_amd_ioapic_remap[k].active)
+            ++n;
+    }
+    return n;
 }
 
 bool AmdViIntrRemapActive()
 {
     return g_amd_ir_active;
+}
+
+bool AmdViIntrRemapPartial()
+{
+    return g_amd_ir_partial && !g_amd_ir_active;
+}
+
+u32 AmdViQuarantinedIrtFrameCount()
+{
+    return g_amd_irt_quarantined;
 }
 
 u32 AmdViLiveIntrRemapTableCount()
@@ -2799,6 +3146,15 @@ void AmdViResetForHostTest()
     }
     g_live_amd_ir_table_count = 0u;
     g_amd_ir_active = false;
+    g_amd_ir_partial = false;
+    {
+        AmdIoapicLockGuard guard(g_amd_ioapic_lock);
+        for (u32 k = 0u; k < kAmdViMaxRemappedIoapics; ++k)
+            g_amd_ioapic_remap[k] = AmdViIoapicRemap{};
+        g_amd_ioapic_remap_count = 0u;
+        g_amd_ioapic_wait_hw = true;
+    }
+    g_amd_irt_quarantined = 0u;
     g_host_dte_table = nullptr;
     g_host_dte_entries = 0u;
     std::atomic_ref<u64>(g_events_drained_total).store(0ULL, std::memory_order_relaxed);

@@ -36,6 +36,14 @@
  *      - Verifies every target function's KCFI type hash against
  *        `KcfiRegistry`, stages code RW -> RX, registers newly signed
  *        replacement targets, and commits through `LivePatchLedger`.
+ *      - Before any target byte is written, verifies every `E9 rel32`
+ *        trampoline (patch site -> staged replacement) with the KCFI
+ *        trampoline validator (`VerifyLivepatchTrampoline`: patch site inside
+ *        the boot-pinned kernel `.text` bounds, replacement inside the staged
+ *        livepatch arena, rel32 range, registered executable replacement of
+ *        the declared type, and -- in KCFI builds only -- a validator-read
+ *        4-byte KCFI prologue). Any verdict other than `Valid` refuses the
+ *        whole bundle (`KpatchStatus::TrampolineRejected`).
  *      - On ANY quiescence, KCFI, prologue, or write failure, rolls back
  *        target bytes, unregisters newly added KCFI entries, wipes staged
  *        arena bytes, and drops the arena out of `ReadExecute`.
@@ -267,6 +275,7 @@ enum class KpatchStatus : u8
     LedgerRollbackFailed = 35,
     NotApplied = 36,
     ActiveFrameCollision = 37,
+    TrampolineRejected = 38,
 };
 
 const char* KpatchStatusName(KpatchStatus status) noexcept;
@@ -322,6 +331,17 @@ struct KpatchElfView
     u8 reserved[2];
 };
 
+/// Livepatch trampoline verifier: judge the `E9 rel32` jump that would be
+/// written at `patch_site_va` (the patched function entry) to `target_va`
+/// (the staged replacement entry) for a patch declaring `expected_type_hash`.
+/// Only `KcfiTrampolineVerdict::Valid` lets the patch proceed.
+struct KpatchTrampolineVerifier
+{
+    security::kcfi::KcfiTrampolineVerdict (*verify)(void* ctx, u64 patch_site_va, u64 target_va,
+                                                    u32 expected_type_hash) noexcept;
+    void* ctx;
+};
+
 struct KpatchApplyOptions
 {
     const u8* trusted_pubkey = nullptr;
@@ -334,6 +354,21 @@ struct KpatchApplyOptions
     u32 reserved_pad = 0u;
     security::kcfi::KcfiRegistry* kcfi_reg = nullptr;
     KpatchSymbolResolver symbol_resolver{};
+    /// Trampoline check run on every patch after the replacement code is
+    /// staged RX and registered, before the ledger writes any target byte.
+    /// `verify == nullptr` selects the production default:
+    /// `kcfi_reg->VerifyLivepatchTrampoline` when `kcfi_reg` is set (the
+    /// registry the replacements were registered in; its kernel `.text`
+    /// bounds must have been pinned by its owner, and the apply path pins its
+    /// livepatch arena to the staged bytes for the check), otherwise the
+    /// global `KcfiVerifyLivepatchTrampoline` (bounds pinned at boot by
+    /// `KcfiBootSetKernelTextBounds`; refuses unless an arena was registered
+    /// with `KcfiSetLivepatchArena`). Patch sites must be in kernel `.text`,
+    /// replacements in the arena; the `target - 4` KCFI prologue hash is
+    /// compared only in KCFI builds (`KcfiPrologueHashEnforced`). There is no
+    /// way to skip the check: a non-`Valid` verdict always refuses the
+    /// bundle.
+    KpatchTrampolineVerifier trampoline_verifier{};
 };
 
 struct KpatchTransaction
@@ -387,8 +422,10 @@ KpatchStatus StageAndRelocateKpatchElf(const u8* elf, u64 elf_size, const Kpatch
 
 /// Verify `.kpatch` signature + SHA-256, validate ELF64 `ET_REL`, pre-flight
 /// KCFI target hashes, stage & relocate `.text.patch` W^X-safely, register
-/// valid signed replacement KCFI targets, and commit atomically through
-/// `LivePatchLedger`. On any failure, rolls back all state cleanly.
+/// valid signed replacement KCFI targets, verify every patch's trampoline
+/// (`KpatchApplyOptions::trampoline_verifier`; refusal ->
+/// `TrampolineRejected` with no target byte written), and commit atomically
+/// through `LivePatchLedger`. On any failure, rolls back all state cleanly.
 KpatchStatus StageAndCommitKpatchBundle(const u8* bundle, u64 bundle_len, const KpatchApplyOptions& opts,
                                         KpatchCodeArena& arena, LivePatchLedger& ledger,
                                         KpatchTransaction* out_tx) noexcept;

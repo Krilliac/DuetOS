@@ -286,7 +286,10 @@ static void paint_window(HANDLE hwnd)
     (void)SelectObject(hdc, brush);
     (void)Rectangle(hdc, 4, 4, ps.rcPaint.right - 4, ps.rcPaint.bottom - 4);
     (void)Arc(hdc, 8, 8, 64, 64, 64, 36, 36, 8);
-    if (GetPixel(hdc, 0, 0) != 0xFFFFFFFFUL)
+    /* Win32 GetPixel on a window DC returns the composed client pixel
+     * (CLR_INVALID only outside the clip). (0,0) lies under the FillRect
+     * and outside the inset Rectangle/Arc, so it reads the brush colour. */
+    if (GetPixel(hdc, 0, 0) != 0x00404060UL)
         return;
     (void)TextOutA(hdc, 8, 8, "DuetOS PE32 window", 18);
     (void)DeleteObject(brush);
@@ -386,8 +389,10 @@ static void verify_gdi32_parity(void)
         fail(33);
 
     /* B. Arc on MemDC: reject degenerate bounds, preserve CP, ink upper-right
-     *    quadrant while leaving opposite corner untouched. */
-    if (Arc(memdc, 20, 20, 10, 10, 0, 0, 0, 0))
+     *    quadrant while leaving opposite corner untouched. A reversed box
+     *    (left > right) is normalized like Windows GM_COMPATIBLE does, so the
+     *    degenerate case is an empty (zero-width) box. */
+    if (Arc(memdc, 10, 10, 10, 20, 0, 0, 0, 0))
         fail(34);
     if (Arc(0, 0, 0, 32, 32, 32, 16, 16, 0))
         fail(35);

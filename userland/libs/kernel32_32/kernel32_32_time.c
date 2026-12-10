@@ -97,6 +97,9 @@ static volatile int g_qpc_lock;
 __declspec(dllexport) BOOL __stdcall QueryPerformanceCounter(DUET32_FILETIME* lpPerformanceCount)
 {
     const unsigned now_low = (unsigned)duet_syscall0(18 /* SYS_NOW_NS */);
+    /* 100 Hz kernel tick, sampled right after the ns counter, lets the
+     * extender count wraps slept through (see kernel32_32_qpc.h). */
+    const unsigned tick = (unsigned)duet_syscall0(13 /* SYS_PERF_COUNTER */);
 
     int expected = 0;
     while (!__atomic_compare_exchange_n(&g_qpc_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
@@ -104,7 +107,7 @@ __declspec(dllexport) BOOL __stdcall QueryPerformanceCounter(DUET32_FILETIME* lp
         expected = 0;
         duet_syscall0(3 /* SYS_YIELD */);
     }
-    const unsigned long long extended = Duet32QpcExtend(&g_qpc_state, now_low);
+    const unsigned long long extended = Duet32QpcExtendHinted(&g_qpc_state, now_low, tick);
     __atomic_store_n(&g_qpc_lock, 0, __ATOMIC_RELEASE);
 
     /* LARGE_INTEGER is two DWORDs on i386 — same 8-byte footprint as

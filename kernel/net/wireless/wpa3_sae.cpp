@@ -1009,11 +1009,20 @@ void SaeWipe(SaeContext& ctx)
             return ::duetos::core::Err{::duetos::core::ErrorCode::Truncated};
         const u8* tok_ptr = buf + 8u;
         u32 tok_len = rem;
-        if (rem >= 3u && buf[8] == kSaeIeElementIdExtension && buf[10] == kSaeAntiCloggingIeExtId &&
-            static_cast<u32>(buf[9]) + 2u == rem)
+        if (rem >= 3u && buf[8] == kSaeIeElementIdExtension && buf[10] == kSaeAntiCloggingIeExtId)
         {
+            // H2E Anti-Clogging Token Container element: honour its length byte
+            // (Element ID Extension + token). A length that runs past the frame
+            // or leaves no token is corrupt; bytes after the element are other
+            // elements and are not part of the token.
+            const u32 ie_len = static_cast<u32>(buf[9]);
+            if (ie_len < 2u || ie_len + 2u > rem)
+            {
+                *out = {};
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+            }
             tok_ptr = buf + 11u;
-            tok_len = rem - 3u;
+            tok_len = ie_len - 1u;
         }
         if (tok_len == 0u || tok_len > kSaeAntiCloggingMaxBytes)
         {
@@ -1244,6 +1253,31 @@ void SaeWipe(SaeContext& ctx)
     return ::duetos::core::Result<void>{};
 }
 
+::duetos::core::Result<void> SaeRebuildCommit(const SaeContext& ctx, u8* out_buf, u32 cap, u32* out_len)
+{
+    if (out_buf == nullptr || out_len == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!ctx.own_commit_ready || (ctx.state != SaeState::Committed && ctx.state != SaeState::Confirmed))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    SaeCommitFrame cf{};
+    cf.status_code = (ctx.method == SaePweMethod::HashToElement) ? kSaeStatusH2e : kSaeStatusSuccess;
+    cf.group_id = kSaeGroupP256;
+    CopyBytes(cf.scalar, ctx.own_scalar, kSaeScalarBytes);
+    cf.element = ctx.own_element;
+    if (ctx.anti_clogging_token_len > 0u)
+    {
+        CopyBytes(cf.anti_clogging_token, ctx.anti_clogging_token, ctx.anti_clogging_token_len);
+        cf.anti_clogging_token_len = ctx.anti_clogging_token_len;
+    }
+    auto er = SaeEncodeCommit(cf, out_buf, cap, out_len);
+    if (!er.has_value())
+        return er;
+    diag::RecordOk(diag::Layer::KeyMgmt, "sae-commit-retx", static_cast<u64>(ctx.method), ctx.anti_clogging_token_len,
+                   *out_len);
+    return ::duetos::core::Result<void>{};
+}
+
 ::duetos::core::Result<void> SaeProcessCommit(SaeContext& ctx, const u8* frame, u32 len, SaeCommitAction* out_action)
 {
     if (out_action != nullptr)
@@ -1268,6 +1302,12 @@ void SaeWipe(SaeContext& ctx)
         {
             ++ctx.invalid_commits;
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+        if (ctx.anti_clogging_retries >= kSaeAntiCloggingMaxRetries)
+        {
+            diag::RecordErr(diag::Layer::KeyMgmt, "sae-clog-retry-cap",
+                            static_cast<u32>(::duetos::core::ErrorCode::Overflow), ctx.anti_clogging_retries, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
         }
         CopyBytes(ctx.anti_clogging_token, cf.anti_clogging_token, cf.anti_clogging_token_len);
         ctx.anti_clogging_token_len = cf.anti_clogging_token_len;

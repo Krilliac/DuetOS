@@ -36,7 +36,11 @@ inline constexpr u32 kAmdViDteQ2IntTabLenShift = 1u; // bits 4:1 (DTE 132:129)
 inline constexpr u64 kAmdViDteQ2IntTabLenMask = 0xFULL << kAmdViDteQ2IntTabLenShift;
 inline constexpr u64 kAmdViDteQ2Ig = 1ULL << 5u;                          // bit 5 (DTE 133): Ignore Unmapped
 inline constexpr u64 kAmdViDteQ2IntTableRootMask = 0x000FFFFFFFFFFFC0ULL; // bits 51:6 (DTE 179:134, 64B-aligned)
-inline constexpr u32 kAmdViDteQ2IntCtlShift = 59u;                        // bits 60:59 (DTE 188:187)
+// IntCtl is DTE bits 189:188 (qword-2 bits 61:60): Linux
+// drivers/iommu/amd/amd_iommu_types.h DTE_IRQ_REMAP_INTCTL_MASK (0x3ULL << 60),
+// remap = DTE_IRQ_REMAP_INTCTL (2ULL << 60). A shift of 59 put "remap" (10b)
+// at DTE 188, which hardware reads as IntCtl=01b (forward unmapped).
+inline constexpr u32 kAmdViDteQ2IntCtlShift = 60u; // bits 61:60 (DTE 189:188)
 inline constexpr u64 kAmdViDteQ2IntCtlMask = 0x3ULL << kAmdViDteQ2IntCtlShift;
 inline constexpr u64 kAmdViDteQ2IrFieldMask =
     amdvi::kDteQ2Iv | kAmdViDteQ2IntTabLenMask | kAmdViDteQ2Ig | kAmdViDteQ2IntTableRootMask | kAmdViDteQ2IntCtlMask;
@@ -350,6 +354,8 @@ class AmdViIntrRemapTable
     void Reset();
 
     [[nodiscard]] ::duetos::core::Result<u16> AllocSlot();
+    /// Claim the specific free slot `index` (BadState if already allocated).
+    ::duetos::core::Result<void> ReserveSlot(u16 index);
     [[nodiscard]] ::duetos::core::Result<u16> AllocContiguous(u32 count);
     ::duetos::core::Result<void> ProgramSlot(u16 index, const AmdViIrteConfig& cfg);
     [[nodiscard]] ::duetos::core::Result<u16> AllocAndProgram(const AmdViIrteConfig& cfg);
@@ -400,25 +406,55 @@ class AmdViIntrRemapTable
 ///      translation Qwords 0/1.
 ///   3. Enqueues `INVALIDATE_DEVTAB_ENTRY` + `INVALIDATE_INTERRUPT_TABLE` +
 ///      `COMPLETION_WAIT` on `info`'s Command Buffer ring.
+/// On failure after the DTE was written, the DTE is restored and
+/// `INVALIDATE_DEVTAB_ENTRY` + `INVALIDATE_INTERRUPT_TABLE` + `COMPLETION_WAIT`
+/// are re-issued so the IOMMU drops any cached copy of the new DTE / IRTEs.
+/// `irt_quiesced_out` (optional) reports whether the caller may free
+/// `irt_phys`: true when the hardware provably no longer references it (DTE
+/// never written, or restored and re-invalidated successfully), false when
+/// the frame must be quarantined. Undefined on success.
 ::duetos::core::Result<void> AmdViEnableIntrRemapForDeviceWithOps(AmdViIommuInfo& info, amdvi::AmdViDte* dte_table,
                                                                   u32 dte_entries, u16 device_id, void* irt_virt,
                                                                   u64 irt_phys, u32 num_entries, bool use_16b_ga,
                                                                   bool require_x2apic, AmdViIntrRemapTable* out_table,
-                                                                  bool wait_hw_ready = true);
+                                                                  bool wait_hw_ready = true,
+                                                                  bool* irt_quiesced_out = nullptr);
 
 /// Allocate/initialize a per-device `AmdViIntrRemapTable`, program its DTE
 /// (`IV`/`IntTabLen`/`IntTableRootPtr`), issue `INVALIDATE_DEVTAB_ENTRY` +
 /// `INVALIDATE_INTERRUPT_TABLE` + `COMPLETION_WAIT`, and attach it to the
-/// unified facade. Strictly fail-closed when IR is unsupported.
+/// unified facade. Strictly fail-closed when IR is unsupported. Multi-unit:
+/// if any unit fails, the DTE is restored and re-invalidated on every unit
+/// that received a command (including the failing one); the IRT frame is
+/// freed only if all of those succeed, otherwise it is deliberately leaked
+/// (quarantined, logged, counted by `AmdViQuarantinedIrtFrameCount`).
 ::duetos::core::Result<void> AmdViEnableIntrRemapForDevice(u16 device_id, u32 num_entries = kAmdViDefaultIrteEntries,
                                                            bool wait_hw_ready = true);
 
 /// Boot-time AMD-Vi Interrupt Remapping activation (`iommu=intremap` opt-in).
 /// Strictly fail-closed with `ErrorCode::Unsupported` when IR is unsupported.
+/// Programs a per-device IRT for the IOMMU's own DeviceID, then one per MADT
+/// IOAPIC that has an IVRS special-device (type 0x48, variety 1) entry, and
+/// installs AmdViIoapicRteRemapHook as the IOAPIC RTE hook so every routed
+/// pin is translated (mask, program IRTE + invalidate, unmask). HPET timers
+/// raise no interrupts in this kernel (counter only, see arch/x86_64/hpet.h),
+/// so HPET needs no coverage. Coverage of EVERY IOAPIC makes
+/// `AmdViIntrRemapActive()` true; otherwise (IVRS lacks an IOAPIC entry, or
+/// enabling its IRT failed) the result is PARTIAL: `AmdViIntrRemapPartial()`
+/// is true and uncovered IOAPICs keep compatibility delivery.
 ::duetos::core::Result<void> AmdViEnableIntrRemapAtBoot(bool wait_hw_ready = true);
 
-/// True iff live AMD-Vi Interrupt Remapping has been activated.
+/// True iff AMD-Vi Interrupt Remapping covers every interrupt source the
+/// kernel routes (every MADT IOAPIC; HPET raises none).
 bool AmdViIntrRemapActive();
+
+/// True iff at least one per-device AMD-Vi IRT is live but not every
+/// IOAPIC is covered.
+bool AmdViIntrRemapPartial();
+
+/// Number of IRT frames deliberately leaked because a rollback could not
+/// prove the IOMMU had dropped every cached reference to them.
+u32 AmdViQuarantinedIrtFrameCount();
 
 /// Inspect live per-device AMD-Vi Interrupt Remapping tables created by
 /// `AmdViEnableIntrRemapForDevice` / `AmdViEnableIntrRemapAtBoot`.
@@ -428,6 +464,69 @@ AmdViIntrRemapTable* AmdViLiveIntrRemapTableAt(u32 index);
 /// Match an IOAPIC or HPET handle against decoded IVHD SpecialDevice entries.
 [[nodiscard]] bool AmdViMatchSpecialDeviceId(const IvrsSpecialDevice* devices, u32 count,
                                              IvrsSpecialDeviceVariety variety, u8 handle, u16* out_source_devid);
+
+/// Maximum IOAPIC redirection entries tracked per remapped IOAPIC (the IOAPIC
+/// version register's MaxRedirEntry is 8 bits, so at most 256 pins).
+inline constexpr u32 kAmdViIoapicMaxPins = 256u;
+/// Maximum IOAPICs this driver remaps (>= acpi::kMaxIoapics).
+inline constexpr u32 kAmdViMaxRemappedIoapics = 8u;
+
+/// AMD-Vi remapping state for one IOAPIC. The IOMMU identifies the IOAPIC by
+/// the DeviceID of its IVHD special-device entry (type 0x48, variety 1,
+/// handle = IOAPIC ID). The IOAPIC's interrupt message carries
+/// data[10:0] = (RTE delivery mode << 8) | RTE vector, and AMD-Vi uses it as
+/// the IRT index (Linux drivers/iommu/amd/iommu.c fill_msi_msg(): data =
+/// index; QEMU hw/i386/amd_iommu.c amdvi_get_irte(): offset = data & 0x7ff).
+/// This driver programs index = vector with RTE delivery mode Fixed, so the
+/// RTE vector still equals the delivered vector and the LAPIC broadcast EOI
+/// keeps matching it for level-triggered pins; the real delivery type
+/// (fixed / arbitrated), destination mode and destination live in the IRTE.
+/// Plain data; `table` is not owned (it lives in the driver's live-table
+/// array). Mutated only under the driver's IOAPIC-remap lock.
+struct AmdViIoapicRemap
+{
+    bool active = false;
+    u8 ioapic_id = 0u;
+    u16 device_id = 0u;
+    AmdViIntrRemapTable* table = nullptr;
+    u8 pin_vector[kAmdViIoapicMaxPins]{}; // vector (= IRT index) each pin uses; 0 = none
+};
+
+/// Pure translation of one compatibility-format IOAPIC RTE (`compat_rte`, as
+/// IoApicRoute would program it) for a remapped IOAPIC: programs IRTE[vector]
+/// in `st.table` (remap_en, int_type fixed/arbitrated, DM, 8-bit destination,
+/// vector; RqEoi clear as in Linux irte_prepare()) and writes the RTE to
+/// program instead (delivery mode and destination-mode bits cleared so the
+/// index is exactly the vector) to `*out_rte`. Errors, with no state change:
+///   InvalidArgument -- inactive state, pin >= kAmdViIoapicMaxPins, null
+///                      out_rte, or vector < 0x10;
+///   Unsupported     -- delivery mode other than Fixed / LowestPriority (SMI,
+///                      NMI, INIT and ExtINT bypass the IRT; DTE pass bits
+///                      govern them);
+///   Busy            -- the vector's slot is shared with another pin whose
+///                      IRTE differs, or is owned by a non-IOAPIC allocation.
+/// Frees the pin's previous slot when no other pin uses it. Does NOT issue
+/// INVALIDATE_INTERRUPT_TABLE: the caller must, before unmasking the pin.
+::duetos::core::Result<void> AmdViTranslateIoapicRte(AmdViIoapicRemap& st, u32 pin, u64 compat_rte, u64* out_rte);
+
+/// Boot-time IOAPIC coverage: for each `ioapic_ids[i]`, look up its IVRS
+/// special-device DeviceID in `specials`, enable a per-device IRT on it
+/// (AmdViEnableIntrRemapForDevice: DTE IV + IntCtl=remap, invalidated) and
+/// register it for AmdViIoapicRteRemapHook. IOAPICs without an IVRS entry,
+/// or whose IRT cannot be enabled, stay on the compatibility path (DTE IV=0
+/// forwards their interrupts unremapped). Returns the number covered.
+u32 AmdViEnableIoapicRemapWithIds(const u8* ioapic_ids, u32 ioapic_count, const IvrsSpecialDevice* specials,
+                                  u32 special_count, bool wait_hw_ready = true);
+
+/// IOAPIC RTE hook (arch::IoApicRteRemapHook signature). Covered IOAPIC:
+/// AmdViTranslateIoapicRte + INVALIDATE_INTERRUPT_TABLE (+ completion wait)
+/// on every enabled unit; returns false (pin stays masked) on any failure.
+/// Uncovered IOAPIC: passes `compat_rte` through unchanged. Serialised by an
+/// IRQ-safe lock; may be called from any CPU.
+bool AmdViIoapicRteRemapHook(u8 ioapic_id, u32 pin, u64 compat_rte, u64* out_rte);
+
+/// Number of IOAPICs currently covered by AMD-Vi remapping.
+u32 AmdViRemappedIoapicCount();
 
 /// Boot-time self-test. Emits `[amdvi-selftest] PASS`.
 void AmdViSelfTest();

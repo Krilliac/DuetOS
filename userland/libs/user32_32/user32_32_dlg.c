@@ -43,6 +43,10 @@ BOOL __stdcall PostMessageA(HWND h, UINT msg, WPARAM w, LPARAM l);
 int __stdcall GetWindowTextA(HWND h, char* buf, int len);
 int __stdcall GetWindowTextW(HWND h, wchar_t16* buf, int len);
 INT __stdcall GetSystemMetrics(int index);
+HWND __stdcall GetCapture(void);
+BOOL __stdcall ReleaseCapture(void);
+HWND __stdcall GetFocus(void);
+HWND __stdcall SetFocus(HWND h);
 
 /* Button control messages / states (winuser.h). */
 #define BM_GETCHECK 0x00F0
@@ -218,6 +222,7 @@ typedef INT(__stdcall* DLGPROC32)(HWND, UINT, WPARAM, LPARAM);
 #define DLG32_DS_CENTER 0x0800u
 #define DLG32_WM_INITDIALOG 0x0110u
 #define DLG32_WM_CLOSE 0x0010u
+#define DLG32_WM_TIMER 0x0113u
 typedef struct
 {
     const unsigned char* p;
@@ -565,7 +570,14 @@ static HWND dlg32_create(const void* raw, unsigned size, HWND parent, DLGPROC32 
             (void)DestroyWindow(hwnd);
             return 0;
         }
-        if (m.hwnd == hwnd && proc)
+        if (m.message == DLG32_WM_TIMER && m.lParam != 0)
+        {
+            /* A timer armed with a TIMERPROC: the pump put the callback
+             * in lParam, and DispatchMessage calls it in place of the
+             * dialog procedure, as it does in any other message loop. */
+            (void)DispatchMessageA(&m);
+        }
+        else if (m.hwnd == hwnd && proc)
         {
             if (!proc(hwnd, m.message, m.wParam, m.lParam))
                 (void)DefWindowProcA(hwnd, m.message, m.wParam, m.lParam);
@@ -656,21 +668,38 @@ __declspec(dllexport) BOOL __stdcall EndDialog(HWND h, INT r)
  * Enabled state
  * ------------------------------------------------------------------ */
 
-/* GAP: the flag round-trips exactly, and EnableWindow fires the
- * WM_ENABLE the Win32 contract promises, but the compositor does not
- * consult it — a disabled window still receives mouse and keyboard
- * messages. Dialog code that greys a control and later re-reads its
- * own state works; code that relies on the input block does not.
- * Closing this needs an enabled bit in the kernel's window record and
- * a check in the input router. */
+/* The enabled state is the window's WS_DISABLED style bit
+ * (user32_record_enabled / _set_enabled), and it is enforced: the pump
+ * never hands mouse or keyboard input to a disabled window (see
+ * user32_input_route in user32_32_util.c -- mouse input goes to the
+ * first enabled ancestor instead, keyboard input is dropped). That
+ * covers every message loop in the process, including the modal
+ * dialog loop above, because both sit on GetMessage / PeekMessage.
+ *
+ * Disabling follows the Win32 sequence: WM_CANCELMODE first so the
+ * window can abandon a drag or menu, then the state change, then
+ * WM_ENABLE. A window being disabled gives up the mouse capture and
+ * the keyboard focus, since it can no longer receive either. A call
+ * that does not change the state sends nothing. */
+#define DLG32_WM_ENABLE 0x000A
+#define DLG32_WM_CANCELMODE 0x001F
+
 __declspec(dllexport) BOOL __stdcall EnableWindow(HWND h, BOOL enable)
 {
     const int was = user32_record_enabled(h);
-    user32_record_set_enabled(h, enable ? 1 : 0);
-    if (was != (enable ? 1 : 0))
+    const int now = enable ? 1 : 0;
+    if (was != now)
     {
-        /* WM_ENABLE = 0x000A, wParam = new enabled state. */
-        (void)SendMessageA(h, 0x000A, (WPARAM)(enable ? 1u : 0u), 0);
+        if (!now)
+        {
+            (void)SendMessageA(h, DLG32_WM_CANCELMODE, 0, 0);
+            if (GetCapture() == h)
+                (void)ReleaseCapture();
+        }
+        user32_record_set_enabled(h, now);
+        if (!now && GetFocus() == h)
+            (void)SetFocus((HWND)0);
+        (void)SendMessageA(h, DLG32_WM_ENABLE, (WPARAM)(unsigned)now, 0);
     }
     /* Win32 returns non-zero iff the window was PREVIOUSLY disabled. */
     return was ? 0 : 1;
@@ -705,82 +734,78 @@ __declspec(dllexport) BOOL __stdcall PostThreadMessageW(DWORD tid, UINT msg, WPA
  * System parameters
  * ------------------------------------------------------------------ */
 
-#define SPI_GETWORKAREA 0x0030
 #define SM_CXSCREEN 0
 #define SM_CYSCREEN 1
 
-/* SPI_GETWORKAREA is answerable: the compositor has no reserved
- * taskbar strip, so the work area IS the screen, and both extents
- * come from the same SYS_WIN_GET_METRIC the caller could have asked
- * GetSystemMetrics for.
+/* The action set, the structure layouts (NONCLIENTMETRICS, ICONMETRICS,
+ * LOGFONT, ...) and the preference model are shared with the PE32+
+ * DLL: ../user32/user32_spi_core.h. The per-process store and its
+ * registry persistence (HKCU\Control Panel\Desktop) are in
+ * ../user32/user32_spi_store.h. Fonts are described, not realized: the
+ * LOGFONTs name the UI face and size the desktop is configured for.
  *
- * GAP: every other SPI_* action reports failure. The ones callers ask
- * for most (SPI_GETNONCLIENTMETRICS, SPI_GETICONTITLELOGFONT) want
- * LOGFONT data, which needs a font pipeline that does not exist; the
- * rest describe desktop preferences DuetOS does not model. Reporting
- * failure lets a caller fall back to its own defaults, which is
- * strictly better than handing it a zeroed LOGFONT it would then try
- * to render with. */
+ * The work area is the whole screen: the compositor does not report a
+ * reserved strip to user mode. */
+#include "../user32/user32_spi_store.h"
+
+/* The six-argument syscall itself lives in user32_32_misc.c
+ * (user32_32_registry_call): it needs EBP, which this file's hosted
+ * unit test -- built without frame-pointer omission -- cannot spare. */
+static int user32_spi_reg(unsigned op, user32_spi_word a1, user32_spi_word a2, user32_spi_word a3, user32_spi_word a4,
+                          user32_spi_word a5)
+{
+    return user32_32_registry_call(op, (unsigned)a1, (unsigned)a2, (unsigned)a3, (unsigned)a4, (unsigned)a5);
+}
+
+static void user32_spi_env(User32SpiEnv* env)
+{
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0)
+        w = 1024;
+    if (h <= 0)
+        h = 768;
+    env->screen_w = w;
+    env->screen_h = h;
+    env->work_left = 0;
+    env->work_top = 0;
+    env->work_right = w;
+    env->work_bottom = h;
+    env->ptr_size = (unsigned)sizeof(void*);
+}
+
 __declspec(dllexport) BOOL __stdcall SystemParametersInfoA(UINT action, UINT param, void* data, UINT winini)
 {
-    (void)param;
-    (void)winini;
-    if (action == SPI_GETWORKAREA)
-    {
-        if (!data)
-            return 0;
-        struct user32_rect* r = (struct user32_rect*)data;
-        r->left = 0;
-        r->top = 0;
-        r->right = GetSystemMetrics(SM_CXSCREEN);
-        r->bottom = GetSystemMetrics(SM_CYSCREEN);
-        return 1;
-    }
-    return 0;
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, action, param, data, 0, winini) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall SystemParametersInfoW(UINT action, UINT param, void* data, UINT winini)
 {
-    return SystemParametersInfoA(action, param, data, winini);
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, action, param, data, 1, winini) ? 1 : 0;
+}
+
+__declspec(dllexport) UINT __stdcall GetDoubleClickTime(void)
+{
+    return (UINT)user32_spi_store_double_click_time();
+}
+
+__declspec(dllexport) BOOL __stdcall SetDoubleClickTime(UINT ms)
+{
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, 0x0020u /* SPI_SETDOUBLECLICKTIME */, ms, (void*)0, 0, 0u) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------
- * Icon / cursor lifetime + monitors
+ * Monitors
+ *
+ * (DestroyIcon / DestroyCursor live in user32_32_misc.c, next to the
+ * loaders and the LR_SHARED cache they have to consult.)
  * ------------------------------------------------------------------ */
-
-/* DestroyIcon frees real kernel GDI bitmap handles allocated by LoadIcon
- * (kGdiTagBitmap = 0x02000000). Shared/system icon sentinels (<= 0xFFFF)
- * own no kernel object and succeed as a documented no-op. */
-__declspec(dllexport) BOOL __stdcall DestroyIcon(HICON icon)
-{
-    const unsigned v = (unsigned)(unsigned long)icon;
-    if (v == 0u)
-        return 0;
-    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
-    if (v <= 0xFFFFu)
-        return 1;
-    return 0;
-}
-
-/* DestroyCursor frees GDI bitmap handles (kGdiTagBitmap = 0x02000000),
- * treats shared/system cursor sentinels (32512..0xFFFF) as Win32 no-ops,
- * and unregisters custom cursor slots (256..32511) via
- * SYS_GDI_CREATE_CURSOR_RGBA destroy mode (0, 0, custom_id). */
-#define SYS_GDI_CREATE_CURSOR_RGBA 224
-__declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
-{
-    const unsigned v = (unsigned)(unsigned long)cursor;
-    if (v == 0u)
-        return 0;
-    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
-    if (v >= 32512u && v <= 0xFFFFu)
-        return 1;
-    if (v >= 256u && v < 32512u)
-        return duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, 0u, 0u, v) ? 1 : 0;
-    return 0;
-}
 
 /* Virtual-screen / multi-monitor descriptor table.
  * Primary monitor handle 0x9001 matches the PE32+ sibling; additional displays

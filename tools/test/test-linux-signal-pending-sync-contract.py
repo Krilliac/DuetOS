@@ -66,9 +66,24 @@ class LinuxSignalPendingSyncContract(unittest.TestCase):
         self.assertLess(restore.index("__atomic_fetch_or"), restore.index("WakeLinuxSignalReaders"))
 
     def test_external_and_timer_producers_use_one_publication_path(self) -> None:
+        # kill()/tgkill()/sigqueue() and timers all queue through
+        # LinuxSignalDeliverInfo -> ProcessLinuxSignalSend, whose process-wide
+        # publication is the single atomic RaisePending path.
         deliver = function_body(self.signal_cpp, r"i64\s+LinuxSignalDeliver")
-        self.assertIn("ProcessLinuxSignalRaisePending(target, signum)", deliver)
+        self.assertIn("LinuxSignalDeliverInfo(target, info, 0, true)", deliver)
         self.assertNotIn("linux_pending_signals", deliver)
+        deliver_info = function_body(self.signal_cpp, r"i64\s+LinuxSignalDeliverInfo")
+        self.assertIn("ProcessLinuxSignalSend(target, info, target_tid, override_rlimit", deliver_info)
+        self.assertNotIn("linux_pending_signals", deliver_info)
+        send = function_body(self.process_cpp, r"i64\s+ProcessLinuxSignalSend")
+        # Publication is atomic with admission (K3): the process bit is ORed
+        # while the leaf linux_sigqueue_lock is held, and the wake runs after.
+        lock_at = send.index("SpinLockGuard guard(target->linux_sigqueue_lock)")
+        publish_at = send.index("__atomic_fetch_or(&target->linux_pending_signals, bit")
+        notify_at = send.index("ProcessLinuxSignalNotifyWaiters(target)")
+        self.assertLess(lock_at, publish_at)
+        self.assertLess(publish_at, notify_at)
+        self.assertNotIn("ProcessLinuxSignalRaisePending(target", send)
         alarm = function_body(self.timer_cpp, r"void\s+LinuxAlarmCheckAndRaise")
         self.assertGreaterEqual(alarm.count("ProcessLinuxSignalRaisePending"), 2)
         self.assertNotIn("linux_pending_signals", alarm)
@@ -79,15 +94,23 @@ class LinuxSignalPendingSyncContract(unittest.TestCase):
         self.assertIn("ProcessLinuxSignalPendingSnapshot", pick)
         self.assertIn("ProcessLinuxSignalBit(sig)", pick)
         self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", dispatch)
-        self.assertGreaterEqual(dispatch.count("ProcessLinuxSignalRestorePending"), 3)
+        # Rollbacks re-publish the exact claimed instance (bit + queued info).
+        self.assertGreaterEqual(dispatch.count("UnclaimSignal(p, claimed)"), 3)
+        self.assertIn("ProcessLinuxSignalRestorePending", dispatch)
+        unclaim = function_body(self.process_cpp, r"void\s+ProcessLinuxSignalUnclaim")
+        # Rollback republishes the exact bit under the leaf lock and never
+        # evicts another instance's queued siginfo (K4).
+        self.assertIn("__atomic_fetch_or(&process->linux_pending_signals, bit", unclaim)
+        self.assertIn("LinuxSigQueuePushFront(&process->linux_sigqueue, entry)", unclaim)
+        self.assertIn("ProcessLinuxSignalNotifyWaiters(process)", unclaim)
         self.assertNotIn("linux_pending_signals", dispatch)
 
     def test_signalfd_is_exact_claimant_and_copy_failure_is_non_consuming(self) -> None:
         read_body = function_body(self.async_cpp, r"i64\s+SignalfdRead")
         self.assertIn("ProcessLinuxSignalClaimPending(p, sig)", read_body)
-        self.assertIn("claimed_mask |= bit", read_body)
-        self.assertIn("ProcessLinuxSignalRestorePending(p, claimed_mask)", read_body)
-        self.assertLess(read_body.index("CopyToUser"), read_body.index("ProcessLinuxSignalRestorePending"))
+        self.assertIn("ProcessLinuxSignalTakeInfo(p, sig", read_body)
+        self.assertIn("ProcessLinuxSignalUnclaim(p, c.thread_tid, c.sig", read_body)
+        self.assertLess(read_body.index("CopyToUser"), read_body.index("ProcessLinuxSignalUnclaim"))
         self.assertNotIn("p->linux_pending_signals", read_body)
 
     def test_epoll_readiness_is_an_atomic_snapshot_not_async_lock_ownership(self) -> None:

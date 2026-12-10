@@ -371,6 +371,24 @@ bool TlsParseServerHelloDone(const u8* body, u32 len)
     return duetos_tls_parse_server_hello_done(body, len);
 }
 
+bool TlsParseCertificateStatus(const u8* body, u32 len, const u8** out_ocsp_der, u32* out_ocsp_len)
+{
+    if (out_ocsp_der == nullptr || out_ocsp_len == nullptr)
+        return false;
+    *out_ocsp_der = nullptr;
+    *out_ocsp_len = 0;
+    // struct { CertificateStatusType status_type = ocsp(1);
+    //          opaque OCSPResponse<1..2^24-1>; } - exactly filling the body.
+    if (body == nullptr || len < 1 + 3 + 1 || body[0] != 1)
+        return false;
+    const u32 ocsp_len = (static_cast<u32>(body[1]) << 16) | (static_cast<u32>(body[2]) << 8) | body[3];
+    if (ocsp_len == 0 || ocsp_len != len - 4)
+        return false;
+    *out_ocsp_der = body + 4;
+    *out_ocsp_len = ocsp_len;
+    return true;
+}
+
 u32 TlsBuildClientKeyExchangeEcdheBody(const u8 client_x25519_pub[kX25519KeyBytes], u8* dst, u32 cap)
 {
     if (client_x25519_pub == nullptr || dst == nullptr || cap < 1u + kX25519KeyBytes)
@@ -496,6 +514,11 @@ void ConnectionReset(Connection* c, const u8 client_random[kClientRandomBytes], 
     c->server_flight_done = false;
     c->hs_reasm_len = 0;
     c->server_flight_consumed = 0;
+    c->status_request_offered = false;
+    c->server_status_request_acked = false;
+    c->cert_status_seen = false;
+    c->ocsp_staple_cb = nullptr;
+    c->ocsp_staple_ctx = nullptr;
     c->err = nullptr;
     // Capture the hostname for later cert-CN verification. Empty
     // hostname disables the check (some callers — internal tests,
@@ -872,6 +895,61 @@ bool VerifyServerKeyExchangeSignature(const Connection* c, const u8* ske_body, u
     return false;
 }
 
+// Result of scanning a TLS 1.2 ServerHello for the RFC 6066 status_request
+// echo.
+enum class StatusRequestEcho : u8
+{
+    Absent,
+    Present,   // extension 0x0005 with empty extension_data
+    Malformed, // extension block does not frame, duplicate 0x0005, or non-empty data
+};
+
+// Bounded walk of a TLS 1.2 ServerHello body (already accepted by
+// TlsParseServerHello) looking for status_request. Every length is checked
+// against the body; the body is attacker-controlled.
+StatusRequestEcho ServerHelloStatusRequestEcho(const u8* body, u32 len)
+{
+    // version(2) + random(32) + session_id<0..32> + cipher(2) + compression(1)
+    u32 off = 2 + kServerRandomBytes;
+    if (body == nullptr || off >= len)
+        return StatusRequestEcho::Malformed;
+    const u32 sid_len = body[off];
+    off += 1;
+    if (sid_len > 32 || sid_len > len - off)
+        return StatusRequestEcho::Malformed;
+    off += sid_len;
+    if (len - off < 3)
+        return StatusRequestEcho::Malformed;
+    off += 3;
+    if (off == len)
+        return StatusRequestEcho::Absent; // no extensions block
+    if (len - off < 2)
+        return StatusRequestEcho::Malformed;
+    const u32 ext_total = (static_cast<u32>(body[off]) << 8) | body[off + 1];
+    off += 2;
+    if (ext_total != len - off)
+        return StatusRequestEcho::Malformed;
+    StatusRequestEcho result = StatusRequestEcho::Absent;
+    while (off < len)
+    {
+        if (len - off < 4)
+            return StatusRequestEcho::Malformed;
+        const u32 type = (static_cast<u32>(body[off]) << 8) | body[off + 1];
+        const u32 elen = (static_cast<u32>(body[off + 2]) << 8) | body[off + 3];
+        off += 4;
+        if (elen > len - off)
+            return StatusRequestEcho::Malformed;
+        if (type == 0x0005)
+        {
+            if (result == StatusRequestEcho::Present || elen != 0)
+                return StatusRequestEcho::Malformed;
+            result = StatusRequestEcho::Present;
+        }
+        off += elen;
+    }
+    return result;
+}
+
 // Dispatch a single, fully-reassembled server handshake message
 // (ServerHello / Certificate / ServerKeyExchange / ServerHelloDone). The
 // bytes have already been mixed into the transcript by the caller; this only
@@ -898,6 +976,16 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         {
             ConnectionFail(c, "TLS 1.3 downgrade sentinel in ServerHello");
             return false;
+        }
+        if (c->status_request_offered)
+        {
+            const StatusRequestEcho echo = ServerHelloStatusRequestEcho(hv.body, hv.length);
+            if (echo == StatusRequestEcho::Malformed)
+            {
+                ConnectionFail(c, "ServerHello status_request extension malformed");
+                return false;
+            }
+            c->server_status_request_acked = (echo == StatusRequestEcho::Present);
         }
         c->negotiated_cipher = cipher;
         c->server_hello_seen = true;
@@ -967,6 +1055,36 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         }
         c->server_rsa = parsed.subject_rsa;
         c->server_cert_seen = true;
+        return true;
+    }
+    case kHandshakeCertificateStatus:
+    {
+        // RFC 6066 sec. 8: only after we offered status_request and the server
+        // echoed it; once; strictly between Certificate and
+        // ServerKeyExchange / ServerHelloDone.
+        if (!c->status_request_offered || !c->server_status_request_acked)
+        {
+            ConnectionFail(c, "unsolicited CertificateStatus");
+            return false;
+        }
+        if (!c->server_cert_seen || c->cert_status_seen || c->server_key_exchange_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "duplicate or out-of-order CertificateStatus");
+            return false;
+        }
+        const u8* ocsp_der = nullptr;
+        u32 ocsp_len = 0;
+        if (!TlsParseCertificateStatus(hv.body, hv.length, &ocsp_der, &ocsp_len))
+        {
+            ConnectionFail(c, "CertificateStatus parse failed");
+            return false;
+        }
+        if (c->ocsp_staple_cb != nullptr && !c->ocsp_staple_cb(ocsp_der, ocsp_len, c->ocsp_staple_ctx))
+        {
+            ConnectionFail(c, "stapled OCSP response rejected");
+            return false;
+        }
+        c->cert_status_seen = true;
         return true;
     }
     case kHandshakeServerKeyExchange:

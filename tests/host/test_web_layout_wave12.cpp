@@ -741,6 +741,10 @@ void TestBlockInInlineAndPerEdgeBorders()
             Check(midBg != nullptr && borders[0]->rect.y + borders[0]->rect.h == midBg->rect.y &&
                       midBg->rect.y + midBg->rect.h == borders[1]->rect.y,
                   "bii.vertical-stack-exact");
+            // The background splits the same way: one fill per fragment, the
+            // leading one above the block-level child and the trailing one below.
+            Check(midBg != nullptr && fills[0]->rect.y < midBg->rect.y && fills[1]->rect.y >= midBg->rect.y + midBg->rect.h,
+                  "bii.fill-fragments-straddle-block");
         }
     }
 

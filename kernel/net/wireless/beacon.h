@@ -82,6 +82,19 @@ struct BeaconParsed
     u32 rsn_akm_suites[kBeaconMaxAkmSuites];
     u8 rsn_akm_count;
     u16 rsn_capabilities;
+    // The RSN element exactly as advertised (ID + length + body), recorded
+    // together with the fields above. The 4-way handshake requires message 3
+    // to repeat it byte for byte, which is what detects a forged-beacon
+    // downgrade. `rsn_ie_raw_overflow` is set (and the copy left empty) when
+    // the element exceeds kRsnIeCaptureMaxBytes; MLME refuses such a BSS.
+    u8 rsn_ie_raw[kRsnIeCaptureMaxBytes];
+    u8 rsn_ie_raw_len;
+    bool rsn_ie_raw_overflow;
+    // RSN Extension element (ID 244), same rules as the RSN element copy.
+    bool rsnxe_present;
+    u8 rsnxe_raw[kRsnxeCaptureMaxBytes];
+    u8 rsnxe_raw_len;
+    bool rsnxe_raw_overflow;
 
     // WPA-1 (vendor IE 00:50:F2 type 1).
     bool wpa1_present;
@@ -100,6 +113,35 @@ struct BeaconParsed
     // rather than incomplete WPA2.
     u8 rsn_truncated_ies;
 };
+
+/// Copy one element (`id`, `len`, `payload`) into `dst` as ID + length + body.
+/// Returns false and sets `*dst_len = 0` when it does not fit in `cap`.
+/// Shared by BeaconParse and the host-test parser stubs.
+inline bool BeaconCaptureRawElement(u8 id, const u8* payload, u8 len, u8* dst, u32 cap, u8* dst_len)
+{
+    *dst_len = 0;
+    if (2u + static_cast<u32>(len) > cap || (payload == nullptr && len != 0u))
+        return false;
+    dst[0] = id;
+    dst[1] = len;
+    for (u32 i = 0; i < len; ++i)
+        dst[2u + i] = payload[i];
+    *dst_len = static_cast<u8>(2u + static_cast<u32>(len));
+    return true;
+}
+
+/// True if the parsed RSN element lists AKM suite 00-0F-AC:`type`.
+inline bool BeaconOffersAkm(const BeaconParsed& b, u8 type)
+{
+    if (!b.rsn_present)
+        return false;
+    const u32 want = (static_cast<u32>(kRsnOui[0]) << 24) | (static_cast<u32>(kRsnOui[1]) << 16) |
+                     (static_cast<u32>(kRsnOui[2]) << 8) | static_cast<u32>(type);
+    for (u32 i = 0; i < b.rsn_akm_count && i < kBeaconMaxAkmSuites; ++i)
+        if (b.rsn_akm_suites[i] == want)
+            return true;
+    return false;
+}
 
 ::duetos::core::Result<void> BeaconParse(const u8* frame, u32 frame_size, BeaconParsed* parsed);
 

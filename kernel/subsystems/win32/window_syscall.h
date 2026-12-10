@@ -67,6 +67,8 @@ void DoGdiFillRectUser(arch::TrapFrame* frame);
 void DoGdiDrawText(arch::TrapFrame* frame);
 void DoGdiTextOutW(arch::TrapFrame* frame);
 void DoGdiDrawTextW(arch::TrapFrame* frame);
+/// SYS_GDI_EXT: extended window-DC drawing (wire format: gdi_ext_abi.h).
+void DoGdiExt(arch::TrapFrame* frame);
 void DoWinBeginPaint(arch::TrapFrame* frame);
 void DoWinEndPaint(arch::TrapFrame* frame);
 

@@ -5,6 +5,7 @@
 #include "apps/settings.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/power/backlight.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
@@ -64,6 +65,14 @@ constexpr u64 kPayloadCap = 2048;
 
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+
+// `display.brightness` as read from SESSION.CFG this boot (0..100), or
+// kNoSavedBrightness. BacklightPersistGet only reports a level once one was
+// actually APPLIED, so on a boot with no backlight device (or before the
+// deferred restore lands) the save path re-emits the loaded value instead of
+// dropping the key. Touched only under g_session_mutex (load + save).
+constexpr u16 kNoSavedBrightness = 0xFFFF;
+constinit u16 g_loaded_brightness = kNoSavedBrightness;
 
 constinit sched::Mutex g_session_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
@@ -350,6 +359,25 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     AppendU32(dst, &pos, cap, subsystems::audio::AudioIsMuted() ? 1u : 0u);
     Append(dst, &pos, cap, "\n");
 
+    // Panel backlight level (0..100): the last level the user or a restore
+    // applied; falls back to the value loaded this boot when nothing was
+    // applied yet, and is omitted when neither exists.
+    {
+        u8 pct = 0;
+        bool have = drivers::power::BacklightPersistGet(&pct);
+        if (!have && g_loaded_brightness != kNoSavedBrightness)
+        {
+            pct = static_cast<u8>(g_loaded_brightness);
+            have = true;
+        }
+        if (have)
+        {
+            Append(dst, &pos, cap, "display.brightness=");
+            AppendU32(dst, &pos, cap, pct);
+            Append(dst, &pos, cap, "\n");
+        }
+    }
+
     // Timezone offset in minutes (signed; range -720..+840).
     Append(dst, &pos, cap, "tz.minutes=");
     AppendI32(dst, &pos, cap, time::TimezoneOffsetMinutes());
@@ -473,6 +501,18 @@ bool ApplyOne(const char* key, const char* val)
         if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num <= 100u)
         {
             subsystems::audio::AudioSetMasterVolume(static_cast<u8>(num));
+        }
+        return true;
+    }
+    if (StrEqual(key, "display.brightness"))
+    {
+        u32 num = 0;
+        if (ParseU32(val, static_cast<u32>(StrLen(val)), &num) && num <= 100u)
+        {
+            g_loaded_brightness = static_cast<u16>(num);
+            // Applied now if a backlight is already probed, else at the next
+            // successful probe (floored at kBacklightRestoreFloorPct).
+            drivers::power::BacklightPersistLoad(static_cast<u8>(num));
         }
         return true;
     }

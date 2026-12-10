@@ -218,6 +218,7 @@
 #include "fs/installer.h"
 #include "fs/io_uring.h"
 #include "fs/ntfs.h"
+#include "fs/page_cache_identity.h"
 #include "fs/quota.h"
 #include "fs/quota_bridge.h"
 #include "fs/updater.h"
@@ -2936,6 +2937,8 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    // POSIX open-file semantics for rename / unlink (fat32.h tracking).
+    duetos::fs::RegisterFat32IdentityProbes();
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32OwnershipSelfTest());
     // fs/fat32 fault domain self-registers via

@@ -32,17 +32,40 @@ constinit VtdIommuInfo g_iommus[kMaxIommus]{};
 constinit u32 g_iommu_count = 0;
 constinit bool g_initialized = false;
 
+// Per-unit invalidation-queue state. Owned by vtd.cpp; the frames are
+// allocated once by VtdEnableIntrRemapAll and never freed (the hardware may
+// hold IQA pointing at them). `live` is true while QI is enabled on THIS ring,
+// which is the condition under which every context-cache / IOTLB / IEC
+// invalidation for the unit must be queued instead of register-based.
+// Mutated only under g_vtd_unit_locks[unit].
 struct VtdQiRingState
 {
     u64 iq_phys = 0;
     VtdQiDescriptor* iq_virt = nullptr;
     u64 status_phys = 0;
     volatile u32* status_virt = nullptr;
+    bool live = false;
+    u32 wait_seq = 0; // last wait-descriptor status cookie handed out
 };
 
 constinit VtdIntrRemapTable g_live_vtd_ir_table{};
 constinit VtdQiRingState g_vtd_qi_rings[kMaxIommus]{};
 constinit bool g_vtd_ir_active = false;
+
+// Per-unit lock serialising every invalidation submission (QI ring tail,
+// CCMD / IOTLB registers) and the GCMD sequences of interrupt-remapping
+// enable / rollback for that unit. Kernel: IRQ-disabling ticket spinlock;
+// the critical sections are bounded MMIO polls only (no allocation, no
+// blocking). Never held together with another unit's lock.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_vtd_unit_locks[kMaxIommus];
+using VtdUnitLockGuard = std::lock_guard<std::mutex>;
+#else
+constinit sync::SpinLock g_vtd_unit_locks[kMaxIommus]{};
+using VtdUnitLockGuard = sync::SpinLockGuard;
+#endif
+
+constexpr u32 kQiWaitIters = 100000u;
 
 #if defined(DUETOS_HOST_TEST)
 constexpr u64 kHostVtdIrtFakePhys = 0x0000000024000000ULL;
@@ -50,6 +73,7 @@ constexpr u64 kHostVtdQiBaseFakePhys = 0x0000000024100000ULL;
 alignas(4096) VtdIrte g_host_vtd_irt_storage[kVtdDefaultIrteEntries]{};
 alignas(4096) VtdQiDescriptor g_host_vtd_qi_storage[kMaxIommus][kVtdQiRingEntries]{};
 alignas(64) u32 g_host_vtd_qi_status[kMaxIommus]{};
+VtdHostMmioWriteHook g_host_mmio_write_hook = nullptr;
 #endif
 
 // Fault-IRQ telemetry (updated lock-free from VtdHandleFaultIrq).
@@ -133,11 +157,19 @@ inline u64 ReadReg64(void* base, u32 offset)
 inline void WriteReg32(void* base, u32 offset, u32 value)
 {
     *reinterpret_cast<volatile u32*>(reinterpret_cast<u8*>(base) + offset) = value;
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_mmio_write_hook != nullptr)
+        g_host_mmio_write_hook(base, offset, value, 4u);
+#endif
 }
 
 inline void WriteReg64(void* base, u32 offset, u64 value)
 {
     *reinterpret_cast<volatile u64*>(reinterpret_cast<u8*>(base) + offset) = value;
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_mmio_write_hook != nullptr)
+        g_host_mmio_write_hook(base, offset, value, 8u);
+#endif
 }
 
 inline void MemoryFence()
@@ -290,13 +322,19 @@ void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
 }
 #endif
 
+u32 FindUnitIndex(const VtdIommuInfo& info);
+void TryServiceQueueErrors(u32 unit);
+
 // Read FSTS + the fault-record buffer, log + clear any pending DMA
 // fault. Translation already confined the bad DMA; this reports it.
+// Queue-error bits (IQE/ICE/ITE) go through the unit-locked QI recovery.
 void LogAndClearFaults(const VtdIommuInfo& info, bool report_clean)
 {
     VtdFaultRecord last{};
     bool overflow = false;
     const u32 drained = VtdDrainFaultsOnMmio(info, &last, &overflow, /*log_serial=*/true);
+    if (const u32 unit = FindUnitIndex(info); unit < kMaxIommus)
+        TryServiceQueueErrors(unit);
     if (drained > 0)
     {
         AtomicAddU64(&g_faults_drained_total, drained);
@@ -314,6 +352,302 @@ void LogAndClearFaults(const VtdIommuInfo& info, bool report_clean)
 #else
     (void)report_clean;
 #endif
+}
+
+// Index of `info` inside g_iommus (by identity or by MMIO window), or
+// kMaxIommus when it is not a registered unit (e.g. a self-test window).
+u32 FindUnitIndex(const VtdIommuInfo& info)
+{
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (&g_iommus[i] == &info || (info.register_mmio != nullptr && g_iommus[i].register_mmio == info.register_mmio))
+            return i;
+    }
+    return kMaxIommus;
+}
+
+inline u32 QiTailBytes(void* mmio)
+{
+    return static_cast<u32>(ReadReg64(mmio, kVtdRegIqt) & kVtdIqPtrMask) & (kVtdQiRingBytes - 1u);
+}
+
+inline u32 QiHeadBytes(void* mmio)
+{
+    return static_cast<u32>(ReadReg64(mmio, kVtdRegIqh) & kVtdIqPtrMask) & (kVtdQiRingBytes - 1u);
+}
+
+// Free bytes in the ring; one 16-byte slot always stays empty so that
+// head == tail unambiguously means "empty". Unsigned wrap is intended.
+inline u32 QiFreeBytes(u32 head, u32 tail)
+{
+    return (head - tail - 16u) & (kVtdQiRingBytes - 1u);
+}
+
+// Next non-zero wait-descriptor status cookie for `ring`. Never returns 0
+// (the "cleared" value) or kVtdQiWaitMagic (used by the activation path),
+// so a late status write from an earlier, timed-out wait descriptor can
+// never satisfy a newer wait.
+u32 NextWaitCookie(VtdQiRingState& ring)
+{
+    u32 seq = ring.wait_seq + 1u;
+    if (seq == 0u)
+        seq = 1u;
+    if (seq == kVtdQiWaitMagic)
+        ++seq;
+    ring.wait_seq = seq;
+    return seq;
+}
+
+// FSTS.IQE recovery (caller holds the unit lock, ring is live). VT-d rev 4.1
+// Sec. 6.5.2.10: on IQE the head register "references the descriptor
+// associated with the queue error", no descriptor is fetched until IQE is
+// cleared, and software must correct the error first. Which correction is
+// possible depends on IQERCD.IQEI (Sec. 11.4.9.9):
+//   0 (no info), 3 (invalid type), 4 (reserved field): the descriptor at IQH
+//     is the culprit. Replace it with a no-op Invalidation Wait (SW=0, IF=0,
+//     FN=1: Linux qi_drain_remaining_descs() uses the same nop_desc,
+//     drivers/iommu/intel/dmar.c) and RW1C IQE so hardware resumes. Unlike
+//     Linux, the later descriptors of the submission are left in place: they
+//     are valid invalidations and running them can only drop more stale
+//     translations.
+//   2 (fetch error): the descriptor memory could not be read; its contents
+//     are not known to be bad, so RW1C IQE to retry the fetch unchanged.
+//   1, 5, 6, 7: tail / IQA / RTADDR programming errors that no descriptor
+//     rewrite can fix. Leave IQE set: the queue stays halted and every later
+//     submission fails (IoError) instead of silently dropping a valid
+//     descriptor.
+void RecoverIqeLocked(u32 unit)
+{
+    using namespace vtd;
+    VtdQiRingState& ring = g_vtd_qi_rings[unit];
+    void* mmio = g_iommus[unit].register_mmio;
+    const u64 iqei = ReadReg64(mmio, kVtdRegIqercd) & kVtdIqercdIqeiMask;
+    if (iqei == kVtdIqeiNotAvailable || iqei == kVtdIqeiInvalidType || iqei == kVtdIqeiReservedField)
+    {
+        const u32 head = QiHeadBytes(mmio);
+        ring.iq_virt[head / 16u] = VtdMakeQiWaitDesc(0ULL, 0u, /*status_write=*/false,
+                                                     /*interrupt_flag=*/false, /*fence=*/true);
+        MemoryFence();
+        WriteReg32(mmio, kRegFsts, kFstsIqe);
+    }
+    else if (iqei == kVtdIqeiFetchError)
+    {
+        WriteReg32(mmio, kRegFsts, kFstsIqe);
+    }
+}
+
+// Queue-error check for a live ring (caller holds the unit lock). Mirrors
+// Linux qi_check_fault() (drivers/iommu/intel/dmar.c) against VT-d rev 4.1
+// Sec. 6.5.2.10:
+//   IQE -> RecoverIqeLocked; the pending submission failed: IoError.
+//   ITE -> hardware aborted every pending wait descriptor and stopped
+//          fetching; RW1C ITE so it resumes at IQH. Our wait will never
+//          write its cookie: Timeout. (This driver never queues Device-TLB
+//          invalidations, the only ITE source, so this is defensive.)
+//   ICE -> RW1C; hardware keeps processing the queue as normal: Ok.
+// Returns Ok when no queue-halting error is pending. One FSTS read.
+::duetos::core::ErrorCode QiCheckErrorsLocked(u32 unit)
+{
+    using namespace vtd;
+    void* mmio = g_iommus[unit].register_mmio;
+    const u32 qerr = ReadReg32(mmio, kRegFsts) & kFstsQueueErrMask;
+    if (qerr == 0u)
+        return ::duetos::core::ErrorCode::Ok;
+    if ((qerr & kFstsIqe) != 0u)
+    {
+        RecoverIqeLocked(unit);
+        return ::duetos::core::ErrorCode::IoError;
+    }
+    if ((qerr & kFstsIte) != 0u)
+    {
+        WriteReg32(mmio, kRegFsts, kFstsIte | (qerr & kFstsIce));
+        return ::duetos::core::ErrorCode::Timeout;
+    }
+    WriteReg32(mmio, kRegFsts, kFstsIce);
+    return ::duetos::core::ErrorCode::Ok;
+}
+
+// Queue-error bits seen outside a submission (fault IRQ, fault logging, IRQ
+// arming). Caller holds the unit lock. Our live ring gets the full recovery;
+// with QI disabled nothing is fetching, so stale bits are simply RW1C'd; a
+// foreign ring (QIES=1, not ours) is left alone -- clearing IQE without
+// fixing its descriptor would only re-fault on the same entry.
+void ServiceQueueErrorsLocked(u32 unit)
+{
+    using namespace vtd;
+    void* mmio = g_iommus[unit].register_mmio;
+    if (mmio == nullptr)
+        return;
+    const u32 qerr = ReadReg32(mmio, kRegFsts) & kFstsQueueErrMask;
+    if (qerr == 0u)
+        return;
+    if (g_vtd_qi_rings[unit].live && g_vtd_qi_rings[unit].iq_virt != nullptr)
+    {
+        (void)QiCheckErrorsLocked(unit);
+        return;
+    }
+    if ((ReadReg32(mmio, kRegGsts) & kGstsQies) == 0u)
+        WriteReg32(mmio, kRegFsts, qerr);
+}
+
+// Non-blocking variant for the fault IRQ: an IRQ must not spin behind a QI
+// poll, and a lock holder is either polling FSTS itself (and will recover)
+// or about to. Kernel: SpinLockTryGuard; host: std::unique_lock try_to_lock.
+void TryServiceQueueErrors(u32 unit)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::unique_lock<std::mutex> guard(g_vtd_unit_locks[unit], std::try_to_lock);
+    if (!guard.owns_lock())
+        return;
+#else
+    sync::SpinLockTryGuard guard(g_vtd_unit_locks[unit]);
+    if (!guard.held())
+        return;
+#endif
+    ServiceQueueErrorsLocked(unit);
+}
+
+// Queue `descs[0..count)` plus a trailing Invalidation Wait descriptor
+// (status write + fence) on unit `unit`'s ring and ring IQT. With
+// `wait_hw_ready`, waits (bounded) for ring space and then for the wait
+// descriptor's status cookie. Caller holds g_vtd_unit_locks[unit] and has
+// checked ring.live. Hot path: no allocation; at most two bounded MMIO poll
+// loops; descriptors are written to WB memory and published by one fence +
+// one IQT store.
+::duetos::core::Result<void> QiSubmitLocked(u32 unit, const VtdQiDescriptor* descs, u32 count, bool wait_hw_ready)
+{
+    using namespace vtd;
+    VtdQiRingState& ring = g_vtd_qi_rings[unit];
+    void* mmio = g_iommus[unit].register_mmio;
+    if (mmio == nullptr || ring.iq_virt == nullptr || ring.status_virt == nullptr || ring.status_phys == 0ULL ||
+        descs == nullptr || count == 0u || count + 1u >= kVtdQiRingEntries)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
+    const u32 needed = (count + 1u) * 16u;
+    const u32 tail = QiTailBytes(mmio);
+    bool have_space = QiFreeBytes(QiHeadBytes(mmio), tail) >= needed;
+    if (!have_space)
+    {
+        if (!wait_hw_ready)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        for (u32 iter = 0u; iter < kQiWaitIters && !have_space; ++iter)
+        {
+            // An ITE while waiting for space only aborted older waits; once
+            // cleared the queue drains again, so keep waiting.
+            const ::duetos::core::ErrorCode qerr = QiCheckErrorsLocked(unit);
+            if (qerr == ::duetos::core::ErrorCode::IoError)
+                return ::duetos::core::Err{qerr};
+            have_space = QiFreeBytes(QiHeadBytes(mmio), tail) >= needed;
+        }
+        if (!have_space)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
+    const u32 cookie = NextWaitCookie(ring);
+    u32 pos = tail;
+    for (u32 k = 0u; k < count; ++k)
+    {
+        ring.iq_virt[pos / 16u] = descs[k];
+        pos = (pos + 16u) & (kVtdQiRingBytes - 1u);
+    }
+    ring.iq_virt[pos / 16u] = VtdMakeQiWaitDesc(ring.status_phys, cookie, /*status_write=*/true,
+                                                /*interrupt_flag=*/false, /*fence=*/true);
+    pos = (pos + 16u) & (kVtdQiRingBytes - 1u);
+    *ring.status_virt = 0u;
+
+    MemoryFence();
+    WriteReg64(mmio, kVtdRegIqt, static_cast<u64>(pos));
+
+    if (!wait_hw_ready)
+        return {};
+
+    for (u32 iter = 0u; iter < kQiWaitIters; ++iter)
+    {
+        // Cookie first: once our wait descriptor completed, nothing of ours is
+        // pending, so the result is success. Still service any queue-error
+        // bit (a non-fatal ICE in particular): while any of IQE/ICE/ITE stays
+        // set, hardware generates no further fault event (VT-d rev 4.1
+        // Sec. 7.3, fault event interrupt generation).
+        if (*ring.status_virt == cookie)
+        {
+            (void)QiCheckErrorsLocked(unit);
+            return {};
+        }
+        const ::duetos::core::ErrorCode qerr = QiCheckErrorsLocked(unit);
+        if (qerr != ::duetos::core::ErrorCode::Ok)
+            return ::duetos::core::Err{qerr};
+    }
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+}
+
+// Context-cache (optional) + IOTLB invalidation for one unit. Routed through
+// the invalidation queue when QI is live on our ring for `unit`, through the
+// CCMD / IOTLB registers when QI is off, and refused (BadState) when QI is
+// enabled on a ring this driver does not own. Caller holds
+// g_vtd_unit_locks[unit] when `unit` < kMaxIommus. Granularity: global when
+// `global` (or CAP.CM for the context cache), else domain-selective.
+::duetos::core::Result<void> InvalidateUnitLocked(const VtdIommuInfo& info, u32 unit, bool inv_context, u16 domain_id,
+                                                  bool global, bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const bool ctx_global = global || info.caching_mode;
+    const bool qi_ours = unit < kMaxIommus && g_vtd_qi_rings[unit].live;
+    if (qi_ours)
+    {
+        VtdQiDescriptor descs[2]{};
+        u32 n = 0u;
+        if (inv_context)
+        {
+            descs[n++] = VtdMakeContextCacheInvalidateDesc(
+                ctx_global ? VtdQiGranularity::Global : VtdQiGranularity::Domain, domain_id);
+        }
+        descs[n++] = VtdMakeIotlbInvalidateDesc(global ? VtdQiGranularity::Global : VtdQiGranularity::Domain, domain_id,
+                                                (info.cap_raw & kCapDrd) != 0ULL, (info.cap_raw & kCapDwd) != 0ULL);
+        return QiSubmitLocked(unit, descs, n, wait_hw_ready);
+    }
+
+    // Register-based path. VtdInvalidate*OnMmio refuse (BadState) when
+    // GSTS.QIES is set on a foreign ring.
+    if (inv_context)
+    {
+        auto ctx_r = VtdInvalidateContextCacheOnMmio(info, domain_id, ctx_global, wait_hw_ready);
+        if (!ctx_r.has_value())
+            return ctx_r;
+    }
+    return VtdInvalidateIotlbOnMmio(info, domain_id, 0ULL, kVtdIotlbDomainOnlyOrder, global, wait_hw_ready);
+}
+
+// Drain (bounded, best effort) and disable Queued Invalidation on one MMIO
+// window. `keep_sticky` carries sticky GCMD bits known to be asserted that a
+// passive GSTS may not reflect; `drop_sticky` lists sticky bits that must NOT
+// be re-asserted even if GSTS still shows them (e.g. IRE whose disable has not
+// been acknowledged yet); QIE is always removed. Returns Timeout only when
+// GSTS.QIES fails to clear.
+::duetos::core::Result<void> DisableQiOnMmio(void* mmio, u32 keep_sticky, u32 drop_sticky, bool wait_hw_ready)
+{
+    using namespace vtd;
+    if (wait_hw_ready)
+    {
+        // VT-d requires the queue to be idle (IQH == IQT) before QIE drops.
+        for (u32 iter = 0u; iter < kQiWaitIters; ++iter)
+        {
+            if (QiHeadBytes(mmio) == QiTailBytes(mmio))
+                break;
+            if ((ReadReg32(mmio, kRegFsts) & kFstsIqe) != 0u)
+                break;
+        }
+    }
+    const u32 sticky = ((ReadReg32(mmio, kRegGsts) & kGcmdStickyMask) | keep_sticky) & ~(kGcmdQie | drop_sticky);
+    WriteReg32(mmio, kRegGcmd, sticky);
+    if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsQies, 0u))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    return {};
 }
 
 } // namespace
@@ -541,6 +875,9 @@ bool VtdEnableRequested()
     void* mmio = info.register_mmio;
     if (mmio == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    // Register-based invalidation is illegal once QI is enabled (VT-d Sec. 6.5.2).
+    if ((ReadReg32(mmio, kRegGsts) & kGstsQies) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
     const u64 req = global ? (kCcmdIcc | kCcmdCirgGlobal)
                            : (kCcmdIcc | kVtdCcmdCirgDomain | (static_cast<u64>(domain_id) & kVtdCcmdDidMask));
@@ -548,6 +885,25 @@ bool VtdEnableRequested()
     if (wait_hw_ready && !SpinUntilReg64Clear(mmio, kRegCcmd, kCcmdIcc))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
+    return {};
+}
+
+::duetos::core::Result<void> VtdInvalidateContextCacheDeviceOnMmio(const VtdIommuInfo& info, u16 domain_id,
+                                                                   u16 source_id, u8 function_mask, bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if ((ReadReg32(mmio, kRegGsts) & kGstsQies) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    // CIRG=11b device-selective; DID 15:0, SID 31:16, FM 33:32.
+    const u64 req = kCcmdIcc | kCcmdCirgMask | (static_cast<u64>(domain_id) & kVtdCcmdDidMask) |
+                    (static_cast<u64>(source_id) << 16u) | ((static_cast<u64>(function_mask) & 0x3ULL) << 32u);
+    WriteReg64(mmio, kRegCcmd, req);
+    if (wait_hw_ready && !SpinUntilReg64Clear(mmio, kRegCcmd, kCcmdIcc))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     return {};
 }
 
@@ -563,6 +919,9 @@ bool VtdEnableRequested()
     const u32 iotlb_off = info.iotlb_register_offset + kRegIotlbOffset;
     if (iotlb_off + 8u > kVtdRegisterWindowBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    // Register-based invalidation is illegal once QI is enabled (VT-d Sec. 6.5.2).
+    if ((ReadReg32(mmio, kRegGsts) & kGstsQies) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
     u64 drain_bits = 0ULL;
     if ((info.cap_raw & kCapDrd) != 0ULL)
@@ -593,11 +952,12 @@ bool VtdEnableRequested()
     return {};
 }
 
-void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready)
+::duetos::core::Result<void> VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready)
 {
     if (!VtdAvailable())
-        return;
+        return {};
 
+    ::duetos::core::Result<void> first_err{};
     for (u32 i = 0u; i < g_iommu_count; ++i)
     {
         void* mmio = g_iommus[i].register_mmio;
@@ -605,14 +965,103 @@ void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready
             continue;
         if ((ReadReg32(mmio, vtd::kRegGsts) & vtd::kGstsTes) == 0u)
             continue;
-        if (inv_context)
+        ::duetos::core::Result<void> r{};
         {
-            (void)VtdInvalidateContextCacheOnMmio(g_iommus[i], domain_id, /*global=*/g_iommus[i].caching_mode,
-                                                  wait_hw_ready);
+            VtdUnitLockGuard guard(g_vtd_unit_locks[i]);
+            r = InvalidateUnitLocked(g_iommus[i], i, inv_context, domain_id, /*global=*/g_iommus[i].caching_mode,
+                                     wait_hw_ready);
         }
-        (void)VtdInvalidateIotlbOnMmio(g_iommus[i], domain_id, 0ULL, kVtdIotlbDomainOnlyOrder,
-                                       /*global=*/g_iommus[i].caching_mode, wait_hw_ready);
+        // Keep flushing the remaining units; report the first failure.
+        if (!r.has_value() && first_err.has_value())
+            first_err = r;
     }
+    return first_err;
+}
+
+::duetos::core::Result<void> VtdFlushContextChangeAllIommus(const VtdContextChange& change, bool wait_hw_ready)
+{
+    if (!VtdAvailable())
+        return {};
+
+    ::duetos::core::Result<void> first_err{};
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        const VtdIommuInfo& info = g_iommus[i];
+        void* mmio = info.register_mmio;
+        if (mmio == nullptr)
+            continue;
+        if ((ReadReg32(mmio, vtd::kRegGsts) & vtd::kGstsTes) == 0u)
+            continue;
+
+        VtdQiDescriptor descs[4]{};
+        const u32 n = VtdBuildContextChangeDescs(change, info.caching_mode, (info.cap_raw & vtd::kCapDrd) != 0ULL,
+                                                 (info.cap_raw & vtd::kCapDwd) != 0ULL, descs, 4u);
+        ::duetos::core::Result<void> r{};
+        {
+            VtdUnitLockGuard guard(g_vtd_unit_locks[i]);
+            if (g_vtd_qi_rings[i].live)
+            {
+                r = QiSubmitLocked(i, descs, n, wait_hw_ready);
+            }
+            else
+            {
+                // Register interface: replay the same sequence in order.
+                for (u32 k = 0u; k < n && r.has_value(); ++k)
+                {
+                    const u64 lo = descs[k].lo;
+                    const auto gran = static_cast<VtdQiGranularity>((lo & kVtdQiGranMask) >> kVtdQiGranShift);
+                    const u16 did = static_cast<u16>((lo >> kVtdQiDidShift) & 0xFFFFULL);
+                    if ((lo & kVtdQiTypeMask) == kVtdQiTypeContextCache)
+                    {
+                        if (gran == VtdQiGranularity::DeviceOrPage)
+                        {
+                            r = VtdInvalidateContextCacheDeviceOnMmio(
+                                info, did, static_cast<u16>((lo >> 32u) & 0xFFFFULL),
+                                static_cast<u8>((lo >> 48u) & 0x3ULL), wait_hw_ready);
+                        }
+                        else
+                        {
+                            r = VtdInvalidateContextCacheOnMmio(info, did, gran == VtdQiGranularity::Global,
+                                                                wait_hw_ready);
+                        }
+                    }
+                    else
+                    {
+                        r = VtdInvalidateIotlbOnMmio(info, did, 0ULL, kVtdIotlbDomainOnlyOrder,
+                                                     gran == VtdQiGranularity::Global, wait_hw_ready);
+                    }
+                }
+            }
+        }
+        if (!r.has_value() && first_err.has_value())
+            first_err = r;
+    }
+    return first_err;
+}
+
+::duetos::core::Result<void> VtdInvalidateIecAll(u16 index, u8 index_mask, bool wait_hw_ready)
+{
+    if (!VtdAvailable())
+        return {};
+
+    ::duetos::core::Result<void> first_err{};
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        if (g_iommus[i].register_mmio == nullptr)
+            continue;
+        ::duetos::core::Result<void> r{};
+        {
+            VtdUnitLockGuard guard(g_vtd_unit_locks[i]);
+            // IR (and therefore the IEC) can only be active where QI runs on our ring.
+            if (!g_vtd_qi_rings[i].live)
+                continue;
+            const VtdQiDescriptor iec = VtdMakeIecInvalidateDesc(/*global=*/false, index, index_mask);
+            r = QiSubmitLocked(i, &iec, 1u, wait_hw_ready);
+        }
+        if (!r.has_value() && first_err.has_value())
+            first_err = r;
+    }
+    return first_err;
 }
 
 ::duetos::core::Result<void> VtdProgramOneMmio(const VtdIommuInfo& info, u64 root_table_phys, u32 bsp_apic_id,
@@ -663,15 +1112,32 @@ void VtdFlushAllIommusDomain(u16 domain_id, bool inv_context, bool wait_hw_ready
             return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
 
-    // 3. Context-cache global invalidate.
-    auto ctx_r = VtdInvalidateContextCacheOnMmio(info, 0u, /*global=*/true, wait_hw_ready);
-    if (!ctx_r.has_value())
-        return ctx_r;
-
-    // 4. IOTLB global invalidate.
-    auto iotlb_r = VtdInvalidateIotlbOnMmio(info, 0u, 0ULL, kVtdIotlbDomainOnlyOrder, /*global=*/true, wait_hw_ready);
-    if (!iotlb_r.has_value())
-        return iotlb_r;
+    // 3+4. Global context-cache + IOTLB invalidation. Once QI is enabled the
+    //      register interface is illegal: use our queue if it is live on this
+    //      unit; if firmware left QI enabled on a foreign ring, drain and
+    //      disable it first so the register interface becomes legal again.
+    {
+        const u32 unit = FindUnitIndex(info);
+        const bool qi_ours = unit < kMaxIommus && g_vtd_qi_rings[unit].live;
+        if (!qi_ours && (ReadReg32(mmio, kRegGsts) & kGstsQies) != 0u)
+        {
+            auto dis_qi_r = DisableQiOnMmio(mmio, 0u, 0u, wait_hw_ready);
+            if (!dis_qi_r.has_value())
+                return dis_qi_r;
+        }
+        ::duetos::core::Result<void> inv_r{};
+        if (unit < kMaxIommus)
+        {
+            VtdUnitLockGuard guard(g_vtd_unit_locks[unit]);
+            inv_r = InvalidateUnitLocked(info, unit, /*inv_context=*/true, 0u, /*global=*/true, wait_hw_ready);
+        }
+        else
+        {
+            inv_r = InvalidateUnitLocked(info, kMaxIommus, /*inv_context=*/true, 0u, /*global=*/true, wait_hw_ready);
+        }
+        if (!inv_r.has_value())
+            return inv_r;
+    }
 
     // 5. Translation Enable.
     const u32 sticky_now = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
@@ -826,6 +1292,20 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
     // async hardware responder still observe preserved TE|QIE|IRE|CFI bits.
     u32 known_sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask;
 
+    // 0. Firmware (or a previous kernel) may hand over with IR live on a
+    //    foreign table. Latching a new IRTA while IRES=1 switches tables
+    //    under in-flight interrupts, and re-asserting the sticky IRE bit with
+    //    SIRTP would keep it live. Linux intel_setup_irq_remapping() disables
+    //    IR first (iommu_disable_irq_remapping) unless it is a kdump kernel
+    //    copying the old table; do the same unless the live table is ours.
+    if ((ReadReg32(mmio, kRegGsts) & kGstsIres) != 0u && ReadReg64(mmio, kVtdRegIrta) != irta_r.value())
+    {
+        known_sticky &= ~(kGcmdIre | kGcmdCfi);
+        WriteReg32(mmio, kRegGcmd, (ReadReg32(mmio, kRegGsts) & kGcmdStickyMask & ~(kGcmdIre | kGcmdCfi)));
+        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsIres, 0u))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
     // 1. Program IRTA_REG and assert GCMD.SIRTP; poll GSTS.IRTPS (bounded).
     WriteReg64(mmio, kVtdRegIrta, irta_r.value());
     WriteReg32(mmio, kRegGcmd, known_sticky | kGcmdSirtp);
@@ -841,11 +1321,11 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
 
     if (qi_already_on && !qi_matches_ours)
     {
-        // BIOS pre-enabled QI on a foreign ring — disable QI before updating IQA_REG.
-        const u32 sticky_dis_qi = ((gsts_qi & kGcmdStickyMask) | known_sticky) & ~kGcmdQie;
-        WriteReg32(mmio, kRegGcmd, sticky_dis_qi);
-        if (wait_hw_ready && !SpinUntilReg32(mmio, kRegGsts, kGstsQies, 0u))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+        // BIOS pre-enabled QI on a foreign ring -- drain + disable QI before
+        // updating IQA_REG.
+        auto dis_qi_r = DisableQiOnMmio(mmio, known_sticky, 0u, wait_hw_ready);
+        if (!dis_qi_r.has_value())
+            return dis_qi_r;
         known_sticky &= ~kGcmdQie;
     }
 
@@ -934,6 +1414,76 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
     return {};
 }
 
+namespace
+{
+
+// Pre-activation register snapshot used to roll a unit back to the state it
+// was in before VtdEnableIntrRemapAll touched it.
+struct VtdIrUnitSnapshot
+{
+    u32 gsts = 0u;
+    u64 irta = 0ULL;
+};
+
+// Undo a (possibly partial) VtdProgramIntrRemapOnMmio on unit `unit`.
+// Caller holds g_vtd_unit_locks[unit]. Steps, each bounded and attempted
+// even if an earlier one times out:
+//   1. Clear GCMD.IRE and GCMD.CFI (IRE may have been requested without
+//      GSTS.IRES ever acknowledging) and wait for IRES to drop.
+//   2. Restore IRTA_REG to its pre-call value and latch it with SIRTP.
+//   3. Restore QIE to its pre-call state: QI that was off is drained and
+//      disabled; QI that was on stays on when IQA holds our ring (and is
+//      re-enabled on it if step 2 of activation had disabled it). A foreign
+//      firmware ring that activation already displaced is NOT resurrected --
+//      it would block register-based invalidation with nothing to drive it.
+// `ring.live` ends up true exactly when QI is enabled on our ring.
+void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool wait_hw_ready)
+{
+    using namespace vtd;
+    void* mmio = g_iommus[unit].register_mmio;
+    VtdQiRingState& ring = g_vtd_qi_rings[unit];
+    if (mmio == nullptr)
+        return;
+
+    const u32 ire_cfi = kGcmdIre | kGcmdCfi;
+    u32 sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask & ~ire_cfi;
+    WriteReg32(mmio, kRegGcmd, sticky);
+    if (wait_hw_ready)
+        (void)SpinUntilReg32(mmio, kRegGsts, kGstsIres, 0u);
+
+    if (ReadReg64(mmio, kVtdRegIrta) != snap.irta)
+    {
+        WriteReg64(mmio, kVtdRegIrta, snap.irta);
+        sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask & ~ire_cfi;
+        WriteReg32(mmio, kRegGcmd, sticky | kGcmdSirtp);
+        if (wait_hw_ready)
+            (void)SpinUntilReg32(mmio, kRegGsts, kGstsIrtps, kGstsIrtps);
+    }
+
+    const bool qi_was_on = (snap.gsts & kGstsQies) != 0u;
+    const bool iqa_is_ours =
+        ring.iq_phys != 0ULL && (ReadReg64(mmio, kVtdRegIqa) & kVtdIqaPhysMask) == (ring.iq_phys & kVtdIqaPhysMask);
+    if (qi_was_on && iqa_is_ours)
+    {
+        if ((ReadReg32(mmio, kRegGsts) & kGstsQies) == 0u && !ring.live)
+        {
+            WriteReg64(mmio, kVtdRegIqt, 0ULL);
+            sticky = ReadReg32(mmio, kRegGsts) & kGcmdStickyMask & ~ire_cfi;
+            WriteReg32(mmio, kRegGcmd, sticky | kGcmdQie);
+            if (wait_hw_ready)
+                (void)SpinUntilReg32(mmio, kRegGsts, kGstsQies, kGstsQies);
+        }
+        ring.live = true;
+        return;
+    }
+
+    // QI was off before the call (or only ran a displaced foreign ring).
+    (void)DisableQiOnMmio(mmio, 0u, ire_cfi, wait_hw_ready);
+    ring.live = false;
+}
+
+} // namespace
+
 ::duetos::core::Result<void> VtdEnableIntrRemapAll(bool wait_hw_ready)
 {
     if (!VtdAvailable())
@@ -1014,6 +1564,15 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
         }
     }
 
+    // Snapshot every unit BEFORE the first register write so a failure on unit
+    // i can restore units 0..i (including i itself) to their pre-call state.
+    VtdIrUnitSnapshot snaps[kMaxIommus]{};
+    for (u32 i = 0u; i < g_iommu_count; ++i)
+    {
+        snaps[i].gsts = ReadReg32(g_iommus[i].register_mmio, vtd::kRegGsts);
+        snaps[i].irta = ReadReg64(g_iommus[i].register_mmio, kVtdRegIrta);
+    }
+
     bool all_cfi_acked = true;
     for (u32 i = 0u; i < g_iommu_count; ++i)
     {
@@ -1028,31 +1587,37 @@ bool VtdInterruptRemapReady(const VtdIommuInfo& info, u8 dmar_header_flags, bool
         hw_cfg.qi_status_phys = ring.status_phys;
         hw_cfg.qi_status_virt = ring.status_virt;
 
-        auto prog_r = VtdProgramIntrRemapOnMmio(g_iommus[i], hw_cfg, wait_hw_ready);
+        ::duetos::core::Result<void> prog_r{};
+        {
+            VtdUnitLockGuard guard(g_vtd_unit_locks[i]);
+            prog_r = VtdProgramIntrRemapOnMmio(g_iommus[i], hw_cfg, wait_hw_ready);
+            if (prog_r.has_value())
+                ring.live = true; // QI now runs on our ring: invalidations must be queued.
+        }
         if (!prog_r.has_value())
         {
-            // Roll back any earlier units so multi-DRHD activation is all-or-nothing.
-            for (u32 prev = 0u; prev < i; ++prev)
-            {
-                void* prev_mmio = g_iommus[prev].register_mmio;
-                if (prev_mmio != nullptr)
-                {
-                    const u32 prev_sticky = ReadReg32(prev_mmio, vtd::kRegGsts) & vtd::kGcmdStickyMask;
-                    WriteReg32(prev_mmio, vtd::kRegGcmd, prev_sticky & ~(vtd::kGcmdIre | vtd::kGcmdCfi));
-                    if (wait_hw_ready)
-                        (void)SpinUntilReg32(prev_mmio, vtd::kRegGsts, vtd::kGstsIres, 0u);
-                }
-            }
 #if !defined(DUETOS_HOST_TEST)
+            // Capture the failing unit's status before rollback rewrites it.
             const u32 gsts = ReadReg32(g_iommus[i].register_mmio, vtd::kRegGsts);
             const u32 fsts = ReadReg32(g_iommus[i].register_mmio, vtd::kRegFsts);
+#endif
+            // All-or-nothing: roll back the failing unit AND every earlier one.
+            for (u32 u = 0u; u <= i; ++u)
+            {
+                VtdUnitLockGuard guard(g_vtd_unit_locks[u]);
+                RollbackIntrRemapUnitLocked(u, snaps[u], wait_hw_ready);
+            }
+            g_vtd_ir_active = false;
+#if !defined(DUETOS_HOST_TEST)
             arch::SerialWrite("[vtd] iommu[");
             SerialWriteDec(i);
             arch::SerialWrite("] intremap FAILED gsts=");
             SerialWriteHex64(gsts);
             arch::SerialWrite(" fsts=");
             SerialWriteHex64(fsts);
-            arch::SerialWrite("\n");
+            arch::SerialWrite(" (units 0..");
+            SerialWriteDec(i);
+            arch::SerialWrite(" rolled back)\n");
 #endif
             return prog_r;
         }
@@ -1234,6 +1799,71 @@ VtdQiDescriptor VtdMakeQiWaitDesc(u64 status_addr_phys, u32 status_data, bool st
     return d;
 }
 
+VtdQiDescriptor VtdMakeContextCacheInvalidateDesc(VtdQiGranularity gran, u16 domain_id, u16 source_id, u8 function_mask)
+{
+    VtdQiDescriptor d{};
+    u64 lo = kVtdQiTypeContextCache | ((static_cast<u64>(gran) & 0x3ULL) << kVtdQiGranShift);
+    if (gran != VtdQiGranularity::Global)
+        lo |= static_cast<u64>(domain_id) << kVtdQiDidShift;
+    if (gran == VtdQiGranularity::DeviceOrPage)
+        lo |= (static_cast<u64>(source_id) << 32u) | ((static_cast<u64>(function_mask) & 0x3ULL) << 48u);
+    d.lo = lo;
+    d.hi = 0ULL;
+    return d;
+}
+
+VtdQiDescriptor VtdMakeIotlbInvalidateDesc(VtdQiGranularity gran, u16 domain_id, bool drain_reads, bool drain_writes,
+                                           u64 iova, u8 addr_mask_order)
+{
+    VtdQiDescriptor d{};
+    u64 lo = kVtdQiTypeIotlb | ((static_cast<u64>(gran) & 0x3ULL) << kVtdQiGranShift);
+    if (drain_writes)
+        lo |= kVtdQiIotlbDw;
+    if (drain_reads)
+        lo |= kVtdQiIotlbDr;
+    if (gran != VtdQiGranularity::Global)
+        lo |= static_cast<u64>(domain_id) << kVtdQiDidShift;
+    d.lo = lo;
+    d.hi = (gran == VtdQiGranularity::DeviceOrPage)
+               ? ((iova & ~0xFFFULL) | (static_cast<u64>(addr_mask_order) & kVtdQiIotlbAmMask))
+               : 0ULL;
+    return d;
+}
+
+u32 VtdBuildContextChangeDescs(const VtdContextChange& change, bool caching_mode, bool drain_reads, bool drain_writes,
+                               VtdQiDescriptor* out, u32 cap)
+{
+    if (out == nullptr || cap < 4u)
+        return 0u;
+    if (change.root_entry_changed || caching_mode)
+    {
+        out[0] = VtdMakeContextCacheInvalidateDesc(VtdQiGranularity::Global, 0u);
+        out[1] = VtdMakeIotlbInvalidateDesc(VtdQiGranularity::Global, 0u, drain_reads, drain_writes);
+        return 2u;
+    }
+
+    const bool did_changes = !change.old_present || change.old_domain_id != change.new_domain_id;
+    u32 n = 0u;
+    if (change.old_present)
+    {
+        out[n++] = VtdMakeContextCacheInvalidateDesc(VtdQiGranularity::DeviceOrPage, change.old_domain_id,
+                                                     change.source_id, /*function_mask=*/0u);
+    }
+    if (did_changes)
+        out[n++] = VtdMakeContextCacheInvalidateDesc(VtdQiGranularity::Domain, change.new_domain_id);
+    if (change.old_present)
+    {
+        out[n++] =
+            VtdMakeIotlbInvalidateDesc(VtdQiGranularity::Domain, change.old_domain_id, drain_reads, drain_writes);
+    }
+    if (did_changes)
+    {
+        out[n++] =
+            VtdMakeIotlbInvalidateDesc(VtdQiGranularity::Domain, change.new_domain_id, drain_reads, drain_writes);
+    }
+    return n;
+}
+
 ::duetos::core::Result<void> VtdIntrRemapTable::Init(VtdIrte* entries_virt, u64 table_phys, u32 num_entries,
                                                      bool x2apic_eime)
 {
@@ -1412,8 +2042,23 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
     WriteReg32(mmio, kRegFedata, MakeFedata(vector));
 
     // 3. Clear any pre-existing fault records and sticky FSTS status bits
-    //    so unmasking FECTL.IM does not fire a stale interrupt.
+    //    so unmasking FECTL.IM does not fire a stale interrupt. Queue-error
+    //    bits go through the unit-locked QI path (recovered on our live
+    //    ring, RW1C'd only while QI is off); a window that is not a
+    //    registered unit (self-test) owns no ring, so the same rule applies
+    //    without a lock. Not called from IRQ context: blocking lock is fine.
     (void)VtdDrainFaultsOnMmio(info, nullptr, nullptr, /*log_serial=*/false);
+    if (const u32 unit = FindUnitIndex(info); unit < kMaxIommus)
+    {
+        VtdUnitLockGuard guard(g_vtd_unit_locks[unit]);
+        ServiceQueueErrorsLocked(unit);
+    }
+    else if ((ReadReg32(mmio, kRegGsts) & kGstsQies) == 0u)
+    {
+        const u32 qerr = ReadReg32(mmio, kRegFsts) & kFstsQueueErrMask;
+        if (qerr != 0u)
+            WriteReg32(mmio, kRegFsts, qerr);
+    }
 
     // 4. Unmask primary fault event interrupt (IM bit 31 = 0).
     WriteReg32(mmio, kRegFectl, 0u);
@@ -1432,7 +2077,7 @@ u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, boo
     {
         *overflow_out = has_overflow;
     }
-    if ((fsts & (kFstsPpf | kFstsClearMask)) == 0u)
+    if ((fsts & (kFstsPpf | kFstsFaultClearMask)) == 0u)
     {
         return 0;
     }
@@ -1474,8 +2119,11 @@ u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, boo
 #endif
     }
 
-    // RW1C sticky overflow / error status bits.
-    const u32 clear_bits = fsts & kFstsClearMask;
+    // RW1C sticky overflow status bits. IQE/ICE/ITE are deliberately NOT
+    // touched here: this runs lock-free (fault IRQ) and clearing IQE without
+    // first neutralising the descriptor at IQH would race the QI path under
+    // g_vtd_unit_locks (see ServiceQueueErrorsLocked / QiCheckErrorsLocked).
+    const u32 clear_bits = fsts & kFstsFaultClearMask;
     if (clear_bits != 0u)
     {
         WriteReg32(mmio, kRegFsts, clear_bits);
@@ -1504,6 +2152,7 @@ void VtdHandleFaultIrq()
         bool overflow = false;
         const bool may_log = AtomicLoadU64(&g_fault_irq_serial_logs) < kMaxIrqSerialFaultLogs;
         const u32 drained = VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
+        TryServiceQueueErrors(i);
         if (drained > 0)
         {
             AtomicAddU64(&g_faults_drained_total, drained);
@@ -1737,6 +2386,7 @@ void VtdResetForHostTest()
     for (u32 i = 0u; i < kVtdDefaultIrteEntries; ++i)
         g_host_vtd_irt_storage[i] = VtdIrte{};
     g_vtd_ir_active = false;
+    g_host_mmio_write_hook = nullptr;
 }
 
 bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info)
@@ -1746,6 +2396,41 @@ bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info)
     g_initialized = true;
     g_iommus[g_iommu_count++] = info;
     return true;
+}
+
+void VtdSetHostMmioWriteHookForHostTest(VtdHostMmioWriteHook hook)
+{
+    g_host_mmio_write_hook = hook;
+}
+
+VtdQiDescriptor* VtdHostQiRingForHostTest(u32 unit)
+{
+    return unit < kMaxIommus ? g_host_vtd_qi_storage[unit] : nullptr;
+}
+
+volatile u32* VtdHostQiStatusForHostTest(u32 unit)
+{
+    return unit < kMaxIommus ? &g_host_vtd_qi_status[unit] : nullptr;
+}
+
+bool VtdHostQiLiveForHostTest(u32 unit)
+{
+    if (unit >= kMaxIommus)
+        return false;
+    VtdUnitLockGuard guard(g_vtd_unit_locks[unit]);
+    return g_vtd_qi_rings[unit].live;
+}
+
+void VtdHostLockUnitForHostTest(u32 unit)
+{
+    if (unit < kMaxIommus)
+        g_vtd_unit_locks[unit].lock();
+}
+
+void VtdHostUnlockUnitForHostTest(u32 unit)
+{
+    if (unit < kMaxIommus)
+        g_vtd_unit_locks[unit].unlock();
 }
 #endif
 

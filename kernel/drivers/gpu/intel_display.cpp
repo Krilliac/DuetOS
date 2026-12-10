@@ -251,6 +251,34 @@ u32 DpAuxReadEdid(const GpuInfo& g, u32 ddi_port, u8* buf, u32 len)
     return got;
 }
 
+bool DpAuxNativeReadDpcd(const GpuInfo& g, u32 ddi_port, u32 dpcd_addr, u8* buf, u32 len)
+{
+    if (!IsDisplayMmioAllowed(g) || ddi_port >= kDpAuxPortCount || buf == nullptr || len == 0u ||
+        len > kDpAuxMaxI2cPayload)
+        return false;
+    const DpAuxMessage req = EncodeDpAuxNativeRead(dpcd_addr, len);
+    if (req.tx_bytes == 0u)
+        return false;
+    u32 reply[kDpAuxDataWords]{};
+    u32 rx_bytes = 0u;
+    if (!DpAuxXferWithDeferRetry(g, ddi_port, req, reply, &rx_bytes))
+        return false;
+    return DpAuxUnpackReplyData(reply, rx_bytes, buf, len) == len;
+}
+
+bool DpAuxNativeWriteDpcd(const GpuInfo& g, u32 ddi_port, u32 dpcd_addr, const u8* buf, u32 len)
+{
+    if (!IsDisplayMmioAllowed(g) || ddi_port >= kDpAuxPortCount || buf == nullptr || len == 0u ||
+        len > kDpAuxMaxI2cPayload)
+        return false;
+    const DpAuxMessage req = EncodeDpAuxNativeWrite(dpcd_addr, buf, len);
+    if (req.tx_bytes == 0u)
+        return false;
+    u32 reply[kDpAuxDataWords]{};
+    u32 rx_bytes = 0u;
+    return DpAuxXferWithDeferRetry(g, ddi_port, req, reply, &rx_bytes);
+}
+
 void IntelDisplayProbe(const GpuInfo& g)
 {
     if (!IsDisplayMmioAllowed(g))

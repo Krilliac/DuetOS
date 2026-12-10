@@ -345,6 +345,20 @@ u8 XhciFindDeviceByClass(u8 class_code, u8 subclass);
 /// level and XhciFindDeviceByClass misses).
 u32 XhciEnumerateDevices(u8* out, u32 max);
 
+/// PORTSC speed id (1=full, 2=low, 3=high, 4=super, 5=super+) of the
+/// live device in `slot_id`, or 0 if the slot is unknown / gone.
+/// Read-only snapshot of the device table (same discipline as
+/// XhciFindDeviceByClass).
+u8 XhciSlotSpeed(u8 slot_id);
+
+/// Translate a raw USB endpoint bInterval into the xHCI endpoint-context
+/// Interval field for a device running at PORTSC `speed`. Low/full
+/// speed: bInterval is milliseconds, Interval = ceil(log2(bInterval *
+/// 8)). High speed and above: bInterval is already log2(microframes)+1,
+/// Interval = bInterval - 1. Result clamped to [0, 15]; bInterval 0
+/// (illegal for interrupt endpoints) yields 3.
+u32 XhciIntervalFromBInterval(u8 speed, u8 bInterval);
+
 /// Compatibility shim for older class-driver call-sites. Runtime
 /// xHCI now uses router-driven event ownership, so this API is a
 /// no-op.

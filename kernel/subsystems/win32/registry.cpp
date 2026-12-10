@@ -23,6 +23,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sync/spinlock.h"
+#include "time/timekeeper.h"
 
 namespace duetos::subsystems::win32::registry
 {
@@ -204,7 +205,9 @@ constexpr i64 kNtStatusCancelled = static_cast<i64>(static_cast<u32>(0xC0000120)
 // process. The pool is global because the registry is global —
 // HKLM\Software\... is the same store from every caller's
 // perspective. 32 covers the ~ten common shell-config writes
-// we care about in v0; sub-GAP for any test that wants more.
+// we care about in v0. When the pool is full, a value write or a
+// shadowing delete fails with STATUS_INSUFFICIENT_RESOURCES (no silent
+// drop, no partial state).
 constexpr u32 kSidecarValueCap = 32;
 constexpr u32 kSidecarNameMax = 64;
 constexpr u32 kSidecarDataMax = 256;
@@ -254,6 +257,73 @@ constinit sync::SpinLock g_reg_handle_locks[kRegHandleLockShards] = {};
 SidecarValue g_sidecar[kSidecarValueCap];
 DynRegKey g_dyn_keys[kDynKeyCap];
 RegWatch g_watches[kMaxRegWatches] = {};
+
+// Per-key metadata: Win32 key class string (RegCreateKeyEx lpClass) and
+// last-write FILETIME. Indexed [0, kRegKeyCount) for static keys and
+// kRegKeyCount + slot for g_dyn_keys[slot]. Guarded by g_sidecar_lock
+// (the lock that already serialises the key set). last_write == 0 means
+// "not written this boot": queries then report the registry's
+// boot-stable default time. Boot-session scoped (REGISTRY.HIV persists
+// values only).
+constexpr u32 kRegClassMax = 64; // bytes incl. NUL
+struct RegKeyMeta
+{
+    u64 last_write;
+    u32 class_len;
+    char cls[kRegClassMax];
+};
+constexpr u32 kKeyMetaCount = static_cast<u32>(kRegKeyCount) + kDynKeyCap;
+RegKeyMeta g_key_meta[kKeyMetaCount] = {};
+
+// Index of `key` in g_key_meta, or kKeyMetaCount when it is not a live
+// key. Caller holds g_sidecar_lock.
+u32 KeyMetaIndexLocked(const RegKey* key)
+{
+    if (key == nullptr)
+        return kKeyMetaCount;
+    if (key >= &kRegKeys[0] && key < &kRegKeys[kRegKeyCount])
+        return static_cast<u32>(key - &kRegKeys[0]);
+    for (u32 i = 0; i < kDynKeyCap; ++i)
+    {
+        if (g_dyn_keys[i].in_use && &g_dyn_keys[i].key == key)
+            return static_cast<u32>(kRegKeyCount) + i;
+    }
+    return kKeyMetaCount;
+}
+
+// Boot-stable stand-in for "never written": the wall clock at the first
+// query. A racing first caller may store a marginally different sample;
+// every later caller sees the winner.
+u64 RegistryDefaultFiletime()
+{
+    static constinit u64 s_default = 0;
+    u64 v = __atomic_load_n(&s_default, __ATOMIC_ACQUIRE);
+    if (v != 0)
+        return v;
+    u64 expected = 0;
+    const u64 now = time::RealtimeFiletime();
+    if (__atomic_compare_exchange_n(&s_default, &expected, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return now;
+    return expected;
+}
+
+u64 EffectiveLastWriteLocked(u32 meta_index)
+{
+    if (meta_index >= kKeyMetaCount || g_key_meta[meta_index].last_write == 0)
+        return RegistryDefaultFiletime();
+    return g_key_meta[meta_index].last_write;
+}
+
+// Stamp `key`'s last-write time. Samples the RTC before taking the
+// lock (CMOS reads are slow); the caller must NOT hold g_sidecar_lock.
+void TouchKeyLastWrite(const RegKey* key)
+{
+    const u64 now = time::RealtimeFiletime();
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    const u32 idx = KeyMetaIndexLocked(key);
+    if (idx < kKeyMetaCount)
+        g_key_meta[idx].last_write = now;
+}
 
 void CopyRegPathCapped(char* dst, u32 cap, const char* src)
 {
@@ -1061,6 +1131,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
         have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
     }
     ZeroRegBytes(staged, sizeof(staged));
+    TouchKeyLastWrite(key);
     RegistryHiveSave();
     if (have_event_key)
         NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
@@ -1149,6 +1220,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     }
     if (mutated)
     {
+        TouchKeyLastWrite(key);
         RegistryHiveSave();
         if (have_event_key)
             NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
@@ -1275,6 +1347,143 @@ i64 DoEnumerateValue(arch::TrapFrame* frame)
         return kNtStatusInvalidParameter;
     if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr), hit_name, name_chars + 1))
         return kNtStatusInvalidParameter;
+    return kNtStatusSuccess;
+}
+
+// Stamp the parent of (`root`, `path`) -- the key one '\' component up,
+// when it exists as a static or dynamic key. Caller must NOT hold
+// g_sidecar_lock.
+void TouchParentLastWrite(u64 root, const char* path)
+{
+    char parent[kDynPathMax];
+    u32 last_sep = 0;
+    bool have_sep = false;
+    for (u32 n = 0; path[n] != '\0' && n + 1 < kDynPathMax; ++n)
+    {
+        parent[n] = path[n];
+        if (path[n] == '\\')
+        {
+            last_sep = n;
+            have_sep = true;
+        }
+    }
+    if (!have_sep)
+        return; // a root-level key's parent is the predefined HKEY itself
+    parent[last_sep] = '\0';
+    const u64 now = time::RealtimeFiletime();
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    const RegKey* key = LookupStaticKey(root, parent);
+    if (key == nullptr)
+        key = LookupDynKeyLocked(root, parent);
+    const u32 idx = KeyMetaIndexLocked(key);
+    if (idx < kKeyMetaCount)
+        g_key_meta[idx].last_write = now;
+}
+
+bool IsDirectChild(const char* parent_path, const char* candidate, const char** child_offset);
+i64 DoQueryKey(arch::TrapFrame* frame);
+
+// SYS_REGISTRY op 13 (kOpQueryKeyInfoEx): NtQueryKey(KeyFullInformation)
+// plus the metadata kOpQueryKey cannot carry.
+//   rsi = handle, rdx = user buffer, r10 = capacity (>= kQueryKeyExBytes)
+// Out layout (128 bytes, little-endian):
+//   [0..40)   the five kOpQueryKey counters (u64 each)
+//   [40..48)  last-write FILETIME
+//   [48..52)  class length in chars (no NUL)
+//   [52..56)  longest class length among direct subkeys
+//   [56..64)  reserved, zero
+//   [64..128) class string, ASCII, NUL-terminated
+constexpr u64 kQueryKeyExBytes = 128;
+static_assert(kQueryKeyExBytes == 64 + kRegClassMax, "QueryKeyEx layout");
+
+i64 DoQueryKeyInfoEx(arch::TrapFrame* frame)
+{
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+        return kNtStatusInvalidParameter;
+    const RegKey* key = SlotForHandle(proc, frame->rsi);
+    if (key == nullptr)
+        return kNtStatusInvalidHandle;
+    const u64 buf_va = frame->rdx;
+    if (buf_va == 0 || frame->r10 < kQueryKeyExBytes)
+        return kNtStatusInvalidParameter;
+    // Counters through the existing op (same snapshot rules) into the
+    // head of the caller's buffer.
+    arch::TrapFrame sub = *frame;
+    sub.r10 = 40;
+    const i64 counters = DoQueryKey(&sub);
+    if (counters != kNtStatusSuccess)
+        return counters;
+    u8 tail[kQueryKeyExBytes - 40] = {};
+    u64 last_write = 0;
+    u32 class_len = 0;
+    u32 max_child_class = 0;
+    {
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        const u32 idx = KeyMetaIndexLocked(key);
+        last_write = EffectiveLastWriteLocked(idx);
+        if (idx < kKeyMetaCount)
+        {
+            class_len = g_key_meta[idx].class_len;
+            for (u32 i = 0; i < class_len; ++i)
+                tail[24 + i] = static_cast<u8>(g_key_meta[idx].cls[i]);
+        }
+        for (u32 i = 0; i < kDynKeyCap; ++i)
+        {
+            const char* child = nullptr;
+            if (!g_dyn_keys[i].in_use || g_dyn_keys[i].key.root != key->root ||
+                !IsDirectChild(key->path, g_dyn_keys[i].path_buf, &child))
+                continue;
+            const u32 len = g_key_meta[kRegKeyCount + i].class_len;
+            if (len > max_child_class)
+                max_child_class = len;
+        }
+    }
+    for (u32 b = 0; b < 8; ++b)
+        tail[b] = static_cast<u8>(last_write >> (8 * b));
+    for (u32 b = 0; b < 4; ++b)
+    {
+        tail[8 + b] = static_cast<u8>(class_len >> (8 * b));
+        tail[12 + b] = static_cast<u8>(max_child_class >> (8 * b));
+    }
+    if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + 40), tail, sizeof(tail)))
+        return kNtStatusInvalidParameter;
+    return kNtStatusSuccess;
+}
+
+// SYS_REGISTRY op 14 (kOpSetKeyClass): record the Win32 class string of a
+// key created this boot (RegCreateKeyEx lpClass).
+//   rsi = handle, rdx = user ASCII class string (NUL-terminated, fewer
+//         than kRegClassMax bytes; empty clears it)
+// Requires kCapFsWrite. Static keys carry no class and refuse with
+// STATUS_ACCESS_DENIED.
+i64 DoSetKeyClass(arch::TrapFrame* frame)
+{
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+        return kNtStatusInvalidParameter;
+    if (!core::ProcessHasCap(proc, core::kCapFsWrite))
+    {
+        core::RecordSandboxDenial(core::kCapFsWrite);
+        return static_cast<i64>(static_cast<u32>(0xC0000022));
+    }
+    const RegKey* key = SlotForHandle(proc, frame->rsi);
+    if (key == nullptr)
+        return kNtStatusInvalidHandle;
+    char cls[kRegClassMax] = {};
+    if (frame->rdx == 0 ||
+        !duetos::mm::CopyUserCString(cls, sizeof(cls), reinterpret_cast<const void*>(frame->rdx)).ok())
+        return kNtStatusInvalidParameter;
+    u32 len = 0;
+    while (len < kRegClassMax && cls[len] != '\0')
+        ++len;
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    const u32 idx = KeyMetaIndexLocked(key);
+    if (idx < kRegKeyCount || idx >= kKeyMetaCount)
+        return static_cast<i64>(static_cast<u32>(0xC0000022)); // static key: no class storage
+    for (u32 i = 0; i < kRegClassMax; ++i)
+        g_key_meta[idx].cls[i] = (i < len) ? cls[i] : '\0';
+    g_key_meta[idx].class_len = len;
     return kNtStatusSuccess;
 }
 
@@ -1490,10 +1699,12 @@ i64 DoQueryKey(arch::TrapFrame* frame)
 //
 //   [0..4)   index (u32)
 //   [4..8)   reserved (u32, zero)
-//   [8..16)  reserved (u64, zero — last_write_time placeholder)
+//   [8..16)  last-write FILETIME of the child key (u64)
 //   [16..20) name_chars (u32, ASCII char count, no NUL)
-//   [20..32) reserved (zero)
-//   [32..)   ASCII name body, NUL-terminated, fits buf_cap
+//   [20..24) class_chars (u32; 0 = no class, or class did not fit)
+//   [24..32) reserved (zero)
+//   [32..)   ASCII name body, NUL-terminated, then (when class_chars
+//            != 0) the ASCII class body, NUL-terminated
 //
 // Returns STATUS_NO_MORE_ENTRIES (0x8000001A) when `index` is past
 // the children count so a caller's enumeration loop terminates
@@ -1516,6 +1727,10 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
     bool found = false;
     u32 name_chars = 0;
     char hit_name[kDynPathMax] = {};
+    const RegKey* hit_key = nullptr;
+    u64 hit_last_write = 0;
+    u32 hit_class_len = 0;
+    char hit_class[kRegClassMax] = {};
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
         u32 hits = 0;
@@ -1534,6 +1749,7 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
                     ++name_chars;
                 }
                 hit_name[name_chars] = '\0';
+                hit_key = &kRegKeys[i];
                 found = true;
                 break;
             }
@@ -1556,10 +1772,22 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
                         ++name_chars;
                     }
                     hit_name[name_chars] = '\0';
+                    hit_key = &g_dyn_keys[i].key;
                     found = true;
                     break;
                 }
                 ++hits;
+            }
+        }
+        if (found)
+        {
+            const u32 idx = KeyMetaIndexLocked(hit_key);
+            hit_last_write = EffectiveLastWriteLocked(idx);
+            if (idx < kKeyMetaCount)
+            {
+                hit_class_len = g_key_meta[idx].class_len;
+                for (u32 c = 0; c < hit_class_len; ++c)
+                    hit_class[c] = g_key_meta[idx].cls[c];
             }
         }
     }
@@ -1568,12 +1796,20 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
     const u64 hdr = 32;
     if (buf_cap < hdr + name_chars + 1)
         return kNtStatusBufferTooSmall;
+    // The class body follows the name's NUL only when it fits; a caller
+    // with a short buffer still gets the name (class_chars then reads 0).
+    const bool class_fits = hit_class_len != 0 && buf_cap >= hdr + name_chars + 1 + hit_class_len + 1;
     u64 packed[4] = {0, 0, 0, 0};
     packed[0] = static_cast<u64>(index);
-    packed[2] = static_cast<u64>(name_chars) << 32;
+    packed[1] = hit_last_write;
+    // [16..20) name_chars (what every consumer reads), [20..24) class_chars.
+    packed[2] = static_cast<u64>(name_chars) | (static_cast<u64>(class_fits ? hit_class_len : 0) << 32);
     if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), packed, sizeof(packed)))
         return kNtStatusInvalidParameter;
     if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr), hit_name, name_chars + 1))
+        return kNtStatusInvalidParameter;
+    if (class_fits &&
+        !duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr + name_chars + 1), hit_class, hit_class_len + 1))
         return kNtStatusInvalidParameter;
     return kNtStatusSuccess;
 }
@@ -1655,7 +1891,12 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         (void)duetos::mm::CopyToUser(reinterpret_cast<void*>(disp_va), &disp, sizeof(disp));
     }
     if (created_new)
+    {
+        // A new subkey is a write to both the key and its parent.
+        TouchKeyLastWrite(key);
+        TouchParentLastWrite(root_sentinel, full_path);
         NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
+    }
     return kNtStatusSuccess;
 }
 
@@ -1752,6 +1993,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
                     ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
                     g_dyn_keys[i].key.root = 0;
                     g_dyn_keys[i].key.path = "";
+                    g_key_meta[kRegKeyCount + i] = RegKeyMeta{};
                     deleted = true;
                     break;
                 }
@@ -1762,6 +2004,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
         return static_cast<i64>(static_cast<u32>(0xC0000022)); // STATUS_ACCESS_DENIED
     if (!deleted)
         return kNtStatusObjectNameNotFound;
+    TouchParentLastWrite(del_root, del_path);
     RegistryHiveSave();
     NotifyWatchesForKeyTreeMutation(del_root, del_path);
     return kNtStatusSuccess;
@@ -2053,6 +2296,12 @@ void DoRegistry(arch::TrapFrame* frame)
         break;
     case kOpNotifyChangeKey:
         status = DoNotifyChangeKey(frame);
+        break;
+    case kOpQueryKeyInfoEx:
+        status = DoQueryKeyInfoEx(frame);
+        break;
+    case kOpSetKeyClass:
+        status = DoSetKeyClass(frame);
         break;
     default:
         // Unknown / unsupported op. Every op a userland DLL ships

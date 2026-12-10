@@ -78,6 +78,15 @@ inline constexpr u64 kOpEnumerateKey = 9;
 inline constexpr u64 kOpCreateKey = 10;
 inline constexpr u64 kOpDeleteKey = 11;
 inline constexpr u64 kOpNotifyChangeKey = 12;
+/// NtQueryKey(KeyFullInformation) superset: kOpQueryKey's five counters
+/// plus last-write FILETIME and the key class string (128-byte record,
+/// layout in registry.cpp DoQueryKeyInfoEx). rsi = handle, rdx = buf,
+/// r10 = cap (>= 128).
+inline constexpr u64 kOpQueryKeyInfoEx = 13;
+/// Set the Win32 class string of a dynamic key (RegCreateKeyEx
+/// lpClass). rsi = handle, rdx = ASCII string (< 64 bytes). Requires
+/// kCapFsWrite; static keys refuse.
+inline constexpr u64 kOpSetKeyClass = 14;
 
 /// SYS_REGISTRY entry point. Routes by op selector to the matching
 /// handler. Returns NTSTATUS through frame->rax. Per-op argument

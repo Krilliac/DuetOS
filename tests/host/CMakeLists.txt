@@ -1539,6 +1539,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi_rings.cpp"
@@ -1647,6 +1648,56 @@ set_property(
     TARGET test_exploit_regression_suite
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+# ---------------------------------------------------------------------------
+# TLS certificate revocation: OCSP stapling (TLS 1.2 CertificateStatus + 1.3
+# status_request), online OCSP GET/POST with nonce, CRL fallback, must-staple
+# hard fail, the bounded response cache and the generated NSS root store.
+# kernel/util/datetime.cpp needs the real util/result.h (the fuzz shim's Result
+# lacks Err's source location), so it builds in its own object library without
+# the host_shim include path; tls_revocation_kernel_stubs.cpp supplies Panic.
+# ---------------------------------------------------------------------------
+add_library(tls_revocation_kernel_objs OBJECT
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tls_revocation_kernel_stubs.cpp"
+)
+target_include_directories(tls_revocation_kernel_objs PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(tls_revocation_kernel_objs PRIVATE DUETOS_HOST_TEST=1)
+add_host_test(tls_revocation)
+target_compile_definitions(test_tls_revocation PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_tls_revocation BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_include_directories(test_tls_revocation PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include")
+target_sources(
+    test_tls_revocation
+    PRIVATE
+        $<TARGET_OBJECTS:tls_revocation_kernel_objs>
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_revocation.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+)
+add_dependencies(test_tls_revocation duetos_tls13_host_rust)
+target_link_libraries(test_tls_revocation PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")
+set_property(TARGET test_tls_revocation APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}")
+# The OCSP mutation sweeps run ~1200 full ECDSA P-256 verifies; unoptimised
+# ASan bigint arithmetic takes >10 minutes for that, so optimise this
+# target's TUs (sanitizers stay on).
+target_compile_options(test_tls_revocation PRIVATE -Wno-comment -O2)
 endif()
 
 add_host_test(gui_broker_protocol)
@@ -2069,6 +2120,10 @@ target_sources(test_font_registry PRIVATE
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
 
+# Queue policy on top of the ring (coalescing, loss accounting, high-water
+# drain doorbell) driven with the boot volumes measured in the CI smoke logs.
+add_host_test(klog_persist_flood)
+
 # S3 ResumePlatform MMIO non-reallocation contract: compiles the real
 # LAPIC / IOAPIC / HPET / suspend TUs against a MapMmio call-counter shim
 # and proves repeated S3 resume cycles allocate zero MMIO arena pages.
@@ -2082,6 +2137,16 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
 )
+
+# Linux exit-to-user-mode work: tick-side itimer accounting, IRQ-return
+# decision, interruptible-wait clamp (subsystems/linux/linux_exit_work.h, K6).
+add_host_test(linux_exit_work_wave26)
+
+# IOAPIC interrupt-remap hook conversion keeps mask / trigger / polarity
+# (arch/x86_64/ioapic.cpp IoApicSetRteRemapHook, IoApicMergeRemappedRte).
+add_host_test(ioapic_remap_hook_wave26)
+target_compile_definitions(test_ioapic_remap_hook_wave26 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_ioapic_remap_hook_wave26 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/ioapic.cpp")
 
 # xHCI + wired NIC surprise-removal predicates and fail-fast offline latch.
 add_host_test(surprise_removal)
@@ -2562,6 +2627,8 @@ target_link_libraries(test_pe_elf_interop_contract PRIVATE Threads::Threads)
 
 # Phase 4 ACPI display backlight policy, snapping/stepping, and mock backend roundtrips.
 add_host_test(backlight_control)
+# Source contract: shell ACPI video AML only under BacklightIoGuard.
+target_compile_definitions(test_backlight_control PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
 
 # Complex apps Vulkan SPIR-V & shader pipeline-pin regressions:
 # ArrayStride + Uniform UBO descriptor_data reads, ReadOutputBuiltin with
@@ -2909,6 +2976,16 @@ add_host_test(web_layout_wave12)
 # PrivExecArgv validation, SPKI pin fail-closed config, and RemoteLlm client.
 add_host_test(apps_browser_wave12)
 
+# Review W2 (cycle 2): browser image worker token / cancel generation, RenderPage
+# published under CompositorLock, Reload stop-X (source contract over browser.cpp).
+add_host_test(browser_image_fetch_token)
+target_compile_definitions(test_browser_image_fetch_token PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# Brokered fetch (window.duetos.net.fetch): no network I/O under CompositorLock;
+# the page is parked on fetch_in_flight and re-validated after re-locking.
+add_host_test(browser_priv_fetch_unlocked)
+target_compile_definitions(test_browser_priv_fetch_unlocked PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
 # Wave 13: AddressSpace remaining lifetime contracts (O(1) region copy,
 # atomic UnmapUserPageIfFrame, Win32 section pin/W^X ledgers, MT fork quiescence).
 add_host_test(as_lifetime_wave13)
@@ -3100,6 +3177,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/gatt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/a2dp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/bt_stack_selftest.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
 )
@@ -3126,6 +3204,7 @@ target_sources(
     test_terminal_osk_imageview_wave19
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/web/png.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/jpeg.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
@@ -4086,6 +4165,7 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/l2cap.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/a2dp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
 )
@@ -4400,4 +4480,692 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
 
+# Linux vDSO image for host tests. test_mm_cow_pagecache_vdso parses the real
+# stripped linux-vdso.so.1 the kernel embeds, so generate it with the same
+# tools/build/build-linux-vdso.sh the kernel build runs (clang + ld.lld +
+# objcopy/readelf + python3). On Unix hosts the generator is required by
+# default: without it the vDSO ELF section of the test silently compiles out.
+if(WIN32)
+    set(_duetos_vdso_default OFF)
+else()
+    set(_duetos_vdso_default ON)
+endif()
+option(DUETOS_HOST_TESTS_REQUIRE_VDSO
+       "Fail configure when the Linux vDSO generator toolchain is missing" ${_duetos_vdso_default})
+find_program(DUETOS_HOST_BASH_EXECUTABLE bash)
+find_program(DUETOS_HOST_VDSO_CLANG NAMES clang clang-18)
+find_program(DUETOS_HOST_VDSO_LD NAMES ld.lld ld.lld-18)
+find_program(DUETOS_HOST_VDSO_OBJCOPY NAMES llvm-objcopy llvm-objcopy-18 objcopy)
+set(DUETOS_HOST_LINUX_VDSO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/generated_linux_vdso.h")
+if(DUETOS_HOST_BASH_EXECUTABLE AND DUETOS_HOST_VDSO_CLANG AND DUETOS_HOST_VDSO_LD AND DUETOS_HOST_VDSO_OBJCOPY
+   AND NOT WIN32)
+    add_custom_command(
+        OUTPUT "${DUETOS_HOST_LINUX_VDSO_HEADER}"
+        COMMAND "${CMAKE_COMMAND}" -E env
+                "CLANG=${DUETOS_HOST_VDSO_CLANG}"
+                "LD=${DUETOS_HOST_VDSO_LD}"
+                "OBJCOPY=${DUETOS_HOST_VDSO_OBJCOPY}"
+                "${DUETOS_HOST_BASH_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/build/build-linux-vdso.sh"
+                "${CMAKE_SOURCE_DIR}/../.."
+                "${DUETOS_HOST_LINUX_VDSO_HEADER}"
+        DEPENDS "${CMAKE_SOURCE_DIR}/../../tools/build/build-linux-vdso.sh"
+                "${CMAKE_SOURCE_DIR}/../../tools/build/embed-blob.py"
+                "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/vdso/vdso.S"
+                "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/vdso/vdso.lds"
+        COMMENT "Generating linux-vdso.so.1 image for host tests"
+        VERBATIM
+    )
+    add_custom_target(duetos_host_linux_vdso DEPENDS "${DUETOS_HOST_LINUX_VDSO_HEADER}")
+    set(DUETOS_HOST_HAVE_LINUX_VDSO ON)
+elseif(DUETOS_HOST_TESTS_REQUIRE_VDSO)
+    message(FATAL_ERROR
+        "Linux vDSO generator toolchain not found (need bash, clang, ld.lld, objcopy). "
+        "Install lld or pass -DDUETOS_HOST_TESTS_REQUIRE_VDSO=OFF to build without the vDSO ELF checks.")
+else()
+    message(STATUS "Linux vDSO generator unavailable: test_mm_cow_pagecache_vdso skips its vDSO ELF section")
+    set(DUETOS_HOST_HAVE_LINUX_VDSO OFF)
+endif()
+function(duetos_host_wire_linux_vdso target)
+    if(DUETOS_HOST_HAVE_LINUX_VDSO)
+        add_dependencies(${target} duetos_host_linux_vdso)
+        target_compile_definitions(${target} PRIVATE DUETOS_LINUX_VDSO_HEADER="${DUETOS_HOST_LINUX_VDSO_HEADER}")
+    endif()
+endfunction()
 
+# ---------------------------------------------------------------------------
+# Waves 3-25 finish / integration checkpoint registrations.
+# ---------------------------------------------------------------------------
+set(DUETOS_HOST_WEB_JS_SOURCES
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
+)
+# Per-CPU LAPIC timer calibration/arming math (kernel/arch/x86_64/timer.h).
+add_host_test(timer_percpu_lapic)
+target_compile_definitions(test_timer_percpu_lapic PRIVATE DUETOS_HOST_TEST=1)
+
+# Neural policy Q11 thresholds are exact (kernel/env/neural_policy.cpp).
+add_host_test(neural_policy_threshold_exact)
+target_sources(
+    test_neural_policy_threshold_exact
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/env/neural_policy.cpp"
+)
+
+if(NOT MSVC)
+# RAID-5 runtime block mapper (kernel/drivers/storage/raid.cpp; pulls sched.h, Unix lane only).
+add_host_test(storage_raid5_runtime)
+target_compile_definitions(test_storage_raid5_runtime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_storage_raid5_runtime
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/raid.cpp"
+)
+endif()
+
+# UAS WRITE(16) honours the boot no-disk-write policy (kernel/drivers/usb/msc_scsi.cpp).
+add_host_test(storage_uas_boot_no_disk_write)
+target_compile_definitions(test_storage_uas_boot_no_disk_write PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_storage_uas_boot_no_disk_write
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_scsi.cpp"
+)
+
+# user32 child-window scroll thumb + dialog core (win32_controls.cpp ComputeScrollThumb).
+add_host_test(user32_child_scroll_dlg)
+target_compile_definitions(test_user32_child_scroll_dlg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_user32_child_scroll_dlg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/win32_controls.cpp"
+)
+
+# user32_32 image/message/NLS GAP closures.
+add_host_test(user32_32_gap_closures)
+
+# gdi32_32.c GAP closures (DLL body compiled out by DUETOS_WAVE25_HOST_TEST).
+add_host_test(gdi32_32_gap_closures)
+
+# gdi32_32.c regions, mapping modes and pattern brushes.
+add_host_test(gdi32_32_regions_xform)
+
+# kernel32_32 tick-hinted QueryPerformanceCounter extender.
+add_host_test(kernel32_32_qpc_hint)
+
+# kernel32_32 growable user heaps (kernel32_32_uheap.h).
+add_host_test(kernel32_32_uheap)
+
+# kernel32_32 per-handle transfer lock (kernel32_32_fileio.h): overlapped
+# seek + read pairs on one handle never interleave (review G4).
+add_host_test(kernel32_32_fileio)
+
+# ole32_32 class registry REGCLS semantics.
+add_host_test(ole32_32_clsreg_regcls)
+
+# ole32_32 InprocServer32 resolution cache.
+add_host_test(ole32_32_inproc_cache)
+
+# rpcrt4_32 / ole32_32 DCOM wire codecs + client state machine.
+add_host_test(rpcrt4_32_dcom_wire)
+
+# gdi32 EqualRgn set semantics.
+add_host_test(gdi32_region_equal_set)
+
+# gdi32 scanline fill with dense edge crossings.
+add_host_test(gdi32_fill_dense)
+
+# gdi32.c pure clip/region helpers.
+add_host_test(gdi32_clip_engine)
+
+# SYS_GDI_EXT kernel/userland struct layout parity.
+add_host_test(gdi_ext_abi)
+
+# Kernel GdiTarget rasteriser (drivers/video/win_gdi_raster.h).
+add_host_test(win_gdi_raster)
+
+# vcruntime140 C++ EH thrown-object ownership (cxx_rethrow.h).
+add_host_test(cxxeh_ownership)
+
+# vcruntime140 catch-object construction (cxx_catch_object.h): MSVC
+# __BuildCatchObjectHelper base adjustment of pointer catches (review G5).
+add_host_test(cxxeh_catch_object)
+
+# user32 Unicode case mapping tables.
+add_host_test(user32_casemap)
+
+# user32 dialog focus model + DS_SETFONT core.
+add_host_test(user32_dlg_focus)
+
+# user32 SystemParametersInfo core.
+add_host_test(user32_spi)
+
+# user32 keyboard-layout query for MapVirtualKey.
+add_host_test(user32_kbd_layout)
+
+# cpufreq Energy Performance Bias MSR knob encoding.
+add_host_test(cpufreq_epb)
+
+# Backlight drivers: ACPI video, Intel PWM, eDP AUX, Apple gmux.
+add_host_test(backlight_drivers)
+
+# Win32 IOCP file-handle association table (subsystems/win32/file_iocp.h).
+add_host_test(win32_file_iocp)
+
+# IOCP extended-ring memory budget (ipc/iocp.h IocpRingLedger, S6).
+add_host_test(ipc_iocp_ring_budget_wave26)
+target_compile_definitions(test_ipc_iocp_ring_budget_wave26 PRIVATE DUETOS_HOST_TEST=1)
+
+# Win32 file granted-access mask (fs/win32_file_access.h, S5).
+add_host_test(win32_file_access_wave26)
+target_compile_definitions(test_win32_file_access_wave26 PRIVATE DUETOS_HOST_TEST=1)
+
+# HDA codec-graph output path + PCM sink helpers (drivers/audio/hda_codec_graph.h, hda_pcm.h).
+add_host_test(hda_audible_path)
+target_compile_definitions(test_hda_audible_path PRIVATE DUETOS_HOST_TEST=1)
+
+# ACPI Notify queue + consumer (aml_eval.cpp Notify op).
+add_host_test(acpi_notify_queue)
+target_compile_definitions(test_acpi_notify_queue PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_acpi_notify_queue
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+)
+
+# JS statement lowering (labels, for-of, destructuring).
+add_host_test(web_js_stmt_lowering)
+target_sources(
+    test_web_js_stmt_lowering
+    PRIVATE
+        ${DUETOS_HOST_WEB_JS_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_stmt_lowering PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS ES6: JSON, iterators, classes, destructuring, spread, UTF-16 strings, named groups.
+add_host_test(web_js_es6)
+target_sources(
+    test_web_js_es6
+    PRIVATE
+        ${DUETOS_HOST_WEB_JS_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_es6 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# WHATWG named character references + html/js_dom entity handling.
+add_host_test(web_dom_entities)
+target_sources(
+    test_web_dom_entities
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_dom_entities PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# layout_inline.cpp bounded scratch.
+add_host_test(web_inline_bounds)
+target_sources(
+    test_web_inline_bounds
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_inline_bounds PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# HTML adoption agency / active formatting elements.
+add_host_test(web_html_adoption)
+target_sources(
+    test_web_html_adoption
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_html_adoption PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# CSS-wide keywords, :is()/:where(), !important ordering, box-sizing.
+add_host_test(web_css_cascade_wide)
+target_sources(
+    test_web_css_cascade_wide
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_css_cascade_wide PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Block margin collapsing + border-box layout.
+add_host_test(web_layout_pass2)
+target_sources(
+    test_web_layout_pass2
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_layout_pass2 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Progressive JPEG (SOF2) + APNG decode.
+add_host_test(web_image_pass2)
+target_sources(
+    test_web_image_pass2
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/jpeg.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/jpeg_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/png.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/png_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_image_pass2 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# js_dom.cpp setTimeout/setInterval/clearTimeout.
+add_host_test(web_js_timers)
+target_sources(
+    test_web_js_timers
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_timers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# COW fork ledger, page-cache core, vDSO vvar + generated vDSO ELF.
+add_host_test(mm_cow_pagecache_vdso)
+target_compile_definitions(test_mm_cow_pagecache_vdso PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_mm_cow_pagecache_vdso PRIVATE Threads::Threads)
+duetos_host_wire_linux_vdso(test_mm_cow_pagecache_vdso)
+
+# Wave 26 review fixes: file-VMA mprotect may-write gate + two-phase protect,
+# user fault entry (IF=0 refusal, IRQ-enabled resolve, no file fill while a
+# kernel mutex is owned). Production functions from mm/address_space.cpp.
+add_host_test(mm_fault_mprotect_wave26)
+target_compile_definitions(test_mm_fault_mprotect_wave26 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "bool UserPageRangeValid" mfm_user_page_range_valid)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "u16 FindFileVmaMutationLocked" mfm_find_file_vma)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "bool FileVmaReserveMutationLocked" mfm_file_vma_reserve)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "bool SplitFileVmasAtMutationLocked" mfm_split_file_vmas)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "bool AddressSpaceProtectFileRange" mfm_protect_file_range)
+host_kernel_function(mm_fault_mprotect_wave26 mm/address_space.cpp "UserFaultResult UserPageFaultTryResolve" mfm_user_fault_try_resolve)
+
+# Wave 26 review fixes: page cache passes the live file size to its backend,
+# write(2) vs writeback dirtiness, truncate coherence, bounded eviction scan.
+add_host_test(mm_page_cache_coherence_wave26)
+target_compile_definitions(test_mm_page_cache_coherence_wave26 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 26 review fix K2: linux_file_mmap.cpp backend callbacks use the live
+# file size / live FAT32 directory entry. A helper absent from the source
+# extracts as an empty fragment so the fixture still builds against older
+# trees (the test then fails at runtime instead of at configure).
+function(host_kernel_function_optional target source signature output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "
+${signature}(" start)
+    if(start LESS 0)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "
+")
+        target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    else()
+        host_kernel_function(${target} ${source} "${signature}" ${output})
+    endif()
+endfunction()
+add_host_test(linux_file_mmap_live_size_wave26)
+target_compile_definitions(test_linux_file_mmap_live_size_wave26 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "bool LiveFat32Entry" lfm_live_fat32_entry)
+host_kernel_function(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxRead" lfm_file_ctx_read)
+host_kernel_function(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxWrite" lfm_file_ctx_write)
+
+# Wave 26 review fixes K3/K4: standard-signal coalescing is atomic with the
+# pending-bit publication; rollback never drops another signal's siginfo.
+add_host_test(linux_signal_send_race_wave26)
+target_compile_definitions(test_linux_signal_send_race_wave26 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_signal_send_race_wave26 proc/process.cpp "u64 ProcessLinuxRlimitSigpendingEffective" lss_rlimit_effective)
+host_kernel_function(linux_signal_send_race_wave26 proc/process.cpp "i64 ProcessLinuxSignalSend" lss_signal_send)
+host_kernel_function(linux_signal_send_race_wave26 proc/process.cpp "void ProcessLinuxSignalUnclaim" lss_signal_unclaim)
+
+# Wave 26 review fix K11: AcpiNotifyRemoveHandler waits out an in-flight drain.
+add_host_test(acpi_notify_remove_wave26)
+host_kernel_function(acpi_notify_remove_wave26 acpi/acpi_notify.cpp "void DispatchOne" anr_dispatch_one)
+host_kernel_function(acpi_notify_remove_wave26 acpi/acpi_notify.cpp "bool AcpiNotifyAddHandler" anr_add_handler)
+host_kernel_function(acpi_notify_remove_wave26 acpi/acpi_notify.cpp "void AcpiNotifyRemoveHandler" anr_remove_handler)
+host_kernel_function(acpi_notify_remove_wave26 acpi/acpi_notify.cpp "u32 AcpiNotifyDrain" anr_drain)
+
+# Wave 26: TPM sealed-baseline persistence + DTEL event-log source.
+add_host_test(tpm_sealed_baseline_wave26)
+target_compile_definitions(test_tpm_sealed_baseline_wave26 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_tpm_sealed_baseline_wave26
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_event_log.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_baseline_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_measure.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb_fde.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_crb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/kcfi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/me_psp_guard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# Wave 26: 802.11w SA Query + SAE retransmit timers (same TU set as wpa3_sae_mlme_live_wave25).
+add_host_test(wifi_saquery_sae_retrans_wave26)
+target_compile_definitions(
+    test_wifi_saquery_sae_retrans_wave26
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_include_directories(
+    test_wifi_saquery_sae_retrans_wave26
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_wifi_saquery_sae_retrans_wave26
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wpa3_sae.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/mlme.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wdev.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/mock_isp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/test/fake_ap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_wifi_saquery_sae_retrans_wave26 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Bluetooth: generic HID 1.11 report-descriptor parser.
+add_host_test(bt_hid_report_desc)
+target_compile_definitions(test_bt_hid_report_desc PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_hid_report_desc
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
+)
+
+# Bluetooth: SMP toolbox (AES-CMAC, f4/f5/f6/g2/ah/c1/s1) + constant-time P-256.
+add_host_test(bt_smp_crypto)
+target_compile_definitions(test_bt_smp_crypto PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_smp_crypto
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp_crypto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+)
+
+# Bluetooth: SMP initiator (LE Secure Connections, legacy, hostile responder).
+add_host_test(bt_smp)
+target_compile_definitions(test_bt_smp PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_smp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp_crypto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+)
+
+# Bluetooth: LE connection manager.
+add_host_test(bt_le_conn)
+target_compile_definitions(test_bt_le_conn PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_le_conn
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/le_conn.cpp"
+)
+
+# Bluetooth: SDP client.
+add_host_test(bt_sdp)
+target_compile_definitions(test_bt_sdp PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_sdp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sdp.cpp"
+)
+
+# Bluetooth: BR/EDR Secure Simple Pairing.
+add_host_test(bt_ssp)
+target_compile_definitions(test_bt_ssp PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_sources(
+    test_bt_ssp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/ssp.cpp"
+)
+
+# Bluetooth: SCO/eSCO links.
+add_host_test(bt_sco)
+target_compile_definitions(test_bt_sco PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_sco
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sco.cpp"
+)
+
+# Bluetooth: HCI command credits/watchdog + LE ACL flow control.
+add_host_test(bt_hci_flow)
+target_compile_definitions(test_bt_hci_flow PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_hci_flow
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hci_flow.cpp"
+)
+
+# Bluetooth: HID-over-GATT end to end.
+add_host_test(bt_hogp)
+target_compile_definitions(test_bt_hogp PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_hogp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/l2cap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/gatt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+
+# Bluetooth: input-device trust (no auto-connect / unauthenticated HID injection).
+add_host_test(bt_input_trust)
+target_compile_definitions(test_bt_input_trust PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_input_trust
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/bt_host_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/le_conn.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp_crypto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+)
+
+# Wave 26b FL-17: IommuCreateDeviceDomain returns Busy while a same-bdf slot is
+# still `destroying` (backend-ID ABA).
+add_host_test(iommu_assign_destroying_wave26b)
+target_compile_definitions(test_iommu_assign_destroying_wave26b PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_iommu_assign_destroying_wave26b
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+# iommu.cpp is #included by the test (registry slot state is file-local).
+target_link_libraries(test_iommu_assign_destroying_wave26b PRIVATE Threads::Threads)
+
+# Wave 26b FL-19: mseal ranges are inherited across fork; DoFork fails ENOMEM
+# when the seal copy fails.
+add_host_test(linux_mseal_fork_wave26b)
+target_compile_definitions(test_linux_mseal_fork_wave26b PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_mseal_fork_wave26b subsystems/linux/extra_syscalls.cpp "bool LinuxMsealInheritForFork" lmf_mseal_inherit)
+host_kernel_function(linux_mseal_fork_wave26b subsystems/linux/syscall_clone.cpp "i64 DoFork" lmf_do_fork)
+
+# Wave 26b FL-21: shmdt on an mseal'd range is refused (-EPERM) and leaves the
+# attach ledger, segment refcount and page tables untouched. sysv_ipc.cpp is
+# #included by the test (the SHM pool and attach ledger helpers are file-local).
+add_host_test(linux_shmdt_sealed_wave26b)
+target_compile_definitions(test_linux_shmdt_sealed_wave26b PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 26b FL-23: AHCI RecoverPortSlot holds the port lock across detach,
+# COMRESET and re-enumeration (production function compiled verbatim, callees
+# are lock-observing fakes).
+add_host_test(ahci_recover_lock_wave26b)
+target_compile_definitions(test_ahci_recover_lock_wave26b PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(ahci_recover_lock_wave26b drivers/storage/ahci.cpp "bool RecoverPortSlot" ar_recover_port_slot)
+
+# Per-process IOCP ring budget admission is atomic with the charge
+# (subsystems/win32/iocp_syscall.cpp IocpCreateForProcess, Fix A3).
+add_host_test(win32_iocp_ring_admission_race_wave26)
+target_compile_definitions(test_win32_iocp_ring_admission_race_wave26 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(
+    win32_iocp_ring_admission_race_wave26
+    subsystems/win32/iocp_syscall.cpp
+    "i64 IocpCreateForProcessLocked"
+    w32_iocp_create_locked
+)
+host_kernel_function(
+    win32_iocp_ring_admission_race_wave26
+    subsystems/win32/iocp_syscall.cpp
+    "i64 IocpCreateForProcess"
+    w32_iocp_create_for_process
+)
+
+# FAT32 page-cache identity: directory slot + slot generation, never the
+# first cluster (Fix A3). Real FAT32 TUs over a RAM disk + mm/page_cache.cpp.
+add_host_test(fs_fat32_page_cache_identity_wave26)
+target_compile_definitions(
+    test_fs_fat32_page_cache_identity_wave26
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_KDBG_OFF=1
+)
+target_sources(
+    test_fs_fat32_page_cache_identity_wave26
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        # Win32 handles as FAT32 holders + FILE_SHARE_DELETE (fix lane G).
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/win32_fat32_holds.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+endif()
+
+# DuetFS node generations move only when the last hard link goes (Fix A3):
+# the tracked unlink / rename wrappers of kernel/fs/duetfs.cpp against a
+# fake crate with hard links.
+add_host_test(fs_duetfs_link_generation_wave26)
+target_compile_definitions(test_fs_duetfs_link_generation_wave26 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u64 NodeGenerationKey" dfs_node_generation_key)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "bool RetireNode" dfs_retire_node)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "bool LookupNodeNoFollow" dfs_lookup_node_no_follow)
+host_kernel_function_optional(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 RetireIfLastLink" dfs_retire_if_last_link)
+host_kernel_function_optional(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "bool ReserveNodeGeneration" dfs_reserve_node_generation)
+host_kernel_function_optional(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 PrepareRetireIfLastLink" dfs_prepare_retire_if_last_link)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u64 DuetFsNodeGeneration" dfs_node_generation)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsUnlinkPathTracked" dfs_unlink_path_tracked)
+host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsRenameTracked" dfs_rename_tracked)

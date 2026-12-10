@@ -19,6 +19,10 @@
  *         Online/Rebuilding legs, read failover across healthy Online legs
  *         marking failing members Faulted, and online rebuild
  *         (`RaidRebuildMember`).
+ *       * RAID-5 (left-symmetric rotating parity) with single-member-loss
+ *         degraded reads (XOR reconstruction) and degraded writes
+ *         (read-modify-write, reconstruct-write, or data-only depending on
+ *         which member is missing), and XOR-reconstruction rebuild.
  */
 
 namespace duetos::drivers::storage
@@ -993,12 +997,19 @@ bool RaidArrayInfo(u32 array_id, RaidArrayInfoDesc* out);
 u32 RaidArrayBlockHandle(u32 array_id);
 
 /// Administratively update a member's health state (e.g. fault injection or
-/// operator offline).
+/// operator offline). Refuses (returns false) a transition to `Online` for a
+/// member that is not already Online -- a Faulted/Degraded/Rebuilding member
+/// is stale and only `RaidRebuildMember` may return it to Online -- and any
+/// transition to `Rebuilding`, which `RaidRebuildMember` owns.
 bool RaidSetMemberHealth(u32 array_id, u32 member_idx, RaidMemberHealth health);
 
-/// Perform a bounds-checked online rebuild of RAID-1 member `member_idx` from
-/// a healthy `Online` mirror peer, then transition `member_idx` back to
-/// `Online`, bump metadata `generation`, and persist updated superblocks.
+/// Perform a bounds-checked online rebuild of member `member_idx`: RAID-1
+/// copies from a healthy `Online` mirror peer; RAID-5 regenerates every used
+/// member LBA as the XOR of all other members (which must all be Online).
+/// Then transitions `member_idx` back to `Online`, bumps metadata
+/// `generation`, and persists updated superblocks. If no complete source
+/// exists the array is left unchanged; a failed pass leaves the member
+/// Faulted. Holds the array lock for the whole pass (array I/O blocks).
 bool RaidRebuildMember(u32 array_id, u32 member_idx);
 
 /// Verify mirror consistency (RAID-1) or stripe XOR parity (RAID-5) across
@@ -1006,10 +1017,11 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx);
 /// verified sector matches across healthy members.
 bool RaidVerifyArrayParity(u32 array_id, u64 lba, u32 count);
 
-/// Boot self-test: provisions 2 RAM-backed block children, verifies RAID-0
+/// Boot self-test: provisions 3 RAM-backed block children, verifies RAID-0
 /// cross-stripe read/write, RAID-1 dual-write + faulted-leg failover + online
-/// rebuild + superblock CRC/generation verification, and destroys the test
-/// arrays cleanly.
+/// rebuild + superblock CRC/generation verification, RAID-5 healthy and
+/// degraded read/write + stale-member Online refusal + XOR rebuild with
+/// `RaidVerifyArrayParity` scrubs, and destroys the test arrays cleanly.
 void RaidSelfTest();
 
 } // namespace duetos::drivers::storage

@@ -1,19 +1,23 @@
 // test_security_tpm_guard_kcfi_wave25.cpp — hosted unit tests for Wave 25 Track 16:
 //   1. TPM 2.0 SHA-256 PCR extend-chain replay (`TpmReplayEventLogToPcr`,
 //      `TpmReplaySerializedEventLogToPcr`) and PCR-bound HMAC-SHA256 sealed
-//      golden baseline manifest (`TpmSealGoldenBaseline`, `TpmVerifySealedBaseline`)
-//      closing the `tpm_measure.cpp:74` baseline-isolation GAP.
+//      golden baseline manifest (`TpmSealGoldenBaseline`, `TpmVerifySealedBaseline`).
+//      Pure logic only: the boot-path tripwire is not wired to it yet (see the
+//      GAP on `TpmMeasureBoot`). Replay starts DRTM PCRs 17-22 at all-0xFF.
 //   2. TPM 2.0 CRB FDE PCR-policy unseal gate (`FdeVerifyPcrPolicyGate`,
 //      `FdeExtractSealedPolicyDigest`, `FdeEvaluateAndUnlockWithPinnedPolicy`)
-//      refusing key release on PCR 0/4/7/8 or pinned-policy divergence.
+//      refusing key release on PCR 0/4/7/8 or pinned-policy divergence, and
+//      rejecting any pinned-digest length other than 32.
 //   3. Per-Image Exploit Guard depth (`ExploitGuardPolicy`, `ExploitGuardTable`,
 //      `NormalizeImageBasename`, `CfgTargetBitmap`, `ThreadStackBounds`,
 //      `ShadowStackCheckState`, `GuardCheckImagePolicy`,
 //      `GuardValidateIndirectCallTarget`, `GuardCheckStackPivot`, audit counters).
 //   4. KCFI constant-time type-hash matching (`KcfiConstTimeTypeHashEqual`) and
 //      bounded livepatch trampoline target verification (`VerifyLivepatchTrampoline`,
-//      kernel `.text` bounds, 4-byte KCFI prologue match, rejection stats).
-//   5. Intel CSME HFSTS1/HFSTS2 and AMD PSP/ASP `PSP_C2PMSG` + CPUID 0x8000001F
+//      kernel `.text` bounds for target prologue AND patch site, validator-read
+//      4-byte KCFI prologue via the `KcfiHostTestSetImageText` seam, rejection stats).
+//   5. Intel CSME HFSTS1/HFSTS2 (coreboot `union me_hfsts1/2`) and AMD PSP
+//      capability register (Linux `union psp_cap_register`) + CPUID 0x8000001F
 //      read-only hardware posture decoders (`DecodeIntelCsmePosture`,
 //      `DecodeAmdPspPosture`).
 //
@@ -271,6 +275,53 @@ void TestTpmEventLogReplayAndSealedBaseline()
     EXPECT_EQ(tpm::TpmReplaySerializedEventLogToPcr(bad_magic.data(), static_cast<u32>(bad_magic.size()), &snap),
               tpm::TpmReplayStatus::MalformedLog);
 
+    // Platform-reset PCR values: DRTM PCRs 17-22 replay from all-0xFF, every
+    // other PCR (including 16 and 23) from all-zero.
+    {
+        const std::vector<tpm::TpmEventLogEntry> drtm_log = {
+            MakeEvent(17u, 0x00000401u, "drtm-sinit-acm"),
+            MakeEvent(23u, 0x00000001u, "app-specific"),
+        };
+        tpm::TpmPcrBankSnapshot dsnap{};
+        EXPECT_EQ(tpm::TpmReplayEventLogToPcr(drtm_log.data(), 2u, 2u, &dsnap), tpm::TpmReplayStatus::Ok);
+
+        u8 ff[32];
+        u8 zero[32];
+        std::memset(ff, 0xFF, sizeof(ff));
+        std::memset(zero, 0x00, sizeof(zero));
+        u8 want17[32];
+        u8 want23[32];
+        crypto::Sha256Ctx c{};
+        crypto::Sha256Init(c);
+        crypto::Sha256Update(c, ff, 32u);
+        crypto::Sha256Update(c, drtm_log[0].digest, 32u);
+        crypto::Sha256Final(c, want17);
+        crypto::Sha256Init(c);
+        crypto::Sha256Update(c, zero, 32u);
+        crypto::Sha256Update(c, drtm_log[1].digest, 32u);
+        crypto::Sha256Final(c, want23);
+
+        EXPECT_EQ(std::memcmp(dsnap.values[17], want17, 32u), 0);
+        EXPECT_EQ(std::memcmp(dsnap.values[23], want23, 32u), 0);
+        for (u32 p = tpm::kTpmDrtmPcrFirst; p <= tpm::kTpmDrtmPcrLast; ++p)
+        {
+            if (p != 17u)
+            {
+                EXPECT_EQ(std::memcmp(dsnap.values[p], ff, 32u), 0);
+            }
+        }
+        EXPECT_TRUE(AllBytesZero(dsnap.values[16], 32u));
+        EXPECT_TRUE(AllBytesZero(dsnap.values[0], 32u));
+
+        // The serialized path uses the same initial values.
+        const std::vector<u8> drtm_wire = SerializeEventLog(drtm_log);
+        tpm::TpmPcrBankSnapshot wsnap{};
+        EXPECT_EQ(tpm::TpmReplaySerializedEventLogToPcr(drtm_wire.data(), static_cast<u32>(drtm_wire.size()), &wsnap),
+                  tpm::TpmReplayStatus::Ok);
+        EXPECT_EQ(std::memcmp(wsnap.values[17], want17, 32u), 0);
+        EXPECT_EQ(std::memcmp(wsnap.values[20], ff, 32u), 0);
+    }
+
     // Sealed golden baseline manifest: isolates baseline from untrusted mutable storage.
     u8 sealed_key[32];
     u8 salt[16];
@@ -424,7 +475,7 @@ void TestFdePcrPolicyUnsealGate()
     u8 unlocked[32] = {};
     crb::FdePcrPolicyGateResult diag{};
     EXPECT_TRUE(crb::FdeEvaluateAndUnlockWithPinnedPolicy(probe, &ops, bank, master_key, hdr, 20ULL,
-                                                          crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest,
+                                                          crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest, 32u,
                                                           unlocked, &diag)
                     .has_value());
     EXPECT_TRUE(diag.policy_matched);
@@ -442,7 +493,7 @@ void TestFdePcrPolicyUnsealGate()
         std::memset(unlocked, 0xCC, sizeof(unlocked));
         crb::FdePcrPolicyGateResult bad_diag{};
         const Result<void> r = crb::FdeEvaluateAndUnlockWithPinnedPolicy(
-            probe, &ops, mutated, master_key, hdr, 20ULL, crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest,
+            probe, &ops, mutated, master_key, hdr, 20ULL, crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest, 32u,
             unlocked, &bad_diag);
         EXPECT_FALSE(r.has_value());
         EXPECT_EQ(r.error(), ErrorCode::PermissionDenied);
@@ -457,10 +508,40 @@ void TestFdePcrPolicyUnsealGate()
         bad_pinned[10] = static_cast<u8>(bad_pinned[10] ^ 0x01u);
         std::memset(unlocked, 0xCC, sizeof(unlocked));
         const Result<void> r = crb::FdeEvaluateAndUnlockWithPinnedPolicy(
-            probe, &ops, bank, master_key, hdr, 20ULL, crb::kFdeRecommendedPcrMask, bad_pinned, unlocked, &diag);
+            probe, &ops, bank, master_key, hdr, 20ULL, crb::kFdeRecommendedPcrMask, bad_pinned, 32u, unlocked, &diag);
         EXPECT_FALSE(r.has_value());
         EXPECT_EQ(r.error(), ErrorCode::PermissionDenied);
         EXPECT_FALSE(diag.policy_matched);
+        EXPECT_TRUE(AllBytesZero(unlocked, sizeof(unlocked)));
+    }
+
+    // Pinned policy digest length must be exactly 32 when supplied and 0 when absent.
+    {
+        crb::FdePcrPolicyGateResult len_diag{};
+        EXPECT_TRUE(crb::FdeVerifyPcrPolicyGate(bank, hdr, crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest, 32u,
+                                                &len_diag)
+                        .has_value());
+        EXPECT_TRUE(len_diag.policy_matched);
+        const u32 bad_lens[3] = {0u, 31u, 33u};
+        for (u32 i = 0u; i < 3u; ++i)
+        {
+            const Result<void> r = crb::FdeVerifyPcrPolicyGate(bank, hdr, crb::kFdeRecommendedPcrMask,
+                                                               manifest.pcr_policy_digest, bad_lens[i], &len_diag);
+            EXPECT_FALSE(r.has_value());
+            EXPECT_EQ(r.error(), ErrorCode::InvalidArgument);
+            EXPECT_FALSE(len_diag.policy_matched);
+        }
+        const Result<void> r_null =
+            crb::FdeVerifyPcrPolicyGate(bank, hdr, crb::kFdeRecommendedPcrMask, nullptr, 32u, &len_diag);
+        EXPECT_FALSE(r_null.has_value());
+        EXPECT_EQ(r_null.error(), ErrorCode::InvalidArgument);
+
+        std::memset(unlocked, 0xCC, sizeof(unlocked));
+        const Result<void> r_unlock = crb::FdeEvaluateAndUnlockWithPinnedPolicy(
+            probe, &ops, bank, master_key, hdr, 20ULL, crb::kFdeRecommendedPcrMask, manifest.pcr_policy_digest, 16u,
+            unlocked, &len_diag);
+        EXPECT_FALSE(r_unlock.has_value());
+        EXPECT_EQ(r_unlock.error(), ErrorCode::InvalidArgument);
         EXPECT_TRUE(AllBytesZero(unlocked, sizeof(unlocked)));
     }
 
@@ -472,7 +553,7 @@ void TestFdePcrPolicyUnsealGate()
             crb::FdeProvisionRootKey(bank, weak_mask, master_key, salt, root_fdek, 20ULL, uuid, &weak_hdr).has_value());
         crb::FdePcrPolicyGateResult miss_diag{};
         const Result<void> r =
-            crb::FdeVerifyPcrPolicyGate(bank, weak_hdr, crb::kFdeRecommendedPcrMask, nullptr, &miss_diag);
+            crb::FdeVerifyPcrPolicyGate(bank, weak_hdr, crb::kFdeRecommendedPcrMask, nullptr, 0u, &miss_diag);
         EXPECT_FALSE(r.has_value());
         EXPECT_EQ(r.error(), ErrorCode::PermissionDenied);
         EXPECT_EQ(miss_diag.missing_required_pcrs, (1u << 4u) | (1u << 8u));
@@ -667,6 +748,25 @@ void TestPerImageExploitGuardDepth()
 // 4. KCFI Constant-Time Matching & Bounded Livepatch Trampoline Validation
 // ---------------------------------------------------------------------------
 
+// Fake kernel image `.text` for the KCFI host seam. The validator never reads
+// `.text` (replacement prologues live in the livepatch arena), so the reader
+// only stands in for the kernel's readable image mapping and counts calls.
+struct FakeKernelText
+{
+    u32 reads;
+};
+
+bool FakeKernelTextReader(u64, u8* out, u32, void* ctx) noexcept
+{
+    auto* t = static_cast<FakeKernelText*>(ctx);
+    if (t == nullptr || out == nullptr)
+    {
+        return false;
+    }
+    ++t->reads;
+    return false;
+}
+
 void TestKcfiConstantTimeAndLivepatchTrampoline()
 {
     // Constant-time 32-bit type-hash matcher across every single bit flip.
@@ -682,94 +782,212 @@ void TestKcfiConstantTimeAndLivepatchTrampoline()
     kcfi::KcfiEncodePrologueHash(hash_ok, prologue);
     EXPECT_EQ(kcfi::KcfiDecodePrologueHash(prologue), hash_ok);
 
+    // The compile-time default is what the kernel uses; the host build has
+    // no `-fsanitize=kcfi`, so both modes are driven through the override.
+    kcfi::KcfiHostTestOverridePrologueHash(false, false);
+    EXPECT_EQ(kcfi::KcfiPrologueHashEnforced(), kcfi::kKcfiBuiltWithPrologues);
+    kcfi::KcfiHostTestOverridePrologueHash(true, true);
+    EXPECT_TRUE(kcfi::KcfiPrologueHashEnforced());
+
     auto reg = std::make_unique<kcfi::KcfiRegistry>();
     reg->Reset(kcfi::KcfiMode::Enforce);
 
     constexpr u64 kTextStart = 0xFFFFFFFF80100000ULL;
     constexpr u64 kTextEnd = 0xFFFFFFFF80300000ULL;
     constexpr u64 kPatchSite = kTextStart + 0x00004000ULL;
-    constexpr u64 kTargetGood = kTextStart + 0x00010000ULL;
-    constexpr u64 kTargetNoExec = kTextStart + 0x00020000ULL;
-    constexpr u64 kTargetEdge = kTextStart; // prologue [text_start-4, text_start) is outside .text!
+    constexpr u64 kArenaBase = 0xFFFFFFFF80400000ULL;
+    constexpr u64 kArenaSize = 0x1000ULL;
+    constexpr u64 kTargetGood = kArenaBase + 0x100ULL;
+    constexpr u64 kTargetNoExec = kArenaBase + 0x200ULL;
+    constexpr u64 kTargetBadPrologue = kArenaBase + 0x300ULL;
+    constexpr u64 kTargetEdge = kArenaBase; // prologue [base-4, base) is outside the arena
+    constexpr u64 kTargetInText = kTextStart + 0x00010000ULL;
+    constexpr u64 kPrologueBytes = kcfi::kKcfiPrologueHashBytes;
 
-    // Invalid kernel .text bounds rejected.
+    // Staged replacement code: 0xCC filler with KCFI prologue words in front
+    // of the good (matching) and the tampered target.
+    std::vector<u8> arena(static_cast<size_t>(kArenaSize), 0xCCu);
+    kcfi::KcfiEncodePrologueHash(hash_ok, arena.data() + (kTargetGood - kPrologueBytes - kArenaBase));
+    kcfi::KcfiEncodePrologueHash(hash_ok ^ 0x00000001u,
+                                 arena.data() + (kTargetBadPrologue - kPrologueBytes - kArenaBase));
+
+    FakeKernelText fake{};
+
+    // With no kernel image .text available nothing can be configured.
+    kcfi::KcfiHostTestSetImageText(0ULL, 0ULL, nullptr, nullptr);
+    EXPECT_FALSE(reg->SetKernelTextBounds(kTextStart, kTextEnd));
+
+    kcfi::KcfiHostTestSetImageText(kTextStart, kTextEnd, &FakeKernelTextReader, &fake);
+
+    // Invalid kernel .text bounds rejected, including any span past the image.
     EXPECT_FALSE(reg->SetKernelTextBounds(kTextEnd, kTextStart));
     EXPECT_FALSE(reg->SetKernelTextBounds(kTextStart, kTextStart + 3ULL));
     EXPECT_FALSE(reg->SetKernelTextBounds(0x0000800000000000ULL, 0x0000800000100000ULL));
+    EXPECT_FALSE(reg->SetKernelTextBounds(kTextStart, kTextEnd + 0x1000ULL));
+    EXPECT_FALSE(reg->SetKernelTextBounds(kTextStart - 0x1000ULL, kTextEnd));
+
+    // Invalid livepatch arenas rejected.
+    EXPECT_FALSE(reg->SetLivepatchArena(0ULL, kArenaSize, arena.data()));
+    EXPECT_FALSE(reg->SetLivepatchArena(kArenaBase, 0ULL, arena.data()));
+    EXPECT_FALSE(reg->SetLivepatchArena(kArenaBase, kArenaSize, nullptr));
+    EXPECT_FALSE(reg->SetLivepatchArena(0x0000800000000000ULL, kArenaSize, arena.data()));
+    EXPECT_FALSE(reg->SetLivepatchArena(0x00007FFFFFFFF000ULL, 0x2000ULL, arena.data()));
+    EXPECT_FALSE(reg->SetLivepatchArena(0xFFFFFFFFFFFFF000ULL, 0x2000ULL, arena.data()));
+    EXPECT_TRUE(reg->LivepatchArena().backing == nullptr);
 
     // Trampoline check before .text bounds configured fails closed.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok),
               kcfi::KcfiTrampolineVerdict::OutsideKernelText);
 
     EXPECT_TRUE(reg->SetKernelTextBounds(kTextStart, kTextEnd));
-    EXPECT_TRUE(reg->SetExecutableWindow(kTextStart, kTextEnd - kTextStart));
+    EXPECT_TRUE(reg->SetExecutableWindow(kTextStart, (kArenaBase + kArenaSize) - kTextStart));
     EXPECT_TRUE(reg->RegisterTarget(kTargetGood, hash_ok, 1u, true));
     EXPECT_TRUE(reg->RegisterTarget(kTargetNoExec, hash_ok, 1u, false));
     EXPECT_TRUE(reg->RegisterTarget(kTargetEdge, hash_ok, 1u, true));
+    EXPECT_TRUE(reg->RegisterTarget(kTargetBadPrologue, hash_ok, 1u, true));
+    EXPECT_TRUE(reg->RegisterTarget(kTargetInText, hash_ok, 1u, true));
 
-    // Valid trampoline passes.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok, prologue),
-              kcfi::KcfiTrampolineVerdict::Valid);
+    // ... and before a livepatch arena is registered.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+
+    EXPECT_TRUE(reg->SetLivepatchArena(kArenaBase, kArenaSize, arena.data()));
+    EXPECT_EQ(reg->LivepatchArena().base_va, kArenaBase);
+    EXPECT_EQ(reg->LivepatchArena().size, kArenaSize);
+
+    // --- KCFI build (prologue hash enforced) ---------------------------------
+
+    // Valid trampoline passes; the prologue came from the arena backing and
+    // nothing was read from .text.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok), kcfi::KcfiTrampolineVerdict::Valid);
+    EXPECT_EQ(fake.reads, 0u);
 
     // Non-canonical patch site or target rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(0x0000800000001000ULL, kTargetGood, hash_ok, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(0x0000800000001000ULL, kTargetGood, hash_ok),
               kcfi::KcfiTrampolineVerdict::NonCanonicalTarget);
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, 0x123456789ABCDEF0ULL, hash_ok, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, 0x123456789ABCDEF0ULL, hash_ok),
               kcfi::KcfiTrampolineVerdict::NonCanonicalTarget);
 
-    // Prologue boundary outside .text or target past text_end rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetEdge, hash_ok, prologue),
+    // Replacement targets must be staged arena code: a registered target in
+    // .text, one past the arena, and one whose prologue would precede the
+    // arena are all rejected.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetInText, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kArenaBase + kArenaSize, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetEdge, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+
+    // The 5-byte patch site must lie inside .text: straddling text_end,
+    // sitting below text_start, and sitting in the arena are all rejected.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kTextEnd - 2ULL, kTargetGood, hash_ok),
               kcfi::KcfiTrampolineVerdict::OutsideKernelText);
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTextEnd, hash_ok, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kTextStart - 0x1000ULL, kTargetGood, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideKernelText);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kArenaBase + 0x800ULL, kTargetGood, hash_ok),
               kcfi::KcfiTrampolineVerdict::OutsideKernelText);
 
-    // Out-of-range rel32 displacement (> +2 GiB) rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(0xFFFFFFFF00000000ULL, kTargetGood, hash_ok, prologue),
-              kcfi::KcfiTrampolineVerdict::InvalidRel32Displacement);
-
-    // Unregistered target inside .text rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTextStart + 0x00050000ULL, hash_ok, prologue),
+    // Unregistered target inside the arena rejected.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kArenaBase + 0x400ULL, hash_ok),
               kcfi::KcfiTrampolineVerdict::UnregisteredTarget);
 
     // Non-executable target rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetNoExec, hash_ok, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetNoExec, hash_ok),
               kcfi::KcfiTrampolineVerdict::NotExecutable);
 
     // Type hash mismatch rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_other, prologue),
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_other),
               kcfi::KcfiTrampolineVerdict::TypeHashMismatch);
 
-    // Unreadable prologue rejected.
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok, nullptr),
-              kcfi::KcfiTrampolineVerdict::PrologueUnreadable);
-
-    // Tampered 4-byte KCFI prologue word rejected.
-    u8 bad_prologue[kcfi::kKcfiPrologueHashBytes] = {};
-    kcfi::KcfiEncodePrologueHash(hash_ok ^ 0x00000001u, bad_prologue);
-    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok, bad_prologue),
+    // Tampered 4-byte KCFI prologue word in front of the replacement rejected.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetBadPrologue, hash_ok),
               kcfi::KcfiTrampolineVerdict::PrologueHashMismatch);
 
-    const kcfi::KcfiTrampolineRejectionStats st = reg->TrampolineStats();
-    EXPECT_EQ(st.total_checks, 12ULL);
+    kcfi::KcfiTrampolineRejectionStats st = reg->TrampolineStats();
+    EXPECT_EQ(st.total_checks, 15ULL);
     EXPECT_EQ(st.accepted, 1ULL);
-    EXPECT_EQ(st.rejected, 11ULL);
+    EXPECT_EQ(st.accepted_without_prologue_hash, 0ULL);
+    EXPECT_EQ(st.rejected, 14ULL);
     EXPECT_EQ(st.non_canonical_rejections, 2ULL);
-    EXPECT_EQ(st.outside_text_rejections, 3ULL);
-    EXPECT_EQ(st.rel32_range_rejections, 1ULL);
+    EXPECT_EQ(st.outside_text_rejections, 4ULL);
+    EXPECT_EQ(st.outside_arena_rejections, 4ULL);
+    EXPECT_EQ(st.rel32_range_rejections, 0ULL);
     EXPECT_EQ(st.unregistered_rejections, 1ULL);
     EXPECT_EQ(st.not_executable_rejections, 1ULL);
     EXPECT_EQ(st.type_mismatch_rejections, 1ULL);
-    EXPECT_EQ(st.unreadable_prologue_rejections, 1ULL);
+    EXPECT_EQ(st.unreadable_prologue_rejections, 0ULL);
     EXPECT_EQ(st.prologue_hash_rejections, 1ULL);
 
-    // Global facade round-trip.
+    // --- Non-KCFI build: only the prologue comparison is skipped ---------------
+    kcfi::KcfiHostTestOverridePrologueHash(true, false);
+    EXPECT_FALSE(kcfi::KcfiPrologueHashEnforced());
+
+    // The tampered prologue and the arena-base target now pass (no function
+    // carries a prologue hash), and the skip is recorded.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetBadPrologue, hash_ok),
+              kcfi::KcfiTrampolineVerdict::Valid);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetEdge, hash_ok), kcfi::KcfiTrampolineVerdict::Valid);
+    // Every other check still applies.
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetInText, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kArenaBase + kArenaSize, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kTextStart - 0x1000ULL, kTargetGood, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideKernelText);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_other),
+              kcfi::KcfiTrampolineVerdict::TypeHashMismatch);
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetNoExec, hash_ok),
+              kcfi::KcfiTrampolineVerdict::NotExecutable);
+
+    st = reg->TrampolineStats();
+    EXPECT_EQ(st.total_checks, 22ULL);
+    EXPECT_EQ(st.accepted, 3ULL);
+    EXPECT_EQ(st.accepted_without_prologue_hash, 2ULL);
+    EXPECT_EQ(st.rejected, 19ULL);
+    EXPECT_EQ(st.outside_arena_rejections, 6ULL);
+    EXPECT_EQ(st.outside_text_rejections, 5ULL);
+
+    // Clearing the arena refuses everything again.
+    EXPECT_TRUE(reg->SetLivepatchArena(0ULL, 0ULL, nullptr));
+    EXPECT_EQ(reg->VerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+
+    // Out-of-range rel32 displacement (> +/-2 GiB) needs a .text span wider than
+    // 2 GiB so the patch site can sit far enough below the arena.
+    {
+        constexpr u64 kWideStart = 0xFFFFFFFF00000000ULL;
+        kcfi::KcfiHostTestSetImageText(kWideStart, kTextEnd, &FakeKernelTextReader, &fake);
+        auto wide = std::make_unique<kcfi::KcfiRegistry>();
+        wide->Reset(kcfi::KcfiMode::Enforce);
+        EXPECT_TRUE(wide->SetKernelTextBounds(kWideStart, kTextEnd));
+        EXPECT_TRUE(wide->SetLivepatchArena(kArenaBase, kArenaSize, arena.data()));
+        EXPECT_TRUE(wide->RegisterTarget(kTargetGood, hash_ok, 1u, true));
+        EXPECT_EQ(wide->VerifyLivepatchTrampoline(kWideStart, kTargetGood, hash_ok),
+                  kcfi::KcfiTrampolineVerdict::InvalidRel32Displacement);
+        EXPECT_EQ(wide->TrampolineStats().rel32_range_rejections, 1ULL);
+        kcfi::KcfiHostTestSetImageText(kTextStart, kTextEnd, &FakeKernelTextReader, &fake);
+    }
+
+    // Global facade round-trip (KCFI build).
+    kcfi::KcfiHostTestOverridePrologueHash(true, true);
     kcfi::KcfiInit(kcfi::KcfiMode::Enforce);
     EXPECT_TRUE(kcfi::KcfiSetKernelTextBounds(kTextStart, kTextEnd));
     EXPECT_EQ(kcfi::KcfiGetKernelTextBounds().text_start, kTextStart);
     EXPECT_TRUE(kcfi::KcfiRegisterTarget(kTargetGood, hash_ok, 7u, true));
-    EXPECT_EQ(kcfi::KcfiVerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok, prologue),
+    EXPECT_EQ(kcfi::KcfiVerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok),
+              kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena);
+    EXPECT_TRUE(kcfi::KcfiSetLivepatchArena(kArenaBase, kArenaSize, arena.data()));
+    EXPECT_EQ(kcfi::KcfiVerifyLivepatchTrampoline(kPatchSite, kTargetGood, hash_ok),
               kcfi::KcfiTrampolineVerdict::Valid);
     EXPECT_EQ(kcfi::KcfiGetTrampolineStats().accepted, 1ULL);
+    EXPECT_EQ(kcfi::KcfiGetTrampolineStats().outside_arena_rejections, 1ULL);
+    EXPECT_TRUE(kcfi::KcfiSetLivepatchArena(0ULL, 0ULL, nullptr));
+
+    EXPECT_STREQ(kcfi::KcfiTrampolineVerdictName(kcfi::KcfiTrampolineVerdict::OutsideLivepatchArena),
+                 "OutsideLivepatchArena");
+
+    kcfi::KcfiHostTestOverridePrologueHash(false, false);
+    kcfi::KcfiHostTestSetImageText(0ULL, 0ULL, nullptr, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -778,45 +996,100 @@ void TestKcfiConstantTimeAndLivepatchTrampoline()
 
 void TestCsmeAndAmdPspReadOnlyDecoders()
 {
-    // Intel CSME: Normal operational posture.
+    // Intel CSME: Normal operational posture; HFSTS2 fields at the coreboot
+    // `union me_hfsts2` positions (cpu_replaced 4+8, low_power 9,
+    // current_state 16-23, current_pmevent 24-27, progress_code 28-31).
     {
-        const u32 hfsts1 = static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete |
-                           (2u << sec::kHfsts1ResetCountShift);
-        const u32 hfsts2 = (3u << sec::kHfsts2PhaseShift);
+        const u32 hfsts1 =
+            static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete | sec::kHfsts1BootOptionsPresent;
+        const u32 hfsts2 = sec::kHfsts2CpuReplacedSts | sec::kHfsts2CpuReplacedValid | sec::kHfsts2LowPowerState |
+                           (0x5Au << sec::kHfsts2CurrentStateShift) | (0x3u << sec::kHfsts2CurrentPmEventShift) |
+                           (0xBu << sec::kHfsts2ProgressCodeShift);
         const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, hfsts2);
         EXPECT_TRUE(p.valid);
         EXPECT_EQ(p.mode, sec::CsmeOperationMode::Normal);
         EXPECT_STREQ(sec::CsmeOperationModeName(p.mode), "normal");
         EXPECT_TRUE(p.fw_init_complete);
+        EXPECT_TRUE(p.boot_options_present);
         EXPECT_FALSE(p.manufacturing_mode);
         EXPECT_FALSE(p.flash_descriptor_override);
         EXPECT_EQ(p.working_state, sec::kCsmeWorkStateNormal);
-        EXPECT_EQ(p.reset_count, 2u);
-        EXPECT_EQ(p.boot_phase, 3u);
+        EXPECT_TRUE(p.hfsts2_valid);
+        EXPECT_TRUE(p.cpu_replaced);
+        EXPECT_TRUE(p.low_power_state);
+        EXPECT_EQ(p.current_state, 0x5Au);
+        EXPECT_EQ(p.current_pmevent, 0x3u);
+        EXPECT_EQ(p.progress_code, 0xBu);
+    }
+
+    // Exact bit positions (guards against the previous mis-decode).
+    EXPECT_EQ(sec::kHfsts2CpuReplacedSts, 1u << 4u);
+    EXPECT_EQ(sec::kHfsts2CpuReplacedValid, 1u << 8u);
+    EXPECT_EQ(sec::kHfsts2LowPowerState, 1u << 9u);
+    EXPECT_EQ(sec::kHfsts2CurrentStateMask, 0x00FF0000u);
+    EXPECT_EQ(sec::kHfsts2CurrentPmEventMask, 0x0F000000u);
+    EXPECT_EQ(sec::kHfsts2ProgressCodeMask, 0xF0000000u);
+    EXPECT_EQ(sec::kHfsts1BootOptionsPresent, 1u << 24u);
+    EXPECT_EQ(sec::kHfsts1D3SupportValid, 1u << 30u);
+    EXPECT_EQ(sec::kHfsts1D0i3SupportValid, 1u << 31u);
+
+    // HFSTS2 reserved bits (0-3, 5-7, 10-15) decode to nothing, and
+    // cpu_replaced_sts without cpu_replaced_valid is not a replacement. In
+    // particular bit 10 is reserved and must NOT force Recovery.
+    {
+        const u32 hfsts1 = static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete;
+        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, 0x0000FCEFu);
+        EXPECT_TRUE(p.valid);
+        EXPECT_EQ(p.mode, sec::CsmeOperationMode::Normal);
+        EXPECT_FALSE(p.cpu_replaced);
+        EXPECT_FALSE(p.low_power_state);
+        EXPECT_EQ(p.current_state, 0u);
+        EXPECT_EQ(p.current_pmevent, 0u);
+        EXPECT_EQ(p.progress_code, 0u);
+
+        const sec::CsmeHardwarePosture q = sec::DecodeIntelCsmePosture(hfsts1, sec::kHfsts2CpuReplacedSts);
+        EXPECT_FALSE(q.cpu_replaced);
+    }
+
+    // HFSTS1 reserved bits 20-23 do not leak into operation mode or state.
+    {
+        const u32 hfsts1 = static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete | (0xFu << 20u);
+        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, 0u);
+        EXPECT_TRUE(p.valid);
+        EXPECT_EQ(p.raw_operation_mode, 0u);
+        EXPECT_EQ(p.mode, sec::CsmeOperationMode::Normal);
+    }
+
+    // Unbacked HFSTS2 (all-1s) leaves every HFSTS2 field clear.
+    {
+        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(
+            static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete, 0xFFFFFFFFu);
+        EXPECT_TRUE(p.valid);
+        EXPECT_FALSE(p.hfsts2_valid);
+        EXPECT_FALSE(p.cpu_replaced);
+        EXPECT_FALSE(p.low_power_state);
+        EXPECT_EQ(p.progress_code, 0u);
     }
 
     // Intel CSME: HAP / Soft Temporary Disable posture.
     {
         const u32 hfsts1 = static_cast<u32>(sec::kCsmeWorkStateDisabled) |
                            (static_cast<u32>(sec::kCsmeRawOpModeSoftTempDisable) << sec::kHfsts1OpModeShift);
-        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, sec::kHfsts2PowerGated);
+        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, sec::kHfsts2LowPowerState);
         EXPECT_TRUE(p.valid);
         EXPECT_EQ(p.mode, sec::CsmeOperationMode::HapDisabled);
-        EXPECT_TRUE(p.power_gated);
+        EXPECT_TRUE(p.low_power_state);
     }
 
-    // Intel CSME: Recovery posture (FPT bad + forced recovery).
+    // Intel CSME: Recovery posture (HFSTS1 working state + FPT bad + BUP load failure).
     {
         const u32 hfsts1 = static_cast<u32>(sec::kCsmeWorkStateRecovery) | sec::kHfsts1FptBad |
                            sec::kHfsts1BupLoadFailure | (3u << sec::kHfsts1ErrorCodeShift);
-        const u32 hfsts2 = sec::kHfsts2ForceBootRecovery | sec::kHfsts2NftpLoadFailure;
-        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, hfsts2);
+        const sec::CsmeHardwarePosture p = sec::DecodeIntelCsmePosture(hfsts1, 0u);
         EXPECT_TRUE(p.valid);
         EXPECT_EQ(p.mode, sec::CsmeOperationMode::Recovery);
         EXPECT_TRUE(p.fpt_bad);
         EXPECT_TRUE(p.bup_load_failure);
-        EXPECT_TRUE(p.nftp_load_failure);
-        EXPECT_TRUE(p.recovery_forced);
         EXPECT_EQ(p.error_code, 3u);
     }
 
@@ -846,53 +1119,90 @@ void TestCsmeAndAmdPspReadOnlyDecoders()
     EXPECT_EQ(sec::DecodeIntelCsmePosture(0xFFFFFFFFu, 0xFFFFFFFFu).mode, sec::CsmeOperationMode::Unavailable);
     EXPECT_FALSE(sec::DecodeIntelCsmePosture(0x00000000u, 0x00000000u).valid);
 
-    // AMD PSP / ASP: Operational with PSB + fTPM + TSME + ROM Armor + SEV-SNP.
+    // AMD PSP capability bit positions (Linux `union psp_cap_register`).
+    EXPECT_EQ(sec::kPspCapSecurityReporting, 1u << 7u);
+    EXPECT_EQ(sec::kPspCapFusedPart, 1u << 8u);
+    EXPECT_EQ(sec::kPspCapBootIntegrity, 1u << 9u);
+    EXPECT_EQ(sec::kPspCapDebugLockOn, 1u << 10u);
+    EXPECT_EQ(sec::kPspCapTsmeStatus, 1u << 13u);
+    EXPECT_EQ(sec::kPspCapAntiRollbackStatus, 1u << 15u);
+    EXPECT_EQ(sec::kPspCapRpmcProductionEnabled, 1u << 16u);
+    EXPECT_EQ(sec::kPspCapRpmcSpiromAvailable, 1u << 17u);
+    EXPECT_EQ(sec::kPspCapHspTpmAvailable, 1u << 18u);
+    EXPECT_EQ(sec::kPspCapRomArmorEnforced, 1u << 19u);
+
+    // AMD PSP: security_reporting set -> security bits decoded Set / Clear.
     {
-        const u32 c2p = sec::kPspC2pMsgReady | sec::kPspC2pMsgFusedSecureBoot | sec::kPspC2pMsgDebugLockOn |
-                        sec::kPspC2pMsgFtpmEnabled | sec::kPspC2pMsgTsmeEnabled | sec::kPspC2pMsgRomArmorEnabled;
+        const u32 cap = sec::kPspCapSev | sec::kPspCapTee | sec::kPspCapSfs | sec::kPspCapSecurityReporting |
+                        sec::kPspCapFusedPart | sec::kPspCapDebugLockOn | sec::kPspCapTsmeStatus |
+                        sec::kPspCapHspTpmAvailable | sec::kPspCapRomArmorEnforced;
         const u32 cpuid_1f = sec::kAmdCpuid8000001fSme | sec::kAmdCpuid8000001fSev | sec::kAmdCpuid8000001fSevEs |
                              sec::kAmdCpuid8000001fSevSnp;
-        const sec::AmdPspHardwarePosture p = sec::DecodeAmdPspPosture(c2p, cpuid_1f);
+        const sec::AmdPspHardwarePosture p = sec::DecodeAmdPspPosture(cap, cpuid_1f);
         EXPECT_TRUE(p.valid);
-        EXPECT_EQ(p.mode, sec::AmdPspMode::Operational);
-        EXPECT_STREQ(sec::AmdPspModeName(p.mode), "operational");
-        EXPECT_TRUE(p.psp_ready);
-        EXPECT_TRUE(p.platform_secure_boot);
-        EXPECT_TRUE(p.debug_locked);
-        EXPECT_TRUE(p.ftpm_enabled);
-        EXPECT_TRUE(p.tsme_enabled);
-        EXPECT_TRUE(p.rom_armor_enabled);
+        EXPECT_EQ(p.mode, sec::AmdPspMode::SecurityReporting);
+        EXPECT_STREQ(sec::AmdPspModeName(p.mode), "security-reporting");
+        EXPECT_TRUE(p.psp_sev);
+        EXPECT_TRUE(p.psp_tee);
+        EXPECT_FALSE(p.psp_dbc_thru_ext);
+        EXPECT_TRUE(p.psp_sfs);
+        EXPECT_TRUE(p.security_reporting);
+        EXPECT_EQ(p.fused_part, sec::PspSecurityBit::Set);
+        EXPECT_EQ(p.boot_integrity, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.debug_lock_on, sec::PspSecurityBit::Set);
+        EXPECT_EQ(p.tsme_status, sec::PspSecurityBit::Set);
+        EXPECT_EQ(p.anti_rollback_status, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.rpmc_production_enabled, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.rpmc_spirom_available, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.hsp_tpm_available, sec::PspSecurityBit::Set);
+        EXPECT_EQ(p.rom_armor_enforced, sec::PspSecurityBit::Set);
         EXPECT_TRUE(p.sme_supported);
         EXPECT_TRUE(p.sev_supported);
         EXPECT_TRUE(p.sev_es_supported);
         EXPECT_TRUE(p.sev_snp_supported);
-        EXPECT_EQ(p.status_code, 0u);
     }
 
-    // AMD PSP: Recovery & Fault postures.
+    // AMD PSP: security_reporting clear -> bits 8+ are Unknown even when set.
     {
-        const sec::AmdPspHardwarePosture rec = sec::DecodeAmdPspPosture(sec::kPspC2pMsgRecovery, 0u);
-        EXPECT_TRUE(rec.valid);
-        EXPECT_EQ(rec.mode, sec::AmdPspMode::Recovery);
-        EXPECT_TRUE(rec.recovery_mode);
+        const u32 cap =
+            sec::kPspCapSev | sec::kPspCapFusedPart | sec::kPspCapDebugLockOn | sec::kPspCapRomArmorEnforced;
+        const sec::AmdPspHardwarePosture p = sec::DecodeAmdPspPosture(cap, 0u);
+        EXPECT_TRUE(p.valid);
+        EXPECT_EQ(p.mode, sec::AmdPspMode::NoSecurityReporting);
+        EXPECT_TRUE(p.psp_sev);
+        EXPECT_FALSE(p.security_reporting);
+        EXPECT_EQ(p.fused_part, sec::PspSecurityBit::Unknown);
+        EXPECT_EQ(p.debug_lock_on, sec::PspSecurityBit::Unknown);
+        EXPECT_EQ(p.rom_armor_enforced, sec::PspSecurityBit::Unknown);
+        EXPECT_EQ(p.tsme_status, sec::PspSecurityBit::Unknown);
+    }
 
-        const sec::AmdPspHardwarePosture flt = sec::DecodeAmdPspPosture(sec::kPspC2pMsgReady | 0x0013u, 0u);
-        EXPECT_TRUE(flt.valid);
-        EXPECT_EQ(flt.mode, sec::AmdPspMode::Fault);
-        EXPECT_EQ(flt.status_code, 0x0013u);
+    // AMD PSP: bits above 19 (where the old decoder read ROM Armor / TSME /
+    // fTPM / debug-lock / ready) are reserved and decode to nothing.
+    {
+        const u32 cap = sec::kPspCapSev | sec::kPspCapSecurityReporting | 0xFFF00000u;
+        const sec::AmdPspHardwarePosture p = sec::DecodeAmdPspPosture(cap, 0u);
+        EXPECT_TRUE(p.valid);
+        EXPECT_EQ(p.mode, sec::AmdPspMode::SecurityReporting);
+        EXPECT_EQ(p.rom_armor_enforced, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.tsme_status, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.debug_lock_on, sec::PspSecurityBit::Clear);
+        EXPECT_EQ(p.hsp_tpm_available, sec::PspSecurityBit::Clear);
     }
 
     // AMD PSP: Unbacked MMIO fails closed.
     EXPECT_FALSE(sec::DecodeAmdPspPosture(0xFFFFFFFFu, 0xFFFFFFFFu).valid);
     EXPECT_EQ(sec::DecodeAmdPspPosture(0xFFFFFFFFu, 0xFFFFFFFFu).mode, sec::AmdPspMode::Unavailable);
+    EXPECT_EQ(sec::DecodeAmdPspPosture(0xFFFFFFFFu, 0u).fused_part, sec::PspSecurityBit::Unknown);
     EXPECT_FALSE(sec::DecodeAmdPspPosture(0x00000000u, 0u).valid);
 
     // Record/query + MePspGuardSelfTest.
     sec::MePspGuardInit();
     sec::MePspGuardRecordCsmePosture(static_cast<u32>(sec::kCsmeWorkStateNormal) | sec::kHfsts1FwInitComplete, 0u);
-    sec::MePspGuardRecordAmdPspPosture(sec::kPspC2pMsgReady | sec::kPspC2pMsgFtpmEnabled, sec::kAmdCpuid8000001fSme);
+    sec::MePspGuardRecordAmdPspPosture(sec::kPspCapSev | sec::kPspCapSecurityReporting | sec::kPspCapHspTpmAvailable,
+                                       sec::kAmdCpuid8000001fSme);
     EXPECT_EQ(sec::MePspGuardCsmePosture().mode, sec::CsmeOperationMode::Normal);
-    EXPECT_TRUE(sec::MePspGuardAmdPspPosture().ftpm_enabled);
+    EXPECT_EQ(sec::MePspGuardAmdPspPosture().hsp_tpm_available, sec::PspSecurityBit::Set);
 
     g_crypto_serial.clear();
     sec::MePspGuardSelfTest();

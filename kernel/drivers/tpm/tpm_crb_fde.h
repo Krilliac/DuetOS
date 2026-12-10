@@ -222,19 +222,27 @@ bool FdeAesGcm256Decrypt(const u8 key[crypto::kAes256KeyBytes], const u8 iv[kFde
 ///   3. The live `TPM2_PolicyPCR` digest computed over `bank` matches the
 ///      sealed envelope's `policy_digest` (and `pinned_policy_digest` if
 ///      non-null) in constant time.
+/// `pinned_policy_digest_len` is the byte length of `pinned_policy_digest`:
+/// it must be exactly `kDigestBytes` (32) when the pointer is non-null and 0
+/// when it is null; anything else is `InvalidArgument` (never a short or long
+/// read of the caller's buffer).
 /// Refuses with `PermissionDenied` on any PCR divergence before any key unseal.
 ::duetos::core::Result<void> FdeVerifyPcrPolicyGate(const CrbPcrBank& bank, const FdeVolumeKeyHeader& hdr,
                                                     u32 required_pcr_mask, const u8* pinned_policy_digest = nullptr,
+                                                    u32 pinned_policy_digest_len = 0u,
                                                     FdePcrPolicyGateResult* out_diag = nullptr);
 
 /// Variant of `FdeEvaluateAndUnlock` that additionally binds key release to an
 /// externally pinned immutable/sealed `TPM2_PolicyPCR` digest (e.g. from a
 /// verified `TpmSealedBaselineManifest`) and optionally returns gate diagnostics.
+/// `pinned_policy_digest_len` follows the `FdeVerifyPcrPolicyGate` rule (32 when
+/// non-null, 0 when null).
 ::duetos::core::Result<void> FdeEvaluateAndUnlockWithPinnedPolicy(
     const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops, const CrbPcrBank& bank,
     const u8 tpm_master_key[kDigestBytes], const FdeVolumeKeyHeader& hdr, u64 min_epoch, u32 required_pcr_mask,
-    const u8* pinned_policy_digest, u8 out_fdek[kFdeRootKeyBytes], FdePcrPolicyGateResult* out_diag = nullptr,
-    u32 caller_policy_flags = kFdePolicyNone, u32 poll_limit = kDefaultPollLimit);
+    const u8* pinned_policy_digest, u32 pinned_policy_digest_len, u8 out_fdek[kFdeRootKeyBytes],
+    FdePcrPolicyGateResult* out_diag = nullptr, u32 caller_policy_flags = kFdePolicyNone,
+    u32 poll_limit = kDefaultPollLimit);
 
 /// Volatile-zero a 32-byte FDE key buffer.
 void FdeScrubKey(u8 key[kFdeRootKeyBytes]);

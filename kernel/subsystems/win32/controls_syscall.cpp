@@ -146,9 +146,14 @@ bool KernelValidateHwndForProcess(u64 owner_pid, u64 hwnd, void* ctx) noexcept
     {
         return false;
     }
+    // Fail closed: an HWND that does not resolve to a live compositor window
+    // (stale generation, never-allocated slot, or a value outside the
+    // compositor handle namespace) is denied. Allowing it would let a caller
+    // pre-seed pid-scoped menu / scroll / dialog state for a handle that a
+    // later CreateWindow in another process can be assigned.
     drivers::video::CompositorLock();
     const u32 h_comp = drivers::video::WindowResolvePublicHandle(hwnd);
-    bool allowed = true;
+    bool allowed = false;
     if (h_comp != drivers::video::kWindowInvalid)
     {
         allowed = (drivers::video::WindowOwnerPid(h_comp) == owner_pid);

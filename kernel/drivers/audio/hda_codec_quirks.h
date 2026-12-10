@@ -210,6 +210,9 @@ inline constexpr u16 kHdaCodecVendorNvidia = 0x10DEu;
 inline constexpr u16 kHdaCodecVendorRealtek = 0x10ECu;
 inline constexpr u16 kHdaCodecVendorConexant = 0x14F1u;
 inline constexpr u16 kHdaCodecVendorIntel = 0x8086u;
+inline constexpr u16 kHdaCodecVendorIdt = 0x111Du;      // IDT (ex-SigmaTel) 92HDxx
+inline constexpr u16 kHdaCodecVendorSigmatel = 0x8384u; // SigmaTel STAC9xxx
+inline constexpr u16 kHdaCodecVendorQemu = 0x1AF4u;     // QEMU hda-output / hda-duplex / hda-micro
 
 inline constexpr u32 kHdaQuirkNone = 0u;
 inline constexpr u32 kHdaQuirkEapdEnable = 1u << 0;          // SET_EAPD_BTLENABLE (0x70C) bit 1
@@ -232,6 +235,17 @@ inline constexpr u32 kHdaConexantAnalogFlags = kHdaQuirkEapdEnable | kHdaQuirkHp
 inline constexpr u32 kHdaCirrusAnalogFlags = kHdaQuirkEapdEnable | kHdaQuirkHpAmpEnable | kHdaQuirkMicVref50 |
                                              kHdaQuirkPowerUpD0 | kHdaQuirkJackSenseAutoSwitch |
                                              kHdaQuirkExplicitUnmutePins;
+
+// IDT / SigmaTel: EAPD is asserted per pin (pin caps bit 16 decides in the
+// graph planner); D0 power-up and HP amp like the Realtek parts.
+inline constexpr u32 kHdaIdtAnalogFlags = kHdaQuirkEapdEnable | kHdaQuirkHpAmpEnable | kHdaQuirkMicVref80 |
+                                          kHdaQuirkPowerUpD0 | kHdaQuirkJackSenseAutoSwitch |
+                                          kHdaQuirkExplicitUnmutePins;
+
+// QEMU's emulated codecs (hw/audio/hda-codec.c) have no EAPD, no power
+// control and a single DAC -> line-out pin route; amps are honoured through
+// SET_AMP_GAIN_MUTE so they are still unmuted explicitly.
+inline constexpr u32 kHdaQemuFlags = kHdaQuirkExplicitUnmutePins;
 
 struct HdaCodecQuirkEntry
 {
@@ -256,6 +270,10 @@ inline constexpr HdaCodecQuirkEntry kHdaCodecQuirkTable[] = {
     {0x10EC1220u, "Realtek ALC1220", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
     {0x10EC0256u, "Realtek ALC256", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
     {0x10EC0295u, "Realtek ALC295", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
+    {0x10EC0255u, "Realtek ALC255", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
+    {0x10EC0269u, "Realtek ALC269", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
+    {0x10EC0662u, "Realtek ALC662", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
+    {0x10EC0883u, "Realtek ALC883", kHdaRealtekAnalogFlags, 0x40u, 0x20u, false},
     // Conexant analog codecs (0x14F1*)
     {0x14F15069u, "Conexant CX20585", kHdaConexantAnalogFlags, 0x40u, 0x20u, false},
     {0x14F1510Fu, "Conexant CX20751/2", kHdaConexantAnalogFlags, 0x40u, 0x20u, false},
@@ -290,6 +308,12 @@ inline constexpr HdaCodecQuirkEntry HdaLookupCodecQuirk(u32 codec_vendor_id)
         return {codec_vendor_id, "Conexant HDA (generic)", kHdaConexantAnalogFlags, 0x40u, 0x20u, false};
     if (vendor == kHdaCodecVendorCirrus)
         return {codec_vendor_id, "Cirrus HDA (generic)", kHdaCirrusAnalogFlags, 0x40u, 0x20u, false};
+    if (vendor == kHdaCodecVendorIdt)
+        return {codec_vendor_id, "IDT 92HD (generic)", kHdaIdtAnalogFlags, 0x40u, 0x20u, false};
+    if (vendor == kHdaCodecVendorSigmatel)
+        return {codec_vendor_id, "SigmaTel STAC (generic)", kHdaIdtAnalogFlags, 0x40u, 0x20u, false};
+    if (vendor == kHdaCodecVendorQemu)
+        return {codec_vendor_id, "QEMU hda-codec", kHdaQemuFlags, 0x40u, 0x20u, false};
 
     if (vendor == kHdaCodecVendorNvidia)
         return {codec_vendor_id, "NVIDIA HDMI/DP Audio", kHdaQuirkHdmiDigitalOnly, 0x00u, 0x00u, true};

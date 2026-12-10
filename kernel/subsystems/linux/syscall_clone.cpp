@@ -17,8 +17,8 @@
  * remaining flags as anything other than the no-op default that
  * a single-AS / single-fd-table model already implements.
  *
- * fork() uses a separate address space with an eager page copy (COW remains
- * a bounded follow-up). execve() performs an in-place transactional image
+ * fork() uses a separate copy-on-write address space (mm/cow.h; vfork and
+ * CLONE_VM without CLONE_THREAD take the same COW fork). execve() performs an in-place transactional image
  * replacement through the shared loader path.
  *
  * Threading model: the new Task shares the calling Process —
@@ -319,9 +319,10 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             return kEAGAIN;
         }
 
-        // Allocate child AS as a deep copy of the quiesced parent. Pages are
-        // duplicated frame-by-frame with parent PTE flags preserved (W^X stays
-        // intact, kPageUserJit stripped). No COW yet — sub-GAP.
+        // Allocate the child AS as a copy-on-write fork of the quiesced
+        // parent: private pages are shared read-only + kPageUserCow and
+        // copied on first write; MAP_SHARED stays shared; JIT and
+        // write-leased pages are deep-copied (W^X intact, kPageUserJit stripped).
         auto child_as_r = mm::AddressSpaceForkMutationLocked(parent->as);
         child_as = child_as_r.has_value() ? child_as_r.value() : nullptr;
         if (child_as == nullptr)
@@ -368,10 +369,22 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             child->linux_mmap_cursor = ::duetos::core::ProcessMmapCursorSnapshot(parent);
             // POSIX fork(2): the child inherits the parent's signal mask and
             // sigaction table; the pending-signal set is cleared.
-            LinuxSignalInheritForFork(parent, child);
+            // The child's sigaltstack is inherited too; a full altstack table
+            // fails the fork rather than silently dropping it.
+            const bool signals_inherited = LinuxSignalInheritForFork(parent, child);
             child->linux_pending_signals = 0;
+            // mseal(2) seals belong to the VMAs the child's address space just
+            // copied, so they must follow them: without this a child could
+            // munmap/mprotect/mremap ranges its parent sealed. Copied while
+            // siblings are quiesced (no concurrent parent mseal). A full seal
+            // table fails the fork; ProcessRelease on the error path drops any
+            // child rows via LinuxMsealReleaseProcess.
+            if (!signals_inherited || !LinuxMsealInheritForFork(parent->pid, child->pid))
+            {
+                snapshot_error = kENOMEM;
+            }
             // fd inheritance is one failure-atomic export/import transaction.
-            if (!core::LinuxFdInheritFromParent(parent, child))
+            else if (!core::LinuxFdInheritFromParent(parent, child))
             {
                 snapshot_error = kENOMEM;
             }

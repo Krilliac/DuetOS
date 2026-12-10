@@ -65,6 +65,8 @@ typedef unsigned short wchar_t16;
 #define REG_OP_ENUM_KEY 9
 #define REG_OP_CREATE_KEY 10
 #define REG_OP_DELETE_KEY 11
+#define REG_OP_QUERY_KEY_INFO_EX 13
+#define REG_OP_SET_KEY_CLASS 14
 
 /* NTSTATUS values SYS_REGISTRY reports (registry.cpp). */
 #define NT_SUCCESS_ 0x00000000u
@@ -130,6 +132,8 @@ typedef unsigned short wchar_t16;
  * names, and the 256-byte path scratch CopyUserAsciiPath uses. */
 #define REG_NAME_MAX 64
 #define REG_PATH_MAX 256
+/* Key class strings are at most 63 ASCII chars (kernel kRegClassMax). */
+#define REG_CLASS_MAX 64
 #define REG_HANDLE_RIGHTS_CAP 16
 
 /* ------------------------------------------------------------------
@@ -226,8 +230,10 @@ static inline const char* reg_lookup_env_a(const char* name, DWORD len)
 }
 
 /* Expand %VAR% tokens in a narrow REG_EXPAND_SZ buffer. Unknown tokens
- * remain verbatim per Win32. Always NUL-terminates; returns byte length
- * including the terminating NUL. */
+ * remain verbatim per Win32. Always NUL-terminates dst (truncating if it
+ * does not fit); returns the byte length the full expansion needs,
+ * including the terminating NUL. A return value greater than dst_cap
+ * means dst was truncated and the caller must report ERROR_MORE_DATA. */
 static inline DWORD reg_expand_env_a(const char* src, DWORD src_len, char* dst, DWORD dst_cap)
 {
     if (!dst || dst_cap == 0u)
@@ -251,19 +257,25 @@ static inline DWORD reg_expand_env_a(const char* src, DWORD src_len, char* dst, 
                 const char* val = reg_lookup_env_a(src + in_pos + 1u, close - (in_pos + 1u));
                 if (val)
                 {
-                    for (DWORD k = 0u; val[k] != '\0' && out_pos + 1u < dst_cap; ++k)
-                        dst[out_pos++] = val[k];
+                    for (DWORD k = 0u; val[k] != '\0'; ++k)
+                    {
+                        if (out_pos + 1u < dst_cap)
+                            dst[out_pos] = val[k];
+                        ++out_pos;
+                    }
                     in_pos = close + 1u;
                     continue;
                 }
             }
         }
         if (out_pos + 1u < dst_cap)
-            dst[out_pos++] = src[in_pos];
+            dst[out_pos] = src[in_pos];
+        ++out_pos;
         ++in_pos;
     }
-    dst[out_pos++] = '\0';
-    return out_pos;
+    /* out_pos now counts every byte the full expansion needs (sans NUL). */
+    dst[(out_pos + 1u <= dst_cap) ? out_pos : (dst_cap - 1u)] = '\0';
+    return out_pos + 1u;
 }
 
 typedef struct
@@ -289,10 +301,15 @@ static inline DWORD reg_normalize_access(DWORD requested)
     return granted;
 }
 
-static inline void reg_rights_record(RegHandleRightsTable* tbl, unsigned handle, DWORD requested)
+/* Returns 1 when the handle's rights are tracked (or it needs no tracking),
+ * 0 when the table is full. Fail closed: a full table never evicts another
+ * handle's rights (an evicted handle would read as untracked and pass
+ * through to the kernel with full access); the caller must close the new
+ * handle and report an error instead. */
+static inline int reg_rights_record(RegHandleRightsTable* tbl, unsigned handle, DWORD requested)
 {
     if (!tbl || handle == 0u || handle >= 0x80000000u)
-        return;
+        return 1;
     const DWORD granted = reg_normalize_access(requested);
     int free_idx = -1;
     for (int i = 0; i < REG_HANDLE_RIGHTS_CAP; ++i)
@@ -300,15 +317,16 @@ static inline void reg_rights_record(RegHandleRightsTable* tbl, unsigned handle,
         if (tbl->slots[i].handle == handle)
         {
             tbl->slots[i].granted = granted;
-            return;
+            return 1;
         }
         if (free_idx < 0 && tbl->slots[i].handle == 0u)
             free_idx = i;
     }
     if (free_idx < 0)
-        free_idx = 0;
+        return 0;
     tbl->slots[free_idx].handle = handle;
     tbl->slots[free_idx].granted = granted;
+    return 1;
 }
 
 static inline void reg_rights_remove(RegHandleRightsTable* tbl, unsigned handle)
@@ -353,6 +371,21 @@ static inline int reg_rights_can_delete(const RegHandleRightsTable* tbl, unsigne
         }
     }
     return 1;
+}
+
+/* Widen `n` narrow ASCII bytes stored at buf[n .. 2n) into little-endian
+ * UTF-16 code units at buf[0 .. 2n), in place. Reading ahead of writing
+ * is safe: unit i writes bytes 2i and 2i+1, and the not-yet-read source
+ * bytes start at n+i+1 > 2i+1 for every i < n. Used when a text value
+ * is too large to stage on the stack. */
+static inline void reg_widen_tail_inplace(BYTE* buf, DWORD n)
+{
+    for (DWORD i = 0u; i < n; ++i)
+    {
+        const BYTE c = buf[n + i];
+        buf[2u * i] = c;
+        buf[2u * i + 1u] = 0u;
+    }
 }
 
 #ifndef DUETOS_WAVE25_HOST_TEST
@@ -471,12 +504,21 @@ static LSTATUS reg_open(HKEY parent, const char* subkey, HKEY* out)
     return st;
 }
 
+__declspec(dllexport) LONG __stdcall RegCloseKey(HKEY key);
+
 __declspec(dllexport) LONG __stdcall RegOpenKeyExA(HKEY key, const char* subkey, DWORD opts, DWORD access, HKEY* out)
 {
     (void)opts;
     const LSTATUS st = reg_open(key, subkey, out);
     if (st == ERROR_SUCCESS && out && *out)
-        reg_rights_record(&s_reg_rights, (unsigned)(unsigned long)*out, access);
+    {
+        if (!reg_rights_record(&s_reg_rights, (unsigned)(unsigned long)*out, access))
+        {
+            (void)RegCloseKey(*out);
+            *out = (HKEY)0;
+            return (LONG)ERROR_OUTOFMEMORY;
+        }
+    }
     return (LONG)st;
 }
 
@@ -597,19 +639,27 @@ __declspec(dllexport) LONG __stdcall RegQueryValueExW(HKEY key, const wchar_t16*
         return (LONG)ERROR_SUCCESS;
     }
 
-    /* GAP: a text value longer than REG_DATA_MAX narrow bytes cannot
-     * be staged, so the wide byte count is reported but no bytes are
-     * handed back. The kernel's own mutable tier caps payloads at
-     * exactly REG_DATA_MAX, so this is only reachable if a future
-     * static value exceeds it. */
     const DWORD wide_bytes = need * 2u;
     const DWORD cap = (cb && data) ? *cb : 0;
     if (cb)
         *cb = wide_bytes;
     if (!data)
         return (LONG)ERROR_SUCCESS;
-    if (st == ERROR_MORE_DATA || cap < wide_bytes)
+    if (cap < wide_bytes)
         return (LONG)ERROR_MORE_DATA;
+    if (st == ERROR_MORE_DATA)
+    {
+        /* The value did not fit the stack stage. The caller's buffer is
+         * wide_bytes long, so fetch the narrow bytes straight into its
+         * upper half and widen them in place into the whole buffer. */
+        DWORD need2 = 0;
+        DWORD type2 = REG_NONE;
+        BYTE* tail = data + need;
+        if (reg_query_raw(key, aname, &type2, tail, need, &need2) != ERROR_SUCCESS || need2 != need)
+            return (LONG)ERROR_MORE_DATA;
+        reg_widen_tail_inplace(data, need);
+        return (LONG)ERROR_SUCCESS;
+    }
     (void)reg_a_to_w((const char*)stage, need, (wchar_t16*)data, need);
     return (LONG)ERROR_SUCCESS;
 }
@@ -665,12 +715,17 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
     char expanded[REG_DATA_MAX];
     const BYTE* active = stage;
     DWORD active_len = (need <= (DWORD)sizeof(stage)) ? need : (DWORD)sizeof(stage);
+    int expand_overflow = 0;
     if (local_type == REG_EXPAND_SZ && (flags & RRF_NOEXPAND) == 0u)
     {
         active_len = reg_expand_env_a((const char*)stage, active_len, expanded, (DWORD)sizeof(expanded));
         active = (const BYTE*)expanded;
         local_type = REG_SZ;
         need = active_len;
+        /* The expansion needs more than the staging buffer holds: report
+         * the required size and ERROR_MORE_DATA, never a truncated string. */
+        if (active_len > (DWORD)sizeof(expanded))
+            expand_overflow = 1;
     }
 
     if (!reg_rrf_type_allowed(flags, local_type))
@@ -690,7 +745,7 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
     *cb = out_bytes;
     if (!data)
         return (LONG)ERROR_SUCCESS;
-    if (qst == ERROR_MORE_DATA || cap < out_bytes)
+    if (qst == ERROR_MORE_DATA || expand_overflow || cap < out_bytes)
     {
         if ((flags & RRF_ZEROONFAILURE) != 0u)
         {
@@ -819,7 +874,6 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
                                                      DWORD opts, DWORD access, void* sa, HKEY* out, DWORD* disp)
 {
     (void)reserved;
-    (void)cls;
     (void)opts;
     (void)sa;
     if (!out)
@@ -852,19 +906,33 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
     if (st != ERROR_SUCCESS)
         return (LONG)st;
     *out = (HKEY)(unsigned long)slot[REG_LO];
-    reg_rights_record(&s_reg_rights, slot[REG_LO], access);
+    if (!reg_rights_record(&s_reg_rights, slot[REG_LO], access))
+    {
+        (void)RegCloseKey(*out);
+        *out = (HKEY)0;
+        return (LONG)ERROR_OUTOFMEMORY;
+    }
     if (disp)
         *disp = (DWORD)disp_val;
+    /* lpClass is recorded only when this call created the key (Win32
+     * ignores it for an existing key). The class is advisory metadata:
+     * a refusal (static key, over-long string) leaves the created key in
+     * place without a class rather than failing a create that already
+     * happened. */
+    if (cls && cls[0] != '\0' && disp_val == REG_CREATED_NEW_KEY)
+        (void)duet_syscall3(SYS_REGISTRY, REG_OP_SET_KEY_CLASS, slot[REG_LO], (unsigned)(unsigned long)cls);
     return (LONG)ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyExW(HKEY key, const wchar_t16* subkey, DWORD reserved, wchar_t16* cls,
                                                      DWORD opts, DWORD access, void* sa, HKEY* out, DWORD* disp)
 {
-    (void)cls;
     char path[REG_PATH_MAX];
     reg_w_to_a(subkey, path, sizeof(path));
-    return RegCreateKeyExA(key, path, reserved, 0, opts, access, sa, out, disp);
+    char cls_a[REG_CLASS_MAX];
+    if (cls)
+        reg_w_to_a(cls, cls_a, sizeof(cls_a));
+    return RegCreateKeyExA(key, path, reserved, cls ? cls_a : 0, opts, access, sa, out, disp);
 }
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyA(HKEY key, const char* subkey, HKEY* out)
@@ -912,11 +980,13 @@ __declspec(dllexport) LONG __stdcall RegDeleteKeyW(HKEY key, const wchar_t16* su
 
 #define REG_ENUM_HDR 32
 #define REG_ENUM_BUF (REG_ENUM_HDR + REG_NAME_MAX)
+/* kOpEnumerateKey appends the class body after the name's NUL. */
+#define REG_ENUM_KEY_BUF (REG_ENUM_BUF + REG_CLASS_MAX)
 
 union reg_enum_stage
 {
-    unsigned align[REG_ENUM_BUF / 4];
-    unsigned char b[REG_ENUM_BUF];
+    unsigned align[REG_ENUM_KEY_BUF / 4];
+    unsigned char b[REG_ENUM_KEY_BUF];
 };
 
 static DWORD reg_u32_at(const union reg_enum_stage* s, unsigned off)
@@ -951,66 +1021,76 @@ static LSTATUS reg_emit_name(const char* src, DWORD chars, char* dst_a, wchar_t1
     return ERROR_SUCCESS;
 }
 
-static LSTATUS reg_enum_key(HKEY key, DWORD index, char* name_a, wchar_t16* name_w, DWORD* cb)
+/* Store a kernel FILETIME (u64 little-endian at `src`) into a caller
+ * FILETIME, which is two DWORDs (low, high) and only 4-byte aligned. */
+static void reg_store_filetime(void* dst, const unsigned char* src)
+{
+    if (!dst)
+        return;
+    DWORD* ft = (DWORD*)dst;
+    ft[0] = (DWORD)src[0] | ((DWORD)src[1] << 8) | ((DWORD)src[2] << 16) | ((DWORD)src[3] << 24);
+    ft[1] = (DWORD)src[4] | ((DWORD)src[5] << 8) | ((DWORD)src[6] << 16) | ((DWORD)src[7] << 24);
+}
+
+/* kOpEnumerateKey header: [8..16) child last-write FILETIME, [16..20)
+ * name_chars, [20..24) class_chars; name body at +32 then (when
+ * class_chars != 0) the class body after the name's NUL. Name first:
+ * a name that does not fit returns ERROR_MORE_DATA before the class
+ * is looked at, matching Win32's order. */
+static LSTATUS reg_enum_key(HKEY key, DWORD index, char* name_a, wchar_t16* name_w, DWORD* cb, char* cls_a,
+                            wchar_t16* cls_w, DWORD* cls_cb, void* last_write)
 {
     union reg_enum_stage s;
-    for (unsigned i = 0; i < REG_ENUM_BUF / 4; ++i)
+    for (unsigned i = 0; i < REG_ENUM_KEY_BUF / 4; ++i)
         s.align[i] = 0;
     const int rv = duet_syscall5(SYS_REGISTRY, REG_OP_ENUM_KEY, (unsigned)(unsigned long)key, index,
-                                 (unsigned)(unsigned long)&s, (unsigned)REG_ENUM_BUF);
+                                 (unsigned)(unsigned long)&s, (unsigned)REG_ENUM_KEY_BUF);
     const LSTATUS st = reg_status_to_win32(rv);
     if (st != ERROR_SUCCESS)
         return st;
     DWORD chars = reg_u32_at(&s, 16);
     if (chars > REG_NAME_MAX - 1u)
         chars = REG_NAME_MAX - 1u;
-    return reg_emit_name((const char*)&s.b[REG_ENUM_HDR], chars, name_a, name_w, cb);
+    DWORD cls_chars = reg_u32_at(&s, 20);
+    if (cls_chars > REG_CLASS_MAX - 1u || REG_ENUM_HDR + chars + 1u + cls_chars + 1u > REG_ENUM_KEY_BUF)
+        cls_chars = 0;
+    reg_store_filetime(last_write, &s.b[8]);
+    const LSTATUS name_st = reg_emit_name((const char*)&s.b[REG_ENUM_HDR], chars, name_a, name_w, cb);
+    if (name_st != ERROR_SUCCESS)
+        return name_st;
+    if (!cls_cb)
+        return ERROR_SUCCESS;
+    return reg_emit_name((const char*)&s.b[REG_ENUM_HDR + chars + 1u], cls_chars, cls_a, cls_w, cls_cb);
 }
 
 __declspec(dllexport) LONG __stdcall RegEnumKeyExA(HKEY key, DWORD index, char* name, DWORD* cb, DWORD* reserved,
                                                    char* cls, DWORD* cls_cb, void* last_write)
 {
-    /* GAP: class strings and last-write timestamps are not modelled by
-     * the kernel tree, so both out params report "absent". Win32
-     * callers that only want the subkey name — which is what an
-     * enumeration loop needs — are unaffected. */
+    /* REG_OP_ENUM_KEY carries the child's class string (set by
+     * RegCreateKeyEx lpClass; empty for static keys) and its last-write
+     * FILETIME (boot-session scoped: a key not written this boot reports
+     * the registry's boot-stable default time). */
     (void)reserved;
-    (void)cls;
-    if (cls_cb)
-        *cls_cb = 0;
-    if (last_write)
-    {
-        ((DWORD*)last_write)[0] = 0;
-        ((DWORD*)last_write)[1] = 0;
-    }
-    return (LONG)reg_enum_key(key, index, name, 0, cb);
+    return (LONG)reg_enum_key(key, index, name, 0, cb, cls, 0, cls ? cls_cb : 0, last_write);
 }
 
 __declspec(dllexport) LONG __stdcall RegEnumKeyExW(HKEY key, DWORD index, wchar_t16* name, DWORD* cb, DWORD* reserved,
                                                    wchar_t16* cls, DWORD* cls_cb, void* last_write)
 {
     (void)reserved;
-    (void)cls;
-    if (cls_cb)
-        *cls_cb = 0;
-    if (last_write)
-    {
-        ((DWORD*)last_write)[0] = 0;
-        ((DWORD*)last_write)[1] = 0;
-    }
-    return (LONG)reg_enum_key(key, index, 0, name, cb);
+    return (LONG)reg_enum_key(key, index, 0, name, cb, 0, cls, cls ? cls_cb : 0, last_write);
 }
 
 __declspec(dllexport) LONG __stdcall RegEnumKeyA(HKEY key, DWORD index, char* name, DWORD cb)
 {
     DWORD n = cb;
-    return (LONG)reg_enum_key(key, index, name, 0, &n);
+    return (LONG)reg_enum_key(key, index, name, 0, &n, 0, 0, 0, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegEnumKeyW(HKEY key, DWORD index, wchar_t16* name, DWORD cb)
 {
     DWORD n = cb;
-    return (LONG)reg_enum_key(key, index, 0, name, &n);
+    return (LONG)reg_enum_key(key, index, 0, name, &n, 0, 0, 0, 0);
 }
 
 /* RegEnumValue — the kernel's enumerate op reports name / type / size
@@ -1075,17 +1155,22 @@ __declspec(dllexport) LONG __stdcall RegEnumValueW(HKEY key, DWORD index, wchar_
     return (LONG)reg_enum_value(key, index, 0, name, name_cb, type, data, data_cb);
 }
 
-/* RegQueryInfoKey — counts and worst-case lengths for an enumeration
- * loop. The kernel packs five u64 counters; anything Win32 asks for
- * that the tree does not model (security descriptor size, class
- * string, last-write time) reports zero. */
-static LSTATUS reg_query_info(HKEY key, DWORD* subkeys, DWORD* max_subkey_len, DWORD* values, DWORD* max_value_name,
-                              DWORD* max_value_len)
+/* RegQueryInfoKey through REG_OP_QUERY_KEY_INFO_EX: the five counters
+ * plus the key's class string, the longest subkey class and the
+ * last-write FILETIME (boot-session scoped, see RegEnumKeyEx).
+ * `sd_bytes` reports 0: the key tree carries no security descriptors
+ * (key access is gated by the caller's capabilities, not per-key ACLs).
+ * max_value_len is in the STORED (narrow) byte count; a W caller
+ * sizing a text buffer should double it. 128-byte record, staged as
+ * u32s (see the codegen-trap note above). */
+static LSTATUS reg_query_info_ex(HKEY key, char* cls_a, wchar_t16* cls_w, DWORD* cls_cb, DWORD* subkeys,
+                                 DWORD* max_subkey_len, DWORD* max_cls_len, DWORD* values, DWORD* max_value_name,
+                                 DWORD* max_value_len, DWORD* sd_bytes, void* last_write)
 {
-    /* Five u64 counters, staged as ten u32s — see the codegen-trap
-     * note above. Only the low half of each is meaningful. */
-    unsigned packed[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    const int rv = duet_syscall4(SYS_REGISTRY, REG_OP_QUERY_KEY, (unsigned)(unsigned long)key,
+    unsigned packed[32];
+    for (unsigned i = 0; i < 32u; ++i)
+        packed[i] = 0;
+    const int rv = duet_syscall4(SYS_REGISTRY, REG_OP_QUERY_KEY_INFO_EX, (unsigned)(unsigned long)key,
                                  (unsigned)(unsigned long)packed, (unsigned)sizeof(packed));
     const LSTATUS st = reg_status_to_win32(rv);
     if (st != ERROR_SUCCESS)
@@ -1100,34 +1185,27 @@ static LSTATUS reg_query_info(HKEY key, DWORD* subkeys, DWORD* max_subkey_len, D
         *max_value_name = (DWORD)packed[6];
     if (max_value_len)
         *max_value_len = (DWORD)packed[8];
-    return ERROR_SUCCESS;
+    if (max_cls_len)
+        *max_cls_len = (DWORD)packed[13];
+    if (sd_bytes)
+        *sd_bytes = 0;
+    reg_store_filetime(last_write, (const unsigned char*)&packed[10]);
+    DWORD cls_chars = (DWORD)packed[12];
+    if (cls_chars > REG_CLASS_MAX - 1u)
+        cls_chars = REG_CLASS_MAX - 1u;
+    if (!cls_cb)
+        return ERROR_SUCCESS;
+    return reg_emit_name((const char*)&packed[16], cls_chars, cls_a, cls_w, cls_cb);
 }
 
-/* GAP: `cls`/`cls_cb`, `sd_bytes` and `last_write` report "absent" —
- * the kernel tree has no class strings, no security descriptors and
- * no timestamps. Every counter an enumeration loop actually reads is
- * real. Note max_value_len is in the STORED (narrow) byte count; a W
- * caller sizing a text buffer should double it. */
 __declspec(dllexport) LONG __stdcall RegQueryInfoKeyA(HKEY key, char* cls, DWORD* cls_cb, DWORD* reserved,
                                                       DWORD* subkeys, DWORD* max_subkey_len, DWORD* max_cls_len,
                                                       DWORD* values, DWORD* max_value_name, DWORD* max_value_len,
                                                       DWORD* sd_bytes, void* last_write)
 {
     (void)reserved;
-    if (cls && cls_cb && *cls_cb > 0)
-        cls[0] = '\0';
-    if (cls_cb)
-        *cls_cb = 0;
-    if (max_cls_len)
-        *max_cls_len = 0;
-    if (sd_bytes)
-        *sd_bytes = 0;
-    if (last_write)
-    {
-        ((DWORD*)last_write)[0] = 0;
-        ((DWORD*)last_write)[1] = 0;
-    }
-    return (LONG)reg_query_info(key, subkeys, max_subkey_len, values, max_value_name, max_value_len);
+    return (LONG)reg_query_info_ex(key, cls, 0, cls ? cls_cb : 0, subkeys, max_subkey_len, max_cls_len, values,
+                                   max_value_name, max_value_len, sd_bytes, last_write);
 }
 
 __declspec(dllexport) LONG __stdcall RegQueryInfoKeyW(HKEY key, wchar_t16* cls, DWORD* cls_cb, DWORD* reserved,
@@ -1136,19 +1214,7 @@ __declspec(dllexport) LONG __stdcall RegQueryInfoKeyW(HKEY key, wchar_t16* cls, 
                                                       DWORD* sd_bytes, void* last_write)
 {
     (void)reserved;
-    if (cls && cls_cb && *cls_cb > 0)
-        cls[0] = 0;
-    if (cls_cb)
-        *cls_cb = 0;
-    if (max_cls_len)
-        *max_cls_len = 0;
-    if (sd_bytes)
-        *sd_bytes = 0;
-    if (last_write)
-    {
-        ((DWORD*)last_write)[0] = 0;
-        ((DWORD*)last_write)[1] = 0;
-    }
-    return (LONG)reg_query_info(key, subkeys, max_subkey_len, values, max_value_name, max_value_len);
+    return (LONG)reg_query_info_ex(key, 0, cls, cls ? cls_cb : 0, subkeys, max_subkey_len, max_cls_len, values,
+                                   max_value_name, max_value_len, sd_bytes, last_write);
 }
 #endif /* !DUETOS_WAVE25_HOST_TEST */

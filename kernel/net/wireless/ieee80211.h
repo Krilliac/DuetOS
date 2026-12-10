@@ -143,6 +143,7 @@ inline constexpr u8 kIeExtendedCapabilities = 127;
 inline constexpr u8 kIeVhtCapabilities = 191;
 inline constexpr u8 kIeVhtOperation = 192;
 inline constexpr u8 kIeVendorSpecific = 221;
+inline constexpr u8 kIeRsnx = 244; // RSN Extension element (RSNXE)
 inline constexpr u8 kIeElementIdExtension = 255;
 
 // Element ID Extensions (when IE == kIeElementIdExtension, the
@@ -193,6 +194,14 @@ inline constexpr u32 kBeaconFixedBodyBytes = 8 + 2 + 2;
 // Maximum SSID length per spec (32 bytes; some firmware extends
 // to 36 bytes for ext-SSID but we never expose more than 32).
 inline constexpr u32 kSsidMaxBytes = 32;
+
+// Bounded copies of an AP's RSN element and RSNXE (element ID + length +
+// body) kept from its Beacon/Probe Response so the 4-way handshake can check
+// that message 3 carries byte-identical elements (IEEE 802.11-2020
+// 12.7.6.4). 96 bytes covers an RSN element with 4 pairwise + 4 AKM suites,
+// a PMKID count and a group management cipher; real RSNXEs are 1-3 body bytes.
+inline constexpr u32 kRsnIeCaptureMaxBytes = 96;
+inline constexpr u32 kRsnxeCaptureMaxBytes = 32;
 
 // Forward-declared Frame Control helpers.
 inline FrameType FcType(u16 fc)

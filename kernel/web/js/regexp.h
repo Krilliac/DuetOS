@@ -39,15 +39,17 @@
  *   backreferences (`\1`..`\15`); alternation `|`; capturing groups
  *   `(...)`, non-capturing `(?:...)`, positive/negative lookahead
  *   `(?=...)` / `(?!...)`, and positive/negative lookbehind `(?<=...)` /
- *   `(?<!...)`. Flags: `g` (global), `i` (case-insensitive), `m`
+ *   `(?<!...)`, named capture groups `(?<name>...)` with `\k<name>`
+ *   backreferences (exposed as `match.groups` / `$<name>`). Flags: `g` (global), `i` (case-insensitive), `m`
  *   (multiline `^`/`$`), `s` (dotAll), `u` (unicode — bounded UTF-8
  *   code-point matching, `\u{...}` & `\p{...}` escapes, non-ASCII
  *   char-class ranges, strict identity-escape validation), `y` (sticky).
  *
- * GAP: named capture groups (`(?<name>...)` / `\k<name>`), full UCD
- *      case-folding tables outside Latin/Greek/Cyrillic, and `{` as a
- *      literal when not a valid quantifier are unsupported. Non-`u` mode
- *      remains byte-oriented.
+ * GAP: full UCD case-folding tables outside Latin/Greek/Cyrillic, and
+ *      `{` as a literal when not a valid quantifier are unsupported.
+ *      Non-`u` mode remains byte-oriented: capture offsets are WTF-8 byte
+ *      offsets, converted to UTF-16 indices for `index` by builtins.cpp
+ *      (`lastIndex` still counts bytes for non-ASCII subjects).
  *
  * Context: kernel, single-threaded per eval. All allocation is arena.
  */
@@ -295,6 +297,12 @@ struct ReProgram
     bool dotAll;        // 's'
     bool unicode;       // 'u'
     bool sticky;        // 'y'
+    // Named groups: groupNames[g] / groupNameLens[g] name capturing group
+    // g (null / 0 when unnamed). Both arrays are null when the pattern
+    // has no named group. Arena-owned; names point into the arena copy
+    // of the pattern source.
+    const char** groupNames;
+    u32* groupNameLens;
 };
 
 // Compile `pattern` (length `patLen`) with `flags` (length `flagLen`)

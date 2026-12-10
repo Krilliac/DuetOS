@@ -304,6 +304,24 @@ bool IsInKcfiExecWindow(const security::kcfi::KcfiRegistry& reg, u64 va) noexcep
     return (va >= reg.exec_window_base) && ((va - reg.exec_window_base) < reg.exec_window_size);
 }
 
+/// Run the configured trampoline verifier, or the production default (the
+/// apply registry's validator, else the global KCFI facade, which refuses
+/// unless its owner registered a livepatch arena). Never skips.
+security::kcfi::KcfiTrampolineVerdict VerifyPatchTrampoline(const KpatchApplyOptions& opts, u64 patch_site_va,
+                                                            u64 target_va, u32 expected_type_hash) noexcept
+{
+    if (opts.trampoline_verifier.verify != nullptr)
+    {
+        return opts.trampoline_verifier.verify(opts.trampoline_verifier.ctx, patch_site_va, target_va,
+                                               expected_type_hash);
+    }
+    if (opts.kcfi_reg != nullptr)
+    {
+        return opts.kcfi_reg->VerifyLivepatchTrampoline(patch_site_va, target_va, expected_type_hash);
+    }
+    return security::kcfi::KcfiVerifyLivepatchTrampoline(patch_site_va, target_va, expected_type_hash);
+}
+
 DUETOS_LP_ELF_NOINLINE bool VerifyHeaderEd25519(const KpatchBundleHeader& hdr,
                                                 const u8 trusted_pubkey[crypto::kEd25519PublicKeyBytes]) noexcept
 {
@@ -459,6 +477,36 @@ bool SelfTestSetProt(void* ctx, u64, u64, KpatchArenaProt prot) noexcept
     return true;
 }
 
+/// Self-test stand-in for the production trampoline validator: the fixture
+/// addresses are not real kernel `.text`, so the self-test checks the apply
+/// path's call contract (one call per patch, patch site -> staged replacement,
+/// declared hash) and its refusal handling, not the KCFI validator itself
+/// (host-tested against a fake image `.text`).
+struct SelfTestTrampolineCheck
+{
+    u32 calls;
+    u64 last_site;
+    u64 last_target;
+    u32 last_hash;
+    bool reject;
+};
+
+security::kcfi::KcfiTrampolineVerdict SelfTestVerifyTrampoline(void* ctx, u64 patch_site_va, u64 target_va,
+                                                               u32 expected_type_hash) noexcept
+{
+    auto* t = static_cast<SelfTestTrampolineCheck*>(ctx);
+    if (t == nullptr)
+    {
+        return security::kcfi::KcfiTrampolineVerdict::OutsideKernelText;
+    }
+    ++t->calls;
+    t->last_site = patch_site_va;
+    t->last_target = target_va;
+    t->last_hash = expected_type_hash;
+    return t->reject ? security::kcfi::KcfiTrampolineVerdict::PrologueHashMismatch
+                     : security::kcfi::KcfiTrampolineVerdict::Valid;
+}
+
 bool SelfTestResolveSym(void*, const char* name, u64* out_va) noexcept
 {
     if (name == nullptr || out_va == nullptr)
@@ -528,6 +576,8 @@ DUETOS_LP_ELF_NOINLINE const char* RunSelfTestSuite() noexcept
     opts.kcfi_module_id = kKpatchDefaultKcfiModuleId;
     opts.kcfi_reg = &s_reg;
     opts.symbol_resolver = KpatchSymbolResolver{SelfTestResolveSym, nullptr};
+    SelfTestTrampolineCheck tramp{};
+    opts.trampoline_verifier = KpatchTrampolineVerifier{SelfTestVerifyTrampoline, &tramp};
 
     // 1. Tampered signature byte must fail closed before touching target/arena.
     reset_target();
@@ -597,10 +647,29 @@ DUETOS_LP_ELF_NOINLINE const char* RunSelfTestSuite() noexcept
         return "quiesce-rollback";
     }
 
-    // 5. Clean signed commit: verify W^X, 3 relocations, KCFI target, and JMP.
+    // 5. A trampoline the validator refuses must fail before any target byte
+    //    is written and roll back KCFI registration + arena staging.
     const u64 quiet_rips[1] = {kSelfTestTargetVa + 64ULL};
     opts.active_rips = quiet_rips;
     opts.active_rip_count = 1u;
+    tramp = SelfTestTrampolineCheck{};
+    tramp.reject = true;
+    if (StageAndCommitKpatchBundle(kSelfTestSignedBundle, sizeof(kSelfTestSignedBundle), opts, arena, s_ledger,
+                                   &s_tx) != KpatchStatus::TrampolineRejected ||
+        s_tx.committed)
+    {
+        return "trampoline-reject";
+    }
+    if (tramp.calls != 1u || tramp.last_site != kSelfTestTargetVa || tramp.last_target != kSelfTestArenaVa ||
+        tramp.last_hash != target_hash || s_reg.LookupTarget(kSelfTestArenaVa) != nullptr ||
+        arena.prot != KpatchArenaProt::Unmapped ||
+        !crypto::ConstTimeEqual(s_target_code, orig_prologue, kLivePatchJmpSize))
+    {
+        return "trampoline-reject-rollback";
+    }
+    tramp = SelfTestTrampolineCheck{};
+
+    // 6. Clean signed commit: verify W^X, 3 relocations, KCFI target, and JMP.
     wx = SelfTestWxTracker{};
     if (StageAndCommitKpatchBundle(kSelfTestSignedBundle, sizeof(kSelfTestSignedBundle), opts, arena, s_ledger,
                                    &s_tx) != KpatchStatus::Ok)
@@ -633,7 +702,12 @@ DUETOS_LP_ELF_NOINLINE const char* RunSelfTestSuite() noexcept
         return "jmp-decode";
     }
 
-    // 6. Revert must fail closed if an active RIP is still executing inside the replacement arena.
+    if (tramp.calls != 1u || tramp.last_site != kSelfTestTargetVa || tramp.last_target != kSelfTestArenaVa)
+    {
+        return "trampoline-args";
+    }
+
+    // 7. Revert must fail closed if an active RIP is still executing inside the replacement arena.
     const u64 arena_busy_rips[1] = {kSelfTestArenaVa + 4ULL};
     if (RevertKpatchBundle(s_tx, arena, s_ledger, &s_reg, arena_busy_rips, 1u) != KpatchStatus::ActiveFrameCollision)
     {
@@ -645,7 +719,7 @@ DUETOS_LP_ELF_NOINLINE const char* RunSelfTestSuite() noexcept
         return "revert-quiesce-state";
     }
 
-    // 7. Full atomic revert must restore original prologue, unregister KCFI, and wipe arena.
+    // 8. Full atomic revert must restore original prologue, unregister KCFI, and wipe arena.
     if (RevertKpatchBundle(s_tx, arena, s_ledger, &s_reg, quiet_rips, 1u) != KpatchStatus::Ok)
     {
         return "revert";
@@ -747,6 +821,8 @@ const char* KpatchStatusName(KpatchStatus status) noexcept
         return "NotApplied";
     case KpatchStatus::ActiveFrameCollision:
         return "ActiveFrameCollision";
+    case KpatchStatus::TrampolineRejected:
+        return "TrampolineRejected";
     }
     return "Unknown";
 }
@@ -1661,7 +1737,44 @@ KpatchStatus StageAndCommitKpatchBundle(const u8* bundle, u64 bundle_len, const 
         }
     }
 
-    // 6. Stage every patch into LivePatchLedger and commit atomically.
+    // 6. Verify every `E9 rel32` trampoline (patch site -> staged, registered
+    //    replacement) BEFORE the ledger writes a single target byte. Runs
+    //    after staging/registration so the validator sees the final
+    //    replacement entry. The apply registry's livepatch arena is pinned to
+    //    exactly the staged bytes `[base_va, base_va + used_bytes)` for the
+    //    duration of the check (the validator requires every replacement
+    //    target inside it and reads any KCFI prologue from `arena.backing`),
+    //    then cleared so the registry never keeps a pointer to the backing.
+    bool trampolines_ok = true;
+    if (opts.kcfi_reg != nullptr && opts.trampoline_verifier.verify == nullptr &&
+        !opts.kcfi_reg->SetLivepatchArena(arena.base_va, static_cast<u64>(arena.used_bytes), arena.backing))
+    {
+        trampolines_ok = false;
+    }
+    for (u32 i = 0u; trampolines_ok && i < verified.header.patch_count; ++i)
+    {
+        KpatchPatchDesc desc{};
+        const u64 desc_off = static_cast<u64>(i) * static_cast<u64>(kKpatchDescWireSize);
+        (void)ParseKpatchPatchDesc(verified.manifest_bytes + desc_off, verified.manifest_size - desc_off, &desc);
+        const u64 repl_va = arena.base_va + desc.sym_offset_in_elf;
+        if (VerifyPatchTrampoline(opts, desc.target_addr, repl_va, desc.kcfi_type_hash) !=
+            security::kcfi::KcfiTrampolineVerdict::Valid)
+        {
+            trampolines_ok = false;
+        }
+    }
+    if (opts.kcfi_reg != nullptr && opts.trampoline_verifier.verify == nullptr)
+    {
+        (void)opts.kcfi_reg->SetLivepatchArena(0ULL, 0ULL, nullptr);
+    }
+    if (!trampolines_ok)
+    {
+        UnregisterKcfiEntries(opts.kcfi_reg, *out_tx);
+        ScrubAndUnmapArena(arena, elf_view.text_size);
+        return fail(KpatchStatus::TrampolineRejected);
+    }
+
+    // 7. Stage every patch into LivePatchLedger and commit atomically.
     if (opts.mem_ops != nullptr)
     {
         ledger.Reset(opts.mem_ops);
@@ -1786,7 +1899,7 @@ void LivepatchElfSelfTest() noexcept
         EmitElfSelfTestFail(failure);
         return;
     }
-    EmitElfSelfTestPass("ed25519+sha256+elf64+reloc+kcfi+wx+revert");
+    EmitElfSelfTestPass("ed25519+sha256+elf64+reloc+kcfi+trampoline+wx+revert");
 }
 
 } // namespace duetos::core::livepatch

@@ -168,11 +168,14 @@ void TestJsBuiltins()
                    "+ c2 + off; }));",
                    "A10B22C34\n");
 
-    // 2. String.prototype.trim / trimStart / trimEnd with UTF-8 NBSP (\u00A0)
+    // 2. String.prototype.trim / trimStart / trimEnd with NBSP (\u00A0).
+    //    String.length counts UTF-16 code units (ECMA-262 6.1.4; the JS ES6
+    //    lane moved the engine from UTF-8 byte lengths to UTF-16 semantics):
+    //    "hello \u00a0" is 7 units, "\u00a0\t hello" is 8.
     CheckJsConsole("str.trim-nbsp",
                    "var s = '\\u00a0\\t hello \\u00a0'; console.log(s.trim() + '|' + s.trimStart().length + '|' + "
                    "s.trimEnd().length);",
-                   "hello|8|9\n");
+                   "hello|7|8\n");
 
     // 3. String helpers: startsWith, endsWith, includes, repeat, padStart, padEnd, substring, lastIndexOf, fromCharCode
     CheckJsConsole("str.search-helpers",

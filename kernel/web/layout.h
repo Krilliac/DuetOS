@@ -84,9 +84,10 @@
  *     (`<table>`/`<thead>`/`<tbody>`/`<tfoot>`/`<tr>`/`<td>`/`<th>` with
  *     `colspan`, `rowspan`, column sizing, row heights, borders & padding).
  *
- * GAP (deliberately out of scope for this slice): parent-child collapsing
- * only re-seats the parent's border box by the FIRST-LEVEL collapse (the
- * direct child's resolved top margin). Also out of scope: proportional/
+ * box-sizing: border-box is honored in the block, float and absolute-position
+ * paths (width, height, min and max variants; px and %). GAP: flex items, grid items and
+ * tables size as content-box. Parent-child margin collapse-through is verified
+ * to nest several levels (test_web_layout_pass2). Also out of scope: proportional/
  * measured fonts (monospace only); inline-block sizing nuances; vertical-
  * align keywords beyond baseline; bidi/RTL; writing-modes.
  *

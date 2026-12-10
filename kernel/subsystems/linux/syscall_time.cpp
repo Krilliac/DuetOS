@@ -13,6 +13,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_exit_work.h"
 
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/timer.h"
@@ -20,13 +21,48 @@
 #include "time/timekeeper.h"
 #include "proc/process.h"
 #include "mm/address_space.h"
+#include "mm/vdso_vvar.h"
 #include "sched/sched.h"
+#include "subsystems/linux/signal_source_rules.h"
 
 namespace duetos::subsystems::linux::internal
 {
 
 namespace
 {
+
+// Value of a decoded CPU-time clock in ns. id 0 = the caller's own
+// process / thread; other ids must name a live process (ProcessCpu) or a
+// live process-backed thread (ThreadCpu). Linux reports -EINVAL for a
+// clock whose target does not exist.
+i64 LinuxCpuClockNowNs(const LinuxCpuClockId& clock, u64* out)
+{
+    if (clock.kind == LinuxClockKind::ThreadCpu)
+    {
+        u64 utime = 0;
+        u64 stime = 0;
+        if (clock.id == 0 || clock.id == sched::CurrentTaskId())
+            sched::SchedCurrentTaskCpuTicks(&utime, &stime);
+        else if (!sched::SchedTaskCpuTicksById(clock.id, &utime, &stime))
+            return kEINVAL;
+        *out = LinuxCpuClockValueNs(clock.which, utime, stime, sched::kSchedTickNs);
+        return 0;
+    }
+    core::Process* self = core::CurrentProcess();
+    core::ScopedProcessRef other;
+    const core::Process* target = self;
+    if (clock.id != 0 && (self == nullptr || clock.id != self->pid))
+    {
+        other.Reset(sched::SchedFindProcessByPidRetained(clock.id));
+        target = other.Get();
+    }
+    if (target == nullptr)
+        return kEINVAL;
+    core::LinuxCpuTimes t{};
+    core::ProcessLinuxCpuTimes(target, &t);
+    *out = LinuxCpuClockValueNs(clock.which, t.utime_ticks, t.stime_ticks, sched::kSchedTickNs);
+    return 0;
+}
 
 // Read the CPU timestamp counter. Forwards to the canonical
 // `arch::TscRead()` so the entropy seeding paths here, in
@@ -102,6 +138,27 @@ u64 RealtimeNs()
     return (unix_ns > neg) ? (unix_ns - neg) : 0;
 }
 
+// Clock read shared with the vDSO fast path (kernel/mm/vdso_vvar.h). Once
+// the TSC page is live, the syscall uses the same conversion so a process
+// mixing vDSO and syscall reads never sees its clock step backwards. The
+// first read enables the page (invariant TSC + known frequency only).
+u64 VdsoCoherentNs(bool realtime)
+{
+    u64 ns = 0;
+    if (mm::VvarReadNs(realtime, &ns))
+        return ns;
+    (void)mm::VvarEnableOnce(NowNs(), RealtimeNs());
+    if (mm::VvarReadNs(realtime, &ns))
+        return ns;
+    return realtime ? RealtimeNs() : NowNs();
+}
+
+// Re-anchor the vDSO wall clock after any CLOCK_REALTIME step.
+void PublishRealtimeStepToVdso()
+{
+    mm::VvarSetRealtimeNow(RealtimeNs());
+}
+
 // CAP_SYS_TIME analog. v0 has no dedicated kCapTimeSet — kCapDebug
 // is the closest admin-flavored cap (trusted profiles already hold
 // it; sandboxed profiles do not). Untrusted callers see -EPERM,
@@ -126,6 +183,11 @@ i64 CheckTimeSetCap()
 i64 LinuxRealtimeOffsetNs()
 {
     return g_realtime_offset_ns;
+}
+
+u64 LinuxRealtimeNowNs()
+{
+    return RealtimeNs();
 }
 
 // Current nanoseconds since boot, derived from the HPET main
@@ -155,7 +217,23 @@ u64 NowNs()
 // Every other clock id reads the HPET monotonic counter directly.
 i64 DoClockGetTime(u64 clk_id, u64 user_ts)
 {
-    const u64 ns = ClockHonorsOffset(clk_id) ? RealtimeNs() : NowNs();
+    u64 ns = 0;
+    const LinuxCpuClockId cpu = LinuxDecodeCpuClock(clk_id);
+    if (cpu.kind != LinuxClockKind::Invalid)
+    {
+        // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID and the
+        // dynamic per-pid / per-thread CPU clocks (tick granularity).
+        if (const i64 rc = LinuxCpuClockNowNs(cpu, &ns); rc != 0)
+            return rc;
+    }
+    else if (static_cast<i64>(static_cast<i32>(static_cast<u32>(clk_id))) < 0)
+    {
+        return kEINVAL; // negative id that is not a CPU clock (clock fd)
+    }
+    else
+    {
+        ns = VdsoCoherentNs(ClockHonorsOffset(clk_id));
+    }
     struct
     {
         i64 tv_sec;
@@ -177,7 +255,7 @@ i64 DoGettimeofday(u64 user_tv, u64 user_tz)
     (void)user_tz;
     if (user_tv == 0)
         return 0;
-    const u64 ns = RealtimeNs();
+    const u64 ns = VdsoCoherentNs(/*realtime=*/true);
     struct
     {
         i64 tv_sec;
@@ -195,7 +273,7 @@ i64 DoGettimeofday(u64 user_tv, u64 user_tz)
 // offset (CLOCK_REALTIME contract).
 i64 DoTime(u64 user_tloc)
 {
-    const u64 secs = RealtimeNs() / 1'000'000'000ull;
+    const u64 secs = VdsoCoherentNs(/*realtime=*/true) / 1'000'000'000ull;
     if (user_tloc != 0)
     {
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_tloc), &secs, sizeof(secs)))
@@ -205,10 +283,10 @@ i64 DoTime(u64 user_tloc)
 }
 
 // Linux: nanosleep(req, rem). v0 rounds the request up to whole
-// scheduler ticks (10 ms each at 100 Hz). The `rem` output — how
-// much time is left if interrupted — is always zeroed; DuetOS
-// doesn't deliver signals yet, so nothing can interrupt a sleep
-// mid-flight.
+// scheduler ticks (10 ms each at 100 Hz). A handled signal (including
+// one raised by an interval / POSIX timer expiring during the sleep)
+// ends it early with -EINTR and the unslept time in `rem`; a complete
+// sleep zeroes `rem`.
 i64 DoNanosleep(u64 user_req, u64 user_rem)
 {
     struct
@@ -224,42 +302,62 @@ i64 DoNanosleep(u64 user_req, u64 user_rem)
     // Scheduler tick = 10 ms = 10_000_000 ns. Round up so a sub-
     // tick sleep doesn't become zero.
     const u64 ticks = (ns + 9'999'999ull) / 10'000'000ull;
+    u64 left_ns = 0;
+    i64 rv = 0;
     if (ticks > 0)
-        sched::SchedSleepTicks(ticks);
+    {
+        core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+        {
+            sched::SchedSleepTicks(ticks);
+        }
+        else
+        {
+            const u64 start = sched::SchedNowTicks();
+            const u64 deadline = (ticks > ~u64{0} - start) ? ~u64{0} - 1 : start + ticks;
+            const LinuxWaitResult wr = LinuxInterruptibleWait(p, deadline);
+            if (wr != LinuxWaitResult::Deadline)
+            {
+                const u64 now = sched::SchedNowTicks();
+                const u64 left_ticks = now < deadline ? deadline - now : 0;
+                left_ns = left_ticks > (~u64{0} / sched::kSchedTickNs) ? ~u64{0} : left_ticks * sched::kSchedTickNs;
+                if (left_ns > ns)
+                    left_ns = ns;
+                rv = kEINTR;
+            }
+        }
+    }
     if (user_rem != 0)
     {
         struct
         {
             i64 tv_sec;
             i64 tv_nsec;
-        } zero{0, 0};
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_rem), &zero, sizeof(zero)))
+        } rem{static_cast<i64>(left_ns / 1'000'000'000ull), static_cast<i64>(left_ns % 1'000'000'000ull)};
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_rem), &rem, sizeof(rem)))
             return kEFAULT;
     }
-    return 0;
+    return rv;
 }
 
-// Linux: times(buf). Returns the kernel's tick counter and fills
-// buf->utime with the caller's accumulated ticks (stime/cutime/
-// cstime stay zero — we don't track kernel-vs-user split or child
-// times). The returned tick counter matches time::TickCount at
-// our 100 Hz scheduler rate.
+// Linux: times(buf). Returns the kernel's tick counter and fills struct
+// tms with the caller's user / system CPU ticks and its reaped children's
+// totals (cutime / cstime). USER_HZ is 100 on x86_64 Linux and the
+// scheduler tick is 100 Hz, so scheduler ticks are clock_t ticks 1:1.
 i64 DoTimes(u64 user_buf)
 {
     const u64 t = ::duetos::time::TickCount();
     if (user_buf != 0)
     {
-        u64 utime = 0;
-        const core::Process* p = core::CurrentProcess();
-        if (p != nullptr)
-            utime = core::ProcessTicksUsedSnapshot(p);
+        core::LinuxCpuTimes cpu{};
+        core::ProcessLinuxCpuTimes(core::CurrentProcess(), &cpu);
         struct
         {
             u64 utime;
             u64 stime;
             u64 cutime;
             u64 cstime;
-        } tms = {utime, 0, 0, 0};
+        } tms = {cpu.utime_ticks, cpu.stime_ticks, cpu.cutime_ticks, cpu.cstime_ticks};
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &tms, sizeof(tms)))
             return kEFAULT;
     }
@@ -322,6 +420,9 @@ i64 DoClockSettime(u64 clk_id, u64 user_ts)
     const u64 canon = CanonicalRealtimeUnixNs();
     const u64 base = (canon != 0) ? canon : NowNs();
     g_realtime_offset_ns = static_cast<i64>(want_ns) - static_cast<i64>(base);
+    PublishRealtimeStepToVdso();
+    // Linux clock_was_set(): absolute CLOCK_REALTIME timers follow the step.
+    LinuxTimerClockWasSet();
     return 0;
 }
 
@@ -348,6 +449,8 @@ i64 DoSettimeofday(u64 user_tv, u64 user_tz)
     const u64 canon = CanonicalRealtimeUnixNs();
     const u64 base = (canon != 0) ? canon : NowNs();
     g_realtime_offset_ns = static_cast<i64>(want_ns) - static_cast<i64>(base);
+    PublishRealtimeStepToVdso();
+    LinuxTimerClockWasSet();
     return 0;
 }
 
@@ -469,6 +572,13 @@ i64 DoClockAdjtime(u64 clk_id, u64 user_buf)
         const i64 raw = tx.offset;
         const i64 add_ns = (modes & kAdjNano) ? raw : raw * 1000;
         g_realtime_offset_ns += add_ns;
+    }
+
+    // Both wall-clock steps above are clock_was_set events in Linux.
+    if (modes & (kAdjSetoffset | kAdjOffset))
+    {
+        PublishRealtimeStepToVdso();
+        LinuxTimerClockWasSet();
     }
 
     // Bookkeeping fields — accept-and-store so a follow-up read sees

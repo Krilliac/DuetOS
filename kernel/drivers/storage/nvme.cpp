@@ -2431,16 +2431,63 @@ bool NvmeSubmitDsmTrim(u32 ctrl_idx, u32 ns_idx, const NvmeDsmRange* ranges, u32
     {
         return false;
     }
-    if (!NvmeControllerOnline(ctrl_idx) || ns_idx >= g_ctrls[ctrl_idx].ns_count || ns_idx >= kNvmeMaxNamespaces)
+    if (ctrl_idx >= kMaxNvmeControllers || ns_idx >= kNvmeMaxNamespaces || ranges == nullptr || range_count == 0u)
     {
         return false;
     }
+    // Enter the in-flight scope BEFORE sampling controller/namespace state.
+    // NvmeSuspendPrepare clears `online` and then re-reads g_nvme_in_flight
+    // (both SEQ_CST, as is the scope's increment), so a check made inside the
+    // scope cannot be invalidated by a suspend that started after it.
     NvmeIoFlightScope flight;
-    Controller& ctrl = g_ctrls[ctrl_idx];
-    const NvmeNamespaceDesc& ns = ctrl.namespaces[ns_idx];
-    if (!ns.active || ns.nsid == 0u || ns.sector_count == 0u)
+    if (!NvmeControllerOnline(ctrl_idx) || ns_idx >= g_ctrls[ctrl_idx].ns_count)
     {
         return false;
+    }
+    Controller& ctrl = g_ctrls[ctrl_idx];
+    const NvmeNamespaceDesc ns = ctrl.namespaces[ns_idx];
+    const u32 handle = ctrl.ns_block_handles[ns_idx];
+    if (!ns.active || ns.nsid == 0u || ns.sector_count == 0u || handle == kBlockHandleInvalid)
+    {
+        return false;
+    }
+    if (!NvmeValidateDsmRanges(ranges, range_count, ns.sector_count))
+    {
+        return false;
+    }
+
+    // This entry point bypasses BlockDeviceDiscard, so apply the same
+    // mutation gates writes get there, for every range, before any command is
+    // issued (all-or-nothing: a refused batch deallocates nothing).
+    //  - Crash-dump / fix-journal reservation (GPT crash-dump partition on
+    //    this namespace): never deallocated by a TRIM hint.
+    //  - Owned-region chokepoint in Deny mode: every range must be fully
+    //    inside a DuetOS-owned region of this handle.
+    //  - Sensitive-LBA write guard in Deny mode: its per-rule matcher is
+    //    private to block.cpp, so the direct multi-range path refuses outright
+    //    (fail closed); BlockDeviceDiscard still evaluates it per rule.
+    if (BlockWriteGuardMode() == WriteGuardMode::Deny)
+    {
+        KLOG_WARN("drivers/nvme", "DSM trim refused: block write-guard is in Deny mode");
+        return false;
+    }
+    u64 dump_first = 0;
+    u64 dump_count = 0;
+    const bool have_dump_region = fs::gpt::GptFindCrashDumpRegion(handle, &dump_first, &dump_count) && dump_count != 0;
+    const bool owned_deny = (BlockOwnedWriteMode() == WriteGuardMode::Deny);
+    for (u32 i = 0u; i < range_count; ++i)
+    {
+        const NvmeDsmRange& r = ranges[i];
+        if (have_dump_region && BlockRangesOverlap(r.starting_lba, r.length_in_lbs, dump_first, dump_count))
+        {
+            KLOG_WARN_V("drivers/nvme", "DSM trim refused: range overlaps crash-dump reservation, lba", r.starting_lba);
+            return false;
+        }
+        if (owned_deny && !DiskRegionIsOwned(handle, r.starting_lba, r.length_in_lbs))
+        {
+            KLOG_WARN_V("drivers/nvme", "DSM trim refused: range outside owned region, lba", r.starting_lba);
+            return false;
+        }
     }
     return SubmitDsmTrimInternal(ctrl, ns, ranges, range_count);
 }

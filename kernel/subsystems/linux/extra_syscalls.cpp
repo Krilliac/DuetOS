@@ -1052,10 +1052,24 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             return kEIO;
         }
         fs::fat32::DirEntry src_e;
-        if (!fs::fat32::Fat32LookupPath(vol, input_snapshot.path, &src_e))
+        if (!fs::fat32::Fat32LookupPath(vol, input_snapshot.path, &src_e) ||
+            (input_snapshot.vfs_object != 0 &&
+             (src_e.slot_pos != input_snapshot.vfs_object || src_e.slot_gen != input_snapshot.vfs_generation)))
         {
+            // Missing, or the path names another file than the input fd's
+            // (slot freed / reused): never read it.
             mm::KFree(stage);
             return kEIO;
+        }
+        if (output_snapshot.vfs_object != 0)
+        {
+            fs::fat32::DirEntry dst_e;
+            if (!fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &dst_e) ||
+                dst_e.slot_pos != output_snapshot.vfs_object || dst_e.slot_gen != output_snapshot.vfs_generation)
+            {
+                mm::KFree(stage);
+                return kEIO; // the output path names another file now
+            }
         }
         const u64 src_size = src_e.size_bytes;
         u8 output_flags = output_snapshot.flags;
@@ -1063,6 +1077,9 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         u32 output_size = output_snapshot.size;
         bool output_metadata_dirty = false;
         bool output_cluster_dirty = false;
+        bool output_identity_dirty = false;
+        u64 output_object = output_snapshot.vfs_object;
+        u64 output_generation = output_snapshot.vfs_generation;
         if (src_off > src_size)
         {
             mm::KFree(stage);
@@ -1170,6 +1187,10 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                             output_first_cluster = de.first_cluster;
                             output_size = de.size_bytes;
                             output_cluster_dirty = true;
+                            // The output file exists now: adopt its slot identity.
+                            output_object = de.slot_pos;
+                            output_generation = de.slot_gen;
+                            output_identity_dirty = true;
                         }
                         output_metadata_dirty = true;
                     }
@@ -1225,6 +1246,9 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             commit.update_size = true;
             commit.first_cluster = output_first_cluster;
             commit.size = output_size;
+            commit.update_identity = output_identity_dirty;
+            commit.vfs_object = output_object;
+            commit.vfs_generation = output_generation;
             if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd_out), &output, out_guard, &commit))
             {
                 return total > 0 ? static_cast<i64>(total) : kEBADF;
@@ -1477,6 +1501,14 @@ void LinuxMsealReleaseProcess(u64 pid)
     LinuxMsealClearProcess(&g_mseal_table, pid);
 }
 
+bool LinuxMsealInheritForFork(u64 parent_pid, u64 child_pid)
+{
+    if (parent_pid == 0 || child_pid == 0)
+        return false;
+    sync::SpinLockGuard guard(g_mseal_lock);
+    return LinuxMsealCopyProcess(&g_mseal_table, parent_pid, child_pid) == 0;
+}
+
 i64 DoMseal(u64 start, u64 len, u64 flags)
 {
     u64 aligned_len = 0;
@@ -1490,6 +1522,23 @@ i64 DoMseal(u64 start, u64 len, u64 flags)
     if (p == nullptr)
         return kEPERM;
 
+    // Record the seal inside the process VM transaction
+    // (ScopedProcessRuntimeAccess holds vm_transaction_lock) so it serializes
+    // with munmap / mprotect / mremap / madvise / MAP_FIXED / shmdt, which all
+    // check seals under the same lock. Lock order: vm_transaction_lock ->
+    // g_mseal_lock.
+    core::ScopedProcessRuntimeAccess runtime_access(p);
+    if (!runtime_access)
+        return kESRCH;
+    // Linux: every page of the range must be mapped, else ENOMEM. A mapping
+    // here is a present user PTE (PROT_NONE pages are present too, the same
+    // rule mprotect uses). Bounded at 1 GiB of probing.
+    constexpr u64 kMaxMsealProbePages = 262144ULL;
+    const i64 mapped_rc =
+        LinuxMsealCheckRangeMapped(start, aligned_len, kMaxMsealProbePages, [p](u64 va)
+                                   { return (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPagePresent) != 0; });
+    if (mapped_rc < 0)
+        return mapped_rc;
     sync::SpinLockGuard guard(g_mseal_lock);
     return LinuxMsealRecordRange(&g_mseal_table, p->pid, start, aligned_len);
 }
@@ -1958,6 +2007,9 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
                 payload.state = 2;
                 payload.first_cluster = entries[i].first_cluster;
                 payload.size = entries[i].size_bytes;
+                // Slot identity of the entry (page cache / fd liveness).
+                payload.vfs_object = entries[i].slot_pos;
+                payload.vfs_generation = entries[i].slot_gen;
 
                 for (u32 c = 0; c < sizeof(payload.path); ++c)
                     payload.path[c] = (c < pi) ? full[c] : '\0';

@@ -175,6 +175,7 @@ struct VfsNode
     /// via `ntfs::NtfsResolveData`, then stream `ntfs::NtfsReadFile`.
     u32 ntfs_block_handle;
     u64 ntfs_mft_reference;
+    u16 ntfs_sequence; // MFT sequence number (incarnation) of ntfs_mft_reference
     u64 ntfs_size_bytes;
     bool ntfs_is_dir;
     /// exFAT-backed nodes — volume REGISTRY INDEX (mirrors

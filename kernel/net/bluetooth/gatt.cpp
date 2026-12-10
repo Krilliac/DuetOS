@@ -463,6 +463,53 @@ bool AttDecodeReadRsp(const u8* pdu, u32 len, const u8** out_value, u16* out_val
     return true;
 }
 
+bool AttEncodeReadBlobReq(u16 handle, u16 offset, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 5u || handle == 0u)
+        return false;
+    out[0] = kAttOpReadBlobReq;
+    WriteLe16(out + 1, handle);
+    WriteLe16(out + 3, offset);
+    *out_len = 5u;
+    return true;
+}
+
+bool AttDecodeReadBlobReq(const u8* pdu, u32 len, u16* out_handle, u16* out_offset)
+{
+    if (pdu == nullptr || out_handle == nullptr || out_offset == nullptr || len != 5u || pdu[0] != kAttOpReadBlobReq)
+        return false;
+    const u16 h = ReadLe16(pdu + 1);
+    if (h == 0u)
+        return false;
+    *out_handle = h;
+    *out_offset = ReadLe16(pdu + 3);
+    return true;
+}
+
+bool AttEncodeReadBlobRsp(const u8* value, u16 value_len, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 1u + static_cast<u32>(value_len))
+        return false;
+    if (value_len > 0u && value == nullptr)
+        return false;
+    out[0] = kAttOpReadBlobRsp;
+    if (value_len > 0u)
+        CopyMem(out + 1, value, value_len);
+    *out_len = 1u + static_cast<u32>(value_len);
+    return true;
+}
+
+bool AttDecodeReadBlobRsp(const u8* pdu, u32 len, const u8** out_value, u16* out_value_len)
+{
+    if (out_value == nullptr || out_value_len == nullptr || pdu == nullptr || len < 1u || pdu[0] != kAttOpReadBlobRsp)
+        return false;
+    if (len - 1u > kAttMaxMtu)
+        return false;
+    *out_value_len = static_cast<u16>(len - 1u);
+    *out_value = (*out_value_len > 0u) ? (pdu + 1) : nullptr;
+    return true;
+}
+
 namespace
 {
 
@@ -873,6 +920,36 @@ bool GattServerTable::HandleAttRequest(const u8* req, u32 req_len, u8* rsp, u32 
         const u16 send_len = (a->value_len <= max_val) ? a->value_len : max_val;
         return AttEncodeReadRsp(a->value, send_len, rsp, rsp_cap, rsp_len);
     }
+    case kAttOpReadBlobReq:
+    {
+        u16 handle = 0u;
+        u16 offset = 0u;
+        if (!AttDecodeReadBlobReq(req, req_len, &handle, &offset))
+        {
+            const AttErrorRsp err{op, 0u, kAttErrInvalidPdu};
+            return AttEncodeErrorRsp(err, rsp, rsp_cap, rsp_len);
+        }
+        const GattAttribute* a = FindByHandle(handle);
+        if (a == nullptr)
+        {
+            const AttErrorRsp err{op, handle, kAttErrInvalidHandle};
+            return AttEncodeErrorRsp(err, rsp, rsp_cap, rsp_len);
+        }
+        if ((a->permissions & kGattPermRead) == 0u)
+        {
+            const AttErrorRsp err{op, handle, kAttErrReadNotPermitted};
+            return AttEncodeErrorRsp(err, rsp, rsp_cap, rsp_len);
+        }
+        if (offset > a->value_len)
+        {
+            const AttErrorRsp err{op, handle, kAttErrInvalidOffset};
+            return AttEncodeErrorRsp(err, rsp, rsp_cap, rsp_len);
+        }
+        const u16 max_val = static_cast<u16>(mtu_ - 1u);
+        const u16 remain = static_cast<u16>(a->value_len - offset);
+        const u16 send_len = (remain <= max_val) ? remain : max_val;
+        return AttEncodeReadBlobRsp(a->value + offset, send_len, rsp, rsp_cap, rsp_len);
+    }
     case kAttOpWriteReq:
     {
         AttHandleValue hv{};
@@ -948,6 +1025,15 @@ void GattClientSession::Reset(u16 acl_handle)
     hid_report_cccd_ = 0u;
     hid_bound_handle_ = 0u;
     hid_auto_bound_ = false;
+    hid_map_bound_ = false;
+    long_handle_ = 0u;
+    long_len_ = 0u;
+    report_map_len_ = 0u;
+    op_ = PendingOp::None;
+    op_handle_ = 0u;
+    read_cb_ = nullptr;
+    write_cb_ = nullptr;
+    op_ctx_ = nullptr;
     for (u32 i = 0; i < kGattMaxDiscoveredServices; ++i)
         services_[i] = {};
     for (u32 i = 0; i < kGattMaxDiscoveredChars; ++i)
@@ -993,6 +1079,11 @@ bool GattClientSession::StartDiscovery(u16 desired_mtu)
     hid_report_cccd_ = 0u;
     hid_bound_handle_ = 0u;
     hid_auto_bound_ = false;
+    hid_map_bound_ = false;
+    long_handle_ = 0u;
+    long_len_ = 0u;
+    report_map_len_ = 0u;
+    op_ = PendingOp::None;
 
     u8 pdu[8];
     u32 plen = 0u;
@@ -1087,8 +1178,10 @@ bool GattClientSession::AdvanceToNextCharDescriptors()
     while (cursor_char_ < char_count_)
     {
         const auto& ch = chars_[cursor_char_];
+        // CCCD for anything that notifies; HID Reports also carry the
+        // Report Reference descriptor (Output / Feature reports too).
         const bool wants_cccd = (ch.properties & (kGattPropNotify | kGattPropIndicate)) != 0u;
-        if (wants_cccd && ch.value_handle < ch.end_handle)
+        if ((wants_cccd || IsHidReportChar(ch)) && ch.value_handle < ch.end_handle)
         {
             const u16 start_h = static_cast<u16>(ch.value_handle + 1u);
             u8 pdu[8];
@@ -1107,7 +1200,110 @@ bool GattClientSession::AdvanceToNextCharDescriptors()
 
     ClassifyDiscoveredHandles();
     cursor_char_ = 0u;
+    return AdvanceToNextReportRef();
+}
+
+bool GattClientSession::IsHidReportChar(const GattDiscoveredChar& c) const
+{
+    return c.service_index < service_count_ && services_[c.service_index].uuid.Is16(kGattUuidHidService) &&
+           c.uuid.Is16(kGattUuidHidReport);
+}
+
+bool GattClientSession::IsHidInputReportChar(const GattDiscoveredChar& c) const
+{
+    // An Input Report notifies (HOGP 1.0 section 2.6.2); a Report without
+    // a readable Report Reference is treated as Input only if it does.
+    if (!IsHidReportChar(c) || (c.properties & (kGattPropNotify | kGattPropIndicate)) == 0u)
+        return false;
+    return !c.has_report_ref || c.report_type == kGattHidReportInput;
+}
+
+bool GattClientSession::IsHidInputHandle(u16 value_handle) const
+{
+    if (value_handle == 0u)
+        return false;
+    if (value_handle == hid_bound_handle_ || value_handle == hid_boot_kbd_handle_)
+        return true;
+    for (u32 i = 0; i < char_count_; ++i)
+    {
+        if (chars_[i].value_handle == value_handle && IsHidInputReportChar(chars_[i]))
+            return true;
+    }
+    return false;
+}
+
+bool GattClientSession::AdvanceToNextReportRef()
+{
+    while (cursor_char_ < char_count_)
+    {
+        const auto& ch = chars_[cursor_char_];
+        if (IsHidReportChar(ch) && ch.report_ref_handle != 0u)
+        {
+            u8 pdu[4];
+            u32 plen = 0u;
+            if (!AttEncodeReadReq(ch.report_ref_handle, pdu, sizeof(pdu), &plen))
+            {
+                state_ = GattClientState::Error;
+                return false;
+            }
+            state_ = GattClientState::ReadReportRefs;
+            return SendPdu(pdu, plen);
+        }
+        ++cursor_char_;
+    }
+    return StartReportMapRead();
+}
+
+bool GattClientSession::StartReportMapRead()
+{
+    report_map_len_ = 0u;
+    for (u32 i = 0; i < char_count_; ++i)
+    {
+        const auto& c = chars_[i];
+        if (c.service_index < service_count_ && services_[c.service_index].uuid.Is16(kGattUuidHidService) &&
+            c.uuid.Is16(kGattUuidHidReportMap) && (c.properties & kGattPropRead) != 0u)
+        {
+            state_ = GattClientState::ReadReportMap;
+            if (BeginLongRead(c.value_handle))
+                return true;
+            state_ = GattClientState::Error;
+            return false;
+        }
+    }
+    cursor_char_ = 0u;
     return AdvanceToNextCccdSubscribe();
+}
+
+bool GattClientSession::BeginLongRead(u16 handle)
+{
+    u8 pdu[4];
+    u32 plen = 0u;
+    if (!AttEncodeReadReq(handle, pdu, sizeof(pdu), &plen))
+        return false;
+    long_handle_ = handle;
+    long_len_ = 0u;
+    return SendPdu(pdu, plen);
+}
+
+int GattClientSession::ContinueLongRead(const u8* chunk, u16 chunk_len)
+{
+    if (chunk_len > 0u)
+    {
+        if (chunk == nullptr || static_cast<u32>(chunk_len) > kGattMaxLongValue - long_len_)
+            return -1; // longer than any legal attribute value: hostile / broken
+        CopyMem(long_buf_ + long_len_, chunk, chunk_len);
+        long_len_ += chunk_len;
+    }
+    // A chunk shorter than ATT_MTU - 1 ends the value (Vol 3 Part G
+    // section 4.8.3); so does reaching the 512-byte ceiling.
+    if (chunk_len < static_cast<u16>(mtu_ - 1u) || long_len_ >= kGattMaxLongValue)
+        return 0;
+    u8 pdu[6];
+    u32 plen = 0u;
+    if (!AttEncodeReadBlobReq(long_handle_, static_cast<u16>(long_len_), pdu, sizeof(pdu), &plen) ||
+        !SendPdu(pdu, plen))
+        return -1;
+    return 1;
 }
 
 bool GattClientSession::AdvanceToNextCccdSubscribe()
@@ -1117,8 +1313,9 @@ bool GattClientSession::AdvanceToNextCccdSubscribe()
         const auto& ch = chars_[cursor_char_++];
         if (ch.cccd_handle == 0u)
             continue;
+        const bool is_hid_input = IsHidInputReportChar(ch);
         const bool is_target = (ch.value_handle == hid_boot_kbd_handle_) || (ch.value_handle == hid_report_handle_) ||
-                               (ch.value_handle == battery_value_handle_);
+                               (ch.value_handle == battery_value_handle_) || is_hid_input;
         if (!is_target)
             continue;
         const u16 cccd_bits = ((ch.properties & kGattPropNotify) != 0u) ? kGattCccdNotify : kGattCccdIndicate;
@@ -1164,9 +1361,155 @@ bool GattClientSession::FinishDiscovery()
             hid_auto_bound_ = true;
             if (has_battery_level_)
                 (void)BtHidUpdateBatteryLevel(acl_handle_, battery_level_);
+            BindHidReports();
         }
     }
     return true;
+}
+
+void GattClientSession::BindHidReports()
+{
+    // Hand the Report Map to the HID layer's generic parser and tell it
+    // which notification handle carries which Report ID. A map that fails
+    // to parse leaves the boot-protocol fast path in charge.
+    if (report_map_len_ == 0u || !BtHidAttachReportMap(acl_handle_, report_map_, report_map_len_))
+        return;
+    hid_map_bound_ = true;
+    for (u32 i = 0; i < char_count_; ++i)
+    {
+        const auto& c = chars_[i];
+        if (IsHidInputReportChar(c))
+            (void)BtHidMapReportHandle(acl_handle_, c.value_handle, c.has_report_ref ? c.report_id : 0u);
+    }
+}
+
+bool GattClientSession::ReadCharacteristic(u16 handle, GattReadCallback cb, void* ctx)
+{
+    if (state_ != GattClientState::Ready || op_ != PendingOp::None || handle == 0u || cb == nullptr)
+        return false;
+    op_ = PendingOp::Read;
+    op_handle_ = handle;
+    read_cb_ = cb;
+    op_ctx_ = ctx;
+    if (!BeginLongRead(handle))
+    {
+        op_ = PendingOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool GattClientSession::WriteCharacteristic(u16 handle, const u8* value, u16 len, bool with_response,
+                                            GattWriteCallback cb, void* ctx)
+{
+    if (state_ != GattClientState::Ready || handle == 0u || (len > 0u && value == nullptr))
+        return false;
+    if (static_cast<u32>(len) + 3u > mtu_)
+        return false;
+    u8 pdu[kAttMaxMtu];
+    u32 plen = 0u;
+    if (!with_response)
+    {
+        // Write Command needs no transaction slot.
+        return AttEncodeWriteCmd(handle, value, len, pdu, sizeof(pdu), &plen) && SendPdu(pdu, plen);
+    }
+    if (op_ != PendingOp::None)
+        return false;
+    if (!AttEncodeWriteReq(handle, value, len, pdu, sizeof(pdu), &plen))
+        return false;
+    op_ = PendingOp::Write;
+    op_handle_ = handle;
+    write_cb_ = cb;
+    op_ctx_ = ctx;
+    if (!SendPdu(pdu, plen))
+    {
+        op_ = PendingOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool GattClientSession::HandleReadyPdu(const u8* pdu, u32 pdu_len)
+{
+    const u8 op = pdu[0];
+    if (op_ == PendingOp::Read)
+    {
+        const u8* val = nullptr;
+        u16 vlen = 0u;
+        int r = -1;
+        u8 err = 0u;
+        if (op == kAttOpReadRsp && long_len_ == 0u && AttDecodeReadRsp(pdu, pdu_len, &val, &vlen))
+        {
+            r = ContinueLongRead(val, vlen);
+        }
+        else if (op == kAttOpReadBlobRsp && AttDecodeReadBlobRsp(pdu, pdu_len, &val, &vlen))
+        {
+            r = ContinueLongRead(val, vlen);
+        }
+        else if (op == kAttOpErrorRsp)
+        {
+            AttErrorRsp e{};
+            if (!AttDecodeErrorRsp(pdu, pdu_len, &e))
+                return false;
+            // A Read Blob at exactly the end of the value is answered with
+            // Attribute Not Long / Invalid Offset: the value is complete.
+            if (e.req_opcode == kAttOpReadBlobReq &&
+                (e.error_code == kAttErrAttributeNotLong || e.error_code == kAttErrInvalidOffset))
+                r = 0;
+            else
+                err = (e.error_code != 0u) ? e.error_code : kAttErrUnlikelyError;
+        }
+        else
+        {
+            return false;
+        }
+        if (r == 1)
+            return true;
+        const GattReadCallback cb = read_cb_;
+        void* ctx = op_ctx_;
+        const u16 h = op_handle_;
+        op_ = PendingOp::None;
+        read_cb_ = nullptr;
+        if (cb != nullptr)
+        {
+            if (err != 0u)
+                cb(ctx, h, err, nullptr, 0u);
+            else if (r < 0)
+                cb(ctx, h, kAttErrUnlikelyError, nullptr, 0u);
+            else
+                cb(ctx, h, 0u, long_buf_, long_len_);
+        }
+        return err == 0u && r == 0;
+    }
+    if (op_ == PendingOp::Write)
+    {
+        u8 err = 0u;
+        if (op == kAttOpWriteRsp)
+        {
+            if (!AttDecodeWriteRsp(pdu, pdu_len))
+                return false;
+        }
+        else if (op == kAttOpErrorRsp)
+        {
+            AttErrorRsp e{};
+            if (!AttDecodeErrorRsp(pdu, pdu_len, &e))
+                return false;
+            err = (e.error_code != 0u) ? e.error_code : kAttErrUnlikelyError;
+        }
+        else
+        {
+            return false;
+        }
+        const GattWriteCallback cb = write_cb_;
+        void* ctx = op_ctx_;
+        const u16 h = op_handle_;
+        op_ = PendingOp::None;
+        write_cb_ = nullptr;
+        if (cb != nullptr)
+            cb(ctx, h, err);
+        return err == 0u;
+    }
+    return false; // unsolicited response
 }
 
 GATT_NOINLINE bool GattClientSession::HandlePrimaryServicesRsp(const u8* pdu, u32 pdu_len)
@@ -1307,8 +1650,12 @@ GATT_NOINLINE bool GattClientSession::HandleDescriptorsRsp(const u8* pdu, u32 pd
         prev_h = h;
         if (rsp.entries[i].uuid.Is16(kGattUuidCccd))
             chars_[cursor_char_].cccd_handle = h;
+        else if (rsp.entries[i].uuid.Is16(kGattUuidReportRef))
+            chars_[cursor_char_].report_ref_handle = h;
     }
-    if (chars_[cursor_char_].cccd_handle == 0u && prev_h != 0u && prev_h < ch_end)
+    const auto& cur = chars_[cursor_char_];
+    const bool need_more = cur.cccd_handle == 0u || (IsHidReportChar(cur) && cur.report_ref_handle == 0u);
+    if (need_more && prev_h != 0u && prev_h < ch_end)
     {
         const u16 next_h = static_cast<u16>(prev_h + 1u);
         u8 req_pdu[8];
@@ -1352,7 +1699,7 @@ bool GattClientSession::HandleAttPdu(const u8* pdu, u32 pdu_len)
             battery_level_ = hv.value[0];
             (void)BtHidUpdateBatteryLevel(acl_handle_, battery_level_);
         }
-        if (hid_auto_bound_ && hv.handle == hid_bound_handle_)
+        if (hid_auto_bound_ && (hv.handle == hid_bound_handle_ || (hid_map_bound_ && IsHidInputHandle(hv.handle))))
             (void)BtHidDeliverAttSdu(acl_handle_, pdu, pdu_len, /*emit_confirm=*/false);
         return true;
     }
@@ -1457,6 +1804,84 @@ bool GattClientSession::HandleAttPdu(const u8* pdu, u32 pdu_len)
         }
         return false;
     }
+
+    case GattClientState::ReadReportRefs:
+    {
+        if (cursor_char_ >= char_count_)
+        {
+            state_ = GattClientState::Error;
+            return false;
+        }
+        if (op == kAttOpReadRsp)
+        {
+            const u8* val = nullptr;
+            u16 vlen = 0u;
+            if (!AttDecodeReadRsp(pdu, pdu_len, &val, &vlen))
+                return false;
+            // Report Reference value: {Report ID, Report Type}.
+            if (vlen >= 2u && val != nullptr && val[1] >= kGattHidReportInput && val[1] <= kGattHidReportFeature)
+            {
+                chars_[cursor_char_].has_report_ref = true;
+                chars_[cursor_char_].report_id = val[0];
+                chars_[cursor_char_].report_type = val[1];
+            }
+        }
+        else if (op == kAttOpErrorRsp)
+        {
+            AttErrorRsp err{};
+            if (!AttDecodeErrorRsp(pdu, pdu_len, &err))
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+        ++cursor_char_;
+        return AdvanceToNextReportRef();
+    }
+
+    case GattClientState::ReadReportMap:
+    {
+        const u8* val = nullptr;
+        u16 vlen = 0u;
+        int r = -1;
+        if (op == kAttOpReadRsp && long_len_ == 0u && AttDecodeReadRsp(pdu, pdu_len, &val, &vlen))
+            r = ContinueLongRead(val, vlen);
+        else if (op == kAttOpReadBlobRsp && AttDecodeReadBlobRsp(pdu, pdu_len, &val, &vlen))
+            r = ContinueLongRead(val, vlen);
+        else if (op == kAttOpErrorRsp)
+        {
+            AttErrorRsp err{};
+            if (!AttDecodeErrorRsp(pdu, pdu_len, &err))
+                return false;
+            const bool end_of_value =
+                err.req_opcode == kAttOpReadBlobReq &&
+                (err.error_code == kAttErrAttributeNotLong || err.error_code == kAttErrInvalidOffset);
+            if (!end_of_value)
+                long_len_ = 0u; // unreadable map: boot fast path only
+            r = 0;
+        }
+        else
+        {
+            return false;
+        }
+        if (r == 1)
+            return true;
+        if (r == 0 && long_len_ > 0u)
+        {
+            CopyMem(report_map_, long_buf_, long_len_);
+            report_map_len_ = long_len_;
+        }
+        else
+        {
+            report_map_len_ = 0u;
+        }
+        cursor_char_ = 0u;
+        return AdvanceToNextCccdSubscribe();
+    }
+
+    case GattClientState::Ready:
+        return HandleReadyPdu(pdu, pdu_len);
 
     case GattClientState::SubscribeCccds:
     {

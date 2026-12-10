@@ -29,13 +29,17 @@
  * (userland/libs/kernel32/kernel32_sync.c: QPC counts nanoseconds,
  * QueryPerformanceFrequency reports 1 GHz) intact on i386.
  *
- * GAP: a process that lets more than ~4.295 s of wall time pass
- * between two QueryPerformanceCounter calls skips one or more wrap
- * epochs, and every later reading is short by 4.295 s per missed
- * wrap. The sequence stays monotonic, so deltas across the gap are
- * merely too small, never negative. Revisit if a syscall that
- * returns the full 64-bit tick through an out-pointer lands (the
- * SYS_GETTIME_ST / SYS_ST_TO_FT pair is the model).
+ * Missed wraps: Duet32QpcExtend alone is exact only while the caller
+ * polls more often than the wrap period. A process that goes more
+ * than ~4.295 s between calls would skip epochs, so
+ * Duet32QpcExtendHinted also takes the 100 Hz kernel tick
+ * (SYS_PERF_COUNTER, which a PE32 caller observes whole) and uses the
+ * tick delta since the previous sample to count how many 2^32 ns wraps
+ * the gap spanned. Only DELTAS of the two clocks are compared, so the
+ * unknown offset between them does not matter; a wrong wrap count
+ * needs the tick delta to disagree with the ns delta by more than
+ * 2.147 s, i.e. a relative drift beyond that over the gap (hours at
+ * the 100 ppm a PIT/LAPIC vs HPET pair can show).
  */
 
 #ifndef DUETOS_KERNEL32_32_QPC_H
@@ -47,9 +51,14 @@
  * is harmless. */
 typedef struct
 {
-    unsigned int last_low; /* previous sample's low 32 bits */
-    unsigned int epoch;    /* count of observed wraps */
+    unsigned int last_low;  /* previous sample's low 32 bits */
+    unsigned int epoch;     /* count of observed wraps */
+    unsigned int last_tick; /* previous sample's 100 Hz kernel tick (hinted form) */
+    unsigned int primed;    /* non-zero once last_tick is valid */
 } Duet32QpcState;
+
+/* Kernel tick period in nanoseconds (SYS_PERF_COUNTER runs at 100 Hz). */
+#define DUET32_QPC_TICK_NS 10000000ULL
 
 /* Fold `now_low` into `st` and return the extended 64-bit count.
  * Not reentrant — the caller serialises access (kernel32_32_time.c
@@ -66,6 +75,38 @@ static inline unsigned long long Duet32QpcExtend(Duet32QpcState* st, unsigned in
         ++st->epoch;
     st->last_low = now_low;
     return ((unsigned long long)st->epoch << 32) | (unsigned long long)now_low;
+}
+
+/* Like Duet32QpcExtend, but `tick_10ms` (the low 32 bits of the 100 Hz
+ * SYS_PERF_COUNTER value) lets it recover wraps the caller slept
+ * through. The ns delta since the last sample is known modulo 2^32
+ * from the low words; the tick delta, scaled to ns, picks which
+ * multiple of 2^32 it was (rounded to nearest). The first sample, a
+ * NULL state, or a tick that did not advance fall back to the plain
+ * single-wrap logic, so the result is never smaller than
+ * Duet32QpcExtend's. Not reentrant; the caller serialises access. */
+static inline unsigned long long Duet32QpcExtendHinted(Duet32QpcState* st, unsigned int now_low, unsigned int tick_10ms)
+{
+    if (st == (Duet32QpcState*)0)
+        return (unsigned long long)now_low;
+    if (!st->primed)
+    {
+        st->primed = 1u;
+        st->last_tick = tick_10ms;
+        return Duet32QpcExtend(st, now_low);
+    }
+    const unsigned int low_delta = now_low - st->last_low; /* ns advance mod 2^32 */
+    const unsigned long long tick_ns =
+        (unsigned long long)(unsigned int)(tick_10ms - st->last_tick) * DUET32_QPC_TICK_NS;
+    unsigned long long wraps = 0;
+    if (tick_ns > (unsigned long long)low_delta)
+        wraps = (tick_ns - (unsigned long long)low_delta + 0x80000000ULL) >> 32;
+    const unsigned long long prev = ((unsigned long long)st->epoch << 32) | (unsigned long long)st->last_low;
+    const unsigned long long ext = prev + (unsigned long long)low_delta + (wraps << 32);
+    st->epoch = (unsigned int)(ext >> 32);
+    st->last_low = now_low;
+    st->last_tick = tick_10ms;
+    return ext;
 }
 
 #endif /* DUETOS_KERNEL32_32_QPC_H */

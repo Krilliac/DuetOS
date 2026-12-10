@@ -405,6 +405,14 @@ u64 BlockDeviceSectorCount(u32 handle)
     return d.sector_count;
 }
 
+bool BlockDeviceUpdateCapacity(u32 handle, u64 new_sector_count)
+{
+    if (handle >= kMaxDevices)
+        return false;
+    sync::SpinLockGuard guard(g_slots_lock);
+    return g_slots.UpdateCapacity(handle, new_sector_count);
+}
+
 bool BlockDeviceIsWritable(u32 handle)
 {
     sync::SpinLockGuard guard(g_slots_lock);

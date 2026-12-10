@@ -127,6 +127,19 @@ ipc::IocpPort* RetainIocpPortForProcess(core::Process* proc, u64 handle, u64 req
 void IocpAdjustAssociationCount(ipc::IocpPort* port, i32 delta);
 
 i64 SysIocpCreate();
+
+/// Create an IOCP for `proc` with `capacity` packets (0 = default
+/// ipc::IocpPort::kCapacity, max ipc::IocpPort::kMaxCapacity) and return
+/// its handle, or -1 (no kCapSpawnThread / bad capacity / OOM / table full).
+i64 IocpCreateForProcess(core::Process* proc, u32 capacity);
+
+/// NTSTATUS STATUS_INSUFFICIENT_RESOURCES: the port's ring is full.
+inline constexpr u64 kIocpPostQueueFull = 0xC000009Aull;
+
+/// PostQueuedCompletionStatus with a distinct full-queue result: 0 posted,
+/// kIocpPostQueueFull when the ring is full, u64(-1) for a bad / closed
+/// handle.
+u64 IocpPostExForProcess(core::Process* proc, u64 handle, u64 bytes_transferred, u64 completion_key, u64 overlapped);
 i64 SysIocpSet(u64 handle, u64 completion_key, u64 apc_context, u64 status, u64 information);
 i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 timeout_ms);
 i64 SysIocpClose(u64 handle);

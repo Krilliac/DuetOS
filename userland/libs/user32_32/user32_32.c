@@ -517,6 +517,7 @@ __declspec(dllexport) BOOL __stdcall DestroyWindow(HWND h)
         if (proc)
             (void)proc(h, WM_NCDESTROY, 0, 0);
         user32_dialog_on_destroy(h);
+        user32_timer_on_destroy(h);
         user32_clear_ctrl_id_override(h);
         user32_record_destroy(h);
     }
@@ -570,16 +571,34 @@ __declspec(dllexport) void __stdcall PostQuitMessage(int code)
                                0);
 }
 
-/* Non-blocking kernel dequeue into the caller's 28-byte MSG. */
+/* Non-blocking kernel dequeue into the caller's 28-byte MSG.
+ *
+ * Every dequeued message passes two hooks before the caller sees it:
+ * user32_timer_stamp gives a WM_TIMER its TIMERPROC lParam, and
+ * user32_input_route applies the disabled-window rule (mouse /
+ * keyboard input for a disabled window is re-addressed to its first
+ * enabled ancestor, or discarded). A discarded message is consumed
+ * even under PM_NOREMOVE -- it must never surface, and leaving it at
+ * the head of the queue would hide everything behind it. */
 static BOOL user32_peek_core(struct user32_msg32* msg, HWND filter, int remove)
 {
-    struct user32_msg_wire wire = {0, 0, 0, 0, 0, 0, 0, 0};
-    const int rv = duet_syscall3(SYS_WIN_PEEK_MSG, (unsigned)(unsigned long)&wire, (unsigned)(unsigned long)filter,
-                                 (unsigned)remove);
-    if (rv != 1)
-        return 0;
-    user32_msg_unpack(&wire, msg);
-    return 1;
+    for (;;)
+    {
+        struct user32_msg_wire wire = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int rv = duet_syscall3(SYS_WIN_PEEK_MSG, (unsigned)(unsigned long)&wire, (unsigned)(unsigned long)filter,
+                                     (unsigned)remove);
+        if (rv != 1)
+            return 0;
+        user32_msg_unpack(&wire, msg);
+        user32_timer_stamp(msg);
+        if (user32_input_route(msg))
+            return 1;
+        if (!remove)
+        {
+            struct user32_msg_wire drop = {0, 0, 0, 0, 0, 0, 0, 0};
+            (void)duet_syscall3(SYS_WIN_PEEK_MSG, (unsigned)(unsigned long)&drop, (unsigned)(unsigned long)filter, 1u);
+        }
+    }
 }
 
 __declspec(dllexport) BOOL __stdcall GetMessageA(void* lpMsg, HWND hWnd, UINT min, UINT max)
@@ -590,15 +609,24 @@ __declspec(dllexport) BOOL __stdcall GetMessageA(void* lpMsg, HWND hWnd, UINT mi
         return 0;
     struct user32_msg32* msg = (struct user32_msg32*)lpMsg;
 
-    struct user32_msg_wire wire = {0, 0, 0, 0, 0, 0, 0, 0};
-    const int rv = duet_syscall2(SYS_WIN_GET_MSG, (unsigned)(unsigned long)&wire, (unsigned)(unsigned long)hWnd);
-    /* rv = 1 for a normal message, 0 when the dequeued message was
-     * WM_QUIT, -1 on a bad pointer. Win32 callers treat -1 the same
-     * as 0 (break the loop), so both fall through un-translated. */
-    if (rv < 0)
-        return (BOOL)rv;
-    user32_msg_unpack(&wire, msg);
-    return (BOOL)rv;
+    for (;;)
+    {
+        struct user32_msg_wire wire = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int rv = duet_syscall2(SYS_WIN_GET_MSG, (unsigned)(unsigned long)&wire, (unsigned)(unsigned long)hWnd);
+        /* rv = 1 for a normal message, 0 when the dequeued message was
+         * WM_QUIT, -1 on a bad pointer. Win32 callers treat -1 the same
+         * as 0 (break the loop), so both fall through un-translated. */
+        if (rv < 0)
+            return (BOOL)rv;
+        user32_msg_unpack(&wire, msg);
+        if (rv == 0)
+            return 0;
+        /* Same two hooks as user32_peek_core; input a disabled window
+         * must not see is dropped and the wait resumes. */
+        user32_timer_stamp(msg);
+        if (user32_input_route(msg))
+            return (BOOL)rv;
+    }
 }
 
 __declspec(dllexport) BOOL __stdcall GetMessageW(void* lpMsg, HWND hWnd, UINT min, UINT max)
@@ -633,12 +661,19 @@ __declspec(dllexport) BOOL __stdcall TranslateMessage(const void* lpMsg)
 }
 
 /* DispatchMessage recovers the target window's WNDPROC from its long
- * slot and calls it in-process. No kernel mechanism is involved. */
+ * slot and calls it in-process. No kernel mechanism is involved. A
+ * WM_TIMER whose timer was armed with a TIMERPROC goes to that
+ * callback instead, and the result is 0 -- the Win32 contract. */
 static LRESULT user32_dispatch_core(const void* msg_any)
 {
     if (!msg_any)
         return 0;
     const struct user32_msg32* m = (const struct user32_msg32*)msg_any;
+    /* A thread timer's WM_TIMER (hwnd NULL) still runs its TIMERPROC:
+     * Win32 DispatchMessage calls lParam for any WM_TIMER that carries
+     * a recorded callback, window or not. */
+    if (user32_timer_dispatch(m))
+        return 0;
     if (!m->hwnd)
         return 0;
     WNDPROC proc = (WNDPROC)(unsigned long)user32_get_long(m->hwnd, GWLP_WNDPROC);

@@ -1,5 +1,7 @@
 #include "drivers/usb/msc_scsi.h"
 
+#include "core/boot_safety_policy.h"
+
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -1075,7 +1077,10 @@ bool MscUasBuildWrite16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_
     {
         *out_tag = 0u;
     }
-    if (no_disk_write || queue == nullptr || num_blocks == 0u || block_size == 0u)
+    // The boot-wide no-disk-write policy is consulted here, not delegated to the
+    // caller: a caller passing `no_disk_write = false` can only add a refusal,
+    // never lift the boot policy (fail closed).
+    if (no_disk_write || ::duetos::core::BootNoDiskWrite() || queue == nullptr || num_blocks == 0u || block_size == 0u)
     {
         return false;
     }

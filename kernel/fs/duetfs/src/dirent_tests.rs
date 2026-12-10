@@ -19,8 +19,8 @@ use core::ffi::c_void;
 use crate::block_dev::{BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_readdir, duetfs_rename,
-    duetfs_unlink_path, DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_create_path, duetfs_fsck, duetfs_link, duetfs_lookup, duetfs_mkfs, duetfs_node_link_count, duetfs_readdir,
+    duetfs_rename, duetfs_unlink_path, DuetFsDevice, DuetFsDirEntry, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     DirentBlock, DiskLayout, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
@@ -446,9 +446,17 @@ fn ffi_link_rename_readdir_roundtrip() {
         names.sort();
         assert_eq!(names, vec![String::from("beta"), String::from("gamma")]);
 
+        // Two names (beta, gamma) link the node.
+        let mut links = 0u32;
+        assert_eq!(duetfs_node_link_count(&desc, fid, &mut links), 0);
+        assert_eq!(links, 2);
+        assert_eq!(duetfs_node_link_count(&desc, fid, core::ptr::null_mut()), 1); // Invalid
+
         assert_eq!(duetfs_unlink_path(&desc, beta.as_ptr(), beta.len()), 0);
         assert_eq!(duetfs_lookup(&desc, gamma.as_ptr(), gamma.len(), &mut lr), 0);
         assert_eq!(lr.node_id, fid);
+        assert_eq!(duetfs_node_link_count(&desc, fid, &mut links), 0);
+        assert_eq!(links, 1);
 
         let mut rep = DuetFsFsckReport::default();
         assert_eq!(duetfs_fsck(&desc, 0, &mut rep), 0);

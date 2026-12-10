@@ -1131,8 +1131,12 @@ __declspec(dllexport) int _vsnprintf(char* buf, size_t cap, const char* fmt, va_
     return vfmt(buf, cap, fmt, ap);
 }
 
-/* printf family — direct to stdout via SYS_WRITE. Uses a
- * 1 KiB stack buffer; truncates silently if longer. */
+/* printf family - direct to stdout via SYS_WRITE. Output is uncapped:
+ * a call formats into a stack scratch first and, when the text is
+ * longer (the formatter always reports the full length), formats again
+ * from a va_copy into an exact-size malloc block (ucrt_vfmt_full); the
+ * console then receives it in UCRT_WRITE_CHUNK pieces. Only a failed
+ * allocation limits a call (the stack prefix is written, -1 returned). */
 
 static void sys_write_bytes(const char* p, size_t n)
 {
@@ -1145,16 +1149,91 @@ static void sys_write_bytes(const char* p, size_t n)
                      : "memory");
 }
 
+#define UCRT_WRITE_CHUNK 4096u
+
+static void sys_write_chunked(const char* p, size_t n)
+{
+    while (n > 0)
+    {
+        const size_t k = n < UCRT_WRITE_CHUNK ? n : UCRT_WRITE_CHUNK;
+        sys_write_bytes(p, k);
+        p += k;
+        n -= k;
+    }
+}
+
+/* Formatted text: `p` is the caller's stack scratch or (heap) a malloc
+ * block owned by this struct; n == -1 when the full text could not be
+ * produced (p then holds the truncated stack prefix). */
+typedef struct
+{
+    char* p;
+    int n;
+    int heap;
+} UcrtText;
+
+static void ucrt_text_release(UcrtText* t)
+{
+    if (t->heap && t->p)
+        free(t->p);
+    t->p = (char*)0;
+    t->heap = 0;
+}
+
+/* Bytes to emit for `t` given the stack scratch size. */
+static size_t ucrt_text_len(const UcrtText* t, size_t stack_cap)
+{
+    if (t->n >= 0)
+        return (size_t)t->n;
+    return stack_cap > 0 ? stack_cap - 1u : 0u;
+}
+
+static UcrtText ucrt_vfmt_full(char* stack, size_t cap, const char* fmt, va_list ap, int wide)
+{
+    UcrtText t;
+    va_list again;
+    __builtin_va_copy(again, ap);
+    const int n = vfmt_ex(stack, cap, fmt, ap, wide);
+    t.p = stack;
+    t.n = n;
+    t.heap = 0;
+    if (n < 0 || (size_t)n < cap)
+    {
+        va_end(again);
+        return t;
+    }
+    char* big = (char*)malloc((size_t)n + 1u);
+    if (!big)
+    {
+        va_end(again);
+        t.n = -1;
+        return t;
+    }
+    (void)vfmt_ex(big, (size_t)n + 1u, fmt, again, wide);
+    va_end(again);
+    t.p = big;
+    t.heap = 1;
+    return t;
+}
+
+__declspec(dllexport) int vprintf(const char* fmt, va_list ap)
+{
+    if (!fmt)
+        return -1;
+    char buf[1024];
+    UcrtText t = ucrt_vfmt_full(buf, sizeof(buf), fmt, ap, 0);
+    sys_write_chunked(t.p, ucrt_text_len(&t, sizeof(buf)));
+    const int n = t.n;
+    ucrt_text_release(&t);
+    return n;
+}
+
 __declspec(dllexport) int printf(const char* fmt, ...)
 {
-    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = vfmt(buf, sizeof(buf), fmt, ap);
+    const int n = vprintf(fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    sys_write_bytes(buf, (size_t)n);
     return n;
 }
 
@@ -1971,36 +2050,31 @@ __declspec(dllexport) int ferror(FILE* f)
     return f ? f->err : 1;
 }
 
-__declspec(dllexport) int fprintf(FILE* f, const char* fmt, ...)
+/* Write formatted text to a stream and release it; returns the
+ * printf result. */
+static int ucrt_emit_stream(FILE* f, UcrtText* t, size_t stack_cap)
 {
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vfmt(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, f);
+    fwrite(t->p, 1, ucrt_text_len(t, stack_cap), f);
+    const int n = t->n;
+    ucrt_text_release(t);
     return n;
 }
 
 __declspec(dllexport) int vfprintf(FILE* f, const char* fmt, va_list ap)
 {
+    if (!f || !fmt)
+        return -1;
     char buf[1024];
-    int n = vfmt(buf, sizeof(buf), fmt, ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, f);
-    return n;
+    UcrtText t = ucrt_vfmt_full(buf, sizeof(buf), fmt, ap, 0);
+    return ucrt_emit_stream(f, &t, sizeof(buf));
 }
 
-__declspec(dllexport) int vprintf(const char* fmt, va_list ap)
+__declspec(dllexport) int fprintf(FILE* f, const char* fmt, ...)
 {
-    char buf[1024];
-    int n = vfmt(buf, sizeof(buf), fmt, ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    sys_write_bytes(buf, (size_t)n);
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vfprintf(f, fmt, ap);
+    va_end(ap);
     return n;
 }
 
@@ -2223,7 +2297,12 @@ static int ssc_digit(int c, int base)
     return v < base ? v : -1;
 }
 
-static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
+/* vsscanf_impl: `wide_default` selects the wide-scanf (wscanf-family)
+ * rules for %s / %c: they store wchar_t unless the spec carries an 'h'
+ * (or is %S / %C), exactly the inverse of the narrow family where 'l'
+ * (or %S / %C) selects wchar_t. The input text is always the narrowed
+ * ASCII copy; widening a stored byte is a zero-extend. */
+static int vsscanf_impl(const char* buf, const char* fmt, va_list ap, int wide_default)
 {
     int matches = 0;
     const char* p = buf;
@@ -2259,6 +2338,8 @@ static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
             width = width * 10 + (*fmt++ - '0');
         /* Length mod */
         int mod = 0;
+        int narrow_mod = 0; /* 'h' / 'hh' seen */
+        int wide_mod = 0;   /* 'w' seen */
         if (*fmt == 'l')
         {
             mod = 1;
@@ -2269,9 +2350,33 @@ static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
                 ++fmt;
             }
         }
+        else if (*fmt == 'h')
+        {
+            narrow_mod = 1;
+            ++fmt;
+            if (*fmt == 'h')
+                ++fmt;
+        }
+        else if (*fmt == 'w')
+        {
+            wide_mod = 1;
+            ++fmt;
+        }
         char spec = *fmt++;
         if (spec == 0)
             break;
+        /* Does a %s / %c store wchar_t? */
+        int store_wide;
+        if (spec == 'S' || spec == 'C')
+            store_wide = !wide_default;
+        else if (wide_default)
+            store_wide = !narrow_mod;
+        else
+            store_wide = (mod == 1) || wide_mod;
+        if (spec == 'S')
+            spec = 's';
+        else if (spec == 'C')
+            spec = 'c';
         /* Skip leading whitespace for numeric specs */
         if (spec != 'c' && spec != '%')
             while (ssc_is_space(*p))
@@ -2326,16 +2431,27 @@ static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
         case 's':
         {
             char* out = suppress ? (char*)0 : va_arg_ptr(ap, char*);
+            _ucrt_wchar_t* wout = (_ucrt_wchar_t*)out;
             int n = 0;
             while (*p && !ssc_is_space(*p) && (width == 0 || n < width - 1))
             {
                 if (out)
-                    out[n] = *p;
+                {
+                    if (store_wide)
+                        wout[n] = (_ucrt_wchar_t)(unsigned char)*p;
+                    else
+                        out[n] = *p;
+                }
                 ++p;
                 ++n;
             }
             if (out)
-                out[n] = 0;
+            {
+                if (store_wide)
+                    wout[n] = 0;
+                else
+                    out[n] = 0;
+            }
             if (!suppress)
                 ++matches;
             break;
@@ -2344,10 +2460,16 @@ static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
         {
             int n = width > 0 ? width : 1;
             char* out = suppress ? (char*)0 : va_arg_ptr(ap, char*);
+            _ucrt_wchar_t* wout = (_ucrt_wchar_t*)out;
             for (int i = 0; i < n && *p; ++i)
             {
                 if (out)
-                    out[i] = *p;
+                {
+                    if (store_wide)
+                        wout[i] = (_ucrt_wchar_t)(unsigned char)*p;
+                    else
+                        out[i] = *p;
+                }
                 ++p;
             }
             if (!suppress)
@@ -2369,14 +2491,14 @@ static int vsscanf_impl(const char* buf, const char* fmt, va_list ap)
 
 __declspec(dllexport) int vsscanf(const char* buf, const char* fmt, va_list ap)
 {
-    return vsscanf_impl(buf, fmt, ap);
+    return vsscanf_impl(buf, fmt, ap, 0);
 }
 
 __declspec(dllexport) int sscanf(const char* buf, const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    int n = vsscanf_impl(buf, fmt, ap);
+    int n = vsscanf_impl(buf, fmt, ap, 0);
     va_end(ap);
     return n;
 }
@@ -2405,10 +2527,10 @@ __declspec(dllexport) int rand(void)
  * consults the overlay first so user-set variables shadow the
  * built-in defaults.
  *
- * GAP: process-wide env block. The overlay is per-DLL-instance
- * (one ucrtbase per process), which matches MSVC's contract for
- * statically-linked CRT but won't survive a fork. v0 has no fork
- * primitive so this is the right shape for now.
+ * The overlay is per-DLL-instance (one ucrtbase per process), which
+ * matches MSVC's contract for a CRT and a process-wide environment
+ * here; DuetOS has no fork, so nothing needs the block to be shared
+ * across address spaces.
  * ------------------------------------------------------------------ */
 
 /* Static defaults. Real Windows programs consult these during
@@ -3293,28 +3415,74 @@ __declspec(dllexport) int towupper(int c)
     return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
 }
 
-/* setlocale(category, locale) — v0 has only the "C" locale. Return
- * the literal "C" so callers that inspect the result see a valid,
- * non-NULL locale name; NULL would signal failure. */
-__declspec(dllexport) char* setlocale(int category, const char* locale)
+/* Locale model: the only locale with data in this CRT is "C" (ASCII
+ * ctype, "." decimal point, no grouping). setlocale accepts "C", "POSIX"
+ * and "" (the user-default locale, which is "C" here) for LC_ALL (0) and
+ * each category LC_COLLATE..LC_TIME (1..5); any other name, or a
+ * category outside 0..5, fails with NULL instead of pretending to
+ * switch. A NULL locale queries the current name, which is always "C". */
+static int ucrt_locale_is_c(const char* s)
 {
-    (void)category;
-    (void)locale;
-    static char c_locale[] = "C";
-    return c_locale;
+    if (s[0] == 0)
+        return 1;
+    if (s[0] == 'C' && s[1] == 0)
+        return 1;
+    return s[0] == 'P' && s[1] == 'O' && s[2] == 'S' && s[3] == 'I' && s[4] == 'X' && s[5] == 0;
 }
 
-/* _time32 — seconds since the Unix epoch, 32-bit. v0 has no
- * wall-clock wired to a syscall here, so return a fixed plausible
- * timestamp (2024-01-01 00:00:00 UTC = 1704067200). Callers that
- * seed an RNG or stamp output get a stable value; callers that
- * need real time will surface as a GAP when they appear. */
+__declspec(dllexport) char* setlocale(int category, const char* locale)
+{
+    static char c_locale[] = "C";
+    if (category < 0 || category > 5)
+        return (char*)0;
+    if (!locale)
+        return c_locale;
+    return ucrt_locale_is_c(locale) ? c_locale : (char*)0;
+}
+
+/* _wsetlocale - setlocale with a UTF-16 locale name (same model). */
+__declspec(dllexport) _ucrt_wchar_t* _wsetlocale(int category, const _ucrt_wchar_t* locale)
+{
+    static _ucrt_wchar_t c_locale_w[2] = {'C', 0};
+    if (category < 0 || category > 5)
+        return (_ucrt_wchar_t*)0;
+    if (!locale)
+        return c_locale_w;
+    char narrow[8];
+    unsigned i = 0;
+    for (; i < 7u && locale[i] != 0; ++i)
+        narrow[i] = (locale[i] < 0x80u) ? (char)locale[i] : '?';
+    if (locale[i] != 0)
+        return (_ucrt_wchar_t*)0;
+    narrow[i] = 0;
+    return ucrt_locale_is_c(narrow) ? c_locale_w : (_ucrt_wchar_t*)0;
+}
+
+/* ucrt_unix_now: seconds since the Unix epoch from the kernel's
+ * wall clock. SYS_GETTIME_FT (17) returns the CMOS RTC as a FILETIME
+ * (100-ns ticks since 1601-01-01 UTC) in rax; subtract the Unix-epoch
+ * offset and divide down. If the kernel answers with a value before
+ * 1970 (RTC unreadable) fall back to the 2024-01-01 base plus the
+ * boot-relative tick count so time never goes backwards or to zero. */
+static long long ucrt_unix_now(void)
+{
+    long long ft;
+    __asm__ volatile("int $0x80" : "=a"(ft) : "a"((long long)17) /* SYS_GETTIME_FT */ : "memory");
+    const long long kUnixEpochFt = 116444736000000000LL;
+    if (ft > kUnixEpochFt)
+        return (ft - kUnixEpochFt) / 10000000LL;
+    const unsigned long long ms = *(const volatile unsigned long long*)(uintptr_t)0x7FFE0320ULL;
+    return 1704067200LL + (long long)(ms / 1000ULL);
+}
+
+/* _time32: seconds since the Unix epoch, 32-bit (wraps in 2038,
+ * as the real _time32 does). */
 __declspec(dllexport) long _time32(long* out)
 {
-    const long fixed = 1704067200L; /* GAP: fixed clock — no time syscall wired here yet */
+    const long t = (long)ucrt_unix_now();
     if (out != (long*)0)
-        *out = fixed;
-    return fixed;
+        *out = t;
+    return t;
 }
 
 /* ------------------------------------------------------------------
@@ -3340,13 +3508,11 @@ __declspec(dllexport) int __stdio_common_vfprintf(unsigned long long options, FI
 {
     (void)options;
     (void)locale;
-    char buf[2048];
-    int n = vfmt_ex(buf, sizeof(buf), format, arglist, 0);
-    if (n < 0)
+    if (!stream || !format)
         return -1;
-    int emit = (n > (int)sizeof(buf) - 1) ? (int)sizeof(buf) - 1 : n;
-    fwrite(buf, 1, (size_t)emit, stream);
-    return n;
+    char buf[2048];
+    UcrtText t = ucrt_vfmt_full(buf, sizeof(buf), format, arglist, 0);
+    return ucrt_emit_stream(stream, &t, sizeof(buf));
 }
 
 __declspec(dllexport) int __stdio_common_vsprintf(unsigned long long options, char* buffer, size_t count,
@@ -3397,7 +3563,7 @@ __declspec(dllexport) int __stdio_common_vsscanf(unsigned long long options, con
     (void)locale;
     if (!buffer || !format)
         return -1;
-    return vsscanf_impl(buffer, format, arglist);
+    return vsscanf_impl(buffer, format, arglist, 0);
 }
 
 /* Down-convert a UTF-16 format string to ASCII on the stack so
@@ -3414,21 +3580,56 @@ static int wfmt_to_narrow(char* out, size_t out_cap, const _ucrt_wchar_t* wfmt)
     return (int)i;
 }
 
-/* __stdio_common_vfwprintf — wide formatted output to a stream. */
+/* Narrow a whole UTF-16 string (low byte per unit, as wfmt_to_narrow)
+ * into `stack`, or into a malloc block when it does not fit. t.n is the
+ * length, -1 when the allocation failed (stack then holds the
+ * truncated prefix). */
+static UcrtText ucrt_wfmt_full(const _ucrt_wchar_t* w, char* stack, size_t cap)
+{
+    UcrtText t;
+    size_t len = 0;
+    while (w[len])
+        ++len;
+    t.p = stack;
+    t.n = (int)len;
+    t.heap = 0;
+    if (len + 1u > cap)
+    {
+        char* big = (char*)malloc(len + 1u);
+        if (!big)
+        {
+            wfmt_to_narrow(stack, cap, w);
+            t.n = -1;
+            return t;
+        }
+        t.p = big;
+        t.heap = 1;
+    }
+    for (size_t i = 0; i < len; ++i)
+        t.p[i] = (char)(w[i] & 0xFF);
+    t.p[len] = 0;
+    return t;
+}
+
+/* __stdio_common_vfwprintf - wide formatted output to a stream, uncapped. */
 __declspec(dllexport) int __stdio_common_vfwprintf(unsigned long long options, FILE* stream,
                                                    const _ucrt_wchar_t* format, void* locale, va_list arglist)
 {
     (void)options;
     (void)locale;
-    char nfmt[1024];
-    wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    char buf[2048];
-    int n = vfmt_ex(buf, sizeof(buf), nfmt, arglist, 1);
-    if (n < 0)
+    if (!stream || !format)
         return -1;
-    int emit = (n > (int)sizeof(buf) - 1) ? (int)sizeof(buf) - 1 : n;
-    fwrite(buf, 1, (size_t)emit, stream);
-    return n;
+    char nfmt_stack[1024];
+    UcrtText fmt = ucrt_wfmt_full(format, nfmt_stack, sizeof(nfmt_stack));
+    if (fmt.n < 0)
+    {
+        ucrt_text_release(&fmt);
+        return -1;
+    }
+    char buf[2048];
+    UcrtText t = ucrt_vfmt_full(buf, sizeof(buf), fmt.p, arglist, 1);
+    ucrt_text_release(&fmt);
+    return ucrt_emit_stream(stream, &t, sizeof(buf));
 }
 
 __declspec(dllexport) int __stdio_common_vswprintf(unsigned long long options, _ucrt_wchar_t* buffer, size_t count,
@@ -3437,19 +3638,36 @@ __declspec(dllexport) int __stdio_common_vswprintf(unsigned long long options, _
     (void)locale;
     if (!format)
         return -1;
-    char nfmt[1024];
-    wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    if (buffer == (_ucrt_wchar_t*)0 || count == 0)
-        return vfmt_ex((char*)0, 0, nfmt, arglist, 1);
-    char nbuf[2048];
-    int n = vfmt_ex(nbuf, sizeof(nbuf), nfmt, arglist, 1);
-    if (n < 0)
+    char nfmt_stack[1024];
+    UcrtText fmt = ucrt_wfmt_full(format, nfmt_stack, sizeof(nfmt_stack));
+    if (fmt.n < 0)
+    {
+        ucrt_text_release(&fmt);
         return -1;
-    /* Widen the narrow result back into the caller's UTF-16 buffer. */
+    }
+    if (buffer == (_ucrt_wchar_t*)0 || count == 0)
+    {
+        const int need = vfmt_ex((char*)0, 0, fmt.p, arglist, 1);
+        ucrt_text_release(&fmt);
+        return need;
+    }
+    char nbuf[2048];
+    UcrtText t = ucrt_vfmt_full(nbuf, sizeof(nbuf), fmt.p, arglist, 1);
+    ucrt_text_release(&fmt);
+    if (t.n < 0)
+    {
+        ucrt_text_release(&t);
+        buffer[0] = 0;
+        return -1;
+    }
+    const int n = t.n;
+    /* Widen the narrow result back into the caller's UTF-16 buffer
+     * (every byte, embedded NULs from %c included, up to count - 1). */
     size_t o = 0;
-    for (; o + 1 < count && nbuf[o] != 0; ++o)
-        buffer[o] = (_ucrt_wchar_t)(unsigned char)nbuf[o];
+    for (; o + 1 < count && o < (size_t)n; ++o)
+        buffer[o] = (_ucrt_wchar_t)(unsigned char)t.p[o];
     buffer[o] = 0;
+    ucrt_text_release(&t);
     const int std_snprintf = (options & 2ULL) != 0ULL;
     if (!std_snprintf && (size_t)n >= count)
         return -1;
@@ -3478,23 +3696,26 @@ __declspec(dllexport) int __stdio_common_vsnwprintf_s(unsigned long long options
 
 /* __stdio_common_vswscanf — wide sscanf backend. Down-convert both
  * the input and the format to ASCII, run the narrow vsscanf. The
- * `%s`/`%c` outputs land in narrow buffers; wide-output specs would
- * need widening but the startup path doesn't use them.
- * GAP: wide-output scan specs (%ls into wchar buffer) unimplemented. */
+ * `%s`/`%c` store wchar_t (widened from the narrowed input) per the
+ * wscanf rules; `%hs` / `%S` store narrow chars. */
 __declspec(dllexport) int __stdio_common_vswscanf(unsigned long long options, const _ucrt_wchar_t* buffer, size_t count,
                                                   const _ucrt_wchar_t* format, void* locale, va_list arglist)
 {
     (void)options;
     (void)count;
     (void)locale;
-    char nbuf[512];
-    char nfmt[256];
-    size_t i = 0;
-    for (; buffer[i] && i + 1 < sizeof(nbuf); ++i)
-        nbuf[i] = (char)(buffer[i] & 0xFF);
-    nbuf[i] = 0;
-    wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    return vsscanf_impl(nbuf, nfmt, arglist);
+    if (!buffer || !format)
+        return -1;
+    char nbuf_stack[512];
+    char nfmt_stack[256];
+    UcrtText in = ucrt_wfmt_full(buffer, nbuf_stack, sizeof(nbuf_stack));
+    UcrtText fmt = ucrt_wfmt_full(format, nfmt_stack, sizeof(nfmt_stack));
+    int rv = -1;
+    if (in.n >= 0 && fmt.n >= 0)
+        rv = vsscanf_impl(in.p, fmt.p, arglist, 1);
+    ucrt_text_release(&in);
+    ucrt_text_release(&fmt);
+    return rv;
 }
 
 /* ------------------------------------------------------------------
@@ -3916,14 +4137,27 @@ struct ucrt_lconv
     char n_sep_by_space;
     char p_sign_posn;
     char n_sign_posn;
+    /* UCRT's struct lconv carries the wide spellings too (ucrt/locale.h);
+     * without them a caller reading _W_decimal_point read past the table. */
+    _ucrt_wchar_t* _W_decimal_point;
+    _ucrt_wchar_t* _W_thousands_sep;
+    _ucrt_wchar_t* _W_int_curr_symbol;
+    _ucrt_wchar_t* _W_currency_symbol;
+    _ucrt_wchar_t* _W_mon_decimal_point;
+    _ucrt_wchar_t* _W_mon_thousands_sep;
+    _ucrt_wchar_t* _W_positive_sign;
+    _ucrt_wchar_t* _W_negative_sign;
 };
 
 __declspec(dllexport) struct ucrt_lconv* localeconv(void)
 {
     static char dot[] = ".";
     static char empty[] = "";
-    static struct ucrt_lconv c_lconv = {dot,   empty, empty, empty, empty, empty, empty, empty, empty,
-                                        empty, 127,   127,   127,   127,   127,   127,   127,   127};
+    static _ucrt_wchar_t wdot[2] = {'.', 0};
+    static _ucrt_wchar_t wempty[1] = {0};
+    static struct ucrt_lconv c_lconv = {dot,   empty,  empty,  empty,  empty,  empty,  empty,  empty, empty,
+                                        empty, 127,    127,    127,    127,    127,    127,    127,   127,
+                                        wdot,  wempty, wempty, wempty, wempty, wempty, wempty, wempty};
     return &c_lconv;
 }
 
@@ -3934,8 +4168,7 @@ __declspec(dllexport) unsigned int ___lc_codepage_func(void)
 
 __declspec(dllexport) long long _time64(long long* out)
 {
-    const unsigned long long ms = *(const volatile unsigned long long*)(uintptr_t)0x7FFE0320ULL;
-    const long long t = 1704067200LL + (long long)(ms / 1000ULL);
+    const long long t = ucrt_unix_now();
     if (out)
         *out = t;
     return t;
@@ -3989,10 +4222,12 @@ __declspec(dllexport) size_t strftime(char* str, size_t maxsize, const char* fmt
 __declspec(dllexport) int _vscwprintf(const _ucrt_wchar_t* format, va_list arglist)
 {
     if (!format)
-        return 0;
-    char nfmt[1024];
-    wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    return vfmt_ex((char*)0, 0, nfmt, arglist, 1);
+        return -1;
+    char nfmt_stack[1024];
+    UcrtText fmt = ucrt_wfmt_full(format, nfmt_stack, sizeof(nfmt_stack));
+    const int n = (fmt.n < 0) ? -1 : vfmt_ex((char*)0, 0, fmt.p, arglist, 1);
+    ucrt_text_release(&fmt);
+    return n;
 }
 
 __declspec(dllexport) int vswprintf_s(_ucrt_wchar_t* buffer, size_t count, const _ucrt_wchar_t* format, va_list arglist)

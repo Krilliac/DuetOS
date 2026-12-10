@@ -2,7 +2,7 @@
  * userland/libs/vcruntime140/guard_icall.S
  *
  * Control Flow Guard (CFG) and eXtended Flow Guard (XFG) indirect-
- * call dispatchers — exported by vcruntime140.dll. MSVC's
+ * call dispatchers - exported by vcruntime140.dll. MSVC's
  * `/guard:cf` and `/guard:xfg` codegen turns every indirect call
  * site into a tuple:
  *

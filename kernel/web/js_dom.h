@@ -40,6 +40,8 @@
  *           getElementsByTagName / getElementsByClassName,
  *           classList.add / remove / contains / toggle / replace / item /
  *           length,
+ *   Timers: setTimeout / setInterval / clearTimeout / clearInterval, driven by
+ *           the browser event loop via JsDomContextRunTimers (below).
  *           addEventListener / removeEventListener / dispatchEvent /
  *           click() — capture + target + bubble phases, once + passive
  *           listener options, stopPropagation / preventDefault, and an
@@ -50,7 +52,10 @@
  *   - Live HTMLCollection semantics (children/childNodes/getElementsBy*
  *     and querySelectorAll all return snapshots, not live collections).
  *   - CSSOM / element.style.
- *   - Timers (setTimeout) and network (fetch / XMLHttpRequest).
+ *   - Network (fetch / XMLHttpRequest): the engine has no Promise, so there
+ *     is no fetch() yet.
+ *   - setTimeout/setInterval do not forward extra arguments to the callback
+ *     and take no string-eval form (the callback must be a function).
  *   - The full HTMLElement property surface (offsetWidth, dataset, …).
  */
 
@@ -204,6 +209,30 @@ bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target);
  */
 bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type);
 bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode);
+
+/*
+ * Timers. The embedder (the browser event loop) owns time: it passes a
+ * monotonic millisecond clock. Call JsDomContextSetClock (or RunTimers, which
+ * sets it) BEFORE running a script so setTimeout/setInterval delays are
+ * measured from "now" rather than from 0.
+ *
+ * JsDomContextRunTimers fires every timer whose due time is <= `nowMs`
+ * (earliest first, at most 32 per call), re-arming intervals, and returns the
+ * number fired. Each call refills the interpreter with a fresh
+ * kJsDomTimerPumpStepBudget shared by all callbacks of that pump (the pump
+ * runs under the compositor lock, so it is far below a script's budget); once
+ * it is spent the pump stops and any still-due timers fire on the next call. A timer registered by a callback becomes due at least 1 ms
+ * later, so it fires on a later pump, never in the same one. A callback that
+ * throws is dropped silently and the loop continues. Callbacks may mutate the
+ * DOM; check JsDomContextConsumeDirty afterwards.
+ *
+ * JsDomContextNextTimerDue reports the earliest due time (false when no timer
+ * is pending) so the loop can sleep until then.
+ */
+inline constexpr u64 kJsDomTimerPumpStepBudget = 500'000;
+void JsDomContextSetClock(JsDomContext* ctx, u64 nowMs);
+u32 JsDomContextRunTimers(JsDomContext* ctx, u64 nowMs);
+bool JsDomContextNextTimerDue(JsDomContext* ctx, u64* dueMs);
 
 /*
  * Read-and-clear the context's "DOM was mutated" flag. Returns true iff a

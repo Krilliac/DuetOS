@@ -297,10 +297,21 @@ void LogPhase(const char* msg)
         return Err{ErrorCode::NotReady};
     }
 
+    // Route arbitration with the HdaPcm layer (drivers/audio/hda_pcm.h): the
+    // output converter is bound to exactly one stream descriptor owner.
+    constexpr auto kOut = drivers::audio::hda::StreamDirection::Output;
+    constexpr auto kMe = drivers::audio::hda::HdaRouteOwner::AudioBackend;
+    if (!drivers::audio::hda::HdaClaimRoute(kOut, kMe))
+    {
+        LogPhase("output route owned by the HDA PCM layer — skipping init");
+        return Err{ErrorCode::Busy};
+    }
+
     // Allocate BDL (one page — covers up to 256 entries; we use 4).
     auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
     {
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
         LogPhase("BDL allocation failed");
         return Err{bdl_r.error()};
     }
@@ -312,6 +323,7 @@ void LogPhase(const char* msg)
     {
         mm::FreeDmaCoherent(g.bdl);
         g.bdl = {};
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
         LogPhase("PCM ring allocation failed");
         return Err{pcm_r.error()};
     }
@@ -330,6 +342,7 @@ void LogPhase(const char* msg)
     if (!fill_r.has_value())
     {
         FreeDma();
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
         LogPhase("StreamFillBdl failed");
         return Err{fill_r.error()};
     }
@@ -345,6 +358,7 @@ void LogPhase(const char* msg)
     if (!arm_r.has_value())
     {
         FreeDma();
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
         LogPhase("StreamArm failed");
         return Err{arm_r.error()};
     }
@@ -932,15 +946,25 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     if (ac == nullptr)
         return Err{ErrorCode::NotReady};
 
+    // Route arbitration with the HdaPcm layer (capture direction).
+    constexpr auto kIn = drivers::audio::hda::StreamDirection::Input;
+    constexpr auto kMe = drivers::audio::hda::HdaRouteOwner::AudioBackend;
+    if (!drivers::audio::hda::HdaClaimRoute(kIn, kMe))
+        return Err{ErrorCode::Busy};
+
     auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
+    {
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
         return Err{bdl_r.error()};
+    }
     g_cap.bdl = bdl_r.value();
 
     auto pcm_r = mm::AllocDmaCoherent(kCaptureBufferBytes, mm::Zone::Dma32);
     if (!pcm_r.has_value())
     {
         FreeCaptureDma();
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
         return Err{pcm_r.error()};
     }
     g_cap.pcm = pcm_r.value();
@@ -956,6 +980,7 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     if (!fill_r.has_value())
     {
         FreeCaptureDma();
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
         return Err{fill_r.error()};
     }
 
@@ -968,6 +993,7 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     if (!arm_r.has_value())
     {
         FreeCaptureDma();
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
         return Err{arm_r.error()};
     }
     g_cap.sd_idx = arm_r.value();
@@ -1059,6 +1085,9 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
             mm::FreeDmaCoherent(old_bdl);
         if (old_pcm.virt != nullptr)
             mm::FreeDmaCoherent(old_pcm);
+        // Input SD halted: the HdaPcm layer may now take the capture route.
+        drivers::audio::hda::HdaReleaseRoute(drivers::audio::hda::StreamDirection::Input,
+                                             drivers::audio::hda::HdaRouteOwner::AudioBackend);
     }
     else
     {
@@ -1755,6 +1784,9 @@ void WriteSine(duetos::u32 freq_hz, duetos::u16 amplitude_q15)
             mm::FreeDmaCoherent(old_bdl);
         if (old_pcm.virt != nullptr)
             mm::FreeDmaCoherent(old_pcm);
+        // Output SD halted: the HdaPcm layer may now take the output route.
+        drivers::audio::hda::HdaReleaseRoute(drivers::audio::hda::StreamDirection::Output,
+                                             drivers::audio::hda::HdaRouteOwner::AudioBackend);
     }
     else
     {

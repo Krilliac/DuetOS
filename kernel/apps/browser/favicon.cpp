@@ -138,11 +138,11 @@ bool DecodeJpegFavicon(const u8* data, u32 len, TabFavicon* out)
     if (!duetos::web::JpegHasMagic(data, len))
         return false;
     duetos::web::JpegHeaderInfo hdr{};
-    if (!duetos::web::JpegProbeHeader(data, len, &hdr) || !hdr.ok || !hdr.baseline)
+    if (!duetos::web::JpegProbeHeader(data, len, &hdr) || !hdr.ok || !hdr.supported)
         return false;
     if (hdr.width == 0u || hdr.height == 0u || hdr.width > kFaviconMaxSourceDim || hdr.height > kFaviconMaxSourceDim)
         return false;
-    const u64 need = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components);
+    const u64 need = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components, hdr.progressive);
     if (need == 0u || need > kFaviconArenaBytes)
         return false;
 

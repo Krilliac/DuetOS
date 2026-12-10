@@ -17,6 +17,7 @@
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
@@ -402,6 +403,46 @@ void PortStop(volatile u8* port)
     (void)AhciPollMmio(port, kPortRegCmd, kCmdFr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
 }
 
+// Busy-wait for AT LEAST `us` microseconds (a lower bound, never an
+// estimate). Prefers the HPET when it is online; otherwise counts TSC cycles
+// at the calibrated TSC rate, or -- before calibration -- at the highest
+// plausible TSC rate (20 GHz), which over-waits on any real part but can never
+// under-wait. Spins with PAUSE; no allocation, no locks, safe pre-scheduler.
+// Only for short (<= a few ms) waits on rare paths such as COMRESET.
+void AhciDelayAtLeastUs(u64 us)
+{
+    if (us == 0u)
+    {
+        return;
+    }
+    const u64 period_fs = arch::HpetPeriodFemtoseconds();
+    if (period_fs != 0u)
+    {
+        // ceil(us * 1e9 fs / period_fs) HPET ticks.
+        const u64 fs_total = us * 1'000'000'000ULL;
+        const u64 ticks = (fs_total + period_fs - 1u) / period_fs;
+        const u64 deadline = arch::HpetReadCounter() + ticks;
+        while (!AhciHpetDeadlinePassed(deadline))
+        {
+            CpuPause();
+        }
+        return;
+    }
+    constexpr u64 kMaxPlausibleTscHz = 20'000'000'000ULL;
+    u64 tsc_hz = arch::TimerTscFrequencyHz();
+    if (tsc_hz == 0u || tsc_hz > kMaxPlausibleTscHz)
+    {
+        tsc_hz = kMaxPlausibleTscHz;
+    }
+    const u64 cycles = (us * tsc_hz + 999'999ULL) / 1'000'000ULL;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const u64 start = arch::TscRead();
+    while (arch::TscRead() - start < cycles)
+    {
+        CpuPause();
+    }
+}
+
 // AHCI 1.3.1 §10.4.2: Port COMRESET (PxSCTL.DET=1 for >=1 ms, then DET=0,
 // wait for PxSSTS.DET==3, and RW1C-clear PxSERR).
 bool PortComreset(volatile u8* port)
@@ -413,21 +454,9 @@ bool PortComreset(volatile u8* port)
     PortStop(port);
     const u32 sctl = Reg(port, kPortRegSctl);
     Reg(port, kPortRegSctl) = (sctl & ~0x0Fu) | 0x01u;
-    if (AhciHpetOnline())
-    {
-        const u64 deadline = AhciHpetDeadlineMs(2);
-        while (!AhciHpetDeadlinePassed(deadline))
-        {
-            CpuPause();
-        }
-    }
-    else
-    {
-        for (u64 i = 0; i < 20000ULL; ++i)
-        {
-            CpuPause();
-        }
-    }
+    // Hold DET=1 for 2 ms (spec minimum is 1 ms) on a guaranteed lower-bound
+    // delay; a bare PAUSE count has no wall-clock floor.
+    AhciDelayAtLeastUs(2'000u);
     Reg(port, kPortRegSctl) = (sctl & ~0x0Fu);
     const bool link_ok =
         AhciPollMmio(port, kPortRegSsts, 0xFu, kSstsDetReady, /*budget_ms=*/500, /*max_pause_iters=*/100000);
@@ -513,6 +542,65 @@ bool PortStart(volatile u8* port)
     Reg(port, kPortRegCmd) |= kCmdFre;
     Reg(port, kPortRegCmd) |= kCmdSt;
     return true;
+}
+
+// AHCI 1.3.1 sec 6.2.2.1 / 6.2.2.2 in-place port error recovery, used so a
+// transient PxSERR.ERR.C/P/E does not tear the block device down:
+//   1. PxCMD.ST=0 and wait for PxCMD.CR=0 (PortStop also cycles FRE/FR).
+//   2. RW1C-clear PxSERR, then PxIS (and the IRQ-latched copy).
+//   3. If PxTFD.STS.BSY or DRQ is still set the device needs a COMRESET,
+//      which resets device state and requires re-IDENTIFY: report failure so
+//      the caller takes the detach + COMRESET + re-enumerate path instead.
+//   4. PxCMD.FRE|ST=1 (PortStart), restore PxIE, re-check PxSERR.
+// Returns true iff the port is running again with the link established and
+// no fatal PxSERR bit latched. Caller MUST hold p.lock: every driver command
+// path issues and completes under that lock, so no command is in flight on
+// this port while the engine is cycled. Runs in thread context (polls MMIO,
+// may spin up to the PortStop/PortStart budgets).
+bool PortErrorRecoverLocked(Port& p)
+{
+    volatile u8* port = p.regs;
+    if (port == nullptr)
+    {
+        return false;
+    }
+    const u32 ie = Reg(port, kPortRegIe);
+    if (ie == kMmioGone)
+    {
+        return false;
+    }
+    Reg(port, kPortRegIe) = 0u;
+    PortStop(port);
+    const u32 cmd = Reg(port, kPortRegCmd);
+    if (cmd == kMmioGone || (cmd & (kCmdCr | kCmdFr)) != 0u)
+    {
+        // Engine refused to stop within budget: only a port/HBA reset helps.
+        return false;
+    }
+    ClearPortSerrRw1c(port);
+    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
+    {
+        sync::SpinLockGuard irq_guard(p.irq_lock);
+        p.irq_status_latched = 0u;
+    }
+    const u32 tfd = Reg(port, kPortRegTfd);
+    if (tfd == kMmioGone || (tfd & (kTfdBsy | kTfdDrq)) != 0u)
+    {
+        return false;
+    }
+    const u32 ssts = Reg(port, kPortRegSsts);
+    if (ssts == kMmioGone || (ssts & 0xFu) != kSstsDetReady)
+    {
+        return false;
+    }
+    if (!PortStart(port))
+    {
+        return false;
+    }
+    Reg(port, kPortRegIs) = 0xFFFFFFFFu;
+    Reg(port, kPortRegIe) = ie;
+    const u32 serr_after = Reg(port, kPortRegSerr);
+    return serr_after != kMmioGone && (serr_after & kAhciSerrFatalMask) == 0u;
 }
 
 // Per-controller single-MSI IRQ handler. Drains HBA.IS + per-port PxIS
@@ -1829,14 +1917,11 @@ bool DetachPortSlot(u32 slot_idx, const char* reason)
     return DetachPortLocked(g_ports[slot_idx], reason);
 }
 
-bool ReattachPortSlot(u32 slot_idx)
+// Re-enumerate a detached port. Caller MUST hold p.lock (and have checked
+// g_ahci_suspended / g_init_done); the lock is never dropped inside.
+bool ReattachPortLocked(Port& p)
 {
-    if (g_ahci_suspended || !g_init_done || slot_idx >= g_port_count)
-        return false;
-
-    Port& p = g_ports[slot_idx];
     const u32 port_idx = p.port_idx;
-    PortLockScope guard(p.lock);
     if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE))
     {
         if (p.regs != nullptr && !AhciPortVanished(p.regs))
@@ -1925,6 +2010,62 @@ bool ReattachPortSlot(u32 slot_idx)
     return true;
 }
 
+bool ReattachPortSlot(u32 slot_idx)
+{
+    if (g_ahci_suspended || !g_init_done || slot_idx >= g_port_count)
+        return false;
+    Port& p = g_ports[slot_idx];
+    PortLockScope guard(p.lock);
+    return ReattachPortLocked(p);
+}
+
+// Hotplug-poll response to a fatal PxSERR / PHY-not-ready event. The whole
+// sequence runs under the port lock so no I/O path can issue a command
+// between the decision and the COMRESET, and the port state cannot change
+// under us between detach and re-enumerate:
+//   - Link still established (PxSSTS.DET == 3), device not exchanged
+//     (PxSERR.DIAG.X clear) and the port was online: in-place error recovery
+//     (PortErrorRecoverLocked). The block device stays registered.
+//   - Otherwise (real link loss, device exchange, MMIO gone, or in-place
+//     recovery failed): detach, COMRESET, and re-enumerate.
+// Returns true iff the port ends up online.
+bool RecoverPortSlot(u32 slot_idx)
+{
+    if (g_ahci_suspended || !g_init_done || slot_idx >= g_port_count)
+        return false;
+    Port& p = g_ports[slot_idx];
+    PortLockScope guard(p.lock);
+    if (p.regs == nullptr)
+        return false;
+
+    // Re-sample under the lock: the poll's unlocked sample may be stale.
+    const u32 ssts = Reg(p.regs, kPortRegSsts);
+    if (ssts == kMmioGone)
+    {
+        (void)DetachPortLocked(p, "phy-mmio-gone");
+        return false;
+    }
+    const u32 serr = Reg(p.regs, kPortRegSerr);
+    const bool exchanged = (serr != kMmioGone) && ((serr & kAhciSerrDiagExchanged) != 0u);
+    const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
+    if (was_online && (ssts & 0xFu) == kSstsDetReady && !exchanged)
+    {
+        if (PortErrorRecoverLocked(p))
+        {
+            core::LogWith2Values(core::LogLevel::Warn, "drivers/ahci", "port error recovered in place", "port_idx",
+                                 p.port_idx, "PxSERR", serr);
+            return true;
+        }
+        core::LogWithValue(core::LogLevel::Warn, "drivers/ahci", "in-place port recovery failed; COMRESET idx",
+                           p.port_idx);
+    }
+
+    (void)DetachPortLocked(p, "phy-comreset");
+    if (!PortComreset(p.regs))
+        return false;
+    return ReattachPortLocked(p);
+}
+
 } // namespace
 
 bool AhciHandlePortDetach(u32 port_idx)
@@ -1982,11 +2123,7 @@ void AhciHotplugPoll()
         const AhciPortLinkEvent link_ev = AhciEvaluatePortLinkEvent(was_online, ssts, serr, in_flight);
         if (link_ev.action == AhciPortRecoveryAction::AbortAndComreset)
         {
-            (void)DetachPortSlot(i, "phy-comreset");
-            if (PortComreset(p.regs))
-            {
-                (void)ReattachPortSlot(i);
-            }
+            (void)RecoverPortSlot(i);
             continue;
         }
         const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);

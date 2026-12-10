@@ -1246,9 +1246,89 @@ void TestGetOverlappedResultExTransitions()
 
 } // namespace
 
+// Configurable ring capacity (IocpCreateWithCapacity) + IocpPost's distinct
+// Full result: a heap ring larger than the inline 32 slots wraps correctly,
+// refuses exactly at its capacity with Full (counted), and a smaller ring
+// refuses early. ASan checks the heap ring bounds and its release.
+void TestIocpConfigurableCapacityAndFullResult()
+{
+    using duetos::ipc::IocpCreateWithCapacity;
+    using duetos::ipc::IocpEffectiveCapacity;
+    using duetos::ipc::IocpPost;
+    using duetos::ipc::IocpPostResult;
+
+    EXPECT_FALSE(IocpCreateWithCapacity(IocpPort::kMaxCapacity + 1u).has_value());
+
+    auto big_r = IocpCreateWithCapacity(100u);
+    EXPECT_TRUE(big_r.has_value());
+    if (!big_r.has_value())
+        return;
+    IocpPort* big = big_r.value();
+    EXPECT_EQ(IocpEffectiveCapacity(big), 100u);
+    EXPECT_TRUE(big->ext_slots != nullptr);
+    // Three laps of partial fill/drain so head/tail wrap at 100, not 32.
+    u64 next_post = 0;
+    u64 next_pop = 0;
+    for (u32 lap = 0; lap < 3u; ++lap)
+    {
+        for (u32 i = 0; i < 70u; ++i)
+        {
+            IocpCompletion c{};
+            c.completion_key = next_post++;
+            EXPECT_TRUE(IocpPost(big, c) == IocpPostResult::Posted);
+        }
+        for (u32 i = 0; i < 70u; ++i)
+        {
+            IocpCompletion c{};
+            EXPECT_TRUE(IocpTryPop(big, &c));
+            EXPECT_EQ(c.completion_key, next_pop);
+            ++next_pop;
+        }
+    }
+    for (u32 i = 0; i < 100u; ++i)
+    {
+        IocpCompletion c{};
+        c.completion_key = i;
+        EXPECT_TRUE(IocpPost(big, c) == IocpPostResult::Posted);
+    }
+    IocpCompletion extra{};
+    EXPECT_TRUE(IocpPost(big, extra) == IocpPostResult::Full);
+    EXPECT_FALSE(IocpTryPost(big, extra));
+    EXPECT_EQ(big->full_rejects, 2u);
+    EXPECT_EQ(big->count, 100u);
+    IocpCompletion drained[100]{};
+    EXPECT_EQ(IocpTryDequeueBatch(big, drained, 100u), 100u);
+    EXPECT_EQ(drained[99].completion_key, 99u);
+    IocpClose(big);
+    EXPECT_TRUE(IocpPost(big, extra) == IocpPostResult::Closed);
+    duetos::ipc::KObjectRelease(&big->base); // frees ext ring + port
+
+    auto small_r = IocpCreateWithCapacity(4u);
+    EXPECT_TRUE(small_r.has_value());
+    if (!small_r.has_value())
+        return;
+    IocpPort* small = small_r.value();
+    EXPECT_EQ(IocpEffectiveCapacity(small), 4u);
+    EXPECT_TRUE(small->ext_slots == nullptr);
+    for (u32 i = 0; i < 4u; ++i)
+        EXPECT_TRUE(IocpPost(small, extra) == IocpPostResult::Posted);
+    EXPECT_TRUE(IocpPost(small, extra) == IocpPostResult::Full);
+    duetos::ipc::KObjectRelease(&small->base);
+
+    auto def_r = IocpCreateWithCapacity(0u);
+    EXPECT_TRUE(def_r.has_value());
+    if (def_r.has_value())
+    {
+        EXPECT_EQ(IocpEffectiveCapacity(def_r.value()), IocpPort::kCapacity);
+        duetos::ipc::KObjectRelease(&def_r.value()->base);
+    }
+    EXPECT_TRUE(IocpPost(nullptr, extra) == IocpPostResult::Invalid);
+}
+
 int main()
 {
     TestIocpTryDequeueBatchAndMultiWaiterClose();
+    TestIocpConfigurableCapacityAndFullResult();
     TestTimeoutRoundingAndAlertableEncoding();
     TestNtRemoveAndGetQueuedCompletionStatusExContracts();
     TestGetOverlappedResultExTransitions();

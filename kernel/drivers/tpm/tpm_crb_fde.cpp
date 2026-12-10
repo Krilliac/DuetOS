@@ -649,7 +649,7 @@ DUETOS_CRB_FDE_NOINLINE bool SelfTestFdeSecurityRefusals()
             return false;
         }
         FdePcrPolicyGateResult diag{};
-        if (!FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, &diag) ||
+        if (!FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, 0u, &diag) ||
             !diag.policy_matched)
         {
             FdeScrubHeader(&hdr_4pcr);
@@ -661,7 +661,7 @@ DUETOS_CRB_FDE_NOINLINE bool SelfTestFdeSecurityRefusals()
             return false;
         }
         const Result<void> gate_bad =
-            FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, &diag);
+            FdeVerifyPcrPolicyGate(bank_4pcr, hdr_4pcr, kFdeRecommendedPcrMask, nullptr, 0u, &diag);
         if (gate_bad.has_value() || gate_bad.error() != ErrorCode::PermissionDenied || diag.policy_matched)
         {
             FdeScrubHeader(&hdr_4pcr);
@@ -1076,13 +1076,21 @@ Result<void> FdeExtractSealedPolicyDigest(const FdeVolumeKeyHeader& hdr, u8 out_
 }
 
 Result<void> FdeVerifyPcrPolicyGate(const CrbPcrBank& bank, const FdeVolumeKeyHeader& hdr, u32 required_pcr_mask,
-                                    const u8* pinned_policy_digest, FdePcrPolicyGateResult* out_diag)
+                                    const u8* pinned_policy_digest, u32 pinned_policy_digest_len,
+                                    FdePcrPolicyGateResult* out_diag)
 {
     if (out_diag != nullptr)
     {
         crypto::VolatileZero(out_diag, sizeof(*out_diag));
     }
     if (PopcountPcrMask(required_pcr_mask) == 0u)
+    {
+        return Err{ErrorCode::InvalidArgument};
+    }
+    // The pinned digest is compared as exactly kDigestBytes; refuse any other
+    // declared length instead of reading past (or short of) the caller's buffer.
+    if ((pinned_policy_digest == nullptr) ? (pinned_policy_digest_len != 0u)
+                                          : (pinned_policy_digest_len != kDigestBytes))
     {
         return Err{ErrorCode::InvalidArgument};
     }
@@ -1139,9 +1147,9 @@ Result<void> FdeVerifyPcrPolicyGate(const CrbPcrBank& bank, const FdeVolumeKeyHe
 Result<void> FdeEvaluateAndUnlockWithPinnedPolicy(const CrbAcpiProbeResult& probe_res, const CrbRegOps* ops,
                                                   const CrbPcrBank& bank, const u8 tpm_master_key[kDigestBytes],
                                                   const FdeVolumeKeyHeader& hdr, u64 min_epoch, u32 required_pcr_mask,
-                                                  const u8* pinned_policy_digest, u8 out_fdek[kFdeRootKeyBytes],
-                                                  FdePcrPolicyGateResult* out_diag, u32 caller_policy_flags,
-                                                  u32 poll_limit)
+                                                  const u8* pinned_policy_digest, u32 pinned_policy_digest_len,
+                                                  u8 out_fdek[kFdeRootKeyBytes], FdePcrPolicyGateResult* out_diag,
+                                                  u32 caller_policy_flags, u32 poll_limit)
 {
     if (out_fdek != nullptr)
     {
@@ -1189,7 +1197,8 @@ Result<void> FdeEvaluateAndUnlockWithPinnedPolicy(const CrbAcpiProbeResult& prob
 
     // 3. Enforce required PCR mask coverage AND PCR-policy digest gate BEFORE
     //    attempting any hardware command or key unseal.
-    RESULT_TRY(FdeVerifyPcrPolicyGate(bank, hdr, required_pcr_mask, pinned_policy_digest, out_diag));
+    RESULT_TRY(
+        FdeVerifyPcrPolicyGate(bank, hdr, required_pcr_mask, pinned_policy_digest, pinned_policy_digest_len, out_diag));
 
     const u32 effective_policy = hdr.policy_flags | caller_policy_flags;
 
@@ -1255,7 +1264,7 @@ Result<void> FdeEvaluateAndUnlock(const CrbAcpiProbeResult& probe_res, const Crb
                                   u32 poll_limit)
 {
     return FdeEvaluateAndUnlockWithPinnedPolicy(probe_res, ops, bank, tpm_master_key, hdr, min_epoch, required_pcr_mask,
-                                                nullptr, out_fdek, nullptr, caller_policy_flags, poll_limit);
+                                                nullptr, 0u, out_fdek, nullptr, caller_policy_flags, poll_limit);
 }
 
 void FdeScrubKey(u8 key[kFdeRootKeyBytes])

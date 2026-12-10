@@ -186,8 +186,9 @@ void JsSelfTest()
     // 22. JSON.parse field access (number, string, array element)
     run(CheckCase("var o=JSON.parse('{\"n\":42,\"s\":\"hi\",\"arr\":[7,8]}'); o.n + ',' + o.s + ',' + o.arr[1];",
                   "42,hi,8", nullptr));
-    // 23. JSON.parse of malformed input yields undefined (no throw)
-    run(CheckCase("typeof JSON.parse('{bad json');", "undefined", nullptr));
+    // 23. JSON.parse of malformed input throws a catchable SyntaxError
+    run(CheckCase("var r23 = ''; try { JSON.parse('{bad json'); } catch (e) { r23 = e.name; } r23;", "SyntaxError",
+                  nullptr));
     // 24. template literal with an interpolated expression
     run(CheckCase("`a${1+2}b`;", "a3b", nullptr));
     // 25. template literal: multiple interpolations + identifiers

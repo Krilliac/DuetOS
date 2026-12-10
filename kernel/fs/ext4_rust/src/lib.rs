@@ -514,12 +514,7 @@ fn parse_dx_node(buf: &[u8], block_size: u32, out: &mut DuetosExt4DxNode) -> boo
     true
 }
 
-fn parse_dx_entry(
-    buf: &[u8],
-    entries_offset: u32,
-    idx: u16,
-    out: &mut DuetosExt4DxEntry,
-) -> bool {
+fn parse_dx_entry(buf: &[u8], entries_offset: u32, idx: u16, out: &mut DuetosExt4DxEntry) -> bool {
     let base = entries_offset as usize;
     let Some(rel) = usize::from(idx).checked_mul(8) else {
         return false;
@@ -1149,7 +1144,7 @@ mod tests {
         root[0x1D] = 8; // info_length
         root[0x1E] = 1; // indirect_levels = 1
         root[0x1F] = 0; // unused_flags
-        // countlimit + entry 0 + entry 1
+                        // countlimit + entry 0 + entry 1
         root[0x20..0x22].copy_from_slice(&124u16.to_le_bytes()); // limit
         root[0x22..0x24].copy_from_slice(&2u16.to_le_bytes()); // count
         root[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // entry 0 -> block 1

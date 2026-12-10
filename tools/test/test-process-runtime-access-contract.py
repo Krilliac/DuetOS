@@ -480,37 +480,50 @@ case SYS_VM_FREE: { return; }
                     require_order(body, "FindStoppedProc(pid, &p, &vm_quiescent)", "if (!vm_quiescent)", first_access)
 
     def test_signal_and_shell_callers_admit_before_runtime_use(self) -> None:
-        tgkill = function_body(self.linux_proc_cpp, r"i64\s+DoTgkill")
+        # Thread-directed senders (tgkill / tkill / rt_tgsigqueueinfo) share
+        # SendToThread; process-directed kill() targets share SignalRetainedPid.
+        send_thread = function_body(self.linux_proc_cpp, r"i64\s+SendToThread")
         require_order(
-            tgkill,
-            "ScopedProcessRuntimeAccess target_runtime(target.Get())",
-            "if (!target_runtime)",
-            "if (sig == 0)",
-            "SchedProcessAlive(target->pid)",
-            "LinuxSignalDeliver(target.Get()",
-        )
-        kill = function_body(self.linux_proc_cpp, r"i64\s+DoKill")
-        require_order(
-            kill,
-            "ScopedProcessRuntimeAccess target_runtime(target)",
-            "if (!target_runtime)",
-            "SchedProcessAlive(target->pid)",
-            "LinuxSignalDeliver(target",
-        )
-
-        tkill = function_body(self.linux_proc_cpp, r"i64\s+DoTkill")
-        self.assertNotIn("DoTgkill", tkill)
-        require_order(
-            tkill,
+            send_thread,
             "SchedFindProcessByTidRetained(tid)",
             "ScopedProcessRuntimeAccess target_runtime(target.Get())",
             "if (!target_runtime)",
-            "if (sig == 0)",
             "SchedProcessAlive(target->pid)",
-            "LinuxSignalDeliver(target.Get()",
+            "if (probe_only)",
+            "LinuxSignalDeliverInfo(target.Get()",
         )
+        for name in ("DoTgkill", "DoTkill", "DoRtTgsigqueueinfo"):
+            body = function_body(self.linux_proc_cpp, r"i64\s+" + name)
+            self.assertIn("SendToThread(", body, name)
+        tkill = function_body(self.linux_proc_cpp, r"i64\s+DoTkill")
+        self.assertNotIn("DoTgkill", tkill)
+
+        retained = function_body(self.linux_proc_cpp, r"i64\s+SignalRetainedPid")
+        require_order(
+            retained,
+            "SchedFindProcessByPidRetained(pid)",
+            "ScopedProcessRuntimeAccess target_runtime(target)",
+            "if (!target_runtime",
+            "SchedProcessAlive(target->pid)",
+            "LinuxSignalDeliver(target",
+        )
+        kill = function_body(self.linux_proc_cpp, r"i64\s+DoKill")
+        self.assertIn("SignalRetainedPid(target_id", kill)
+        self.assertNotIn("kill(-1) refused", kill)
+        group = function_body(self.linux_proc_cpp, r"i64\s+KillProcessGroup")
+        self.assertIn("SignalRetainedPid(pid, sig)", group)
+        broadcast = function_body(self.linux_proc_cpp, r"i64\s+KillBroadcast")
+        self.assertIn("LinuxKillBroadcastIncludes(pid, self_pid, true)", broadcast)
+        self.assertIn("SignalRetainedPid(pid, sig)", broadcast)
+
         rt_sigqueue = function_body(self.linux_proc_cpp, r"i64\s+DoRtSigqueueinfo")
-        self.assertIn("DoKill(tgid, sig)", rt_sigqueue)
+        require_order(
+            rt_sigqueue,
+            "ScopedProcessRuntimeAccess target_runtime(target)",
+            "if (!target_runtime",
+            "SchedProcessAlive(target->pid)",
+            "LinuxSignalDeliverInfo(target",
+        )
         self.assertNotIn("DoTgkill", rt_sigqueue)
 
         triage = function_body(self.shell_exec_cpp, r"void\s+CmdPeTriage")

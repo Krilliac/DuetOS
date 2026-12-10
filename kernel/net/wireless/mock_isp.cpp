@@ -131,6 +131,23 @@ u32 BuildMgmtMacHeader(u8 subtype, const u8 da[6], const u8 sa[6], const u8 bssi
 
 // Validate that an incoming 802.11 Association Request carries a well-formed
 // SAE RSN IE (version 1, CCMP-128, AKM 00-0F-AC:8, MFPR|MFPC).
+// The mock AP's RSN element: SAE-only with MFPR|MFPC, or (transition mode)
+// AKMs PSK + SAE with MFPC only. Used for the beacon and repeated in M3.
+u32 MockSaeApRsnIe(bool transition, u8* out, u32 cap)
+{
+    if (!transition)
+        return MlmeBuildSaeRsnIe(nullptr, out, cap);
+    constexpr u32 kLen = 26u;
+    if (out == nullptr || cap < kLen)
+        return 0u;
+    const u8 ie[kLen] = {kIeRsn, 24u,     0x01u, 0x00u, 0x00u,          0x0Fu,   0xACu, kCipherCcmp128, 0x01u,
+                         0x00u,  0x00u,   0x0Fu, 0xACu, kCipherCcmp128, 0x02u,   0x00u, 0x00u,          0x0Fu,
+                         0xACu,  kAkmPsk, 0x00u, 0x0Fu, 0xACu,          kAkmSae, 0x80u, 0x00u}; // caps: MFPC
+    for (u32 i = 0; i < kLen; ++i)
+        out[i] = ie[i];
+    return kLen;
+}
+
 bool AssocReqHasValidSaeRsnIe(const u8* frame, u32 frame_len)
 {
     if (frame_len < kFrameMacHeaderBytes + 4u)
@@ -259,12 +276,13 @@ MockSaeAp* SaeApFromCtx(WirelessDevice* wdev)
     return ::duetos::core::Result<void>{};
 }
 
-::duetos::core::Result<void> MockSaeOpDisconnect(WirelessDevice* wdev, u16 /*reason*/)
+::duetos::core::Result<void> MockSaeOpDisconnect(WirelessDevice* wdev, u16 reason)
 {
     MockSaeAp* ap = SaeApFromCtx(wdev);
     if (ap == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
     ++ap->disconnect_calls;
+    ap->last_disconnect_reason = reason;
     SaeWipe(ap->sae);
     duetos::crypto::VolatileZero(ap->pmk, sizeof(ap->pmk));
     duetos::crypto::VolatileZero(ap->pmkid, sizeof(ap->pmkid));
@@ -464,6 +482,7 @@ void MockSaeApReset(MockSaeAp* ap)
     ap->m4_mic_fail = 0;
     ap->keys_installed = 0;
     ap->disconnect_calls = 0;
+    ap->last_disconnect_reason = 0;
 }
 
 void MockSaeApWipe(MockSaeAp* ap)
@@ -478,7 +497,7 @@ u32 MockSaeApBuildBeacon(MockSaeAp* ap, u8* out, u32 cap)
 {
     if (ap == nullptr || out == nullptr)
         return 0u;
-    const u32 need = 24u + 12u + 2u + ap->ssid_len + 2u + 4u + 2u + 1u + 22u;
+    const u32 need = 24u + 12u + 2u + ap->ssid_len + 2u + 4u + 2u + 1u + 26u;
     if (cap < need)
         return 0u;
 
@@ -509,8 +528,9 @@ u32 MockSaeApBuildBeacon(MockSaeAp* ap, u8* out, u32 cap)
     out[o++] = kIeDsParamSet;
     out[o++] = 1u;
     out[o++] = ap->channel;
-    // WPA3-SAE RSN IE (CCMP-128, AKM 00-0F-AC:8, MFPR|MFPC).
-    const u32 rsn_len = MlmeBuildSaeRsnIe(nullptr, out + o, cap - o);
+    // WPA3-SAE RSN IE (CCMP-128, AKM 00-0F-AC:8, MFPR|MFPC), or the
+    // transition-mode AKM list (PSK + SAE, MFPC).
+    const u32 rsn_len = MockSaeApRsnIe(ap->transition_mode, out + o, cap - o);
     if (rsn_len == 0u)
         return 0u;
     o += rsn_len;
@@ -531,6 +551,11 @@ void MockSaeApAttachOps(MockSaeAp* ap, WirelessDevice* wdev)
     wdev->ops.SendEapolFrame = MockSaeOpSendEapolFrame;
     wdev->ops.InstallKey = MockSaeOpInstallKey;
     wdev->ops.Disconnect = MockSaeOpDisconnect;
+    // The mock AP is this device's "hardware": every frame it hands the STA
+    // is built in-kernel, so its RX status is exact. It never delivers an
+    // FC.Protected frame it did not protect, and would report one it did
+    // through WirelessFrameRx::protection_verified. That makes it MFP-capable.
+    wdev->ops.verifies_mgmt_protection = true;
 }
 
 ::duetos::core::Result<void> MockSaeApHandleStaMgmt(MockSaeAp* ap, WirelessDevice* wdev, const u8* frame, u32 frame_len)
@@ -828,10 +853,17 @@ void MockSaeApAttachOps(MockSaeAp* ap, WirelessDevice* wdev)
         }
         ++ap->m2_rx_ok;
 
-        // Build M3 with AES-KW-wrapped GTK KDE and AES-128-CMAC MIC.
-        u8 m3_kd[32] = {};
+        // Build M3: the AP's RSN element (as in the beacon, unless the test
+        // tampers it), then the GTK KDE; AES-KW-wrapped, AES-128-CMAC MIC.
+        u8 m3_kd[64] = {};
         duetos::crypto::ScopeWipe wipe_kd{m3_kd, sizeof(m3_kd)};
-        u32 kd = 0;
+        const bool m3_transition = ap->transition_mode != ap->tamper_m3_rsn_ie;
+        u32 kd = MockSaeApRsnIe(m3_transition, m3_kd, static_cast<u32>(sizeof(m3_kd)));
+        if (kd == 0u)
+        {
+            ap->state = MockSaeApState::Failed;
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+        }
         m3_kd[kd++] = 0xDDu;
         m3_kd[kd++] = 22u;
         m3_kd[kd++] = 0x00u;
@@ -842,13 +874,18 @@ void MockSaeApAttachOps(MockSaeAp* ap, WirelessDevice* wdev)
         m3_kd[kd++] = 0x00u;
         for (u32 i = 0; i < 16u; ++i)
             m3_kd[kd++] = ap->gtk[i];
-        m3_kd[kd++] = 0xDDu; // 802.11i KeyData pad to 32 bytes
+        if ((kd % 8u) != 0u)
+        {
+            m3_kd[kd++] = 0xDDu; // 802.11i KeyData pad: 0xDD then zeros to 8 bytes
+            while ((kd % 8u) != 0u)
+                m3_kd[kd++] = 0x00u;
+        }
 
-        u8 wrapped[40] = {};
+        u8 wrapped[sizeof(m3_kd) + 8u] = {};
         duetos::crypto::AesCtx kek_ctx{};
         duetos::crypto::ScopeWipe wipe_kek{&kek_ctx, sizeof(kek_ctx)};
         duetos::crypto::AesKeyExpand128(kek_ctx, ap->ptk + kKckBytes);
-        if (!duetos::crypto::AesKeyWrap(kek_ctx, m3_kd, 32u, wrapped))
+        if (!duetos::crypto::AesKeyWrap(kek_ctx, m3_kd, kd, wrapped))
         {
             ap->state = MockSaeApState::Failed;
             return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
@@ -864,7 +901,7 @@ void MockSaeApAttachOps(MockSaeAp* ap, WirelessDevice* wdev)
         CopyBytes(m3.replay_counter, ap->replay_counter, 8u);
         CopyBytes(m3.key_nonce, ap->anonce, 32u);
         m3.key_data = wrapped;
-        m3.key_data_len = static_cast<u16>(sizeof(wrapped));
+        m3.key_data_len = static_cast<u16>(kd + 8u);
 
         u8 m3_buf[256] = {};
         u32 m3_len = 0;

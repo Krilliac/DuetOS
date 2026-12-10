@@ -456,6 +456,18 @@ void ApplyGridLineShorthand(GridLine& startOut, GridLine& endOut, const char* va
 
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
 {
+    if (StrEq(prop, "box-sizing"))
+    {
+        if (KwEq(val, "border-box"))
+        {
+            cs.boxSizingBorder = true;
+        }
+        else if (KwEq(val, "content-box"))
+        {
+            cs.boxSizingBorder = false;
+        }
+        return;
+    }
     if (StrEq(prop, "display"))
     {
         if (KwEq(val, "none"))
@@ -1422,21 +1434,416 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     }
 }
 
-void ApplyDeclList(ComputedStyle& cs, const Declaration* d)
+// ---------------------------------------------------------------------
+// CSS-wide keywords (CSS Cascade 4 section 7.3): inherit / initial / unset.
+//
+// ApplyDeclaration() interprets one property's value; a CSS-wide keyword
+// instead copies that property's field(s) from the parent style (inherit),
+// from the initial style (initial), or from whichever of the two is the
+// property's natural source (unset: parent for inherited properties).
+// ---------------------------------------------------------------------
+
+namespace
+{
+
+enum class CssWide : u8
+{
+    None,
+    Inherit,
+    Initial,
+    Unset,
+};
+
+CssWide ParseCssWide(const char* val)
+{
+    if (KwEq(val, "inherit"))
+    {
+        return CssWide::Inherit;
+    }
+    if (KwEq(val, "initial"))
+    {
+        return CssWide::Initial;
+    }
+    if (KwEq(val, "unset"))
+    {
+        return CssWide::Unset;
+    }
+    return CssWide::None;
+}
+
+bool HasPrefix(const char* s, const char* pre)
+{
+    for (u32 i = 0; pre[i] != '\0'; ++i)
+    {
+        if (s[i] != pre[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns true when `prop` names a property this engine models and the
+// keyword was applied. `parent` and `init` are the two copy sources.
+bool ApplyCssWideKeyword(ComputedStyle& cs, const ComputedStyle& parent, const ComputedStyle& init, const char* prop,
+                         CssWide kw)
+{
+    // Pick the source for a property group; `inherited` selects unset's behaviour.
+    auto srcFor = [&](bool inherited) -> const ComputedStyle&
+    {
+        if (kw == CssWide::Inherit || (kw == CssWide::Unset && inherited))
+        {
+            return parent;
+        }
+        return init;
+    };
+
+    // ---- inherited properties ----
+    if (StrEq(prop, "color"))
+    {
+        cs.color = srcFor(true).color;
+        return true;
+    }
+    if (StrEq(prop, "font-size"))
+    {
+        cs.fontSize = srcFor(true).fontSize;
+        return true;
+    }
+    if (StrEq(prop, "font-weight"))
+    {
+        cs.fontWeight = srcFor(true).fontWeight;
+        return true;
+    }
+    if (StrEq(prop, "font-style"))
+    {
+        cs.fontStyle = srcFor(true).fontStyle;
+        return true;
+    }
+    if (StrEq(prop, "font"))
+    {
+        const ComputedStyle& s = srcFor(true);
+        cs.fontSize = s.fontSize;
+        cs.fontWeight = s.fontWeight;
+        cs.fontStyle = s.fontStyle;
+        cs.lineHeight = s.lineHeight;
+        return true;
+    }
+    if (StrEq(prop, "text-align"))
+    {
+        cs.textAlign = srcFor(true).textAlign;
+        return true;
+    }
+    if (StrEq(prop, "line-height"))
+    {
+        cs.lineHeight = srcFor(true).lineHeight;
+        return true;
+    }
+    if (StrEq(prop, "white-space"))
+    {
+        cs.whiteSpace = srcFor(true).whiteSpace;
+        return true;
+    }
+    if (StrEq(prop, "list-style") || StrEq(prop, "list-style-type"))
+    {
+        cs.listStyleNone = srcFor(true).listStyleNone;
+        return true;
+    }
+
+    // ---- non-inherited properties ----
+    const ComputedStyle& s = srcFor(false);
+    if (StrEq(prop, "display"))
+    {
+        cs.display = s.display;
+    }
+    else if (StrEq(prop, "background") || StrEq(prop, "background-color"))
+    {
+        cs.backgroundColor = s.backgroundColor;
+    }
+    else if (StrEq(prop, "box-sizing"))
+    {
+        cs.boxSizingBorder = s.boxSizingBorder;
+    }
+    else if (StrEq(prop, "text-decoration") || StrEq(prop, "text-decoration-line"))
+    {
+        cs.underline = s.underline;
+    }
+    else if (StrEq(prop, "margin"))
+    {
+        cs.margin = s.margin;
+    }
+    else if (StrEq(prop, "margin-top"))
+    {
+        cs.margin.top = s.margin.top;
+    }
+    else if (StrEq(prop, "margin-right"))
+    {
+        cs.margin.right = s.margin.right;
+    }
+    else if (StrEq(prop, "margin-bottom"))
+    {
+        cs.margin.bottom = s.margin.bottom;
+    }
+    else if (StrEq(prop, "margin-left"))
+    {
+        cs.margin.left = s.margin.left;
+    }
+    else if (StrEq(prop, "padding"))
+    {
+        cs.padding = s.padding;
+    }
+    else if (StrEq(prop, "padding-top"))
+    {
+        cs.padding.top = s.padding.top;
+    }
+    else if (StrEq(prop, "padding-right"))
+    {
+        cs.padding.right = s.padding.right;
+    }
+    else if (StrEq(prop, "padding-bottom"))
+    {
+        cs.padding.bottom = s.padding.bottom;
+    }
+    else if (StrEq(prop, "padding-left"))
+    {
+        cs.padding.left = s.padding.left;
+    }
+    else if (StrEq(prop, "border") || StrEq(prop, "border-width") || StrEq(prop, "border-color") ||
+             StrEq(prop, "border-style"))
+    {
+        cs.border = s.border;
+        cs.borderTop = s.borderTop;
+        cs.borderRight = s.borderRight;
+        cs.borderBottom = s.borderBottom;
+        cs.borderLeft = s.borderLeft;
+        cs.hasPerEdgeBorder = s.hasPerEdgeBorder;
+    }
+    else if (HasPrefix(prop, "border-top"))
+    {
+        cs.borderTop = s.borderTop;
+        cs.hasPerEdgeBorder = true;
+    }
+    else if (HasPrefix(prop, "border-right"))
+    {
+        cs.borderRight = s.borderRight;
+        cs.hasPerEdgeBorder = true;
+    }
+    else if (HasPrefix(prop, "border-bottom"))
+    {
+        cs.borderBottom = s.borderBottom;
+        cs.hasPerEdgeBorder = true;
+    }
+    else if (HasPrefix(prop, "border-left"))
+    {
+        cs.borderLeft = s.borderLeft;
+        cs.hasPerEdgeBorder = true;
+    }
+    else if (StrEq(prop, "width"))
+    {
+        cs.width = s.width;
+    }
+    else if (StrEq(prop, "height"))
+    {
+        cs.height = s.height;
+    }
+    else if (StrEq(prop, "min-width"))
+    {
+        cs.minWidth = s.minWidth;
+    }
+    else if (StrEq(prop, "max-width"))
+    {
+        cs.maxWidth = s.maxWidth;
+    }
+    else if (StrEq(prop, "min-height"))
+    {
+        cs.minHeight = s.minHeight;
+    }
+    else if (StrEq(prop, "max-height"))
+    {
+        cs.maxHeight = s.maxHeight;
+    }
+    else if (StrEq(prop, "flex-direction"))
+    {
+        cs.flexDirection = s.flexDirection;
+    }
+    else if (StrEq(prop, "flex-wrap"))
+    {
+        cs.flexWrap = s.flexWrap;
+    }
+    else if (StrEq(prop, "flex-flow"))
+    {
+        cs.flexDirection = s.flexDirection;
+        cs.flexWrap = s.flexWrap;
+    }
+    else if (StrEq(prop, "justify-content"))
+    {
+        cs.justifyContent = s.justifyContent;
+    }
+    else if (StrEq(prop, "align-items"))
+    {
+        cs.alignItems = s.alignItems;
+    }
+    else if (StrEq(prop, "align-self"))
+    {
+        cs.alignSelf = s.alignSelf;
+    }
+    else if (StrEq(prop, "align-content"))
+    {
+        cs.alignContent = s.alignContent;
+        cs.hasAlignContent = s.hasAlignContent;
+    }
+    else if (StrEq(prop, "order"))
+    {
+        cs.order = s.order;
+    }
+    else if (StrEq(prop, "flex-grow"))
+    {
+        cs.flexGrow = s.flexGrow;
+    }
+    else if (StrEq(prop, "flex-shrink"))
+    {
+        cs.flexShrink = s.flexShrink;
+    }
+    else if (StrEq(prop, "flex-basis"))
+    {
+        cs.flexBasis = s.flexBasis;
+    }
+    else if (StrEq(prop, "flex"))
+    {
+        cs.flexGrow = s.flexGrow;
+        cs.flexShrink = s.flexShrink;
+        cs.flexBasis = s.flexBasis;
+    }
+    else if (StrEq(prop, "row-gap") || StrEq(prop, "grid-row-gap"))
+    {
+        cs.rowGap = s.rowGap;
+    }
+    else if (StrEq(prop, "column-gap") || StrEq(prop, "grid-column-gap"))
+    {
+        cs.columnGap = s.columnGap;
+    }
+    else if (StrEq(prop, "gap") || StrEq(prop, "grid-gap"))
+    {
+        cs.rowGap = s.rowGap;
+        cs.columnGap = s.columnGap;
+    }
+    else if (StrEq(prop, "position"))
+    {
+        cs.position = s.position;
+    }
+    else if (StrEq(prop, "top"))
+    {
+        cs.top = s.top;
+    }
+    else if (StrEq(prop, "right"))
+    {
+        cs.right = s.right;
+    }
+    else if (StrEq(prop, "bottom"))
+    {
+        cs.bottom = s.bottom;
+    }
+    else if (StrEq(prop, "left"))
+    {
+        cs.left = s.left;
+    }
+    else if (StrEq(prop, "z-index"))
+    {
+        cs.zIndex = s.zIndex;
+        cs.hasZIndex = s.hasZIndex;
+    }
+    else if (StrEq(prop, "overflow"))
+    {
+        cs.overflowX = s.overflowX;
+        cs.overflowY = s.overflowY;
+    }
+    else if (StrEq(prop, "overflow-x"))
+    {
+        cs.overflowX = s.overflowX;
+    }
+    else if (StrEq(prop, "overflow-y"))
+    {
+        cs.overflowY = s.overflowY;
+    }
+    else if (StrEq(prop, "float"))
+    {
+        cs.floatKind = s.floatKind;
+    }
+    else if (StrEq(prop, "clear"))
+    {
+        cs.clearKind = s.clearKind;
+    }
+    else if (StrEq(prop, "grid-template-columns"))
+    {
+        cs.gridTemplateColumns = s.gridTemplateColumns;
+    }
+    else if (StrEq(prop, "grid-template-rows"))
+    {
+        cs.gridTemplateRows = s.gridTemplateRows;
+    }
+    else if (StrEq(prop, "grid-column-start"))
+    {
+        cs.gridColumnStart = s.gridColumnStart;
+    }
+    else if (StrEq(prop, "grid-column-end"))
+    {
+        cs.gridColumnEnd = s.gridColumnEnd;
+    }
+    else if (StrEq(prop, "grid-row-start"))
+    {
+        cs.gridRowStart = s.gridRowStart;
+    }
+    else if (StrEq(prop, "grid-row-end"))
+    {
+        cs.gridRowEnd = s.gridRowEnd;
+    }
+    else if (StrEq(prop, "grid-column"))
+    {
+        cs.gridColumnStart = s.gridColumnStart;
+        cs.gridColumnEnd = s.gridColumnEnd;
+    }
+    else if (StrEq(prop, "grid-row"))
+    {
+        cs.gridRowStart = s.gridRowStart;
+        cs.gridRowEnd = s.gridRowEnd;
+    }
+    else
+    {
+        return false;
+    }
+    return true;
+}
+
+// One declaration with CSS-wide keyword handling. `parent` may be null (the
+// root element: its parent is the initial style).
+void ApplyOne(ComputedStyle& cs, const ComputedStyle* parent, const Declaration* d)
+{
+    const CssWide kw = ParseCssWide(d->value);
+    if (kw == CssWide::None)
+    {
+        ApplyDeclaration(cs, d->property, d->value);
+        return;
+    }
+    const ComputedStyle init{};
+    ApplyCssWideKeyword(cs, parent != nullptr ? *parent : init, init, d->property, kw);
+}
+
+} // namespace
+
+void ApplyDeclList(ComputedStyle& cs, const Declaration* d, const ComputedStyle* parent)
 {
     for (; d != nullptr; d = d->next)
     {
-        ApplyDeclaration(cs, d->property, d->value);
+        ApplyOne(cs, parent, d);
     }
 }
 
-void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass)
+void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass, const ComputedStyle* parent)
 {
     for (; d != nullptr; d = d->next)
     {
         if (d->important == importantPass)
         {
-            ApplyDeclaration(cs, d->property, d->value);
+            ApplyOne(cs, parent, d);
         }
     }
 }

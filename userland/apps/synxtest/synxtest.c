@@ -147,6 +147,13 @@ void _start(void)
         sc1(3 /*close*/, fd);
         TAG("[exe] close ok\n");
     }
+    else if (fd == -13 /* EACCES */)
+    {
+        // The boot smoke spawns synxtest capability-less (CapSetEmpty, no
+        // FsRead) in the ramfs sandbox: the open is refused by design, the
+        // same -EACCES access/openat/newfstatat report below.
+        TAG("[exe] open denied (sandbox: no FsRead cap) ok\n");
+    }
     else
     {
         TAG("[exe] open FAIL\n");

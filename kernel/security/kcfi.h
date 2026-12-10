@@ -92,6 +92,21 @@ constexpr bool KcfiIsCanonicalVa(u64 va) noexcept
 inline constexpr u32 kKcfiPrologueHashBytes = 4u;
 inline constexpr u64 kKcfiTrampolineJmpBytes = 5ULL;
 
+// True when this translation unit is compiled with Clang's `-fsanitize=kcfi`,
+// i.e. every kernel function (and every replacement built the same way)
+// carries its 4-byte KCFI type hash at `entry - 4`. Only then can a livepatch
+// trampoline verifier demand that prologue. GCC/MSVC and Clang without
+// `-fsanitize=kcfi` report false.
+#if defined(__has_feature)
+#if __has_feature(kcfi)
+#define DUETOS_KCFI_PROLOGUES 1
+#endif
+#endif
+#if !defined(DUETOS_KCFI_PROLOGUES)
+#define DUETOS_KCFI_PROLOGUES 0
+#endif
+inline constexpr bool kKcfiBuiltWithPrologues = (DUETOS_KCFI_PROLOGUES != 0);
+
 /// Constant-time 32-bit KCFI type-hash equality check.
 /// Uses a volatile optimization barrier so the compiler cannot emit secret-
 /// dependent short-circuit branches before the final equality check.
@@ -154,6 +169,7 @@ enum class KcfiTrampolineVerdict : u8
     PrologueHashMismatch = 6,
     InvalidRel32Displacement = 7,
     PrologueUnreadable = 8,
+    OutsideLivepatchArena = 9,
 };
 
 const char* KcfiModeName(KcfiMode mode) noexcept;
@@ -182,6 +198,23 @@ struct KcfiTrampolineRejectionStats
     u64 prologue_hash_rejections;
     u64 rel32_range_rejections;
     u64 unreadable_prologue_rejections;
+    u64 outside_arena_rejections;
+    /// Trampolines accepted with the `target - 4` prologue-hash comparison
+    /// skipped because the kernel has no KCFI prologues
+    /// (`KcfiPrologueHashEnforced() == false`). Also counted in `accepted`.
+    u64 accepted_without_prologue_hash;
+};
+
+/// Registered livepatch replacement-code arena `[base_va, base_va + size)`.
+/// `backing` is a kernel-readable view of exactly those `size` bytes (the
+/// staged code), used to read a replacement's KCFI prologue without
+/// dereferencing `base_va`. Not owned: the registrant keeps it alive (and
+/// unchanged) while registered.
+struct KcfiLivepatchArena
+{
+    u64 base_va;
+    u64 size;
+    const u8* backing;
 };
 
 struct KcfiTargetEntry
@@ -231,6 +264,7 @@ struct KcfiRegistry
     KcfiStats stats;
     KcfiTrampolineRejectionStats trampoline_stats;
     KcfiKernelTextBounds kernel_text_bounds;
+    KcfiLivepatchArena livepatch_arena;
     u64 exec_window_base;
     u64 exec_window_size;
     u32 violation_head;
@@ -249,9 +283,21 @@ struct KcfiRegistry
 
     /// Configure verified executable kernel `.text` bounds `[text_start, text_end)`
     /// required by `VerifyLivepatchTrampoline`. Rejects non-canonical, wrapping,
-    /// cross-half, or `< 4`-byte spans. Pass `(0, 0)` to clear.
+    /// cross-half, or `< 4`-byte spans, and any span not contained in the kernel
+    /// image `.text` (`[_text_start, _text_end)` from the linker script; the
+    /// host-test image installed via `KcfiHostTestSetImageText` under
+    /// DUETOS_HOST_TEST). Pass `(0, 0)` to clear.
     bool SetKernelTextBounds(u64 text_start, u64 text_end) noexcept;
     KcfiKernelTextBounds KernelTextBounds() const noexcept;
+
+    /// Register the livepatch replacement-code arena `[base_va, base_va +
+    /// size_bytes)` that `VerifyLivepatchTrampoline` requires every
+    /// replacement target to lie in; `backing` must expose those `size_bytes`
+    /// bytes. Rejects zero/non-canonical/wrapping/cross-half spans and a null
+    /// backing. Pass `(0, 0, nullptr)` to clear (every trampoline is then
+    /// refused).
+    bool SetLivepatchArena(u64 base_va, u64 size_bytes, const u8* backing) noexcept;
+    KcfiLivepatchArena LivepatchArena() const noexcept;
 
     /// Register a valid indirect-call target. Rejects zero/non-canonical VAs,
     /// zero type hashes, duplicates, and full tables.
@@ -275,13 +321,21 @@ struct KcfiRegistry
 
     /// Verify a bounded livepatch trampoline from `patch_site_va` to `target_va`:
     ///   - both VAs canonical, signed `E9 rel32` displacement in range
-    ///   - `[target_va - 4, target_va]` lies inside verified executable kernel `.text`
+    ///   - the 5-byte patch site `[patch_site_va, patch_site_va + 5)` lies
+    ///     inside verified kernel `.text` (`SetKernelTextBounds`)
+    ///   - `target_va` lies inside the registered livepatch arena
+    ///     (`SetLivepatchArena`); with KCFI prologues enforced the whole
+    ///     `[target_va - 4, target_va]` must
     ///   - `target_va` is registered & executable (and inside `exec_window` if set)
-    ///   - constant-time match of both registered `type_hash` AND the 4-byte KCFI
-    ///     prologue hash bytes (`target_prologue_4bytes`) against `expected_type_hash`
+    ///   - constant-time match of the registered `type_hash` against
+    ///     `expected_type_hash`
+    ///   - when `KcfiPrologueHashEnforced()`: constant-time match of the 4-byte
+    ///     KCFI prologue hash, READ BY THE VALIDATOR from the arena backing at
+    ///     `[target_va - 4, target_va)`; no caller-supplied copy is trusted.
+    ///     Otherwise (kernel built without KCFI) only this comparison is
+    ///     skipped and `accepted_without_prologue_hash` records it.
     /// Records every invalid-target rejection in `trampoline_stats`.
-    KcfiTrampolineVerdict VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
-                                                    const u8* target_prologue_4bytes) noexcept;
+    KcfiTrampolineVerdict VerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash) noexcept;
 
     KcfiStats Stats() const noexcept;
     KcfiTrampolineRejectionStats TrampolineStats() const noexcept;
@@ -299,14 +353,48 @@ KcfiMode KcfiGetMode() noexcept;
 bool KcfiSetExecutableWindow(u64 base_va, u64 size_bytes) noexcept;
 bool KcfiSetKernelTextBounds(u64 text_start, u64 text_end) noexcept;
 KcfiKernelTextBounds KcfiGetKernelTextBounds() noexcept;
+bool KcfiSetLivepatchArena(u64 base_va, u64 size_bytes, const u8* backing) noexcept;
+
+/// True when livepatch trampoline verification compares the replacement's
+/// `target - 4` KCFI prologue hash: `kKcfiBuiltWithPrologues` in kernel
+/// builds (fixed at compile time); host tests may override it with
+/// `KcfiHostTestOverridePrologueHash`.
+bool KcfiPrologueHashEnforced() noexcept;
+
+/// Pin the global registry's verified kernel `.text` bounds to the whole
+/// kernel image `.text` (`[_text_start, _text_end)` from the linker script;
+/// the image installed via `KcfiHostTestSetImageText` under DUETOS_HOST_TEST).
+/// Runs once at boot from the `security/kcfi.text-bounds` initcall
+/// (Phase::Paging); the livepatch apply path copies these bounds into its own
+/// registry before verifying trampolines. False (bounds left unset, so every
+/// trampoline is refused) when the image span is unavailable or invalid.
+bool KcfiBootSetKernelTextBounds() noexcept;
 bool KcfiRegisterTarget(u64 target_va, u32 type_hash, u32 module_id, bool executable = true) noexcept;
 bool KcfiUnregisterTarget(u64 target_va) noexcept;
 u32 KcfiUnregisterModule(u32 module_id) noexcept;
 bool KcfiSetTargetExecutable(u64 target_va, bool executable) noexcept;
 KcfiVerdict KcfiCheckCall(u64 target_va, u32 expected_type_hash, u64 caller_va,
                           KcfiVerdict* out_raw_verdict = nullptr) noexcept;
-KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash,
-                                                    const u8* target_prologue_4bytes) noexcept;
+KcfiTrampolineVerdict KcfiVerifyLivepatchTrampoline(u64 patch_site_va, u64 target_va, u32 expected_type_hash) noexcept;
+
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+/// Host-test reader for the fake kernel image `.text`: copy `len` bytes at
+/// `va` into `out`, or return false if that range is not readable.
+using KcfiHostTextReader = bool (*)(u64 va, u8* out, u32 len, void* ctx) noexcept;
+
+/// Host-test seam standing in for the linker-provided kernel image `.text`
+/// span. The span counts as installed only with a non-null `reader` (the
+/// stand-in for the kernel's readable image mapping). Process-wide; pass
+/// `(0, 0, nullptr, nullptr)` to uninstall (then `SetKernelTextBounds`
+/// rejects every non-empty span). Not thread-safe against concurrent
+/// verification; tests call it single-threaded.
+void KcfiHostTestSetImageText(u64 image_text_start, u64 image_text_end, KcfiHostTextReader reader, void* ctx) noexcept;
+
+/// Host-test seam for `KcfiPrologueHashEnforced`: `override_active == false`
+/// restores the compile-time `kKcfiBuiltWithPrologues`; otherwise `enforced`
+/// is reported. Process-wide, single-threaded test use only.
+void KcfiHostTestOverridePrologueHash(bool override_active, bool enforced) noexcept;
+#endif
 KcfiStats KcfiGetStats() noexcept;
 KcfiTrampolineRejectionStats KcfiGetTrampolineStats() noexcept;
 u32 KcfiCopyViolations(KcfiViolationRecord* out, u32 max_count) noexcept;

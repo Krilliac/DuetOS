@@ -14,9 +14,12 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
+#include <mutex>
 #else
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/audio/hda_jack_inventory.h"
 #include "drivers/pci/pci.h"
@@ -24,6 +27,7 @@
 #include "mm/dma.h"
 #include "mm/paging.h"
 #include "mm/zone.h"
+#include "sched/sched.h"
 #include "time/timekeeper.h"
 #endif
 
@@ -347,8 +351,18 @@ constinit void* g_verb_transport_ctx = nullptr;
 // Global control / capability registers.
 constexpr u64 kHdaRegGcap = 0x00;
 constexpr u64 kHdaRegGctl = 0x08;
+constexpr u64 kHdaRegWakeen = 0x0C;
 constexpr u64 kHdaRegStatests = 0x0E;
+constexpr u64 kHdaRegIntctl = 0x20;
+[[maybe_unused]] constexpr u64 kHdaRegIntsts = 0x24; // read by the (kernel-only) IRQ handler
 constexpr u64 kHdaRegRirbwp = 0x58;
+
+// INTCTL / INTSTS (HDA spec section 3.3.14-15).
+constexpr u32 kHdaIntctlGie = 1u << 31;
+constexpr u32 kHdaIntSisMask = 0x3FFFFFFFu;
+// RIRBSTS bits (write-1-to-clear): response interrupt + overrun.
+constexpr u8 kHdaRirbstsRintfl = 1u << 0;
+constexpr u8 kHdaRirbstsRirbois = 1u << 2;
 
 // CORB / RIRB.
 constexpr u64 kHdaRegCorblbase = 0x40;
@@ -382,6 +396,11 @@ constexpr u64 kHdaRegDpubase = kHdaRegDpubaseOffset; // 0x74
 constexpr u32 kHdaGctlCrst = 1u << 0;
 constexpr u8 kHdaCorbctlRun = 1u << 1;
 constexpr u8 kHdaRirbctlDmaen = 1u << 1;
+// RIRBCTL.RINTCTL: latch RIRBSTS.RINTFL after RINTCNT responses. Needed even
+// with INTCTL.CIE clear (responses are polled): QEMU's intel-hda stops the
+// CORB engine at RINTCNT and only restarts it when software clears a set
+// RINTFL, which never latches unless this bit is on. Linux sets it too.
+constexpr u8 kHdaRirbctlRintctl = 1u << 0;
 constexpr u8 kHdaSizeSel256 = 0x02;
 constexpr u16 kHdaCorbrpRst = 1u << 15;
 constexpr u16 kHdaRirbwpRst = 1u << 15;
@@ -407,8 +426,12 @@ constexpr u64 kHdaSdRegBdlPu = 0x1C;  // 4 bytes — BDL phys high
 // STS (interrupt/error status) and FIFOD bits are not consumed
 // yet; StreamPosition() reads the DMA Position Buffer (DPLBASE/
 // DPUBASE) with fallback to SD_LPIB.
-constexpr u8 kHdaSdCtlSrst = 1u << 0; // Stream reset
-constexpr u8 kHdaSdCtlRun = 1u << 1;  // Stream run
+constexpr u8 kHdaSdCtlSrst = 1u << 0;                  // Stream reset
+constexpr u8 kHdaSdCtlRun = 1u << 1;                   // Stream run
+constexpr u8 kHdaSdCtlIrqMask = 0x1Cu;                 // IOCE | FEIE | DEIE
+constexpr u64 kHdaSdRegSts = 0x03;                     // 1 byte, RW1C: BCIS(2) FIFOE(3) DESE(4)
+[[maybe_unused]] constexpr u8 kHdaSdStsBcis = 1u << 2; // IRQ handler only
+constexpr u8 kHdaSdStsAll = 0x1Cu;
 
 constexpr u32 kHdaVerbGetParameter = 0xF00u;
 constexpr u32 kHdaVerbGetConnListEntry = 0xF02u;
@@ -593,7 +616,6 @@ struct HdaState
     mm::DmaBuffer dma;
     bool live;
     bool use_ici; // sticky: CORB/RIRB stalled, use Immediate Command IF
-    bool last_verb_timed_out;
     u16 corb_wp;
     u32 codec_vendor[15];
     u8 codec_afg_node[15];
@@ -618,8 +640,61 @@ struct HdaState
     u64 armed_mask;
     bool posbuf_enabled;
     u32 sd_cbl[kHdaPosBufMaxStreams];
+    // RIRB software read pointer + unsolicited-response queue (filled by
+    // the verb dispatcher, drained by HdaDrainUnsolicited in task context).
+    u16 rirb_rp;
+    u32 unsol_head;
+    u32 unsol_tail;
+    u32 unsol_dropped;
+    u64 unsol_queue[16];
+    // Codec widget graphs (first kHdaMaxGraphs codecs with an AFG).
+    // graph_of_slot[slot] = graph index + 1, 0 = none.
+    u8 graph_of_slot[15];
+    u8 graph_count;
+    HdaCodecGraph graphs[4];
+    // Interrupts (MSI). Counters are written from the IRQ handler with
+    // __atomic builtins and read from task context.
+    u8 msi_cap;
+    u8 msi_vector;
+    u32 intctl_shadow;
+    u64 irq_count;
+    u64 sd_ioc_count[kHdaPosBufMaxStreams];
 };
+constexpr u32 kHdaMaxGraphs = 4u;
+constexpr u32 kHdaUnsolQueueCap = 16u;
 constinit HdaState g = {};
+
+// Verb-transport lock. Serialises one verb's whole CORB write -> RIRB
+// drain (g.corb_wp, g.rirb_rp, the unsolicited queue, the ICI fallback
+// latch, an injected transport) and every unsolicited-queue pop, so two
+// tasks issuing verbs (audio backend route changes, HDMI ELD reads, the
+// PCM layer's service pump, the codec walker) can never interleave CORB
+// slots or steal each other's RIRB responses. Every verb issuer is task
+// context after SchedInit (bring-up runs from AudioInit; the MSI handler
+// never touches the verb path), so this is the sleeping scheduler mutex:
+// a verb can poll for up to kHdaVerbTimeoutNs. Never held across
+// HdaHandleUnsolicitedResponse (which issues verbs itself; the mutex is not
+// recursive). The host build uses std::mutex so the hosted tests exercise
+// real mutual exclusion.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_verb_mutex;
+struct VerbLockGuard
+{
+    VerbLockGuard() { g_verb_mutex.lock(); }
+    ~VerbLockGuard() { g_verb_mutex.unlock(); }
+    VerbLockGuard(const VerbLockGuard&) = delete;
+    VerbLockGuard& operator=(const VerbLockGuard&) = delete;
+};
+#else
+constinit sched::Mutex g_verb_mutex{};
+struct VerbLockGuard
+{
+    VerbLockGuard() { sched::MutexLock(&g_verb_mutex); }
+    ~VerbLockGuard() { sched::MutexUnlock(&g_verb_mutex); }
+    VerbLockGuard(const VerbLockGuard&) = delete;
+    VerbLockGuard& operator=(const VerbLockGuard&) = delete;
+};
+#endif
 
 void ClearHdmiPinEldCache(HdaHdmiEndpointInfo* rec)
 {
@@ -720,16 +795,17 @@ bool SameControllerBdf(const AudioControllerInfo& lhs, const AudioControllerInfo
 // Synchronous: write ICOI, set ICS.ICB, poll ICB clear + IRV set,
 // read ICII. Returns the response, or 0 on timeout. This is the
 // real-hardware-valid fallback (≈ Linux's `single_cmd`) for when
-// the CORB/RIRB DMA engine doesn't advance.
-u32 IciDispatch(const AudioControllerInfo& a, u32 verb)
+// the CORB/RIRB DMA engine doesn't advance. `*timed_out` (non-null)
+// reports this verb's outcome.
+u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
 {
-    g.last_verb_timed_out = false;
+    *timed_out = false;
     const u64 idle_deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
     while ((Mmio16(a, kHdaRegIcis) & kHdaIcisIcb) != 0)
     {
         if (time::MonotonicNs() >= idle_deadline)
         {
-            g.last_verb_timed_out = true;
+            *timed_out = true;
             return 0;
         }
         arch::Inb(0x80);
@@ -752,7 +828,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb)
         }
         if (time::MonotonicNs() >= deadline)
         {
-            g.last_verb_timed_out = true;
+            *timed_out = true;
             return 0;
         }
         arch::Inb(0x80);
@@ -762,34 +838,50 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb)
 
 // Shared verb dispatch. Primary path is CORB/RIRB DMA (what real
 // hardware prefers). If the CORB engine doesn't advance the RIRB
-// within the deadline — QEMU's intel-hda runs the CORB engine only
-// once (verified: CORBRP freezes at 1 while CORBWP advances and
-// CORBCTL.RUN stays set) — we latch a sticky `use_ici` and serve
+// within the deadline (historically QEMU's intel-hda froze CORBRP at 1
+// because RIRBCTL.RINTCTL was off, so RINTFL never latched and the
+// RINTCNT gate never reopened; fixed in BringUp) we latch a sticky
+// `use_ici` and serve
 // this and all future verbs through the Immediate Command
 // Interface. Mirrors Linux's CORB→single_cmd fallback.
-u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
+//
+// The timeout status is returned per call (`*timed_out`), never through
+// shared state: another task's verb can complete between this call
+// releasing g_verb_mutex and its caller looking at a shared flag.
+u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out);
+
+/// `timed_out` may be null when the caller does not need the status.
+u32 DispatchVerb(const AudioControllerInfo& a, u32 verb, bool* timed_out = nullptr)
 {
-    if (g_verb_transport != nullptr)
+    bool t = false;
+    u32 resp = 0;
     {
-        bool timed_out = false;
-        const u32 resp = g_verb_transport(g_verb_transport_ctx, verb, &timed_out);
-        g.last_verb_timed_out = timed_out;
-        return resp;
+        VerbLockGuard guard;
+        resp = DispatchVerbLocked(a, verb, &t);
     }
+    if (timed_out != nullptr)
+        *timed_out = t;
+    return resp;
+}
+
+// Caller holds g_verb_mutex (via DispatchVerb). `*timed_out` non-null.
+u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
+{
+    *timed_out = false;
+    if (g_verb_transport != nullptr)
+        return g_verb_transport(g_verb_transport_ctx, verb, timed_out);
     if (!g.live)
     {
-        g.last_verb_timed_out = true;
+        *timed_out = true;
         return 0;
     }
     const AudioControllerInfo& ctrl = ActiveCtrl(a);
-    g.last_verb_timed_out = false;
     if (g.use_ici)
-        return IciDispatch(ctrl, verb);
+        return IciDispatch(ctrl, verb, timed_out);
 
     auto* corb = static_cast<volatile u32*>(g.dma.virt) + (kHdaCorbOffset / sizeof(u32));
     auto* rirb = reinterpret_cast<volatile u64*>(static_cast<u8*>(g.dma.virt) + kHdaRirbOffset);
 
-    const u16 rirb_wp_before = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
     g.corb_wp = static_cast<u16>((static_cast<u32>(g.corb_wp) + 1u) % kHdaCorbEntries);
     corb[g.corb_wp] = verb;
     mm::DmaSyncForDevice(g.dma, kHdaCorbOffset, kHdaCorbBytes);
@@ -799,10 +891,41 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
     for (;;)
     {
         const u16 rirb_wp_now = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
-        if (rirb_wp_now != rirb_wp_before)
+        if (rirb_wp_now != g.rirb_rp)
         {
+            // Consume every new RIRB entry. Unsolicited responses (RIRB
+            // extended bit 4) are queued for HdaDrainUnsolicited; the last
+            // solicited entry is this verb's response. Then acknowledge
+            // RIRBSTS.RINTFL/RIRBOIS: with RINTCNT=1 the controller stops
+            // feeding the CORB until software clears RINTFL (this is why
+            // QEMU's intel-hda appeared to "run the CORB engine once").
             mm::DmaSyncForCpu(g.dma, kHdaRirbOffset, kHdaRirbBytes);
-            return static_cast<u32>(rirb[rirb_wp_now] & 0xFFFFFFFFu);
+            bool have_solicited = false;
+            u32 solicited = 0u;
+            while (g.rirb_rp != rirb_wp_now)
+            {
+                g.rirb_rp = static_cast<u16>((static_cast<u32>(g.rirb_rp) + 1u) % kHdaRirbEntries);
+                const u64 entry = rirb[g.rirb_rp];
+                const u32 resp_ex = static_cast<u32>(entry >> 32);
+                if ((resp_ex & kHdaRirbExUnsolBit) != 0u)
+                {
+                    const u32 next = (g.unsol_tail + 1u) % kHdaUnsolQueueCap;
+                    if (next == g.unsol_head)
+                        ++g.unsol_dropped;
+                    else
+                    {
+                        g.unsol_queue[g.unsol_tail] = entry;
+                        g.unsol_tail = next;
+                    }
+                    continue;
+                }
+                have_solicited = true;
+                solicited = static_cast<u32>(entry & 0xFFFFFFFFu);
+            }
+            Mmio8Write(ctrl, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
+            if (have_solicited)
+                return solicited;
+            continue; // only unsolicited traffic so far; keep waiting
         }
         if (time::MonotonicNs() >= deadline)
         {
@@ -814,7 +937,7 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb)
             KLOG_DEBUG_V("drivers/audio/hda", "  CORBRP", Mmio16(ctrl, kHdaRegCorbrp) & 0xFFu);
             KLOG_DEBUG_V("drivers/audio/hda", "  CORBCTL", Mmio8(ctrl, kHdaRegCorbctl));
             KLOG_DEBUG_V("drivers/audio/hda", "  RIRBSTS", Mmio8(ctrl, kHdaRegRirbsts));
-            return IciDispatch(ctrl, verb);
+            return IciDispatch(ctrl, verb, timed_out);
         }
         arch::Inb(0x80); // ~1 µs IO-port delay so QEMU advances time
         CpuPause();
@@ -836,13 +959,126 @@ u32 IssueVerbAndPoll(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb12
 namespace
 {
 
+/// IssueVerbAndPoll that also reports THIS verb's timeout (`*timed_out`,
+/// non-null) -- see DispatchVerb.
+u32 IssueVerbTimed(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb12, u8 data8, bool* timed_out)
+{
+    return DispatchVerb(a, EncodeVerb(codec, node, verb12, data8), timed_out);
+}
+
+// HdaGraphVerbFn adapter: routes the graph builder's GET verbs through the
+// normal CORB/RIRB (or ICI / injected transport) dispatcher.
+u32 GraphVerbThunk(void* ctx, u32 encoded_verb, bool* timed_out)
+{
+    const auto* a = static_cast<const AudioControllerInfo*>(ctx);
+    return DispatchVerb(*a, encoded_verb, timed_out);
+}
+
+void LogGraph(const HdaCodecGraph& cg)
+{
+    arch::SerialWrite("[hda-graph] codec=");
+    arch::SerialWriteHex(cg.codec_addr);
+    arch::SerialWrite(" vendor=");
+    arch::SerialWriteHex(cg.vendor_id);
+    arch::SerialWrite(" afg=");
+    arch::SerialWriteHex(cg.afg_nid);
+    arch::SerialWrite(" widgets=");
+    arch::SerialWriteHex(cg.widget_count);
+    arch::SerialWrite(" verbs=");
+    arch::SerialWriteHex(cg.verbs_issued);
+    arch::SerialWrite(" timeouts=");
+    arch::SerialWriteHex(cg.verb_timeouts);
+    arch::SerialWrite("\n");
+    for (u32 i = 0u; i < cg.widget_count; ++i)
+    {
+        const HdaWidget& w = cg.widgets[i];
+        if (w.type == HdaWidgetType::Absent || w.type == HdaWidgetType::VendorDefined)
+            continue;
+        arch::SerialWrite("[hda-graph]   nid=");
+        arch::SerialWriteHex(w.nid);
+        arch::SerialWrite(" ");
+        arch::SerialWrite(HdaWidgetTypeName(w.type));
+        arch::SerialWrite(" caps=");
+        arch::SerialWriteHex(w.caps);
+        if (w.type == HdaWidgetType::PinComplex)
+        {
+            arch::SerialWrite(" pincap=");
+            arch::SerialWriteHex(w.pin_caps);
+            arch::SerialWrite(" cfg=");
+            arch::SerialWriteHex(w.pin_config);
+        }
+        if (w.amp_in_caps != 0u)
+        {
+            arch::SerialWrite(" ampin=");
+            arch::SerialWriteHex(w.amp_in_caps);
+        }
+        if (w.amp_out_caps != 0u)
+        {
+            arch::SerialWrite(" ampout=");
+            arch::SerialWriteHex(w.amp_out_caps);
+        }
+        if (w.conn_count != 0u)
+        {
+            arch::SerialWrite(" conn=");
+            for (u32 c = 0u; c < w.conn_count; ++c)
+            {
+                if (c != 0u)
+                    arch::SerialWrite(",");
+                arch::SerialWriteHex(w.conn[c]);
+            }
+        }
+        arch::SerialWrite("\n");
+    }
+}
+
+void BuildGraphForSlot(const AudioControllerInfo& a, u8 slot)
+{
+    if (slot >= 15u || g.graph_of_slot[slot] != 0u || g.graph_count >= kHdaMaxGraphs)
+        return;
+    HdaCodecGraph& cg = g.graphs[g.graph_count];
+    AudioControllerInfo ctrl = a;
+    if (!HdaBuildCodecGraph(&GraphVerbThunk, &ctrl, slot, &cg))
+    {
+        cg = HdaCodecGraph{};
+        KLOG_WARN_V("drivers/audio/hda", "codec graph walk found no AFG widgets; slot", slot);
+        return;
+    }
+    ++g.graph_count;
+    g.graph_of_slot[slot] = static_cast<u8>(g.graph_count);
+    LogGraph(cg);
+}
+
+const HdaCodecGraph* GraphForSlot(u8 slot)
+{
+    if (slot >= 15u || g.graph_of_slot[slot] == 0u)
+        return nullptr;
+    const HdaCodecGraph& cg = g.graphs[g.graph_of_slot[slot] - 1u];
+    return cg.valid ? &cg : nullptr;
+}
+
+// Send every verb of a plan; returns the number that timed out.
+u32 DispatchPlan(const AudioControllerInfo& a, const HdaVerbPlan& plan)
+{
+    u32 timeouts = 0u;
+    for (u32 i = 0u; i < plan.count; ++i)
+    {
+        bool timed_out = false;
+        (void)DispatchVerb(a, plan.verbs[i], &timed_out);
+        if (timed_out)
+            ++timeouts;
+    }
+    return timeouts;
+}
+
 void WalkCodec(const AudioControllerInfo& a, u8 slot)
 {
     const HdaCodecQuirkEntry quirk = HdaLookupCodecQuirk(g.codec_vendor[slot]);
     g.codec_is_hdmi[slot] = quirk.is_hdmi_dp_codec;
 
-    const u32 root_subordinates = IssueVerbAndPoll(a, slot, 0, kHdaVerbGetParameter, kHdaParamSubordinateNodeCount);
-    if (g.last_verb_timed_out)
+    bool root_subordinates_timed_out = false;
+    const u32 root_subordinates =
+        IssueVerbTimed(a, slot, 0, kHdaVerbGetParameter, kHdaParamSubordinateNodeCount, &root_subordinates_timed_out);
+    if (root_subordinates_timed_out)
     {
         KLOG_WARN_V("drivers/audio/hda", "codec root subordinate query timed out — skipping slot", slot);
         return;
@@ -877,8 +1113,10 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     for (u32 fg_idx = 0; fg_idx < fg_walk_limit; ++fg_idx)
     {
         const u8 fg_node = static_cast<u8>(fg_start + fg_idx);
-        const u32 fg_type = IssueVerbAndPoll(a, slot, fg_node, kHdaVerbGetParameter, kHdaParamFunctionGroupType);
-        if (g.last_verb_timed_out)
+        bool fg_type_timed_out = false;
+        const u32 fg_type =
+            IssueVerbTimed(a, slot, fg_node, kHdaVerbGetParameter, kHdaParamFunctionGroupType, &fg_type_timed_out);
+        if (fg_type_timed_out)
         {
             if (++consecutive_timeouts >= kHdaMaxCodecConsecutiveTimeouts)
             {
@@ -911,8 +1149,10 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
         if ((quirk.flags & kHdaQuirkPowerUpD0) != 0u && !quirk.is_hdmi_dp_codec)
             (void)IssueVerbAndPoll(a, slot, fg_node, kHdaVerbSetPowerState, kHdaPowerStateD0);
 
-        const u32 fg_subnodes = IssueVerbAndPoll(a, slot, fg_node, kHdaVerbGetParameter, kHdaParamSubordinateNodeCount);
-        if (g.last_verb_timed_out)
+        bool fg_subnodes_timed_out = false;
+        const u32 fg_subnodes = IssueVerbTimed(a, slot, fg_node, kHdaVerbGetParameter, kHdaParamSubordinateNodeCount,
+                                               &fg_subnodes_timed_out);
+        if (fg_subnodes_timed_out)
         {
             KLOG_WARN_V("drivers/audio/hda", "AFG subordinate query timed out — skipping slot", slot);
             break;
@@ -923,8 +1163,10 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
         for (u32 w_idx = 0; w_idx < widget_walk_limit; ++w_idx)
         {
             const u8 widget_node = static_cast<u8>(widget_start + w_idx);
-            const u32 caps = IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetParameter, kHdaParamAudioWidgetCaps);
-            if (g.last_verb_timed_out)
+            bool caps_timed_out = false;
+            const u32 caps =
+                IssueVerbTimed(a, slot, widget_node, kHdaVerbGetParameter, kHdaParamAudioWidgetCaps, &caps_timed_out);
+            if (caps_timed_out)
             {
                 if (++consecutive_timeouts >= kHdaMaxCodecConsecutiveTimeouts)
                 {
@@ -967,16 +1209,18 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
 
                     JackInvRecord(slot, widget_node, cfg_raw);
 
-                    const u32 pin_caps =
-                        IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetParameter, static_cast<u8>(kHdaParamPinCaps));
-                    if (!g.last_verb_timed_out && pin_caps != 0u)
+                    bool pin_caps_timed_out = false;
+                    const u32 pin_caps = IssueVerbTimed(a, slot, widget_node, kHdaVerbGetParameter,
+                                                        static_cast<u8>(kHdaParamPinCaps), &pin_caps_timed_out);
+                    if (!pin_caps_timed_out && pin_caps != 0u)
                         JackInvStampPinCaps(slot, widget_node, pin_caps);
 
                     // Initial presence read. For presence-detect-capable pins,
                     // a zero response without timeout genuinely means unplugged
                     // (bit 31 == 0), enabling headphone-vs-speaker auto-select.
-                    const u32 sense = IssueVerbAndPoll(a, slot, widget_node, kHdaVerbGetPinSense, 0);
-                    if (!g.last_verb_timed_out && (sense != 0u || (pin_caps & kHdaPinCapPresenceDetect) != 0u))
+                    bool sense_timed_out = false;
+                    const u32 sense = IssueVerbTimed(a, slot, widget_node, kHdaVerbGetPinSense, 0, &sense_timed_out);
+                    if (!sense_timed_out && (sense != 0u || (pin_caps & kHdaPinCapPresenceDetect) != 0u))
                     {
                         JackInvStampPresence(slot, widget_node, sense);
                         if (quirk.is_hdmi_dp_codec || decoded.default_device == HdaDefaultDevice::DigitalOtherOut)
@@ -1056,7 +1300,161 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     arch::SerialWrite(" conn_widgets_read=");
     arch::SerialWriteHex(conn_widgets_read);
     arch::SerialWrite("\n");
+
+    // Full widget graph (types, amp caps, pin config, connection lists) for
+    // route search. GPU HDMI/DP codecs are driven by the HDMI path instead.
+    if (!quirk.is_hdmi_dp_codec)
+        BuildGraphForSlot(a, slot);
 }
+
+// Busy-wait for `ns` of monotonic time with I/O-port delays (lets an
+// emulator advance its clock).
+void SpinWaitNs(u64 ns)
+{
+    const u64 deadline = time::MonotonicNs() + ns;
+    while (time::MonotonicNs() < deadline)
+    {
+        arch::Inb(0x80);
+        CpuPause();
+    }
+}
+
+// Poll `offset` until (value & mask) == want or `timeout_ns` passes.
+bool WaitReg32(const AudioControllerInfo& a, u64 offset, u32 mask, u32 want, u64 timeout_ns)
+{
+    const u64 deadline = time::MonotonicNs() + timeout_ns;
+    for (;;)
+    {
+        if ((Mmio32(a, offset) & mask) == want)
+            return true;
+        if (time::MonotonicNs() >= deadline)
+            return false;
+        arch::Inb(0x80);
+        CpuPause();
+    }
+}
+
+bool ResetController(const AudioControllerInfo& a)
+{
+    constexpr u64 kResetTimeoutNs = 10ULL * 1000 * 1000; // 10 ms
+    constexpr u64 kResetHoldNs = 200ULL * 1000;          // >= 100 us CRST# assertion
+
+    // 1. Stop CORB/RIRB DMA and every stream descriptor.
+    Mmio8Write(a, kHdaRegCorbctl, 0);
+    Mmio8Write(a, kHdaRegRirbctl, 0);
+    const u16 gcap = Mmio16(a, kHdaRegGcap);
+    const u32 streams = ((gcap >> 8) & 0xFu) + ((gcap >> 12) & 0xFu) + ((gcap >> 3) & 0x1Fu);
+    for (u32 sd = 0; sd < streams && sd < 30u; ++sd)
+    {
+        const u64 sd_off = kHdaSdBase + static_cast<u64>(sd) * kHdaSdStride;
+        Mmio8Write(a, sd_off + kHdaSdRegCtl, 0);
+        Mmio8Write(a, sd_off + kHdaSdRegSts, kHdaSdStsAll);
+    }
+    Mmio32Write(a, kHdaRegIntctl, 0);
+    Mmio16Write(a, kHdaRegWakeen, 0);
+    Mmio16Write(a, kHdaRegStatests, 0x7FFFu);
+
+    // 2. Enter reset (CRST = 0) and hold it.
+    Mmio32Write(a, kHdaRegGctl, Mmio32(a, kHdaRegGctl) & ~kHdaGctlCrst);
+    const bool entered = WaitReg32(a, kHdaRegGctl, kHdaGctlCrst, 0u, kResetTimeoutNs);
+    SpinWaitNs(kResetHoldNs);
+
+    // 3. Leave reset (CRST = 1) and wait for the controller to report it.
+    Mmio32Write(a, kHdaRegGctl, Mmio32(a, kHdaRegGctl) | kHdaGctlCrst);
+    const bool exited = WaitReg32(a, kHdaRegGctl, kHdaGctlCrst, kHdaGctlCrst, kResetTimeoutNs);
+    return entered && exited;
+}
+
+#if !defined(DUETOS_HOST_TEST)
+// MSI interrupt handler. Runs in hard-IRQ context on the BSP: touches only
+// MMIO and atomic counters, never the ring buffers or the verb path. The
+// dispatcher sends the LAPIC EOI.
+void HdaIrqHandler()
+{
+    const AudioControllerInfo& a = g.controller;
+    if (!g.live || a.mmio_virt == nullptr)
+        return;
+    const u32 intsts = Mmio32(a, kHdaRegIntsts);
+    if (intsts == 0u || intsts == 0xFFFFFFFFu)
+        return;
+    __atomic_fetch_add(&g.irq_count, 1u, __ATOMIC_RELAXED);
+    const u32 sis = intsts & kHdaIntSisMask;
+    const u32 total = static_cast<u32>(g.input_stream_count) + static_cast<u32>(g.output_stream_count);
+    for (u32 sd = 0; sd < total && sd < kHdaPosBufMaxStreams; ++sd)
+    {
+        if ((sis & (1u << sd)) == 0u)
+            continue;
+        const u64 sd_off = kHdaSdBase + static_cast<u64>(sd) * kHdaSdStride;
+        const u8 sts = Mmio8(a, sd_off + kHdaSdRegSts);
+        Mmio8Write(a, sd_off + kHdaSdRegSts, static_cast<u8>(sts & kHdaSdStsAll));
+        if ((sts & kHdaSdStsBcis) != 0u)
+            __atomic_fetch_add(&g.sd_ioc_count[sd], 1u, __ATOMIC_RELAXED);
+    }
+    if ((intsts & (1u << 30)) != 0u)
+    {
+        // Controller interrupt (RIRB / CORB memory error). Verb responses
+        // are polled; just acknowledge so the line does not stay asserted.
+        Mmio8Write(a, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
+    }
+}
+
+// Program the function's MSI capability (single message, BSP LAPIC) the
+// same way drivers/storage/ahci.cpp does. Returns false when the function
+// has no MSI capability or the vector pool is exhausted.
+bool SetupMsi(const AudioControllerInfo& a)
+{
+    const pci::DeviceAddress addr{a.bus, a.device, a.function, 0};
+    const u8 cap = pci::PciFindCapability(addr, pci::kPciCapMsi);
+    if (cap == 0u)
+        return false;
+    const u32 hdr = pci::PciConfigRead32(addr, cap);
+    if (hdr == 0xFFFFFFFFu || (hdr & 0xFFu) != pci::kPciCapMsi)
+        return false;
+    // xAPIC-format MSI address carries an 8-bit destination ID.
+    const u32 apic_id = arch::LapicCurrentId();
+    if (apic_id > 0xFFu)
+        return false;
+    const u8 vector = arch::IrqAllocVector();
+    if (vector == 0u)
+        return false;
+    arch::IrqInstall(vector, &HdaIrqHandler);
+
+    u16 msg_ctrl = static_cast<u16>((hdr >> 16) & 0xFFFFu);
+    const bool is_64 = (msg_ctrl & (1u << 7)) != 0u;
+    const u8 bsp_id = static_cast<u8>(apic_id);
+    pci::PciConfigWrite32(addr, static_cast<u8>(cap + 0x04u), 0xFEE00000u | (static_cast<u32>(bsp_id) << 12));
+    const u8 data_off = is_64 ? static_cast<u8>(cap + 0x0Cu) : static_cast<u8>(cap + 0x08u);
+    if (is_64)
+        pci::PciConfigWrite32(addr, static_cast<u8>(cap + 0x08u), 0u);
+    const u32 data_dw = pci::PciConfigRead32(addr, data_off);
+    pci::PciConfigWrite32(addr, data_off, (data_dw & 0xFFFF0000u) | static_cast<u32>(vector));
+
+    // INTx disable while MSI is active, then MSI enable with one message.
+    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu)
+        pci::PciConfigWrite32(addr, 0x04, cmd_status | (1u << 10));
+    msg_ctrl = static_cast<u16>((msg_ctrl & ~(0x7u << 4)) | 0x1u);
+    pci::PciConfigWrite32(addr, cap, (hdr & 0x0000FFFFu) | (static_cast<u32>(msg_ctrl) << 16));
+
+    g.msi_cap = cap;
+    g.msi_vector = vector;
+    return true;
+}
+
+void TeardownMsi(const AudioControllerInfo& a)
+{
+    if (g.msi_vector == 0u)
+        return;
+    Mmio32Write(a, kHdaRegIntctl, 0);
+    const pci::DeviceAddress addr{a.bus, a.device, a.function, 0};
+    const u32 hdr = pci::PciConfigRead32(addr, g.msi_cap);
+    if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
+        pci::PciConfigWrite32(addr, g.msi_cap, hdr & ~(1u << 16));
+    arch::IrqInstall(g.msi_vector, nullptr);
+    g.msi_vector = 0u;
+    g.msi_cap = 0u;
+}
+#endif
 
 } // namespace
 
@@ -1116,17 +1514,18 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
 
     g.controller = target;
 
-    Mmio32Write(target, kHdaRegGctl, kHdaGctlCrst);
-    for (u32 spin = 0; spin < 1024; ++spin)
-    {
-        if ((Mmio32(target, kHdaRegGctl) & kHdaGctlCrst) != 0)
-            break;
-        CpuPause();
-    }
+    // Controller reset per HDA 1.0a section 4.2.2: quiesce DMA engines, clear
+    // wake status, assert CRST#=0, hold it, de-assert and wait for the link
+    // to come back before codecs signal their SDI wake in STATESTS.
+    if (!ResetController(target))
+        KLOG_WARN("drivers/audio/hda", "controller reset handshake did not complete; continuing");
 
-    // HDA spec §4.3 requires >= 521 us after CRST=1 for codecs to assert SDI
-    // wake events in STATESTS. Only wait when STATESTS is initially zero so
-    // emulators and fast codecs proceed immediately.
+    // HDA spec section 4.3 requires >= 521 us after CRST=1 for codecs to
+    // assert SDI wake events in STATESTS. Always give every codec that full
+    // window before sampling (so a slow second codec is not missed when a
+    // fast one already set its bit), then keep waiting up to 2 ms if none
+    // has appeared yet.
+    SpinWaitNs(600ULL * 1000);
     u16 statests = Mmio16(target, kHdaRegStatests);
     if (statests == 0u)
     {
@@ -1177,10 +1576,14 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     Mmio32Write(target, kHdaRegRirbubase, static_cast<u32>(rirb_phys >> 32));
     Mmio8Write(target, kHdaRegRirbsize, kHdaSizeSel256);
     Mmio16Write(target, kHdaRegRirbwp, kHdaRirbwpRst);
+    g.rirb_rp = 0;
+    g.unsol_head = 0;
+    g.unsol_tail = 0;
     Mmio16Write(target, kHdaRegRintcnt, 1);
+    Mmio8Write(target, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
 
     Mmio8Write(target, kHdaRegCorbctl, kHdaCorbctlRun);
-    Mmio8Write(target, kHdaRegRirbctl, kHdaRirbctlDmaen);
+    Mmio8Write(target, kHdaRegRirbctl, static_cast<u8>(kHdaRirbctlDmaen | kHdaRirbctlRintctl));
 
     // Enable the HDA DMA Position Buffer (DPLBASE/DPUBASE) inside the
     // coherent DMA32 scratch page so StreamPosition() can read live DPIB
@@ -1202,8 +1605,10 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     {
         if ((statests & (1u << slot)) == 0)
             continue;
-        const u32 vendor = IssueVerbAndPoll(target, static_cast<u8>(slot), 0, kHdaVerbGetParameter, kHdaParamVendorId);
-        if (g.last_verb_timed_out || vendor == 0u || vendor == 0xFFFFFFFFu)
+        bool vendor_timed_out = false;
+        const u32 vendor = IssueVerbTimed(target, static_cast<u8>(slot), 0, kHdaVerbGetParameter, kHdaParamVendorId,
+                                          &vendor_timed_out);
+        if (vendor_timed_out || vendor == 0u || vendor == 0xFFFFFFFFu)
         {
             g.codec_vendor[slot] = 0;
             arch::SerialWrite("[hda]   codec slot=");
@@ -1232,6 +1637,23 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     arch::SerialWrite(" total=");
     arch::SerialWriteHex(static_cast<u64>(g.input_stream_count) + static_cast<u64>(g.output_stream_count));
     arch::SerialWrite("\n");
+
+#if !defined(DUETOS_HOST_TEST)
+    // Interrupts: MSI when the function exposes it. INTCTL.GIE and per-stream
+    // SIE bits are only set by StreamSetInterrupts once a stream wants IOC.
+    if (SetupMsi(target))
+    {
+        arch::SerialWrite("[hda]   irq: msi vector=");
+        arch::SerialWriteHex(g.msi_vector);
+        arch::SerialWrite("\n");
+    }
+    else
+    {
+        arch::SerialWrite("[hda]   irq: no MSI - stream position is polled\n");
+    }
+#endif
+    arch::SerialWrite("[hda]   verb transport: ");
+    arch::SerialWrite(g.use_ici ? "immediate-command (CORB/RIRB stalled)\n" : "corb/rirb\n");
 
     g.brought_up = true;
     return {};
@@ -1300,6 +1722,9 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
             break;
         CpuPause();
     }
+
+    // Clear any stale BCIS/FIFOE/DESE status (RW1C) left by a previous user.
+    Mmio8Write(ctrl, sd_off + kHdaSdRegSts, kHdaSdStsAll);
 
     // Program BDL pointer + cyclic buffer length + last valid
     // index + format. The RUN bit stays clear — caller is
@@ -1386,6 +1811,11 @@ void Teardown()
     }
     g.armed_mask = 0;
     g.streams_armed = 0;
+
+#if !defined(DUETOS_HOST_TEST)
+    TeardownMsi(a);
+#endif
+    Mmio32Write(a, kHdaRegIntctl, 0);
 
     // Disable DMA Position Buffer before halting CORB/RIRB and freeing DMA.
     Mmio32Write(a, kHdaRegDplbase, 0);
@@ -1550,6 +1980,8 @@ u32 ArmedStreamCount()
         KLOG_WARN_V("drivers/audio/hda", "StreamDisarm: RUN bit did not clear for sd_idx", sd_idx);
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     }
+    if (g.msi_vector != 0u)
+        (void)StreamSetInterrupts(ctrl, sd_idx, false);
     g.armed_mask &= ~(1ULL << sd_idx);
     if (g.streams_armed > 0)
         --g.streams_armed;
@@ -1627,13 +2059,30 @@ u32 IssueVerbAndPoll16(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb
             continue;
         if (rec.codec_slot >= 15u)
             continue;
-        if (g.codec_dac_count[rec.codec_slot] == 0u || g.codec_first_dac_node[rec.codec_slot] == 0u)
-            continue;
+        u8 converter = 0u;
+        if (const HdaCodecGraph* cg = GraphForSlot(rec.codec_slot); cg != nullptr)
+        {
+            // Graph-backed codec: only pins with a real pin -> (mixer|selector)*
+            // -> DAC route are candidates, and the converter is that route's DAC.
+            const HdaWidget* w = HdaGraphWidget(*cg, rec.pin_node);
+            if (w == nullptr || !HdaPinIsOutputCapable(*w))
+                continue;
+            const HdaRoute route = HdaFindOutputRoute(*cg, rec.pin_node);
+            if (!route.valid)
+                continue;
+            converter = HdaRouteConverter(route, HdaRouteKind::Playback);
+        }
+        else
+        {
+            if (g.codec_dac_count[rec.codec_slot] == 0u || g.codec_first_dac_node[rec.codec_slot] == 0u)
+                continue;
+            converter = g.codec_first_dac_node[rec.codec_slot];
+        }
 
         HdaPinCandidate& c = candidates[cand_count++];
         c.codec_slot = rec.codec_slot;
         c.pin_node = rec.pin_node;
-        c.converter_node = g.codec_first_dac_node[rec.codec_slot];
+        c.converter_node = converter;
         c.codec_vendor_id = g.codec_vendor[rec.codec_slot];
         c.config = rec.config;
         c.jack_present_known = rec.jack_present_known;
@@ -1769,8 +2218,10 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
     if (codec >= 15u || pin_node == 0u || out_buf == nullptr || max_len < kHdaEldMinTotalBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    const u32 eld_size_raw = IssueVerbAndPoll(ctrl, codec, pin_node, kHdaVerbGetHdmiDipSize, kHdaDipSizeEldBuffer);
-    if (g.last_verb_timed_out)
+    bool eld_size_raw_timed_out = false;
+    const u32 eld_size_raw =
+        IssueVerbTimed(ctrl, codec, pin_node, kHdaVerbGetHdmiDipSize, kHdaDipSizeEldBuffer, &eld_size_raw_timed_out);
+    if (eld_size_raw_timed_out)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
     const u32 eld_size = eld_size_raw & 0xFFu;
@@ -1779,8 +2230,10 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node)
 
     for (u32 offset = 0u; offset < eld_size; ++offset)
     {
-        const u32 resp = IssueVerbAndPoll(ctrl, codec, pin_node, kHdaVerbGetHdmiEldData, static_cast<u8>(offset));
-        if (g.last_verb_timed_out)
+        bool resp_timed_out = false;
+        const u32 resp =
+            IssueVerbTimed(ctrl, codec, pin_node, kHdaVerbGetHdmiEldData, static_cast<u8>(offset), &resp_timed_out);
+        if (resp_timed_out)
             return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
         // Bit 31 (ELD_Valid) must stay set while reading ELD bytes.
         if ((resp & kHdaEldDataValidBit) == 0u)
@@ -1874,8 +2327,47 @@ namespace
 
 void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx)
 {
+    VerbLockGuard guard;
     g_verb_transport = fn;
     g_verb_transport_ctx = ctx;
+}
+
+namespace
+{
+// [0] = Input route, [1] = Output route. Guarded by g_verb_mutex (claims are
+// rare lifecycle events; reusing the verb lock keeps one HDA lock order).
+constinit HdaRouteOwner g_route_owner[2] = {HdaRouteOwner::None, HdaRouteOwner::None};
+
+inline u32 RouteSlot(StreamDirection dir)
+{
+    return dir == StreamDirection::Output ? 1u : 0u;
+}
+} // namespace
+
+bool HdaClaimRoute(StreamDirection dir, HdaRouteOwner who)
+{
+    if (who == HdaRouteOwner::None)
+        return false;
+    VerbLockGuard guard;
+    HdaRouteOwner& cur = g_route_owner[RouteSlot(dir)];
+    if (cur != HdaRouteOwner::None && cur != who)
+        return false;
+    cur = who;
+    return true;
+}
+
+void HdaReleaseRoute(StreamDirection dir, HdaRouteOwner who)
+{
+    VerbLockGuard guard;
+    HdaRouteOwner& cur = g_route_owner[RouteSlot(dir)];
+    if (cur == who)
+        cur = HdaRouteOwner::None;
+}
+
+HdaRouteOwner HdaRouteOwnerOf(StreamDirection dir)
+{
+    VerbLockGuard guard;
+    return g_route_owner[RouteSlot(dir)];
 }
 
 u32 HdaHdmiPinCount()
@@ -1968,8 +2460,10 @@ void HdaResetHdmiState()
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
     HdaHdmiEndpointInfo& rec = g.hdmi_pins[hdmi_idx];
-    const u32 raw_sense = CodecGetPinSense(g.controller, rec.codec_slot, rec.pin_node);
-    if (g.last_verb_timed_out)
+    bool raw_sense_timed_out = false;
+    const u32 raw_sense =
+        IssueVerbTimed(g.controller, rec.codec_slot, rec.pin_node, kHdaVerbGetPinSense, 0u, &raw_sense_timed_out);
+    if (raw_sense_timed_out)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
 
     const HdaPinSenseStatus ps = HdaDecodePinSense(raw_sense, /*is_digital_pin=*/true);
@@ -2092,6 +2586,8 @@ void HdaHostTestReset()
     g = {};
     g_verb_transport = nullptr;
     g_verb_transport_ctx = nullptr;
+    g_route_owner[0] = HdaRouteOwner::None;
+    g_route_owner[1] = HdaRouteOwner::None;
     JackInvReset();
 }
 
@@ -2192,8 +2688,9 @@ void RefreshJackSense(const AudioControllerInfo& a)
             continue;
         if (rec.config.port_connectivity == HdaPortConnectivity::NoPhysicalConn)
             continue;
-        const u32 sense = CodecGetPinSense(ctrl, rec.codec_slot, rec.pin_node);
-        if (!g.last_verb_timed_out && (sense != 0u || (rec.pin_caps & kHdaPinCapPresenceDetect) != 0u))
+        bool sense_timed_out = false;
+        const u32 sense = IssueVerbTimed(ctrl, rec.codec_slot, rec.pin_node, kHdaVerbGetPinSense, 0u, &sense_timed_out);
+        if (!sense_timed_out && (sense != 0u || (rec.pin_caps & kHdaPinCapPresenceDetect) != 0u))
             JackInvStampPresence(rec.codec_slot, rec.pin_node, sense);
     }
 }
@@ -2217,6 +2714,36 @@ void RefreshJackSense(const AudioControllerInfo& a)
     const bool have_pin = JackInvFindByCodecPin(codec, pin_node, &pin_rec);
     const HdaDefaultDevice pin_dev = have_pin ? pin_rec.config.default_device : HdaDefaultDevice::Speaker;
     const u32 pin_caps = have_pin ? pin_rec.pin_caps : 0u;
+
+    // Graph-backed codec: program the whole pin <- (mixer|selector)* <- DAC
+    // route (connection selects, mixer input amps, EAPD, pin control).
+    if (const HdaCodecGraph* cg = GraphForSlot(codec); cg != nullptr)
+    {
+        const HdaRoute route = HdaFindOutputRoute(*cg, pin_node);
+        if (route.valid && HdaRouteConverter(route, HdaRouteKind::Playback) == dac_node)
+        {
+            HdaVerbPlan plan{};
+            if (HdaPlanOutputRoute(*cg, route, stream_tag, format, /*dac_gain_percent=*/100u, &plan))
+            {
+                const u32 timeouts = DispatchPlan(ctrl, plan);
+                arch::SerialWrite("[hda]   output route programmed: pin=");
+                arch::SerialWriteHex(pin_node);
+                for (u32 i = 1u; i < route.hop_count; ++i)
+                {
+                    arch::SerialWrite(" <- ");
+                    arch::SerialWriteHex(route.hops[i].nid);
+                }
+                arch::SerialWrite(" verbs=");
+                arch::SerialWriteHex(plan.count);
+                arch::SerialWrite(" timeouts=");
+                arch::SerialWriteHex(timeouts);
+                arch::SerialWrite("\n");
+                if (plan.count != 0u && timeouts == plan.count)
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+                return {};
+            }
+        }
+    }
 
     // Step 0: Bring AFG, DAC, and Pin to D0 on Realtek/Conexant/Cirrus codecs.
     if ((quirk.flags & kHdaQuirkPowerUpD0) != 0u)
@@ -2291,13 +2818,28 @@ void RefreshJackSense(const AudioControllerInfo& a)
             continue;
         if (rec.codec_slot >= 15u)
             continue;
-        if (g.codec_adc_count[rec.codec_slot] == 0u || g.codec_first_adc_node[rec.codec_slot] == 0u)
-            continue;
+        u8 converter = 0u;
+        if (const HdaCodecGraph* cg = GraphForSlot(rec.codec_slot); cg != nullptr)
+        {
+            const HdaWidget* w = HdaGraphWidget(*cg, rec.pin_node);
+            if (w == nullptr || !HdaPinIsInputCapable(*w))
+                continue;
+            const HdaRoute route = HdaFindInputRoute(*cg, rec.pin_node);
+            if (!route.valid)
+                continue;
+            converter = HdaRouteConverter(route, HdaRouteKind::Capture);
+        }
+        else
+        {
+            if (g.codec_adc_count[rec.codec_slot] == 0u || g.codec_first_adc_node[rec.codec_slot] == 0u)
+                continue;
+            converter = g.codec_first_adc_node[rec.codec_slot];
+        }
 
         HdaPinCandidate& c = candidates[cand_count++];
         c.codec_slot = rec.codec_slot;
         c.pin_node = rec.pin_node;
-        c.converter_node = g.codec_first_adc_node[rec.codec_slot];
+        c.converter_node = converter;
         c.codec_vendor_id = g.codec_vendor[rec.codec_slot];
         c.config = rec.config;
         c.jack_present_known = rec.jack_present_known;
@@ -2333,6 +2875,34 @@ void RefreshJackSense(const AudioControllerInfo& a)
     const HdaDefaultDevice pin_dev = have_pin ? pin_rec.config.default_device : HdaDefaultDevice::MicIn;
     const u32 pin_caps = have_pin ? pin_rec.pin_caps : 0u;
 
+    if (const HdaCodecGraph* cg = GraphForSlot(codec); cg != nullptr)
+    {
+        // Search from this specific ADC so the route matches the caller's
+        // converter choice.
+        const HdaRoute route = HdaFindRoute(*cg, adc_node, HdaRouteKind::Capture, pin_node);
+        if (route.valid)
+        {
+            HdaVerbPlan plan{};
+            if (HdaPlanInputRoute(*cg, route, stream_tag, format, &plan))
+            {
+                const u32 timeouts = DispatchPlan(ctrl, plan);
+                arch::SerialWrite("[hda]   input route programmed: adc=");
+                arch::SerialWriteHex(adc_node);
+                for (u32 i = 1u; i < route.hop_count; ++i)
+                {
+                    arch::SerialWrite(" <- ");
+                    arch::SerialWriteHex(route.hops[i].nid);
+                }
+                arch::SerialWrite(" verbs=");
+                arch::SerialWriteHex(plan.count);
+                arch::SerialWrite("\n");
+                if (plan.count != 0u && timeouts == plan.count)
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+                return {};
+            }
+        }
+    }
+
     if ((quirk.flags & kHdaQuirkPowerUpD0) != 0u)
     {
         if (g.codec_afg_node[codec] != 0u)
@@ -2364,6 +2934,93 @@ void RefreshJackSense(const AudioControllerInfo& a)
     KLOG_DEBUG_V("drivers/audio/hda", "ConfigureInputPath: pin=", pin_node);
     KLOG_DEBUG_V("drivers/audio/hda", "ConfigureInputPath: stream_tag=", stream_tag);
     return {};
+}
+
+u16 StreamFormatWord(const StreamFormat& fmt)
+{
+    return EncodeFormat(fmt);
+}
+
+const HdaCodecGraph* CodecGraph(u8 slot)
+{
+    return GraphForSlot(slot);
+}
+
+::duetos::core::Result<void> StreamSetInterrupts(const AudioControllerInfo& a, u8 sd_idx, bool enable)
+{
+    const AudioControllerInfo& ctrl = ActiveCtrl(a);
+    if (!g.brought_up || ctrl.mmio_virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    const u8 total = static_cast<u8>(g.input_stream_count + g.output_stream_count);
+    if (sd_idx >= total || sd_idx >= 30u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (enable && g.msi_vector == 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
+    u8 ctl = Mmio8(ctrl, sd_off + kHdaSdRegCtl);
+    if (enable)
+    {
+        Mmio8Write(ctrl, sd_off + kHdaSdRegSts, kHdaSdStsAll);
+        ctl = static_cast<u8>(ctl | kHdaSdCtlIrqMask);
+        g.intctl_shadow |= (1u << sd_idx) | kHdaIntctlGie;
+    }
+    else
+    {
+        ctl = static_cast<u8>(ctl & ~kHdaSdCtlIrqMask);
+        g.intctl_shadow &= ~(1u << sd_idx);
+        if ((g.intctl_shadow & kHdaIntSisMask) == 0u)
+            g.intctl_shadow = 0u;
+    }
+    Mmio8Write(ctrl, sd_off + kHdaSdRegCtl, ctl);
+    Mmio32Write(ctrl, kHdaRegIntctl, g.intctl_shadow);
+    return {};
+}
+
+bool IrqActive()
+{
+    return g.brought_up && g.msi_vector != 0u;
+}
+
+u64 IrqCount()
+{
+#if defined(DUETOS_HOST_TEST)
+    return g.irq_count;
+#else
+    return __atomic_load_n(&g.irq_count, __ATOMIC_RELAXED);
+#endif
+}
+
+u64 StreamIocCount(u8 sd_idx)
+{
+    if (sd_idx >= kHdaPosBufMaxStreams)
+        return 0u;
+#if defined(DUETOS_HOST_TEST)
+    return g.sd_ioc_count[sd_idx];
+#else
+    return __atomic_load_n(&g.sd_ioc_count[sd_idx], __ATOMIC_RELAXED);
+#endif
+}
+
+u32 HdaDrainUnsolicited()
+{
+    u32 n = 0u;
+    while (n < kHdaUnsolQueueCap)
+    {
+        // Pop under the verb lock (the producer is DispatchVerb, which holds
+        // it), then handle with the lock dropped: the handler re-senses the
+        // pin / re-reads the ELD through DispatchVerb itself.
+        u64 entry = 0u;
+        {
+            VerbLockGuard guard;
+            if (g.unsol_head == g.unsol_tail)
+                break;
+            entry = g.unsol_queue[g.unsol_head];
+            g.unsol_head = (g.unsol_head + 1u) % kHdaUnsolQueueCap;
+        }
+        (void)HdaHandleUnsolicitedResponse(static_cast<u32>(entry & 0xFFFFFFFFu), static_cast<u32>(entry >> 32));
+        ++n;
+    }
+    return n;
 }
 
 void VerbEncodingSelfTest()
@@ -2412,6 +3069,14 @@ void VerbEncodingSelfTest()
     if (v_clamp != 0xFFFFFFFFu)
     {
         SelfTestFail("verb encoding all-ones mismatch", v_clamp);
+    }
+
+    // The graph walker / route planner encoders must agree bit-for-bit with
+    // the driver's own encoders.
+    if (HdaEncodeVerb12(0, 0, 0xF00, 0x04) != v_12 || HdaEncodeVerb4(1, 5, 0x2, 0x4011) != v_16 ||
+        HdaEncodeVerb4(0, 0x10, 0x3, 0xB040) != v_amp)
+    {
+        SelfTestFail("graph verb encoders disagree with driver encoders", HdaEncodeVerb4(1, 5, 0x2, 0x4011));
     }
 
     arch::SerialWrite("[hda] verb-encoding self-test OK\n");

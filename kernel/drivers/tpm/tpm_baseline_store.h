@@ -1,0 +1,137 @@
+#pragma once
+
+#include "drivers/tpm/tpm_event_log.h"
+#include "drivers/tpm/tpm_measure.h"
+#include "drivers/tpm/tpm_seal.h"
+#include "util/types.h"
+
+/*
+ * DuetOS -- persistent sealed measured-boot baseline (TPMBASE.DAT).
+ *
+ * The store binds a `TpmSealedBaselineManifest` (HMAC-SHA256 over the
+ * expected composite + TPM2_PolicyPCR digest) to a 32-byte manifest key that
+ * exists on disk only as a `TpmSeal`ed blob: the TPM releases it only when
+ * PCRs 0-7, 10 and 11 hold the values they held at provisioning. Editing the
+ * boot chain therefore makes the unseal fail, and editing the file breaks the
+ * blob or the manifest MAC. Nothing here is a secret that leaves the machine.
+ *
+ * Wire format (big-endian), `kTpmBaselineStoreMaxBytes` at most:
+ *   magic u32 "DTBS" | version u16 (1) | reserved u16 (0)
+ *   manifest: magic u32 | version u16 | flags u16 | pcr_mask u32 |
+ *             event_count u32 | policy_epoch u64 | salt[16] |
+ *             expected_composite[32] | pcr_policy_digest[32] | hmac_tag[32]
+ *   sealed key blob: pcr_mask u32 | private_len u16 | public_len u16 |
+ *             private[private_len] | public[public_len]
+ *   checksum: SHA-256 over every preceding byte (integrity only; the
+ *             authenticity comes from the TPM policy + manifest MAC)
+ *
+ * The boot check (`TpmRunSealedBaselineCheck`) is pure logic over injected
+ * operations so it is host-testable; the kernel binding (FAT32, TPM, ACPI
+ * event log) lives in tpm_baseline_boot.cpp.
+ */
+
+namespace duetos::drivers::tpm
+{
+
+inline constexpr u32 kTpmBaselineStoreMagic = 0x44544253u; // "DTBS"
+inline constexpr u16 kTpmBaselineStoreVersion = 1u;
+inline constexpr u32 kTpmBaselineStoreHeaderBytes = 8u;
+inline constexpr u32 kTpmBaselineManifestWireBytes = 136u;
+inline constexpr u32 kTpmBaselineBlobHeaderBytes = 8u;
+inline constexpr u32 kTpmBaselineStoreMaxBytes = kTpmBaselineStoreHeaderBytes + kTpmBaselineManifestWireBytes +
+                                                 kTpmBaselineBlobHeaderBytes + wire::kMaxPrivateBlobBytes +
+                                                 wire::kMaxPublicBlobBytes + kTpmMeasureDigestBytes;
+/// PCRs the manifest and the key blob are bound to: kMeasuredPcrs {0-7,10,11}.
+inline constexpr u32 kTpmBaselinePcrMask = 0x00000CFFu;
+/// File name on the DuetOS-owned FAT32 volume (8.3).
+inline constexpr char kTpmBaselineStoreFile[] = "TPMBASE.DAT";
+
+/// Encode `manifest` + `blob` into `out[0 .. cap)`. False (nothing usable
+/// written) on null arguments, a blob whose lengths exceed its arrays, or
+/// `cap` too small. `*out_len` receives the encoded size.
+bool TpmEncodeBaselineStore(const TpmSealedBaselineManifest& manifest, const SealedBlob& blob, u8* out, u32 cap,
+                            u32* out_len);
+
+/// Decode a store. False (outputs zeroed) on a bad magic/version/reserved,
+/// blob lengths over `wire::kMaxPrivateBlobBytes`/`wire::kMaxPublicBlobBytes`, truncation,
+/// trailing bytes, or a checksum mismatch.
+bool TpmDecodeBaselineStore(const u8* buf, u32 len, TpmSealedBaselineManifest* out_manifest, SealedBlob* out_blob);
+
+enum class TpmStoreLoad : u8
+{
+    Absent = 0,
+    Loaded = 1,
+    IoError = 2,
+};
+
+enum class TpmUnsealResult : u8
+{
+    Ok = 0,
+    PolicyMismatch = 1, // the TPM refused: PCRs differ from the sealing policy
+    Error = 2,
+};
+
+/// Platform operations for the boot check. Every function pointer must be
+/// non-null; `event_log` may be null (no firmware log published).
+struct TpmBaselineBootOps
+{
+    void* ctx;
+    TpmStoreLoad (*load_store)(void* ctx, u8* buf, u32 cap, u32* out_len);
+    bool (*save_store)(void* ctx, const u8* buf, u32 len);
+    bool (*read_pcrs)(void* ctx, u8 out[kTpmMeasurePcrCount][kTpmMeasureDigestBytes]);
+    TpmUnsealResult (*unseal_key)(void* ctx, const SealedBlob& blob, u8 out_key[kTpmMeasureDigestBytes]);
+    bool (*seal_key)(void* ctx, u32 pcr_mask, const u8 key[kTpmMeasureDigestBytes], SealedBlob* out_blob);
+    bool (*get_random)(void* ctx, u8* out, u32 len);
+    const u8* event_log;
+    u32 event_log_len;
+};
+
+/// What the firmware event log said about this boot.
+enum class TpmEventLogCheck : u8
+{
+    Unavailable = 0, // no log, or a format we cannot replay (SHA-1 only, too long)
+    Consistent = 1,  // replay of the log reproduces every firmware PCR it extends
+    Divergent = 2,   // malformed/truncated log, or replay != live PCRs
+};
+
+struct TpmSealedBaselineReport
+{
+    TpmSealedBaselineOutcome outcome;
+    TpmBaselineVerifyStatus verify_status; // valid when the manifest was verified
+    TcgLogStatus log_status;
+    TpmReplayStatus replay_status;
+    TpmEventLogCheck event_log;
+    u32 log_events;
+    u32 log_replay_mask; // firmware PCRs (0-7) checked against the log
+};
+
+/// Scratch space the check needs (no heap; kernel callers keep it in BSS).
+struct TpmBaselineScratch
+{
+    u8 store[kTpmBaselineStoreMaxBytes];
+    TpmEventLogEntry events[kTpmEventLogMaxEntries];
+    u8 pcrs[kTpmMeasurePcrCount][kTpmMeasureDigestBytes];
+    TpmSealedBaselineManifest manifest;
+    SealedBlob blob;
+};
+
+/// Run the boot-time sealed-baseline check:
+///   1. read the live 24-PCR bank;
+///   2. if `ops.event_log` is set, parse it (TCG2 crypto-agile), replay it
+///      (with its StartupLocality) and compare every firmware PCR 0-7 it
+///      extends against the live bank;
+///   3. load TPMBASE.DAT: absent -> StoreMissing when `store_required` (the
+///      operator declared this machine provisioned: `tpm.baseline=require`;
+///      fail closed, never re-provisions), else provision when
+///      `provision_requested` (fresh random key + salt, key sealed to
+///      `kTpmBaselinePcrMask`, manifest over the live PCRs), else NoStore;
+///      present -> decode, unseal the key under the PCR policy,
+///      `TpmVerifySealedBaseline` it.
+/// An existing store is never overwritten. Fail closed: a divergent event log
+/// turns a verified manifest into Mismatch; every TPM/storage failure is
+/// Error. Key material is wiped before return. Single caller (boot).
+TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops, bool provision_requested,
+                                                   TpmBaselineScratch* scratch, TpmSealedBaselineReport* out_report,
+                                                   bool store_required = false);
+
+} // namespace duetos::drivers::tpm

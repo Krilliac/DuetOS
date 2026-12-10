@@ -26,7 +26,8 @@
  *     compound (div.note#x), comma selector-lists. Specificity (a,b,c).
  *   - Structural pseudo-classes: :first-child, :last-child,
  *     :nth-child(N | even | odd | an+b).
- *   - Negation :not(simple) of a single simple selector.
+ *   - Negation :not(simple) of a single simple selector; matches-any :is(...)
+ *     (specificity of its most specific argument) and :where(...) (zero).
  *   - Attribute selectors: [attr], [attr="v"], [attr~="v"], [attr^="v"],
  *     [attr$="v"], [attr*="v"].
  *   - A practical ComputedStyle subset (see the struct below).
@@ -46,7 +47,10 @@
  *     grid-column/grid-row shorthands.
  *   - Per-edge borders: border-{top,right,bottom,left}{,-width,-color,-style}.
  *   - A built-in User-Agent default stylesheet.
- *   - Cascade UA < author, specificity then source order, !important, inheritance.
+ *   - Cascade UA < author, specificity then source order, !important (UA
+ *     !important beats author !important; inline beats sheet), inheritance,
+ *     and the CSS-wide keywords inherit / initial / unset for every modelled
+ *     property. box-sizing: content-box | border-box.
  *
  * GAP (deliberately out of scope for this slice):
  *   - :hover and other dynamic/state pseudo-classes, ::before / ::after
@@ -395,6 +399,11 @@ struct ComputedStyle
     GridLine gridColumnEnd = GridLine::AutoVal();
     GridLine gridRowStart = GridLine::AutoVal();
     GridLine gridRowEnd = GridLine::AutoVal();
+
+    // `box-sizing: border-box` (non-inherited): width/height/min-*/max-* then
+    // name the border box, so layout deducts padding + border to get the
+    // content box. Default content-box.
+    bool boxSizingBorder = false;
 };
 
 // ---------------------------------------------------------------------
@@ -497,6 +506,13 @@ struct SimpleSelector
     // the element must NOT match. Chained via `notNext`.
     SimpleSelector* negations = nullptr;
     SimpleSelector* notNext = nullptr;
+    // :is(...) / :where(...) arguments. `isGroups` is a chain (via `notNext`)
+    // of holder selectors, one per :is()/:where() on this compound; each
+    // holder's `anyOf` chain (via `notNext`) is the OR-list of its arguments.
+    // The compound matches only if EVERY holder has at least one matching
+    // argument (two :is() on one compound AND together).
+    SimpleSelector* isGroups = nullptr;
+    SimpleSelector* anyOf = nullptr;
     // :has(...) arguments. Each entry is a relative/complex selector that
     // must match inside (or relative to) the element. Chained via `notNext`.
     SimpleSelector* hasSelectors = nullptr;
@@ -517,7 +533,7 @@ struct Declaration
 {
     const char* property = nullptr; // lowercased
     const char* value = nullptr;    // trimmed raw value
-    bool important = false;         // `!important` (best-effort; GAP)
+    bool important = false;         // `!important`: applied in the cascade's second pass (css.cpp)
     Declaration* next = nullptr;
 };
 

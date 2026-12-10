@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/audio/audio.h"
+#include "drivers/audio/hda_codec_graph.h"
 #include "drivers/audio/hda_codec_quirks.h"
 #include "drivers/audio/hda_hdmi.h"
 #include "drivers/audio/hda_jack.h"
@@ -41,12 +42,20 @@
  *   - `Teardown()` — frees the CORB / RIRB DMA region and
  *     clears the bring-up flag.
  *
- * Out of scope (v0):
- *   - IRQ wiring (we poll RIRBWP for verb responses; same
- *     applies to stream-position sync).
- *   - Codec configuration (SET_PIN_WIDGET_CONTROL,
- *     SET_AMP_GAIN_MUTE, SET_CONVERTER_FORMAT) — needs a real
- *     audio routing graph.
+ * Interrupts: BringUp binds a single MSI vector when the function
+ * exposes the MSI capability; StreamSetInterrupts() then enables
+ * per-stream IOC interrupts. Verb responses stay polled (RIRBWP /
+ * Immediate Command). Legacy INTx is not wired: the kernel has no
+ * _PRT resolution for PCI INTx yet, so a controller without MSI is
+ * driven by DMA-position polling.
+ *
+ * Codec configuration: the bring-up walker records a full widget
+ * graph per codec (hda_codec_graph.h); FindFirstOutputPath /
+ * FindFirstInputPath pick pins that have a real DAC/ADC route and
+ * ConfigureOutputPath / ConfigureInputPath program that route
+ * (connection selects, mixer input amps, EAPD, pin control).
+ *
+ * Out of scope:
  *   - Multi-controller support — the static state is single-
  *     controller. A multi-HDA box logs the gap and skips bring
  *     up of the second controller.
@@ -290,8 +299,32 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
 /// verb/payload[19:0]`) and returns the 32-bit codec response (setting
 /// `*out_timed_out = true` on timeout). When non-null, verb dispatch routes
 /// through this hook without touching CORB/RIRB or ICI MMIO registers.
+/// Every verb (CORB/RIRB, ICI, or this hook) is issued under one driver-wide
+/// verb-transport mutex, so the hook is never entered concurrently. Task
+/// context only; the hook must not issue verbs itself.
 using HdaVerbTransportFn = u32 (*)(void* ctx, u32 encoded_verb, bool* out_timed_out);
 void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx);
+
+/// Codec route arbitration. Two clients program the codec converter route
+/// and bind it to their own stream descriptor + stream tag:
+/// subsystems/audio/audio_backend (the system mixer path) and the HdaPcm*
+/// layer (hda_pcm.h: boot tone, PCM sink). Each must hold the claim for the
+/// direction it routes before arming a stream for it, and release it after
+/// the stream is disarmed, so the two never re-point the same DAC / ADC at
+/// different stream descriptors underneath each other. A claim is exclusive
+/// and idempotent for the current owner; it fails (false) while the other
+/// client owns that direction. Task context only.
+enum class HdaRouteOwner : u8
+{
+    None = 0,
+    AudioBackend = 1,
+    PcmLayer = 2,
+};
+[[nodiscard]] bool HdaClaimRoute(StreamDirection dir, HdaRouteOwner who);
+/// Releases only when `who` is the current owner (a stale release by the
+/// other client is a no-op).
+void HdaReleaseRoute(StreamDirection dir, HdaRouteOwner who);
+HdaRouteOwner HdaRouteOwnerOf(StreamDirection dir);
 
 inline constexpr u32 kHdaMaxHdmiPins = 16u;
 
@@ -480,6 +513,37 @@ struct InputPath
 /// `stream_tag` channel 0.
 ::duetos::core::Result<void> ConfigureInputPath(const AudioControllerInfo& a, u8 codec, u8 adc_node, u8 pin_node,
                                                 u8 stream_tag, u16 format);
+
+/// Encoded SD_FORMAT / SET_CONVERTER_FORMAT word for `fmt` (HDA 1.0a
+/// section 3.7.1). Unsupported rates fall back to 48 kHz.
+u16 StreamFormatWord(const StreamFormat& fmt);
+
+/// Stream tag StreamArm assigned to stream descriptor `sd_idx` (sd_idx + 1).
+inline constexpr u8 StreamTagForSd(u8 sd_idx)
+{
+    return static_cast<u8>((sd_idx + 1u) & 0xFu);
+}
+
+/// Codec widget graph recorded by the bring-up walker for codec `slot`, or
+/// nullptr when the codec has no Audio Function Group / was not walked.
+/// Pointer is valid until Teardown().
+const HdaCodecGraph* CodecGraph(u8 slot);
+
+/// Enable / disable Interrupt-On-Completion (plus FIFO/descriptor error)
+/// interrupts for stream descriptor `sd_idx` (SD_CTL IOCE|FEIE|DEIE and
+/// INTCTL SIE + GIE). Returns Unsupported when no interrupt vector is bound
+/// (the controller lacks MSI); callers then keep polling the DMA position.
+::duetos::core::Result<void> StreamSetInterrupts(const AudioControllerInfo& a, u8 sd_idx, bool enable);
+
+/// True iff an MSI vector is bound to the controller.
+bool IrqActive();
+/// Total HDA interrupts serviced / IOC events seen on `sd_idx`.
+u64 IrqCount();
+u64 StreamIocCount(u8 sd_idx);
+
+/// Process unsolicited responses queued by the RIRB reader (HDMI/DP
+/// hot-plug, jack sense). Task context only. Returns the number processed.
+u32 HdaDrainUnsolicited();
 
 /// Verb-encoder self-test — exercises EncodeVerb (12+8 form) and
 /// EncodeVerb16 (4+16 form) against canonical inputs and asserts

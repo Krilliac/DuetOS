@@ -4,6 +4,7 @@
 #include "crypto/hmac.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
+#include "drivers/tpm/tpm_measure.h"
 
 namespace duetos::drivers::tpm::crb
 {
@@ -1378,7 +1379,18 @@ bool CrbProbeNoDeviceCheck()
 
 void CrbPcrBank::Reset()
 {
+    // Platform-reset values (TCG PC Client Platform TPM Profile): the DRTM
+    // PCRs 17-22 start at all-0xFF and only a locality-4 dynamic launch resets
+    // them to zero; every other PCR starts at all-zero. Same rule as the
+    // event-log replay bank in tpm_measure.cpp.
     ZeroBytes(values, sizeof(values));
+    for (u32 p = kTpmDrtmPcrFirst; p <= kTpmDrtmPcrLast; ++p)
+    {
+        for (u32 b = 0u; b < kDigestBytes; ++b)
+        {
+            values[p][b] = 0xFFu;
+        }
+    }
     update_counter = 0u;
 }
 

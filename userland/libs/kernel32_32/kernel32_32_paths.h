@@ -65,10 +65,13 @@ static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
 /*
  * UTF-16 → ASCII narrowing. Low byte only.
  *
- * GAP: no real UTF-16 → UTF-8 transcode — correct for ASCII /
+ * GAP: no real UTF-16 -> UTF-8 transcode - correct for ASCII /
  * Latin-1, lossy above U+00FF, so a PE32 opening a path with
  * non-Latin-1 characters gets a mangled name and an honest miss.
- * Revisit when the VFS grows a UTF-8 path contract.
+ * Transcoding here alone would break existing Latin-1 names and
+ * diverge from the 64-bit CreateFileW, which narrows the same way:
+ * the VFS (kernel/fs) defines no UTF-8 path contract to target, so
+ * both DLLs have to move together once it does.
  */
 static inline int Duet32WideToAscii(const unsigned short* src, char* dst, int dst_cap)
 {
@@ -116,6 +119,37 @@ static inline int Duet32ResolveSeekTarget(long long anchor, int distance, unsign
         return 0;
     *out_offset = (unsigned long long)target;
     *out_whence = DUET32_FILE_BEGIN;
+    return 1;
+}
+
+/*
+ * Compose SetFilePointer's (lDistanceToMove, *lpDistanceToMoveHigh)
+ * pair into the signed 64-bit distance Win32 defines: with a high
+ * dword the low dword is UNSIGNED and the two form one i64; without
+ * one the low dword alone is a SIGNED 32-bit move.
+ */
+static inline long long Duet32ComposeMoveDistance(int low, const int* high_or_null)
+{
+    if (high_or_null == 0)
+        return (long long)low;
+    return (long long)(((unsigned long long)(unsigned)*high_or_null << 32) | (unsigned long long)(unsigned)low);
+}
+
+/*
+ * Map a SYS_WIN32_EXT_OP FileSeek64 result position onto SetFilePointer's
+ * return convention. With a high-dword out-pointer the full position
+ * splits across (return, *high). Without one a position that does not
+ * fit in 32 bits is a failure (Win32 returns INVALID_SET_FILE_POINTER).
+ * Returns 1 and fills *out_low / *out_high on success, 0 otherwise.
+ */
+static inline int Duet32SplitSeekResult(unsigned long long pos, int has_high, unsigned* out_low, int* out_high)
+{
+    if (out_low == 0 || out_high == 0)
+        return 0;
+    if (!has_high && pos > 0xFFFFFFFFULL)
+        return 0;
+    *out_low = (unsigned)(pos & 0xFFFFFFFFULL);
+    *out_high = (int)(unsigned)(pos >> 32);
     return 1;
 }
 

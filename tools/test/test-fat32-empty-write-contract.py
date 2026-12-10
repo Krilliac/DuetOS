@@ -64,7 +64,10 @@ class Fat32EmptyWriteContract(unittest.TestCase):
         self.assertIn("return AppendInDir(v, dir_cluster, name, buf, len)", empty.group("body"))
 
     def test_empty_truncate_growth_reuses_append_allocation(self) -> None:
-        body = function_body(SOURCE, "i64 TruncateInDir(")
+        # TruncateInDir resolves the record and delegates to the slot-keyed
+        # TruncateAtLoc (identity-keyed truncate, FL-54); growth lives there.
+        self.assertIn("TruncateAtLoc(v, loc, new_size)", function_body(SOURCE, "i64 TruncateInDir("))
+        body = function_body(SOURCE, "i64 TruncateAtLoc(")
         grow_start = body.index("if (new_size > old_size)")
         prefix = body[:grow_start]
         grow = block_body(body, "if (new_size > old_size)")
@@ -73,7 +76,7 @@ class Fat32EmptyWriteContract(unittest.TestCase):
             r"static\s+constexpr\s+u8\s+kZeros\s*\[\s*\d+\s*\]\s*=\s*\{\s*\}\s*;",
             "growth path should source zero bytes from an immutable .rodata buffer",
         )
-        self.assertIn("AppendInDir(v, dir_cluster, name, kZeros, chunk)", grow)
+        self.assertIn("AppendAtLoc(v, loc, kZeros, chunk)", grow)
         self.assertIn("return static_cast<i64>(new_size);", grow)
         self.assertNotRegex(
             prefix + grow,

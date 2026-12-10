@@ -1649,8 +1649,21 @@ ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, 
 ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
                                              const ThreadStackBounds& bounds, const ShadowStackCheckState* shadow_state)
 {
+    // Phase 1 under the lock; the registered ROP hook is foreign code, so it
+    // runs on a snapshot with g_exploit_lock released, then phase 2 re-takes
+    // the lock to fold its verdict into the counters. A hook (and its ctx)
+    // unregistered concurrently may still be invoked once from the snapshot:
+    // registrants must keep both valid until no check can be in flight.
+    StackPivotPrecheck pre{};
+    {
+        sync::SpinLockGuard guard(g_exploit_lock);
+        pre = g_exploit_table.StackPivotPrecheckFor(image_name, image_sha256, current_rsp, bounds, shadow_state);
+        if (!pre.hook_pending)
+            return pre.result;
+    }
+    const bool hook_ok = pre.hook(pre.shadow_snapshot, pre.hook_ctx);
     sync::SpinLockGuard guard(g_exploit_lock);
-    return g_exploit_table.CheckStackPivot(image_name, image_sha256, current_rsp, bounds, shadow_state);
+    return g_exploit_table.ApplyRopHookOutcome(pre, hook_ok);
 }
 
 bool Gate(const ImageDescriptor& desc)

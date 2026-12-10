@@ -251,11 +251,16 @@ void TestUnifiedVtdDeviceDomainsLifecycle()
     ASSERT_TRUE(IommuCreateDeviceDomain(0u, 1u, 4u, 0u, &dom_id_dup).has_value());
     EXPECT_EQ(dom_id_dup, dom_id);
 
-    // Verify domain-selective CCMD & IOTLB invalidation targeted DID=2 on fake MMIO.
+    // 1:4.0 is the first isolated device on bus 1, so Root[1] was repointed to
+    // a cloned context table. VT-d rev 4.1 Table 25 ("Changes to a root-table
+    // entry") requires a GLOBAL context-cache + IOTLB flush. The previous
+    // expectation (domain-selective on the NEW DID 2) encoded a bug: the
+    // device's cached context entry is tagged with its OLD DID 1, so a flush
+    // on DID 2 never reaches it and the device keeps the shared identity map.
     const u64 ccmd = ReadU64(fake_mmio.data(), kRegCcmd);
-    EXPECT_EQ(ccmd, kCcmdIcc | kVtdCcmdCirgDomain | 2ULL);
+    EXPECT_EQ(ccmd, kCcmdIcc | kCcmdCirgGlobal);
     const u64 iotlb = ReadU64(fake_mmio.data(), vinfo.iotlb_register_offset + kRegIotlbOffset);
-    EXPECT_EQ(iotlb, kIotlbIvt | kVtdIotlbIirgDomain | (2ULL << kVtdIotlbDidShift) | kVtdIotlbDr | kVtdIotlbDw);
+    EXPECT_EQ(iotlb, kIotlbIvt | kIotlbIirgGlobal | kVtdIotlbDr | kVtdIotlbDw);
 
     // Isolated device can access pinned RMRR and >512 GiB GOP, but NOT arbitrary unmapped RAM.
     auto w_rmrr = VtdWalkWithOps(pool.PhysOnlyOps(), st, 1u, 4u, 0u, 0x000A5123ULL, true);

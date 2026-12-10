@@ -55,6 +55,11 @@ inline constexpr u32 kSaeConfirmFrameBytes = kSaeAuthHdrBytes + 2u + kSaeConfirm
 inline constexpr u32 kSaeAntiCloggingMaxBytes = 64u;
 inline constexpr u8 kSaeIeElementIdExtension = 255u;
 inline constexpr u8 kSaeAntiCloggingIeExtId = 93u; // IEEE 802.11-2020 Anti-Clogging Token Container
+// Most Status=76 (Anti-Clogging Token Required) rejections honoured per SAE
+// instance before SaeProcessCommit refuses with Overflow. Bounds the token
+// ping-pong a peer (or an injector) can drive; same order as the default
+// dot11RSNASAESync limit of 5.
+inline constexpr u32 kSaeAntiCloggingMaxRetries = 5u;
 
 inline constexpr u32 kSaeHuntingPeckingDefaultIters = 40u;
 inline constexpr u32 kSaeHuntingPeckingMaxIters = 64u;
@@ -210,9 +215,20 @@ void SaeWipe(SaeContext& ctx);
 ::duetos::core::Result<void> SaeBuildCommit(SaeContext& ctx, const u8* rand_be32, const u8* mask_be32, u8* out_buf,
                                             u32 cap, u32* out_len);
 
+/// Re-encode our existing Commit (same scalar, element and anti-clogging
+/// token) for a retransmission (IEEE 802.11-2020 12.4.8.6: t0 expiry in
+/// Committed, or a repeated peer Commit in Confirmed). Never generates new
+/// values and never changes `ctx`. `BadState` unless our Commit exists and the
+/// instance is Committed or Confirmed.
+::duetos::core::Result<void> SaeRebuildCommit(const SaeContext& ctx, u8* out_buf, u32 cap, u32* out_len);
+
 /// Process an incoming SAE Commit frame (including Status=76 Anti-Clogging
 /// Token request and reflection-attack rejection). Derives K, KCK, PMK, PMKID
 /// once both own and peer commits are present (`Committed -> Confirmed`).
+/// Every error return leaves the protocol instance's state and keys as they
+/// were (only diagnostic counters move), so callers may discard the frame.
+/// Returns `Overflow` once `kSaeAntiCloggingMaxRetries` Status=76 rejections
+/// have been honoured.
 ::duetos::core::Result<void> SaeProcessCommit(SaeContext& ctx, const u8* frame, u32 len, SaeCommitAction* out_action);
 
 /// Build an outgoing SAE Confirm frame (`Confirmed` or `Accepted` retransmit).

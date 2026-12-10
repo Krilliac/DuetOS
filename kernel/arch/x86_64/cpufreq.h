@@ -252,6 +252,28 @@ CpuFreqSetStatus CpuFreqSetTarget(u32 target);
 /// `IA32_PM_ENABLE`, which is write-once until reset).
 CpuFreqSetStatus CpuFreqSetTargetWithEpp(u32 target, i32 epp);
 
+/// IA32_ENERGY_PERF_BIAS (MSR 0x1B0) state on the calling CPU. The
+/// non-HWP energy/performance hint: 0 = performance .. 15 = power-save.
+/// `supported` mirrors CPUID.06H:ECX[3]; `readable` is false when the
+/// read #GP'd (recovered) despite the CPUID bit. `current` valid iff
+/// `readable`. Read-only; safe on any boot.
+struct CpuFreqEpbInfo
+{
+    bool supported;
+    bool readable;
+    u8 current;
+};
+CpuFreqEpbInfo CpuFreqEpbRead();
+
+/// Write `epb` (0..15) into IA32_ENERGY_PERF_BIAS on ALL online CPUs via
+/// `IpiCallEach` (read-modify-write, reserved bits 63:4 preserved, read-
+/// back verified). Same gates as CpuFreqSetTarget: TuneModeOff without
+/// `cpufreq=tune`; Unsupported without CPUID.06H:ECX[3] or when the MSR
+/// does not read; OutOfRange for epb > 15 (refused, never masked). Works
+/// with or without HWP. CALLER OBLIGATION: kCapPowerTune, exactly as for
+/// CpuFreqSetTarget; never expose through a syscall.
+CpuFreqSetStatus CpuFreqSetEnergyPerfBias(u32 epb);
+
 /// Boot self-test of the control half: the refuse-don't-clamp admission
 /// window, both MSR read-modify-write splices, the "unsupported caps
 /// carry no window" invariant, and — the one that matters most — that

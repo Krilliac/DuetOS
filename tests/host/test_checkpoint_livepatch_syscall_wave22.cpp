@@ -318,6 +318,18 @@ bool TestSetProt(void* ctx, u64, u64, lp::KpatchArenaProt prot) noexcept
     return true;
 }
 
+// Fake kernel image `.text` covering the fixture patch site
+// (kTestTargetVa) but not the replacement arena (kTestArenaVa), so the
+// production trampoline validator runs exactly as on a real kernel: patch
+// site in `.text`, replacement in the staged arena.
+constexpr u64 kTestTextStart = 0xFFFFFFFF80300000ULL;
+constexpr u64 kTestTextEnd = 0xFFFFFFFF80310000ULL;
+
+bool TestReadKernelText(u64, u8*, u32, void*) noexcept
+{
+    return false;
+}
+
 bool TestResolveSym(void*, const char* name, u64* out_va) noexcept
 {
     if (name == nullptr || out_va == nullptr)
@@ -740,6 +752,11 @@ void TestLivepatchDualCapQuiescenceAndLifecycle()
     cfg.kcfi_exec_window_base = 0xFFFFFFFF80300000ULL;
     cfg.kcfi_exec_window_size = 0x00100000ULL;
     cfg.quiescence_sampler = nullptr;
+    // No trampoline_verifier: the production KCFI validator runs, with the
+    // boot-pinned global `.text` bounds and a kernel built without KCFI.
+    kcfi::KcfiHostTestSetImageText(kTestTextStart, kTestTextEnd, &TestReadKernelText, nullptr);
+    kcfi::KcfiHostTestOverridePrologueHash(true, false);
+    EXPECT_TRUE(kcfi::KcfiBootSetKernelTextBounds());
 
     EXPECT_TRUE(LivepatchSysReset(&cfg));
     const u32 expected_hash = kcfi::KcfiTypeHashString("i32(u64)");
@@ -854,9 +871,29 @@ void TestLivepatchDualCapQuiescenceAndLifecycle()
         EXPECT_TRUE(crypto::ConstTimeEqual(target_code, orig_prologue, lp::kLivePatchJmpSize));
     }
 
+    // 7b. Without boot-pinned `.text` bounds the patch site cannot be
+    //     verified: refused (EACCES / TrampolineRejected), target untouched.
+    q_state.rip = kTestTargetVa + 64ULL;
+    EXPECT_TRUE(kcfi::KcfiSetKernelTextBounds(0ULL, 0ULL));
+    {
+        LivepatchOpRequest c{};
+        c.bundle_user_ptr = reinterpret_cast<uptr>(kTestLpSignedBundle);
+        c.bundle_len = sizeof(kTestLpSignedBundle);
+        EXPECT_EQ(SysLivepatchOpExecute(LivepatchOp::StageAndCommit, &admin, &c, &kFaultableCopyOps), kSysErrnoEACCES);
+        EXPECT_EQ(c.status, static_cast<u32>(lp::KpatchStatus::TrampolineRejected));
+        EXPECT_EQ(LivepatchSysKcfiRegistry()->LookupTarget(kTestArenaVa), nullptr);
+        EXPECT_EQ(LivepatchSysArena()->prot, lp::KpatchArenaProt::Unmapped);
+        EXPECT_TRUE(crypto::ConstTimeEqual(target_code, orig_prologue, lp::kLivePatchJmpSize));
+    }
+    EXPECT_TRUE(kcfi::KcfiBootSetKernelTextBounds());
+
     // 8. Clean StageAndCommit succeeds when kernel-sampled RIP is quiet; W^X, 3 relocs, JMP verified.
+    //    Real-shaped trampoline through the production validator: site in
+    //    `.text`, replacement in the arena, prologue-hash comparison skipped
+    //    (non-KCFI build) and recorded.
     q_state.rip = kTestTargetVa + 64ULL;
     wx = TestWxCounters{};
+    const u64 skipped_before = LivepatchSysKcfiRegistry()->TrampolineStats().accepted_without_prologue_hash;
     {
         LivepatchOpRequest c{};
         c.bundle_user_ptr = reinterpret_cast<uptr>(kTestLpSignedBundle);
@@ -869,6 +906,8 @@ void TestLivepatchDualCapQuiescenceAndLifecycle()
         EXPECT_EQ(c.arena_prot, static_cast<u32>(lp::KpatchArenaProt::ReadExecute));
         EXPECT_TRUE(wx.rw > 0u);
         EXPECT_TRUE(wx.rx > 0u);
+        EXPECT_EQ(LivepatchSysKcfiRegistry()->TrampolineStats().accepted_without_prologue_hash, skipped_before + 1ULL);
+        EXPECT_TRUE(LivepatchSysKcfiRegistry()->LivepatchArena().backing == nullptr);
 
         u64 jmp_dest = 0ULL;
         EXPECT_TRUE(lp::LivePatchDecodeJmpRel32(kTestTargetVa, target_code, &jmp_dest));
@@ -950,6 +989,8 @@ void TestLivepatchDualCapQuiescenceAndLifecycle()
     }
 
     EXPECT_TRUE(LivepatchSysReset(nullptr));
+    kcfi::KcfiHostTestOverridePrologueHash(false, false);
+    kcfi::KcfiHostTestSetImageText(0ULL, 0ULL, nullptr, nullptr);
 }
 
 } // namespace

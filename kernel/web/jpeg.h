@@ -18,7 +18,11 @@
  *   - SOF0 — baseline sequential DCT, 8-bit sample precision,
  *            1 component (grayscale) or 3 components (YCbCr).
  *   - DHT  — Huffman tables, DC and AC classes.
- *   - SOS  — single interleaved scan.
+ *   - SOS  — single interleaved scan (baseline), or any number of scans
+ *            (progressive).
+ *   - SOF2 — progressive DCT (Huffman, 8-bit, 1 or 3 components): spectral
+ *            selection and successive approximation, DC/AC first and
+ *            refinement scans, EOB runs, restart intervals (T.81 Annex G).
  *   - DRI / RSTn — restart interval + restart-marker resync.
  *   - Chroma subsampling 4:4:4, 4:2:2, 4:2:0 (any H/V sampling
  *     factor in {1,2}); grayscale (1 component).
@@ -42,8 +46,6 @@
  *
  * GAP — deliberately unimplemented (revisit when a real page needs
  * one):
- *   - Progressive JPEG (SOF2) — rejected with a clear unsupported
- *     return, never a crash.
  *   - Arithmetic coding (SOF9..SOFB) — rejected.
  *   - Extended sequential / lossless / 12-bit (SOF1, SOF3, 12-bit
  *     precision) — rejected.
@@ -77,6 +79,8 @@ struct JpegHeaderInfo
     u8 sofMarker = 0;
     bool baseline = false; // true iff SOF0, 8-bit, 1 or 3 components
     bool ok = false;
+    bool progressive = false; // true iff SOF2, 8-bit, 1 or 3 components
+    bool supported = false;   // baseline || progressive: JpegDecode accepts it
 };
 
 /// Fast SOI magic check (`FF D8`). Safe on null/short buffers.
@@ -94,9 +98,11 @@ bool JpegProbeHeader(const u8* data, u32 len, JpegHeaderInfo* out);
 /// Compute a safe upper bound (in bytes) on the `PngArena` backing buffer
 /// needed by `JpegDecode` for the given dimensions and component count.
 /// Returns 0 on invalid/oversize dimensions or arithmetic overflow.
-u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components);
+/// Pass `progressive` (JpegHeaderInfo::progressive) for SOF2 files: they also
+/// keep a 16-bit coefficient plane per component.
+u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components, bool progressive = false);
 
-/// Decode a baseline JPEG in `data` (`len` bytes) to RGBA8888. On
+/// Decode a baseline or progressive JPEG in `data` (`len` bytes) to RGBA8888. On
 /// success fills `out` (width, height, and `pixels` allocated from
 /// `arena`) and returns true. On any malformed / unsupported /
 /// oversized input returns false without writing past any buffer.
@@ -109,8 +115,7 @@ bool JpegDecode(const u8* data, u32 len, PngArena& arena, JpegImage* out);
 /// generated on the dev host with Pillow/libjpeg, asserts exact
 /// dimensions and per-channel pixel values within a lossy tolerance
 /// against the host libjpeg reference, and proves that a truncated
-/// input and a progressive (SOF2) JPEG are both rejected without a
-/// crash. Emits `[jpeg-selftest] PASS (...)` on success; on failure
+/// input is rejected without a crash, and a progressive (SOF2) fixture decodes. Emits `[jpeg-selftest] PASS (...)` on success; on failure
 /// emits a FAIL line and fires KBP_PROBE_V(kBootSelftestFail, ...).
 void JpegSelfTest();
 

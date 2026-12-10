@@ -15,10 +15,11 @@
  *                             parent-owned child relation rows;
  *                             -ECHILD is selector-specific and
  *                             blocking uses a sequence-aware SMP
- *                             predicate/enqueue handoff. See the
- *                             GAP notes on the handlers (no pgid
- *                             model, rusage zero-filled, no
- *                             stop/continue).
+ *                             predicate/enqueue handoff. Sub-GAPs:
+ *                             no pgid model (group selectors
+ *                             collapse to any child),
+ *                             rusage zero-filled, no stop/continue
+ *                             reporting.
  *   - fadvise64 / readahead → 0 after fd validation (no readahead
  *                             engine, but a bad fd still sees
  *                             -EBADF).
@@ -266,8 +267,9 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
 // timerfd_create / timerfd_settime / timerfd_gettime / signalfd
 // moved to syscall_async_io.cpp — backed by real expirations
 // counters, scheduler-tick conversions, and per-instance wait
-// queues. signalfd is a slot-only facade in v0 (no signal-delivery
-// engine; reads return -EAGAIN per the GAP).
+// queues. signalfd reads drain matching bits of the pending-signal
+// bitmap into signalfd_siginfo records (sender fields zero: the
+// bitmap carries no per-signal siginfo).
 
 // fadvise64(fd, offset, len, advice): readahead / dontneed hint.
 // No readahead engine — accept the call as a no-op so callers

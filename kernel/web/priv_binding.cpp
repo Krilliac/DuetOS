@@ -237,9 +237,15 @@ JsValue FsValidate(Interp& I, sp::Cap cap, const JsValue* args, duetos::u32 argc
 
     // Symlink-TOCTOU re-check: re-confirm `canon` is STILL within `roots`
     // immediately before the fs syscall, closing the validate→execute window.
-    // GAP: FAT32 has no symlinks so string containment is sufficient here; real
-    // symlink resolution must be re-enforced by the fs layer AFTER path
-    // resolution on symlink-capable backends — revisit when ext4 write lands.
+    // String containment is COMPLETE here, not an approximation: ExecFsWrite /
+    // ExecFsRead call the FAT32 driver directly (Fat32Volume(0) +
+    // Fat32*AtPath / Fat32LookupPath), never the VFS, and FAT32 has no
+    // symlinks, hard links or reparse points, so the canonical string IS the
+    // resolved object. Canonicalize already refuses trailing '.'/' ' aliases
+    // and IsWithin compares case-sensitively (FAT case-folding can only make
+    // it deny, never escape). Invariant for future edits: if these executors
+    // are ever routed through the VFS or a symlink-capable backend (ext4),
+    // containment must be re-checked on the RESOLVED path inside the fs layer.
     char recheck[512];
     if (!sp::CanonicalizeAndContain(canon, b->roots, recheck, sizeof(recheck)))
     {

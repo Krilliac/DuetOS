@@ -190,11 +190,33 @@ int main()
         EXPECT_EQ(st.cur_x, 5);
     }
 
-    // Non-CSI escape drops the introducer and returns to ground.
+    // Escape + intermediate (charset select) swallows the final byte too.
     {
         duetos_cvt_state st = fresh();
         feed(&st, "\x1b(Bab");
-        EXPECT_EQ(st.cur_x, 3); // 'B' prints after the dropped '(' GAP
+        EXPECT_EQ(st.cur_x, 2); // '(' and 'B' consumed, only "ab" print
+    }
+
+    // OSC payloads (BEL- and ST-terminated) never advance the cursor.
+    {
+        duetos_cvt_state st = fresh();
+        feed(&st, "\x1b]0;window title\x07" "ab");
+        EXPECT_EQ(st.cur_x, 2);
+        feed(&st, "\x1b]2;another\x1b\\c");
+        EXPECT_EQ(st.cur_x, 3);
+        // Split across feeds.
+        feed(&st, "\x1b]0;spl");
+        feed(&st, "it\x07z");
+        EXPECT_EQ(st.cur_x, 4);
+        // DCS is ST-terminated only: BEL inside it does not end it.
+        feed(&st, "\x1bPq\x07xx\x1b\\y");
+        EXPECT_EQ(st.cur_x, 5);
+        // ESC inside a string followed by CSI starts a fresh sequence.
+        feed(&st, "\x1b]0;t\x1b[2Cq");
+        EXPECT_EQ(st.cur_x, 8);
+        // CAN aborts the string.
+        feed(&st, "\x1b]0;t\x18k");
+        EXPECT_EQ(st.cur_x, 9);
     }
 
     // Oversized parameter values clamp instead of overflowing.

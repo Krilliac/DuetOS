@@ -15,6 +15,8 @@
  *   internal::ComputeLfnChecksum — FAT32 SFN-checksum (spec §7.2)
  *   internal::WalkDirChain       — full cluster-chain iterator with LFN stitching
  *   internal::WalkRootIntoSnapshot — fill Volume::root_entries[] cache
+ *   internal::Fat32SlotGeneration* — per-volume directory-slot generations
+ *                                    (DirEntry::slot_pos / slot_gen)
  *
  * Plus the two public dir-shaped APIs:
  *
@@ -28,6 +30,8 @@
 #include "fs/fat32.h"
 
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_internal.h"
+#include "fs/object_generation.h"
 #include "log/klog.h"
 
 namespace duetos::fs::fat32
@@ -37,6 +41,75 @@ using namespace internal;
 
 namespace internal
 {
+
+namespace
+{
+
+// Directory-slot generations of one volume slot: `base` for every slot never
+// mutated since mount (0 = not seeded yet), `map` for the others. Read and
+// mutated only under the volume's Fat32VolumeGuard (or the mount + slot guard
+// on reset).
+struct SlotGenTable
+{
+    u64 base;
+    ObjectGenerationMap map;
+};
+
+constinit SlotGenTable g_slot_gens[kMaxVolumes] = {};
+
+SlotGenTable& SlotTableFor(const Volume& v)
+{
+    return g_slot_gens[VolumeSlotIndex(&v) % kMaxVolumes];
+}
+
+void SeedSlotTable(SlotGenTable& t)
+{
+    if (t.base == 0)
+        t.base = NextObjectGeneration();
+}
+
+} // namespace
+
+u64 Fat32SlotGeneration(const Volume& v, u64 slot_pos)
+{
+    if (slot_pos == 0)
+        return 0;
+    SlotGenTable& t = SlotTableFor(v);
+    SeedSlotTable(t);
+    return t.map.Get(slot_pos, t.base);
+}
+
+u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos)
+{
+    if (slot_pos == 0)
+        return 0;
+    SlotGenTable& t = SlotTableFor(v);
+    SeedSlotTable(t);
+    const u64 gen = NextObjectGeneration();
+    if (!t.map.Set(slot_pos, gen))
+    {
+        // Cannot record the slot: retire every identity on the volume. The
+        // new base is past every generation issued so far, so no cached
+        // identity (any slot, any mount) can match a live slot again.
+        t.base = gen;
+        t.map.Reset();
+        KLOG_WARN("fs/fat32", "slot generation table full: retired every cached file identity on the volume");
+    }
+    return gen;
+}
+
+void Fat32SlotGenerationReset(const Volume* v)
+{
+    if (v == nullptr)
+        return;
+    SlotGenTable& t = SlotTableFor(*v);
+    t.map.Clear();
+    t.base = 0;
+    // Forwards / orphans name slots of the old mount. An orphan's chain is
+    // not freed here (unmount with an unlinked file still open, or a
+    // reformat): like a crash, it is left as lost clusters for fsck.
+    internal_write::Fat32TrackResetVolume(*v);
+}
 
 // Populate `out` with "NAME.EXT\0" given an 11-byte FAT 8.3 name.
 // `name` is caller-owned; `out` must be at least 13 bytes. Trailing
@@ -299,6 +372,11 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
             pending_checksum_set = false;
             pending_checksum_consistent = true;
             VZero(pending_long, sizeof(pending_long));
+
+            // Slot identity: absolute position of this SFN record.
+            const u64 cluster_lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
+            decoded.slot_pos = Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
+            decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
 
             if (!visit(decoded, ctx))
                 return true;

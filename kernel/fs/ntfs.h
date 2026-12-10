@@ -147,6 +147,8 @@ struct MftEntry
 struct DirEntry
 {
     u64 mft_reference; // target MFT record number (low 48 bits)
+    u16 sequence;      // sequence number of the reference (high 16 bits): the
+                       // record's incarnation; 0 for the synthesized root
     bool is_directory;
     char name[128]; // UTF-16 decoded to ASCII; non-ASCII -> '?'
 };

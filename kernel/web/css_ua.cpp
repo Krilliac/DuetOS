@@ -10,8 +10,10 @@
  * render: block/inline display defaults, heading sizes + weights +
  * margins, paragraph/list/quote margins, link color + underline, bold/
  * italic emphasis, monospace pre/code, and a thin hr rule. Pixel font
- * sizes stand in for the spec's em-relative ones (em units are a GAP);
- * they track the usual 16px-base heading scale.
+ * sizes stand in for the spec's em-relative ones (a deliberate choice
+ * for this sheet: the value parser does support em/rem); they track the
+ * usual 16px-base heading scale, so a heading does not rescale with an
+ * author font-size set on its parent.
  */
 
 #include "web/css.h"

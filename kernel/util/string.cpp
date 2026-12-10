@@ -14,9 +14,9 @@
 //
 // Forward decls so the self-test below can call them; the asm
 // definitions are the link-time providers.
-extern "C" void* memset(void* dst, int c, duetos::usize n);
-extern "C" void* memcpy(void* dst, const void* src, duetos::usize n);
-extern "C" void* memmove(void* dst, const void* src, duetos::usize n);
+extern "C" void* memset(void* dst, int c, decltype(sizeof(0)) n);
+extern "C" void* memcpy(void* dst, const void* src, decltype(sizeof(0)) n);
+extern "C" void* memmove(void* dst, const void* src, decltype(sizeof(0)) n);
 
 namespace duetos::core
 {

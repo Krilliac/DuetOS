@@ -185,9 +185,32 @@ void UiTickerTask(void*)
     duetos::u64 prev_cpu_total = 0;
     duetos::u64 prev_cpu_idle = 0;
     bool cpu_seeded = false;
+    // The 1 Hz housekeeping pass below is split into 20 x 50 ms slices so
+    // the browser's page JS timers (setTimeout / setInterval) fire at a
+    // usable resolution. BrowserTick runs under the compositor lock, the
+    // same serialisation BrowserMouseInput gets from MouseReaderTask.
+    constexpr duetos::u32 kUiTickerSlices = 20;
+    constexpr duetos::u64 kUiTickerSliceTicks = 5; // 5 x 10 ms scheduler ticks
     for (;;)
     {
-        duetos::sched::SchedSleepTicks(100);
+        for (duetos::u32 slice = 0; slice < kUiTickerSlices; ++slice)
+        {
+            duetos::sched::SchedSleepTicks(kUiTickerSliceTicks);
+            duetos::drivers::video::CompositorLock();
+            const bool relaid = duetos::apps::browser::BrowserTick(duetos::time::MonotonicNs() / 1000000ULL);
+            // A timer callback changed the page (or deferred images arrived):
+            // repaint now rather than at the next 1 Hz compose (skipped while
+            // the login panel or the TTY own the framebuffer; the 1 Hz pass
+            // handles those).
+            if (relaid && !duetos::core::LoginIsActive() &&
+                duetos::drivers::video::GetDisplayMode() != duetos::drivers::video::DisplayMode::Tty)
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
+            duetos::drivers::video::CompositorUnlock();
+        }
         // Drain buffered log chunks to KERNEL.LOG once per
         // tick. Outside the compositor lock so a slow FAT32
         // append never stalls the desktop redraw.

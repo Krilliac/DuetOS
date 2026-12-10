@@ -884,12 +884,16 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 cmake ninja-build; then break; fi
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          # tests/host generates the real linux-vdso.so.1 image
+          # (tools/build/build-linux-vdso.sh: clang + ld.lld + objcopy) for
+          # test_mm_cow_pagecache_vdso; configure fails without ld.lld.
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \

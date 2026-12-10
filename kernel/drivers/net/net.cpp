@@ -378,6 +378,7 @@ struct E1000Ctx
 // during NetInit. kMaxNics (4) is an upper bound — the stack
 // also caps at kMaxInterfaces (4) so the indices line up cleanly.
 constexpr u32 kMaxE1000 = 4;
+static_assert(kMaxE1000 >= kMaxNics, "every registry NIC slot must be able to hold an e1000 context");
 E1000Ctx g_e1000s[kMaxE1000] = {};
 u32 g_e1000_count = 0;
 
@@ -996,9 +997,14 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     E1000Ctx* ctx = E1000AllocCtx();
     if (ctx == nullptr)
     {
-        // GAP: more than kMaxE1000 e1000 adapters present — additional
-        // controllers are left at probe-only state — revisit when
-        // kMaxE1000 / kMaxInterfaces are lifted.
+        // GAP: more than kMaxE1000 e1000 adapters present -- additional
+        // controllers stay in the registry as probe-only (RunVendorProbe
+        // still records them). kMaxE1000 == kMaxNics (net.h) and
+        // NetInit stops at kMaxNics NICs, so this branch is reachable
+        // only when earlier slots are held by quarantined contexts
+        // (failed teardown keeps its receipt for NetShutdown). Lifting
+        // the limit needs kMaxNics (net.h) and kMaxNetInterfaces
+        // (net/stack.h) raised together; this file alone cannot.
         KLOG_WARN_V("drivers/net/e1000", "e1000 slot limit reached; controller skipped", iface_index);
         return false;
     }

@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
 #include "log/klog.h"
 #include "sync/spinlock.h"
@@ -26,9 +27,9 @@ void CopyBytes(u8* dst, const u8* src, u32 n)
 // Normalise a HID Input report payload (after ATT/HIDP framing has
 // been stripped) into the 8-byte boot keyboard report. Accepts the
 // bare 8-byte boot report, or a 9-byte report whose leading byte is
-// a Report ID prefix (HOGP report maps commonly carry one). Any
-// other length is a non-boot report map this v0 does not decode
-// (GAP: report-descriptor parsing is out of scope).
+// a Report ID prefix (HOGP report maps commonly carry one). Other
+// lengths belong to report-protocol devices and are decoded through an
+// attached report descriptor instead (see MapDecodeLocked).
 bool NormaliseBootReport(const u8* value, u32 value_len, u8 out[8])
 {
     if (value == nullptr)
@@ -164,6 +165,32 @@ struct BtHidConnection
     u64 reports_seen;
     bool battery_valid;
     u8 battery_level;
+
+    // Report-protocol state (BtHidAttachReportMap).
+    bool map_valid;
+    bool gamepad_valid;
+    u32 handle_count;
+    u16 report_handles[kBtHidMaxReportHandles];
+    u8 report_ids[kBtHidMaxReportHandles];
+    HidReportMap map;
+    duetos::drivers::input::HidGamepadLayout gamepad;
+};
+
+// Work produced under g_hid_lock and delivered to a sink after it is
+// dropped (sinks may take other locks).
+enum class BtHidDeferredKind : u8
+{
+    None = 0,
+    Pointer,
+    Gamepad,
+};
+
+struct BtHidDeferred
+{
+    BtHidDeferredKind kind;
+    HidMouseInput mouse;
+    u32 len;
+    u8 report[kHidMaxReportBytes + 1u];
 };
 
 struct BtHidState
@@ -190,6 +217,45 @@ constinit u32 g_capture_count = 0;
 // confirmation path (pointer-aligned, set-once); writes go through
 // g_hid_lock for ordering against teardown.
 constinit BtHidAclSink g_acl_sink = nullptr;
+
+// Report-protocol sinks; written under g_hid_lock, snapshotted under it
+// by the delivery paths and invoked after release.
+constinit BtHidPointerSink g_pointer_sink = nullptr;
+constinit void* g_pointer_ctx = nullptr;
+constinit BtHidGamepadSink g_gamepad_sink = nullptr;
+constinit void* g_gamepad_ctx = nullptr;
+
+// Input authorization (BtHidSetRequireAuthorizedInput). Guarded by
+// g_hid_lock. Separate from the connection table: trust is decided at
+// pairing time, before GATT discovery registers the report handles.
+struct BtHidAuthEntry
+{
+    bool live;
+    u16 acl_handle;
+};
+constinit bool g_require_auth = false;
+constinit BtHidAuthEntry g_auth[kBtHidMaxConnections] = {};
+constinit u64 g_unauth_drops = 0u;
+
+BtHidAuthEntry* FindAuthLocked(u16 acl_handle)
+{
+    for (u32 i = 0; i < kBtHidMaxConnections; ++i)
+    {
+        if (g_auth[i].live && g_auth[i].acl_handle == acl_handle)
+            return &g_auth[i];
+    }
+    return nullptr;
+}
+
+// True if input from `acl_handle` may reach the input subsystem; counts
+// the drop otherwise. Caller holds g_hid_lock.
+bool InputAllowedLocked(u16 acl_handle)
+{
+    if (!g_require_auth || FindAuthLocked(acl_handle) != nullptr)
+        return true;
+    ++g_unauth_drops;
+    return false;
+}
 
 BtHidConnection* FindByHandleLocked(u16 acl_handle)
 {
@@ -237,11 +303,110 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     ++c.reports_seen;
 }
 
+// Decode one Input report through the attached map. Returns true if the
+// map declares this Input report (it is then consumed here, decoded or
+// deliberately dropped), false if the caller may fall back to the boot
+// path. Caller holds g_hid_lock.
+bool MapDecodeLocked(BtHidConnection& c, u8 report_id, const u8* payload, u32 len, BtHidDeferred* d)
+{
+    if (!c.map_valid || HidReportBits(c.map, HidReportType::Input, report_id) == 0u)
+        return false;
+    switch (HidInputReportKind(c.map, report_id))
+    {
+    case HidAppKind::Keyboard:
+    {
+        u8 boot[8];
+        // ErrorRollOver / short report: keep the previous key state.
+        if (HidDecodeKeyboardInput(c.map, report_id, payload, len, boot, nullptr))
+            EmitReportLocked(c, boot);
+        return true;
+    }
+    case HidAppKind::Mouse:
+    {
+        HidMouseInput m{};
+        if (HidDecodeMouseInput(c.map, report_id, payload, len, &m))
+        {
+            d->kind = BtHidDeferredKind::Pointer;
+            d->mouse = m;
+            ++c.reports_seen;
+        }
+        return true;
+    }
+    case HidAppKind::Gamepad:
+    case HidAppKind::Joystick:
+    {
+        if (!c.gamepad_valid || c.gamepad.report_id != report_id || len > kHidMaxReportBytes)
+            return true;
+        if (static_cast<u64>(len) * 8u < c.gamepad.report_size_bits)
+            return true; // short report
+        u32 n = 0u;
+        if (c.map.uses_report_ids)
+            d->report[n++] = report_id;
+        CopyBytes(d->report + n, payload, len);
+        d->len = n + len;
+        d->kind = BtHidDeferredKind::Gamepad;
+        ++c.reports_seen;
+        return true;
+    }
+    default:
+        return true; // consumer / vendor collections: not routed
+    }
+}
+
+// LE HOGP: route a Handle Value Notification / Indication on a mapped
+// handle through the report map.
+bool LeMapDispatchLocked(BtHidConnection& c, const u8* sdu, u32 sdu_len, BtHidDeferred* d)
+{
+    if (!c.map_valid || sdu == nullptr || sdu_len < 3u)
+        return false;
+    if (sdu[0] != kAttHandleValueNotification && sdu[0] != kAttHandleValueIndication)
+        return false;
+    const u16 attr = ReadLeU16(sdu + 1);
+    for (u32 i = 0; i < c.handle_count && i < kBtHidMaxReportHandles; ++i)
+    {
+        if (c.report_handles[i] == attr)
+            return MapDecodeLocked(c, c.report_ids[i], sdu + 3, sdu_len - 3u, d);
+    }
+    return false;
+}
+
+// Classic HIDP: DATA/Input carries the Report ID byte in-band when the
+// map uses IDs. Returns true if consumed (a classic link with a map
+// never falls back to boot normalisation).
+bool ClassicMapDispatchLocked(BtHidConnection& c, const u8* sdu, u32 sdu_len, BtHidDeferred* d)
+{
+    if (!c.map_valid)
+        return false;
+    if (sdu == nullptr || sdu_len < 2u || sdu[0] != kHidpHdrDataInput)
+        return true;
+    const u8* p = sdu + 1;
+    u32 n = sdu_len - 1u;
+    u8 id = 0u;
+    if (c.map.uses_report_ids)
+    {
+        id = p[0];
+        ++p;
+        --n;
+    }
+    (void)MapDecodeLocked(c, id, p, n, d);
+    return true;
+}
+
+// Deliver deferred pointer / gamepad work. Caller does NOT hold g_hid_lock.
+void FlushDeferred(u16 acl_handle, const BtHidDeferred& d, BtHidPointerSink ps, void* pctx, BtHidGamepadSink gs,
+                   void* gctx)
+{
+    if (d.kind == BtHidDeferredKind::Pointer && ps != nullptr)
+        ps(pctx, acl_handle, d.mouse);
+    else if (d.kind == BtHidDeferredKind::Gamepad && gs != nullptr)
+        gs(gctx, acl_handle, d.report, d.len);
+}
+
 // Route one fully-reassembled L2CAP PDU for a connection. Caller
 // holds g_hid_lock. Returns true if an ATT Handle Value Confirmation
 // is owed for `c.acl_handle`. The caller emits the confirmation after
 // dropping g_hid_lock so the transport submit never runs under it.
-bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
+bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len, BtHidDeferred* d)
 {
     u16 cid = 0;
     const u8* sdu = nullptr;
@@ -263,9 +428,13 @@ bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
     // the server stalls all further indications until it arrives.
     const bool needs_confirm =
         (c.kind == BtHidKind::LeHogp && sdu != nullptr && sdu_len >= 1 && sdu[0] == kAttHandleValueIndication);
+    if (!InputAllowedLocked(c.acl_handle))
+        return needs_confirm; // unauthorized link: no report reaches input
 
+    const bool mapped = (c.kind == BtHidKind::LeHogp) ? LeMapDispatchLocked(c, sdu, sdu_len, d)
+                                                      : ClassicMapDispatchLocked(c, sdu, sdu_len, d);
     u8 report[8];
-    if (BtHidExtractBootReport(c.kind, c.att_report_handle, sdu, sdu_len, report))
+    if (!mapped && BtHidExtractBootReport(c.kind, c.att_report_handle, sdu, sdu_len, report))
         EmitReportLocked(c, report);
 
     return needs_confirm;
@@ -340,7 +509,61 @@ void BtHidUnregister(u16 acl_handle)
     BtHidConnection* c = FindByHandleLocked(acl_handle);
     if (c != nullptr)
         *c = {};
+    BtHidAuthEntry* a = FindAuthLocked(acl_handle);
+    if (a != nullptr)
+        *a = {}; // a reused handle starts untrusted
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+void BtHidSetRequireAuthorizedInput(bool require)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_require_auth = require;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidAuthEntry* a = FindAuthLocked(acl_handle);
+    bool ok = true;
+    if (!authorized)
+    {
+        if (a != nullptr)
+            *a = {};
+    }
+    else if (a == nullptr)
+    {
+        ok = false;
+        for (u32 i = 0; i < kBtHidMaxConnections; ++i)
+        {
+            if (!g_auth[i].live)
+            {
+                g_auth[i].live = true;
+                g_auth[i].acl_handle = acl_handle;
+                ok = true;
+                break;
+            }
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidLinkAuthorized(u16 acl_handle)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const bool ok = FindAuthLocked(acl_handle) != nullptr;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+u64 BtHidUnauthorizedDrops()
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const u64 n = g_unauth_drops;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return n;
 }
 
 void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
@@ -406,6 +629,11 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
     bool send_confirm = false;
     u16 confirm_handle = 0;
     BtHidAclSink sink = nullptr;
+    BtHidDeferred deferred{};
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
     if (c->reasm_active && c->reasm_len >= 4)
     {
         const u32 want = u32(4) + ReadLeU16(c->reasm);
@@ -416,7 +644,7 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
         }
         else if (c->reasm_len == want)
         {
-            send_confirm = DispatchL2capLocked(*c, c->reasm, want);
+            send_confirm = DispatchL2capLocked(*c, c->reasm, want, &deferred);
             confirm_handle = c->acl_handle;
             sink = g_acl_sink;
             c->reasm_len = 0;
@@ -424,6 +652,7 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
         }
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(hdr.handle, deferred, psink, pctx, gsink, gctx);
 
     // Emit the ATT Handle Value Confirmation outside g_hid_lock — the
     // transport's bulk-OUT submit may poll/block and must never run
@@ -452,21 +681,35 @@ bool BtHidDeliverAttSdu(u16 acl_handle, const u8* sdu, u32 sdu_len, bool emit_co
     bool decoded = false;
     bool send_confirm = false;
     BtHidAclSink sink = nullptr;
+    BtHidDeferred deferred{};
 
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
     BtHidConnection* c = FindByHandleLocked(acl_handle);
     if (c != nullptr && c->kind == BtHidKind::LeHogp)
     {
         send_confirm = emit_confirm && (sdu[0] == kAttHandleValueIndication);
         sink = g_acl_sink;
+    }
+    if (c != nullptr && c->kind == BtHidKind::LeHogp && InputAllowedLocked(acl_handle))
+    {
+        const u64 before = c->reports_seen;
         u8 report[8];
-        if (BtHidExtractBootReport(BtHidKind::LeHogp, c->att_report_handle, sdu, sdu_len, report))
+        if (LeMapDispatchLocked(*c, sdu, sdu_len, &deferred))
+        {
+            decoded = c->reports_seen != before;
+        }
+        else if (BtHidExtractBootReport(BtHidKind::LeHogp, c->att_report_handle, sdu, sdu_len, report))
         {
             EmitReportLocked(*c, report);
             decoded = true;
         }
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(acl_handle, deferred, psink, pctx, gsink, gctx);
 
     if (send_confirm && sink != nullptr)
     {
@@ -484,24 +727,128 @@ bool BtHidDeliverHidpSdu(u16 acl_handle, u16 cid, const u8* sdu, u32 sdu_len)
         return false;
 
     bool decoded = false;
+    BtHidDeferred deferred{};
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
     BtHidConnection* c = FindByHandleLocked(acl_handle);
-    if (c != nullptr && c->kind == BtHidKind::Classic && (c->interrupt_cid == 0u || c->interrupt_cid == cid))
+    if (c != nullptr && c->kind == BtHidKind::Classic && (c->interrupt_cid == 0u || c->interrupt_cid == cid) &&
+        InputAllowedLocked(acl_handle))
     {
+        const u64 before = c->reports_seen;
         u8 report[8];
-        if (BtHidExtractBootReport(BtHidKind::Classic, 0u, sdu, sdu_len, report))
+        if (ClassicMapDispatchLocked(*c, sdu, sdu_len, &deferred))
+        {
+            decoded = c->reports_seen != before;
+        }
+        else if (BtHidExtractBootReport(BtHidKind::Classic, 0u, sdu, sdu_len, report))
         {
             EmitReportLocked(*c, report);
             decoded = true;
         }
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(acl_handle, deferred, psink, pctx, gsink, gctx);
     return decoded;
 }
 
 void BtHidL2capPsmDispatch(void*, u16 acl_handle, u16 local_cid, u16, const u8* sdu, u32 sdu_len)
 {
     (void)BtHidDeliverHidpSdu(acl_handle, local_cid, sdu, sdu_len);
+}
+
+bool BtHidAttachReportMap(u16 acl_handle, const u8* desc, u32 len)
+{
+    if (desc == nullptr || len == 0u || len > kHidMaxDescriptorBytes)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    c->map_valid = false;
+    c->gamepad_valid = false;
+    c->handle_count = 0u;
+    const bool ok = HidParseReportDescriptor(desc, len, &c->map);
+    if (ok)
+    {
+        c->map_valid = true;
+        c->gamepad = {};
+        c->gamepad_valid = HidBuildGamepadLayout(c->map, &c->gamepad);
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidMapReportHandle(u16 acl_handle, u16 att_handle, u8 report_id)
+{
+    if (att_handle == 0u)
+        return false;
+    bool ok = false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::LeHogp && c->map_valid)
+    {
+        for (u32 i = 0; i < c->handle_count; ++i)
+        {
+            if (c->report_handles[i] == att_handle)
+            {
+                c->report_ids[i] = report_id;
+                ok = true;
+            }
+        }
+        if (!ok && c->handle_count < kBtHidMaxReportHandles)
+        {
+            c->report_handles[c->handle_count] = att_handle;
+            c->report_ids[c->handle_count] = report_id;
+            ++c->handle_count;
+            ok = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidHasReportMap(u16 acl_handle)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidConnection* c = FindByHandleLocked(acl_handle);
+    const bool has = c != nullptr && c->map_valid;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return has;
+}
+
+bool BtHidGetGamepadLayout(u16 acl_handle, drivers::input::HidGamepadLayout* out)
+{
+    if (out == nullptr)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidConnection* c = FindByHandleLocked(acl_handle);
+    const bool has = c != nullptr && c->map_valid && c->gamepad_valid;
+    if (has)
+        *out = c->gamepad;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return has;
+}
+
+void BtHidSetPointerSink(BtHidPointerSink sink, void* ctx)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_pointer_sink = sink;
+    g_pointer_ctx = ctx;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+void BtHidSetGamepadSink(BtHidGamepadSink sink, void* ctx)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_gamepad_sink = sink;
+    g_gamepad_ctx = ctx;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
 }
 
 bool BtHidUpdateBatteryLevel(u16 acl_handle, u8 level_pct)

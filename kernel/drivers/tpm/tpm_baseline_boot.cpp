@@ -1,0 +1,214 @@
+/*
+ * DuetOS -- kernel binding of the sealed measured-boot baseline check.
+ *
+ * Runs once at boot as the `drivers/tpm.sealed-baseline` initcall
+ * (Phase::Userland: after TpmInit/TpmMeasureBoot and after the FAT32 volumes
+ * are probed) and feeds `TpmRunSealedBaselineCheck` with:
+ *   - TPMBASE.DAT on the DuetOS-owned FAT32 volume (load; create-only save),
+ *   - the live PCR bank (`TpmPcrRead` x24),
+ *   - `TpmUnseal` / `TpmSeal` / `TpmGetRandom` for the manifest key,
+ *   - the firmware TCG2 event log mapped from the ACPI TPM2 table's
+ *     LASA/LAML (bounded to kMaxEventLogBytes, unmapped afterwards).
+ * The verdict is folded into `TpmBootIntegrity()` via
+ * `TpmApplySealedBaselineOutcome`; the boot never stops on it (tripwire).
+ *
+ * Thread affinity: boot thread only (single initcall); `g_scratch` is owned
+ * by that one call. Kernel build only (host tests drive the pure logic in
+ * tpm_baseline_store.cpp with injected operations).
+ */
+
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+
+#include "acpi/acpi.h"
+#include "arch/x86_64/serial.h"
+#include "core/boot_cmdline.h"
+#include "core/init.h"
+#include "crypto/wipe.h"
+#include "drivers/tpm/tpm.h"
+#include "drivers/tpm/tpm_baseline_store.h"
+#include "drivers/tpm/tpm_crb.h"
+#include "fs/fat32.h"
+#include "log/klog.h"
+#include "mm/paging.h"
+#include "util/result.h"
+
+namespace duetos::drivers::tpm
+{
+
+namespace
+{
+
+constexpr u32 kMaxEventLogBytes = 256u * 1024u;
+
+constinit TpmBaselineScratch g_scratch{};
+
+const fs::fat32::Volume* FindDuetOsVolume()
+{
+    for (u32 i = 0; i < fs::fat32::Fat32VolumeCount(); ++i)
+    {
+        const auto* v = fs::fat32::Fat32Volume(i);
+        if (fs::fat32::Fat32VolumeIsDuetOsOwned(v))
+            return v;
+    }
+    return nullptr;
+}
+
+TpmStoreLoad LoadStore(void*, u8* buf, u32 cap, u32* out_len)
+{
+    *out_len = 0u;
+    const auto* vol = FindDuetOsVolume();
+    if (vol == nullptr)
+        return TpmStoreLoad::Absent;
+    fs::fat32::DirEntry entry{};
+    if (!fs::fat32::Fat32LookupPath(vol, kTpmBaselineStoreFile, &entry))
+        return TpmStoreLoad::Absent;
+    *out_len = entry.size_bytes;
+    if (entry.size_bytes == 0u || entry.size_bytes > cap)
+        return TpmStoreLoad::Loaded; // undecodable size -> StoreCorrupt
+    const i64 got = fs::fat32::Fat32ReadFile(vol, &entry, buf, entry.size_bytes);
+    if (got < 0 || static_cast<u64>(got) != entry.size_bytes)
+        return TpmStoreLoad::IoError;
+    return TpmStoreLoad::Loaded;
+}
+
+bool SaveStore(void*, const u8* buf, u32 len)
+{
+    const auto* vol = FindDuetOsVolume();
+    if (vol == nullptr)
+        return false;
+    fs::fat32::DirEntry entry{};
+    if (fs::fat32::Fat32LookupPath(vol, kTpmBaselineStoreFile, &entry))
+        return false; // create-only: an existing store is never overwritten
+    const i64 created = fs::fat32::Fat32CreateInRoot(vol, kTpmBaselineStoreFile, buf, len);
+    if (created < 0 || static_cast<u64>(created) != len)
+        return false;
+    return fs::fat32::Fat32Sync(vol);
+}
+
+bool ReadPcrs(void*, u8 out[kTpmMeasurePcrCount][kTpmMeasureDigestBytes])
+{
+    for (u32 i = 0; i < kTpmMeasurePcrCount; ++i)
+    {
+        if (!TpmPcrRead(i, out[i]).has_value())
+            return false;
+    }
+    return true;
+}
+
+TpmUnsealResult UnsealKey(void*, const SealedBlob& blob, u8 out_key[kTpmMeasureDigestBytes])
+{
+    u16 n = 0;
+    const auto r = TpmUnseal(blob, out_key, kTpmMeasureDigestBytes, &n);
+    if (!r.has_value())
+    {
+        crypto::VolatileZero(out_key, kTpmMeasureDigestBytes);
+        return (r.error() == ::duetos::core::ErrorCode::PermissionDenied) ? TpmUnsealResult::PolicyMismatch
+                                                                          : TpmUnsealResult::Error;
+    }
+    if (n != kTpmMeasureDigestBytes)
+    {
+        crypto::VolatileZero(out_key, kTpmMeasureDigestBytes);
+        return TpmUnsealResult::Error;
+    }
+    return TpmUnsealResult::Ok;
+}
+
+bool SealKey(void*, u32 pcr_mask, const u8 key[kTpmMeasureDigestBytes], SealedBlob* out_blob)
+{
+    return TpmSeal(pcr_mask, key, static_cast<u16>(kTpmMeasureDigestBytes), out_blob).has_value();
+}
+
+bool GetRandom(void*, u8* out, u32 len)
+{
+    return TpmGetRandom(out, len).has_value();
+}
+
+struct MappedEventLog
+{
+    const u8* bytes;
+    u32 len;
+    void* virt;
+    u64 map_len;
+};
+
+/// Map the firmware TCG2 event log published through the ACPI TPM2 table
+/// (LAML/LASA). Returns an empty mapping when there is none.
+MappedEventLog MapFirmwareEventLog()
+{
+    MappedEventLog out{};
+    u64 phys = 0;
+    u32 length = 0;
+    if (!acpi::AcpiFindTablePhys("TPM2", &phys, &length) || length < crb::kAcpiTpm2MinLength ||
+        length > crb::kAcpiTpm2MaxLength)
+        return out;
+    const void* table = acpi::AcpiMapTable(phys, length);
+    if (table == nullptr)
+        return out;
+    crb::AcpiTpm2Info info{};
+    if (!crb::ParseAcpiTpm2Table(static_cast<const u8*>(table), static_cast<usize>(length), &info).has_value() ||
+        !info.has_log_area || info.log_area_min_len == 0u || info.log_area_start_pa == 0u)
+        return out;
+    const u32 len = (info.log_area_min_len > kMaxEventLogBytes) ? kMaxEventLogBytes : info.log_area_min_len;
+    void* virt = mm::MapMmio(info.log_area_start_pa, len);
+    if (virt == nullptr)
+        return out;
+    out.bytes = static_cast<const u8*>(virt);
+    out.len = len;
+    out.virt = virt;
+    out.map_len = len;
+    return out;
+}
+
+::duetos::core::Result<void> SealedBaselineInitcall()
+{
+    if (!TpmPresent())
+        return {};
+    const char* cmdline = ::duetos::core::FindBootCmdline(0);
+    const bool provision = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "seal");
+    // Provisioned machines boot with tpm.baseline=require: a missing store is
+    // then reported as Changed instead of the indistinguishable NoStore.
+    const bool require = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "require");
+
+    const MappedEventLog log = MapFirmwareEventLog();
+    TpmBaselineBootOps ops{};
+    ops.ctx = nullptr;
+    ops.load_store = LoadStore;
+    ops.save_store = SaveStore;
+    ops.read_pcrs = ReadPcrs;
+    ops.unseal_key = UnsealKey;
+    ops.seal_key = SealKey;
+    ops.get_random = GetRandom;
+    ops.event_log = log.bytes;
+    ops.event_log_len = log.len;
+
+    TpmSealedBaselineReport report{};
+    const TpmSealedBaselineOutcome outcome = TpmRunSealedBaselineCheck(ops, provision, &g_scratch, &report, require);
+    if (log.virt != nullptr)
+        mm::UnmapMmio(log.virt, log.map_len);
+
+    arch::SerialWrite("[tpm-baseline] outcome=");
+    arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
+    arch::SerialWrite(" verify=");
+    arch::SerialWrite(TpmBaselineVerifyStatusName(report.verify_status));
+    arch::SerialWrite(" event-log=");
+    arch::SerialWrite(TcgLogStatusName(report.log_status));
+    arch::SerialWrite(report.event_log == TpmEventLogCheck::Consistent  ? " consistent"
+                      : report.event_log == TpmEventLogCheck::Divergent ? " DIVERGENT"
+                                                                        : " unavailable");
+    arch::SerialWrite(" events=");
+    arch::SerialWriteHex(report.log_events);
+    arch::SerialWrite("\n");
+    if (provision && outcome != TpmSealedBaselineOutcome::Provisioned)
+        KLOG_WARN("drivers/tpm", "tpm.baseline=seal ignored: a sealed baseline already exists or sealing failed");
+
+    TpmApplySealedBaselineOutcome(outcome);
+    return {};
+}
+
+} // namespace
+
+KERNEL_INITCALL(Userland, "drivers/tpm.sealed-baseline", SealedBaselineInitcall)
+
+} // namespace duetos::drivers::tpm
+
+#endif

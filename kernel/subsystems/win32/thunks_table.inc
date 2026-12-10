@@ -1569,7 +1569,11 @@
     {"user32.dll", "CountClipboardFormats", kOffPinReturn0}, {"user32.dll", "EnumClipboardFormats", kOffPinReturn0},
     {"user32.dll", "IsWindowEnabled", kOffPinReturn1}, {"user32.dll", "IsWindowVisible", kOffPinReturn1},
     {"user32.dll", "IsIconic", kOffPinReturn0}, {"user32.dll", "IsZoomed", kOffPinReturn0},
-    {"user32.dll", "EnableWindow", kOffPinReturn0}, // returns prior state = FALSE
+    // EnableWindow / IsWindowEnabled are real user32.dll exports now (the
+    // PE loader resolves via the DLL EAT first); these rows are only the
+    // fallback when user32.dll is not preloaded, and agree with each other:
+    // every window reads as enabled, so the "previously disabled" result is FALSE.
+    {"user32.dll", "EnableWindow", kOffPinReturn0},
     {"user32.dll", "FlashWindow", kOffPinReturn0}, {"user32.dll", "FlashWindowEx", kOffPinReturn0},
 
     // ---- WS2_32 socket events / async ----
@@ -1840,7 +1844,7 @@
     // aborts the process on real Windows too.
     {"msvcrt.dll", "?terminate@@YAXXZ", kOffTerminate},
     {"msvcrt.dll", "_purecall", kOffTerminate}, // pure-virtual dispatch -> abort
-    // GAP: _amsg_exit(rterrnum) prints a CRT diagnostic ("R6002 —
+    // GAP: no CRT error-message table. _amsg_exit(rterrnum) prints a CRT diagnostic ("R6002 —
     // floating point support not loaded" and friends) before
     // exiting. We exit without the message; the exit code still
     // marks the failure. Revisit when the CRT error-table lands.
@@ -1891,8 +1895,8 @@
     // backed by a 64-slot recursive atomic lock table + SYS_YIELD. The
     // legacy no-op kernel fallback rows were retired.
 
-    // GAP: _ismbblead reports "not a lead byte" unconditionally.
+    // _ismbblead reports "not a lead byte" unconditionally.
     // That is the CORRECT answer for every single-byte code page,
-    // which is all DuetOS exposes today (en-US / CP1252). It only
-    // becomes wrong if a DBCS locale (932/936/949/950) is added.
+    // which is all DuetOS exposes today (en-US / CP1252). Revisit only
+    // if a DBCS locale (932/936/949/950) is added; nothing is missing now.
     {"msvcrt.dll", "_ismbblead", kOffPinReturn0},

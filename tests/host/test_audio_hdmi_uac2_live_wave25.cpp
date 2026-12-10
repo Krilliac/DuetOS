@@ -39,6 +39,10 @@
 #include "drivers/usb/usb_audio.h"
 #include "subsystems/audio/audio_backend.h"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 using namespace duetos;
 using namespace duetos_host_test;
 namespace hda = duetos::drivers::audio::hda;
@@ -665,10 +669,143 @@ void TestUac2LiveIsochPacerAndHotUnplugFallback()
     EXPECT_STREQ(caps.name, "HDA Analog");
 }
 
+// ---------------------------------------------------------------------------
+// Review W3: verb transport is serialised; codec route is arbitrated.
+// ---------------------------------------------------------------------------
+
+struct ConcurrencyProbe
+{
+    std::atomic<int> inside{0};
+    std::atomic<int> max_inside{0};
+    std::atomic<u32> calls{0};
+};
+
+u32 ProbeVerbTransport(void* ctx, u32 encoded_verb, bool* out_timed_out)
+{
+    auto* p = static_cast<ConcurrencyProbe*>(ctx);
+    if (out_timed_out != nullptr)
+        *out_timed_out = false;
+    const int now = p->inside.fetch_add(1) + 1;
+    int prev = p->max_inside.load();
+    while (now > prev && !p->max_inside.compare_exchange_weak(prev, now))
+    {
+    }
+    // Hold the "CORB slot" long enough that an unserialised second issuer
+    // would certainly overlap.
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    p->calls.fetch_add(1);
+    p->inside.fetch_sub(1);
+    return encoded_verb ^ 0xA5A5A5A5u;
+}
+
+void TestHdaVerbTransportSerialised()
+{
+    hda::HdaHostTestReset();
+    ConcurrencyProbe probe{};
+    hda::HdaSetVerbTransport(&ProbeVerbTransport, &probe);
+    const drivers::audio::AudioControllerInfo ctrl{};
+    constexpr int kThreads = 4;
+    constexpr int kVerbsPerThread = 100;
+    std::atomic<int> wrong{0};
+    std::thread workers[kThreads];
+    for (int t = 0; t < kThreads; ++t)
+    {
+        workers[t] = std::thread(
+            [&, t]()
+            {
+                for (int i = 0; i < kVerbsPerThread; ++i)
+                {
+                    const u8 node = static_cast<u8>(1 + ((t * kVerbsPerThread + i) % 200));
+                    const u32 verb = (static_cast<u32>(node) << 20) | (0xF00u << 8) | 0x04u;
+                    if (hda::IssueVerbAndPoll(ctrl, 0u, node, 0xF00u, 0x04u) != (verb ^ 0xA5A5A5A5u))
+                        wrong.fetch_add(1);
+                }
+            });
+    }
+    for (auto& w : workers)
+        w.join();
+    hda::HdaSetVerbTransport(nullptr, nullptr);
+    EXPECT_EQ(probe.calls.load(), static_cast<u32>(kThreads * kVerbsPerThread));
+    EXPECT_EQ(probe.max_inside.load(), 1);
+    EXPECT_EQ(wrong.load(), 0);
+}
+
+// Lane B leftover (cycle 2): a verb's timeout is reported per call, never
+// through a shared "last verb timed out" flag that another task's verb can
+// overwrite between DispatchVerb releasing the verb lock and the caller
+// reading it. Codec 1 always times out, codec 2 always answers; a thread
+// reading codec 1's ELD must see Timeout every time while another thread
+// keeps codec 2 busy. (The TSan tree also flags the old shared flag as a
+// data race.)
+u32 SplitVerbTransport(void*, u32 encoded_verb, bool* out_timed_out)
+{
+    const u32 codec = (encoded_verb >> 28) & 0xFu;
+    *out_timed_out = codec == 1u;
+    return (codec == 1u) ? 0u : 0x80000000u;
+}
+
+void TestHdaVerbTimeoutIsPerCall()
+{
+    hda::HdaHostTestReset();
+    hda::HdaSetVerbTransport(&SplitVerbTransport, nullptr);
+    const drivers::audio::AudioControllerInfo ctrl{};
+    constexpr int kIters = 20000;
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrong{0};
+    std::thread busy(
+        [&]()
+        {
+            while (!stop.load(std::memory_order_relaxed))
+                (void)hda::IssueVerbAndPoll(ctrl, 2u, 3u, 0xF00u, 0x04u);
+        });
+    for (int i = 0; i < kIters; ++i)
+    {
+        u8 eld[256];
+        u32 len = 0;
+        const auto r = hda::CodecReadEld(ctrl, 1u, 3u, eld, static_cast<u32>(sizeof(eld)), &len);
+        if (r.has_value() || r.error() != ::duetos::core::ErrorCode::Timeout)
+            wrong.fetch_add(1);
+    }
+    stop.store(true);
+    busy.join();
+    hda::HdaSetVerbTransport(nullptr, nullptr);
+    EXPECT_EQ(wrong.load(), 0);
+}
+
+void TestHdaRouteArbitration()
+{
+    hda::HdaHostTestReset();
+    using hda::HdaRouteOwner;
+    using hda::StreamDirection;
+    EXPECT_EQ(static_cast<u8>(hda::HdaRouteOwnerOf(StreamDirection::Output)), static_cast<u8>(HdaRouteOwner::None));
+    // The PCM layer (boot tone / sink) takes the output route first...
+    EXPECT_TRUE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::PcmLayer));
+    EXPECT_TRUE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::PcmLayer)); // idempotent
+    // ...so the backend cannot re-point the DAC at its own SD.
+    EXPECT_FALSE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::AudioBackend));
+    // Directions are independent.
+    EXPECT_TRUE(hda::HdaClaimRoute(StreamDirection::Input, HdaRouteOwner::AudioBackend));
+    EXPECT_FALSE(hda::HdaClaimRoute(StreamDirection::Input, HdaRouteOwner::PcmLayer));
+    // A stale release by the non-owner is a no-op.
+    hda::HdaReleaseRoute(StreamDirection::Output, HdaRouteOwner::AudioBackend);
+    EXPECT_EQ(static_cast<u8>(hda::HdaRouteOwnerOf(StreamDirection::Output)), static_cast<u8>(HdaRouteOwner::PcmLayer));
+    EXPECT_FALSE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::None));
+    // Owner release hands the route over.
+    hda::HdaReleaseRoute(StreamDirection::Output, HdaRouteOwner::PcmLayer);
+    EXPECT_TRUE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::AudioBackend));
+    EXPECT_FALSE(hda::HdaClaimRoute(StreamDirection::Output, HdaRouteOwner::PcmLayer));
+    hda::HdaReleaseRoute(StreamDirection::Output, HdaRouteOwner::AudioBackend);
+    hda::HdaReleaseRoute(StreamDirection::Input, HdaRouteOwner::AudioBackend);
+    EXPECT_EQ(static_cast<u8>(hda::HdaRouteOwnerOf(StreamDirection::Input)), static_cast<u8>(HdaRouteOwner::None));
+}
+
 } // namespace
 
 int main()
 {
+    TestHdaVerbTransportSerialised();
+    TestHdaVerbTimeoutIsPerCall();
+    TestHdaRouteArbitration();
     TestHdaHdmiUnsolEldAndVerbSequence();
     TestPcmConvertedMixerIngress51To48kStereo();
     TestUac2LiveControlSyncAndRatePropagation();

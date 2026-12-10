@@ -37,6 +37,12 @@ namespace duetos::core
 struct Process;
 }
 
+namespace duetos::fs::file_times
+{
+struct FileTimesKey;
+struct FileTimes;
+} // namespace duetos::fs::file_times
+
 namespace duetos::fs::routing
 {
 
@@ -86,8 +92,13 @@ inline bool IsKernelPrivateRamVolPath(const char* path)
 /// Returns an opaque positive generation-tagged handle on success,
 /// or u64(-1) on miss / out-of-handles / bad input.
 /// Performs NO capability check — caller (syscall layer or self-
-/// test) is responsible for that gate.
-u64 OpenForProcess(::duetos::core::Process* proc, const char* path);
+/// test) is responsible for that gate. `granted_access` (see
+/// fs/win32_file_access.h) is stamped into the row before it is
+/// published; every later transfer on the handle is checked against it.
+/// `share_mode` (fs/win32_file_access.h, 0 = legacy: shares everything) is
+/// stamped the same way; a FAT32 handle without FILE_SHARE_DELETE makes
+/// DeleteFile / MoveFile of its file fail with a sharing violation.
+u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_access, u32 share_mode = 0);
 
 /// Read up to `len` bytes from the handle into the kernel-space
 /// buffer `dst`. Serialized with cursor operations and close for
@@ -105,6 +116,13 @@ u64 ReadForProcess(::duetos::core::Process* proc, u64 handle, void* dst, u64 len
 /// at one 4 KiB staging chunk.
 u64 ReadToUserForProcess(::duetos::core::Process* proc, u64 handle, void* user_dst, u64 len);
 
+/// Positional ReadToUserForProcess (SYS_FILE_READ_AT): reads at `position`
+/// instead of the cursor and never moves the cursor, so concurrent
+/// positional transfers on one handle need no user-side seek lock. Still
+/// serialized with the handle's other operations by the per-slot guard.
+/// A position at or past EOF reads 0 bytes; pipes fail (u64(-1)).
+u64 ReadToUserAtForProcess(::duetos::core::Process* proc, u64 handle, void* user_dst, u64 len, u64 position);
+
 /// Write up to `len` bytes from the kernel-space buffer `src` to
 /// the handle's backing store at the current cursor. Serialized
 /// with cursor operations and close for this process/slot. Advances
@@ -113,6 +131,13 @@ u64 ReadToUserForProcess(::duetos::core::Process* proc, u64 handle, void* user_d
 /// failure. Writable backends may grow past EOF. Performs
 /// NO capability check — caller (syscall layer) is responsible.
 u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
+
+/// Positional WriteForProcess (SYS_FILE_WRITE_AT): writes at `position`
+/// (which may equal, but not exceed, the current file size: no holes) and
+/// never moves the cursor; may still grow the file past its end. Pipes and a
+/// position past EOF fail (u64(-1)). NO capability check, like
+/// WriteForProcess.
+u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, u64 position);
 
 /// Resolve `path` and create a new file with `init_len` bytes of
 /// initial content (`init_bytes` may be nullptr iff init_len==0).
@@ -140,6 +165,18 @@ u64 FstatForProcess(::duetos::core::Process* proc, u64 handle, u64* out_size);
 /// _chsize/_chsize_s). Returns 0 on success, u64(-1) on failure.
 u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size);
 
+/// Resolve an open file handle to its timestamp-overlay identity
+/// (fs/file_times.h) and its effective times: the overlay row when one
+/// exists, else the backend's own write time (FAT32 dir entry), else 0
+/// for backends that store none. Serialized with close for the slot.
+/// Returns false for a bad handle, a pipe, or an unkeyable row.
+/// Performs NO capability check.
+/// `need_access` (fs/win32_file_access.h kWin32FileNeed*, or 0 for none)
+/// is checked against the row's granted-access mask: SetFileTime passes
+/// kWin32FileNeedSetTimes.
+bool FileTimesForProcess(::duetos::core::Process* proc, u64 handle, file_times::FileTimesKey* key_out,
+                         file_times::FileTimes* effective_out, u32 need_access);
+
 /// Release the handle's slot. Idempotent — closing an already-
 /// free slot is a no-op. It waits for an in-flight operation on the
 /// same process/slot, atomically detaches the row, then releases the
@@ -165,8 +202,10 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
 /// mounts; everything else returns false (ramfs is read-only,
 /// tmpfs has its own shell-only surface). `proc->root` gates mount
 /// visibility before a backend mutates storage. Returns true on
-/// success.
-bool UnlinkForProcess(::duetos::core::Process* proc, const char* path);
+/// success. On a FAT32 file held by a Win32 handle opened without
+/// FILE_SHARE_DELETE it fails and sets `*out_sharing_violation` (optional);
+/// otherwise open handles keep the unlinked file until they close.
+bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out_sharing_violation = nullptr);
 
 /// Rename a file from `src` to `dst`. Both paths must be visible
 /// from `proc->root` and live on the same fat32 volume (cross-volume
@@ -174,8 +213,11 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path);
 /// Implementation is copy-then-delete: non-atomic with respect to
 /// power loss. `dst` must
 /// not already exist (no implicit overwrite). Returns true on
-/// success.
-bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char* dst);
+/// success. FAT32: a source (or replaced destination) held by a Win32 handle
+/// without FILE_SHARE_DELETE fails with `*out_sharing_violation` set
+/// (optional); open handles on the source follow the rename.
+bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char* dst,
+                      bool* out_sharing_violation = nullptr);
 
 /// Create a directory at `path`. Routes visible DuetFS, RamVol (/run, /tmp),
 /// and FAT32 mounts. Returns true on success.

@@ -397,6 +397,15 @@ u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8
                             u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
                             const Transcript* prefix_transcript, u8* dst, u32 cap);
 
+/// As Tls13BuildClientHelloEx, optionally offering RFC 6066 `status_request`
+/// (0x0005, OCSP, empty responder list / extensions) so the server may staple
+/// an OCSP response (TLS 1.3 CertificateEntry / TLS 1.2 CertificateStatus).
+/// Tls13BuildClientHelloEx(...) == Tls13BuildClientHelloOpts(..., false, ...).
+u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname, const u8* cookie,
+                              u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
+                              const Transcript* prefix_transcript, bool offer_status_request, u8* dst, u32 cap);
+
 /// Build a TLS 1.3 ClientHello with optional `status_request` (0x0005),
 /// `early_data` (0x002A), and trailing `pre_shared_key` (0x0029, external or
 /// resumption PSK). When `out_early` / `out_early_keys` are non-null and a
@@ -602,6 +611,16 @@ u32 Tls13ClientStartWithPsk(Tls13Client* c, const u8 client_random[kClientRandom
                             u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
                             const Tls13ResumptionTicket* ticket, u32 ticket_age_ms, Tls13CertVerifyFn verify,
                             void* verify_ctx, u8* ch_msg, u32 cap);
+
+/// Same as Tls13ClientStartWithPsk, optionally offering `status_request` in
+/// the ClientHello (and again in a post-HelloRetryRequest ClientHello2).
+/// Callers that offer it MUST install a verifier with
+/// Tls13ClientSetOcspVerifier: a stapled response with no verifier fails the
+/// handshake closed.
+u32 Tls13ClientStartWithOptions(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
+                                u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
+                                const Tls13ResumptionTicket* ticket, u32 ticket_age_ms, bool offer_status_request,
+                                Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg, u32 cap);
 
 enum class Tls13Result : u8
 {

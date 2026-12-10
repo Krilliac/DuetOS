@@ -529,31 +529,64 @@ void FindDuetFs(const duetos::fs::duetfs::Device& dev, u32 node_id, const char* 
     }
 }
 
-// Root-level FAT32 name search for one mount. GAP: subdirectory
-// recursion is not done here — the FAT32 driver lists one
-// directory per call with no offset cursor, so deep recursion
-// would need a per-level 32-entry buffer. Matches the existing
-// "root only in v0" FAT limitation the GUI file manager carries;
-// revisit alongside a paged Fat32 directory walker.
-void FindFat32Mount(const duetos::fs::fat32::Volume* v, const char* mount_point, const char* needle)
+// Recursive FAT32 name search for one mount. The FAT32 driver lists one
+// directory per call (at most fat::kMaxDirEntries entries, no offset
+// cursor), so each recursion level owns one fixed listing buffer and the
+// walk is depth-bounded; a directory with more than kMaxDirEntries entries
+// is searched only through the entries the driver returns for it. The
+// shell runs one command at a time, so the static buffers are not shared.
+constexpr u32 kFindFatMaxDepth = 6;
+constexpr u32 kFindPathMax = 256;
+
+void FindFat32Dir(const duetos::fs::fat32::Volume* v, u32 cluster, char* path, u32 path_len, const char* needle,
+                  u32 depth)
 {
     namespace fat = duetos::fs::fat32;
-    static fat::DirEntry listing[fat::kMaxDirEntries];
-    const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, listing, fat::kMaxDirEntries);
+    static fat::DirEntry listing[kFindFatMaxDepth][fat::kMaxDirEntries];
+    const u32 n = fat::Fat32ListDirByCluster(v, cluster, listing[depth], fat::kMaxDirEntries);
     for (u32 i = 0; i < n; ++i)
     {
+        const fat::DirEntry& e = listing[depth][i];
         u32 nlen = 0;
-        while (listing[i].name[nlen] != '\0')
+        while (e.name[nlen] != '\0')
         {
             ++nlen;
         }
-        if (SubstringPresent(listing[i].name, nlen, needle))
+        if (nlen == 0)
+            continue;
+        const bool is_dot = (nlen == 1 && e.name[0] == '.') || (nlen == 2 && e.name[0] == '.' && e.name[1] == '.');
+        if (is_dot)
+            continue;
+        if (SubstringPresent(e.name, nlen, needle))
         {
-            ConsoleWrite(mount_point);
+            path[path_len] = '\0';
+            ConsoleWrite(path);
             ConsoleWrite("/");
-            ConsoleWriteln(listing[i].name);
+            ConsoleWriteln(e.name);
         }
+        const bool is_dir = (e.attributes & 0x10) != 0;
+        if (!is_dir || e.first_cluster < 2 || depth + 1 >= kFindFatMaxDepth)
+            continue;
+        if (path_len + 1 + nlen + 1 > kFindPathMax)
+            continue;
+        path[path_len] = '/';
+        for (u32 k = 0; k < nlen; ++k)
+            path[path_len + 1 + k] = e.name[k];
+        FindFat32Dir(v, e.first_cluster, path, path_len + 1 + nlen, needle, depth + 1);
     }
+}
+
+void FindFat32Mount(const duetos::fs::fat32::Volume* v, const char* mount_point, const char* needle)
+{
+    char path[kFindPathMax];
+    u32 len = 0;
+    while (mount_point[len] != '\0' && len + 1 < kFindPathMax)
+    {
+        path[len] = mount_point[len];
+        ++len;
+    }
+    path[len] = '\0';
+    FindFat32Dir(v, v->root_cluster, path, len, needle, 0);
 }
 
 } // namespace

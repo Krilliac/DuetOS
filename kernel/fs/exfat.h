@@ -576,6 +576,14 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index = nullptr);
 bool ExfatForgetVolume(u32 block_handle);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
+
+/// Mount epoch of registry slot `index` (page-cache / fd identity), or 0 if
+/// the slot is empty. A kernel-wide unique value drawn at every mount
+/// (fs/object_generation.h), so an identity taken under one mount never
+/// matches a later volume in the same slot. exFAT identities are
+/// path-addressed: the driver has no delete / rename, so within one mount a
+/// path names one file for good. Lock-free (relaxed atomic load).
+u64 ExfatVolumeEpoch(u32 index);
 void ExfatScanAll();
 
 #if defined(DUETOS_HOST_TEST)

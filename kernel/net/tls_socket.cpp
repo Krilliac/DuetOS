@@ -42,6 +42,9 @@ constinit sync::SpinLock g_cert_verify_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 CertVerifyFn g_cert_verify_fn = nullptr;
 void* g_cert_verify_ctx = nullptr;
+// Process-wide revocation checker (guarded by g_cert_verify_lock). nullptr ->
+// no revocation checking and no status_request offered (legacy behaviour).
+const TlsRevocationChecker* g_revocation_checker = nullptr;
 
 // Bounded hostname-keyed TLS 1.3 session resumption ticket cache.
 constexpr u32 kTicketCacheSlots = 8;
@@ -317,7 +320,31 @@ struct HandshakeVerifyCtx
 {
     bool ran;
     bool accepted;
+    // Revocation checker snapshot for this handshake (nullptr = none) and its
+    // per-handshake state block. Owned by TlsSocketHandshakeWithKeys.
+    const TlsRevocationChecker* rev;
+    void* rev_state;
+    bool chain_reported; // on_chain ran for the accepted chain
+    bool decided;        // decide ran (TLS 1.2: once, before the CKE flight)
+    bool decision_ok;    // cached verdict of that one decision (valid when decided)
+    // Socket whose `revocation` verdict is recorded when a staple aborts the
+    // handshake inside the protocol state machine.
+    TlsSocketState* sock;
 };
+
+bool RunRevocationDecision(TlsSocketState* s, HandshakeVerifyCtx* vctx);
+
+// Hand the ACCEPTED chain to the revocation checker so it can snapshot the
+// leaf + issuer before the handshake buffers are reused.
+void ReportChainToRevocation(HandshakeVerifyCtx* vctx, const ServerChain* chain)
+{
+    if (vctx->rev == nullptr || vctx->rev_state == nullptr || chain == nullptr)
+        return;
+    const u8* const* inter = chain->inter_count > 0 ? chain->inter : nullptr;
+    const u32* inter_len = chain->inter_count > 0 ? chain->inter_len : nullptr;
+    vctx->rev->on_chain(vctx->rev_state, chain->leaf, chain->leaf_len, inter, inter_len, chain->inter_count);
+    vctx->chain_reported = true;
+}
 
 // Synchronously invoked from tls.cpp::DispatchServerHandshake on the exact
 // reassembled Certificate message body whose leaf RSA key is about to be
@@ -333,6 +360,8 @@ bool VerifyCertificateBody(const u8* cert_body, u32 cert_body_len, const char* h
         return false;
     const bool ok = RunCertVerifier(&chain, hostname);
     vctx->accepted = ok;
+    if (ok)
+        ReportChainToRevocation(vctx, &chain);
     return ok;
 }
 
@@ -358,7 +387,77 @@ bool VerifyCertificateChain13(const u8* leaf_der, u32 leaf_len, const u8* const*
     }
     const bool ok = RunCertVerifier(&chain, hostname);
     vctx->accepted = ok;
+    if (ok)
+        ReportChainToRevocation(vctx, &chain);
     return ok;
+}
+
+// Stapled OCSP adapters. Both versions funnel into the checker's on_staple;
+// a staple that arrives before an accepted chain (impossible with the
+// current state machines, which verify the chain first) fails closed.
+bool StapleToRevocation(HandshakeVerifyCtx* vctx, const u8* ocsp_der, u32 ocsp_len)
+{
+    if (vctx == nullptr || vctx->rev == nullptr || vctx->rev_state == nullptr || !vctx->accepted ||
+        !vctx->chain_reported)
+        return false;
+    const bool ok = vctx->rev->on_staple(vctx->rev_state, ocsp_der, ocsp_len);
+    // A refused staple (revoked / must-staple not satisfied) aborts the
+    // handshake inside the state machine; record the checker's verdict now so
+    // the caller can show why. decide() returns from its staple branch for
+    // these cases, so this never triggers an online fetch.
+    if (!ok && vctx->sock != nullptr)
+        (void)RunRevocationDecision(vctx->sock, vctx);
+    return ok;
+}
+
+bool StapleVerify13(const u8* ocsp_der, u32 ocsp_len, const u8*, u32, const u8* const*, const u32*, u32, void* ctx)
+{
+    return StapleToRevocation(static_cast<HandshakeVerifyCtx*>(ctx), ocsp_der, ocsp_len);
+}
+
+bool StapleVerify12(const u8* ocsp_der, u32 ocsp_len, void* ctx)
+{
+    return StapleToRevocation(static_cast<HandshakeVerifyCtx*>(ctx), ocsp_der, ocsp_len);
+}
+
+// Run the checker's final decision (once) and record it on `s`. Returns
+// false when the handshake must be aborted.
+bool RunRevocationDecision(TlsSocketState* s, HandshakeVerifyCtx* vctx)
+{
+    if (vctx->rev == nullptr || vctx->rev_state == nullptr)
+        return true; // no checker installed: NotChecked
+    // The decision runs once; later calls (the TLS 1.3 / 1.2 paths both ask)
+    // must return the SAME verdict, including a checker that hard-failed with
+    // state Unavailable, not re-derive one from the recorded state.
+    if (vctx->decided)
+        return vctx->decision_ok;
+    vctx->decided = true;
+    vctx->decision_ok = false;
+    if (!vctx->chain_reported)
+    {
+        // decide() is only reached after the verifier accepted the chain,
+        // which always reports it; anything else is an internal
+        // inconsistency, so fail closed.
+        s->revocation = TlsRevocationInfo{TlsRevocationState::Unavailable, TlsRevocationSource::None, false,
+                                          "revocation state lost (chain not reported)"};
+        return false;
+    }
+    TlsRevocationInfo info{TlsRevocationState::Unavailable, TlsRevocationSource::None, false, nullptr};
+    const bool ok = vctx->rev->decide(vctx->rev_state, &info);
+    s->revocation = info;
+    vctx->decision_ok = ok;
+    if (!ok)
+    {
+        KLOG_WARN_S("net/tls-sock", "handshake: revocation check failed", "reason",
+                    info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
+        return false;
+    }
+    if (info.state != TlsRevocationState::Good)
+    {
+        KLOG_WARN_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
+                    info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
+    }
+    return true;
 }
 
 // Read exactly one complete TLS record off the transport into `rec`.
@@ -442,6 +541,36 @@ void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx)
     g_cert_verify_ctx = ctx;
 }
 
+bool TlsSocketSetRevocationChecker(const TlsRevocationChecker* checker)
+{
+    if (checker != nullptr && (checker->state_bytes == 0 || checker->begin == nullptr || checker->on_chain == nullptr ||
+                               checker->on_staple == nullptr || checker->decide == nullptr || checker->end == nullptr))
+        return false;
+    sync::SpinLockGuard guard(g_cert_verify_lock);
+    g_revocation_checker = checker;
+    return true;
+}
+
+const char* TlsRevocationStateName(TlsRevocationState st)
+{
+    switch (st)
+    {
+    case TlsRevocationState::NotChecked:
+        return "not checked";
+    case TlsRevocationState::Good:
+        return "good";
+    case TlsRevocationState::Revoked:
+        return "revoked";
+    case TlsRevocationState::Unknown:
+        return "unknown";
+    case TlsRevocationState::Unavailable:
+        return "unavailable";
+    case TlsRevocationState::MustStapleViolation:
+        return "must-staple violation";
+    }
+    return "?";
+}
+
 void TlsSocketClose(TlsSocketState* s)
 {
     if (s == nullptr)
@@ -488,6 +617,7 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
 
     s->transport = transport;
     s->version = 0;
+    s->revocation = TlsRevocationInfo{TlsRevocationState::NotChecked, TlsRevocationSource::None, false, nullptr};
     Tls13SessionWipe(&s->t13);
     s->hostname[0] = '\0';
     if (hostname != nullptr)
@@ -525,6 +655,8 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
             {
                 conn->cert_verify_cb = nullptr;
                 conn->cert_verify_ctx = nullptr;
+                conn->ocsp_staple_cb = nullptr;
+                conn->ocsp_staple_ctx = nullptr;
             }
             Tls13ClientWipe(&p->c13);
             mm::KFree(p);
@@ -537,7 +669,52 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     // 1. ClientHello offering TLS 1.3 + TLS 1.2 (SNI = hostname) plus an
     //    optional cached resumption PSK when `hostname` matches a stored ticket.
     //    The same handshake message seeds BOTH state machines' transcripts.
-    HandshakeVerifyCtx verify_ctx{false, false};
+    HandshakeVerifyCtx verify_ctx{false, false, nullptr, nullptr, false, false, false, s};
+
+    // Revocation checker snapshot + its per-handshake state (heap; the
+    // default checker keeps ~33 KiB of leaf/issuer DER). When a checker is
+    // installed and its state cannot be allocated, the handshake FAILS: the
+    // checker's own soft-/hard-fail policy (must-staple, hard-fail hosts) can
+    // only be applied with its state, so silently degrading to "no checker"
+    // would let memory pressure switch revocation off for a connection that
+    // policy says must be checked.
+    {
+        sync::SpinLockGuard guard(g_cert_verify_lock);
+        verify_ctx.rev = g_revocation_checker;
+    }
+    if (verify_ctx.rev != nullptr)
+    {
+        verify_ctx.rev_state = mm::KMalloc(verify_ctx.rev->state_bytes);
+        if (verify_ctx.rev_state == nullptr)
+        {
+            KLOG_WARN("net/tls-sock", "handshake: revocation state alloc failed; aborting handshake");
+            s->revocation = TlsRevocationInfo{TlsRevocationState::Unavailable, TlsRevocationSource::None, false,
+                                              "revocation state alloc failed"};
+            return HandshakeFail(s, "revocation state alloc failed");
+        }
+        else
+        {
+            u8* const z = static_cast<u8*>(verify_ctx.rev_state);
+            for (u32 i = 0; i < verify_ctx.rev->state_bytes; ++i)
+                z[i] = 0;
+            verify_ctx.rev->begin(verify_ctx.rev_state, s->hostname);
+        }
+    }
+    struct RevocationGuard
+    {
+        HandshakeVerifyCtx* v;
+        ~RevocationGuard()
+        {
+            if (v->rev != nullptr && v->rev_state != nullptr)
+            {
+                v->rev->end(v->rev_state);
+                mm::KFree(v->rev_state);
+            }
+            v->rev_state = nullptr;
+            v->rev = nullptr;
+        }
+    } revocation_guard{&verify_ctx};
+    const bool offer_status_request = verify_ctx.rev != nullptr;
     Tls13ResumptionTicket cached_ticket{};
     crypto::ScopeWipe wipe_cached_ticket{&cached_ticket, sizeof(cached_ticket)};
     u32 cached_age_ms = 0;
@@ -556,9 +733,9 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     } ticket_reject_guard{s->hostname, &evict_offered_ticket};
 
     const u32 ch_msg_len =
-        Tls13ClientStartWithPsk(c13, client_random, session_id, kTls13MaxSessionIdBytes, x25519_private, s->hostname,
-                                offered_psk ? &cached_ticket : nullptr, cached_age_ms, VerifyCertificateChain13,
-                                &verify_ctx, in, kRecordBufBytes);
+        Tls13ClientStartWithOptions(c13, client_random, session_id, kTls13MaxSessionIdBytes, x25519_private,
+                                    s->hostname, offered_psk ? &cached_ticket : nullptr, cached_age_ms,
+                                    offer_status_request, VerifyCertificateChain13, &verify_ctx, in, kRecordBufBytes);
     crypto::VolatileZero(&cached_ticket, sizeof(cached_ticket));
     if (ch_msg_len == 0)
     {
@@ -575,6 +752,16 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     ConnectionSetEcdheKey(&s->conn, x25519_private);
     s->conn.cert_verify_cb = VerifyCertificateBody;
     s->conn.cert_verify_ctx = &verify_ctx;
+    if (offer_status_request)
+    {
+        // The SAME ClientHello offered status_request to both protocol
+        // versions: TLS 1.3 staples in the CertificateEntry, TLS 1.2 in a
+        // CertificateStatus message. Both feed the checker's on_staple.
+        Tls13ClientSetOcspVerifier(c13, StapleVerify13, &verify_ctx, false);
+        s->conn.status_request_offered = true;
+        s->conn.ocsp_staple_cb = StapleVerify12;
+        s->conn.ocsp_staple_ctx = &verify_ctx;
+    }
     if (transport.write(transport.ctx, out, ch_len) != static_cast<i64>(ch_len))
     {
         KLOG_WARN("net/tls-sock", "handshake: ClientHello write failed");
@@ -726,6 +913,13 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
                                   "handshake: refusing to send Finished without accepted cert verification");
                         return HandshakeFail(s, "certificate not verified");
                     }
+                    // Revocation gate: never send Finished for a revoked
+                    // (or must-staple-violating) leaf. PSK resumption carries
+                    // no certificate and stays NotChecked.
+                    if (!RunRevocationDecision(s, &verify_ctx))
+                        return HandshakeFail(s, s->revocation.reason != nullptr
+                                                    ? s->revocation.reason
+                                                    : "certificate revocation check failed");
                 }
                 if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
                 {
@@ -825,6 +1019,10 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
                 KLOG_WARN("net/tls-sock", "handshake: refusing to send CKE without accepted cert verification");
                 return HandshakeFail(s, "refusing to send CKE without accepted cert verification");
             }
+            // Revocation gate (once, before the ClientKeyExchange flight).
+            if (!RunRevocationDecision(s, &verify_ctx))
+                return HandshakeFail(s, s->revocation.reason != nullptr ? s->revocation.reason
+                                                                        : "certificate revocation check failed");
             if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
             {
                 KLOG_WARN("net/tls-sock", "handshake: client flight write failed");

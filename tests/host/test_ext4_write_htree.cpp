@@ -17,6 +17,7 @@
 #include "fs/ext4_rust/include/ext4_rust.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
+#include "page_cache_identity_probe.h"
 #include "sched/sched.h"
 
 #include <cstdint>
@@ -1341,6 +1342,57 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
 
 } // namespace duetos::drivers::storage
 
+// Fix A3: an inode freed (by another OS: the driver has no unlink) and
+// reallocated by Ext4CreateFile gets a new i_generation, and the page-cache
+// identity carries it, so a mapping of the old file never aliases the new.
+void TestReusedInodeGenerationDoesNotAlias()
+{
+    ResetHostEnv();
+    Ext4ImageSpec spec{};
+    spec.total_blocks = 48u;
+    spec.inodes_per_group = 32u;
+    u32 imap_blk = 0u;
+    const u32 h = CreateExt4Disk(spec, nullptr, nullptr, nullptr, &imap_blk);
+    HostDisk& d = g_disks[h];
+    auto probed = Ext4Probe(h);
+    EXPECT_TRUE(probed.has_value());
+    Volume* v = Ext4VolumeByIndexMutable(probed.value());
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+
+    u32 old_ino = 0u;
+    EXPECT_TRUE(Ext4CreateFile(*v, 2u, "one.txt", 0x01A4u, &old_ino).has_value());
+    InodeInfo old_info{};
+    EXPECT_TRUE(Ext4ReadInode(*v, old_ino, &old_info).has_value());
+
+    // Free the inode on disk the way another OS's unlink leaves it: bitmap
+    // bit clear, the old inode record (and its generation) still in place.
+    u8* imap = &d.bytes[static_cast<std::size_t>(imap_blk) * spec.block_size];
+    const u32 bit = old_ino - 1u;
+    imap[bit >> 3u] = static_cast<u8>(imap[bit >> 3u] & static_cast<u8>(~(1u << (bit & 7u))));
+
+    u32 new_ino = 0u;
+    EXPECT_TRUE(Ext4CreateFile(*v, 2u, "two.txt", 0x01A4u, &new_ino).has_value());
+    EXPECT_EQ(new_ino, old_ino); // the inode number was reused
+    InodeInfo new_info{};
+    EXPECT_TRUE(Ext4ReadInode(*v, new_ino, &new_info).has_value());
+
+    const u64 old_gen = a3probe::InodeGenerationOf(old_info);
+    const u64 new_gen = a3probe::InodeGenerationOf(new_info);
+    EXPECT_TRUE(new_gen != 0u);
+    EXPECT_TRUE(new_gen != old_gen);
+    EXPECT_FALSE(a3probe::IdEq(a3probe::Ext4Id(h, old_ino, old_gen), a3probe::Ext4Id(h, new_ino, new_gen)));
+    // Rewriting the inode (a write extends the file) keeps the generation.
+    u8 payload[64];
+    std::memset(payload, 0x42, sizeof(payload));
+    u64 wr = 0u;
+    EXPECT_TRUE(Ext4WriteFile(*v, new_ino, 0u, payload, sizeof(payload), &wr).has_value());
+    InodeInfo after_write{};
+    EXPECT_TRUE(Ext4ReadInode(*v, new_ino, &after_write).has_value());
+    EXPECT_EQ(a3probe::InodeGenerationOf(after_write), new_gen);
+}
+
 int main()
 {
     const u8 stack_top_anchor = 0u;
@@ -1352,6 +1404,7 @@ int main()
     TestWriteCreateMkdirTruncateOnGeometry(1024u);
     TestWriteCreateMkdirTruncateOnGeometry(4096u);
     TestIoErrorRollbackZeroLeak();
+    TestReusedInodeGenerationDoesNotAlias();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ext4_write_htree");

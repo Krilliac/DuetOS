@@ -108,6 +108,11 @@ u64 HardIrqNestDepth();
 u64 HardIrqNestDepthRaw();
 void HardIrqNestDepthSet(u64 v);
 
+/// Live NMI / #DF / #MC (IST-stack) frames on this CPU. Nonzero means the
+/// current code may have interrupted any context, including IF=0 code that
+/// holds no classified lock: never enable interrupts or sleep.
+u64 NmiIstNestDepth();
+
 /// Per-vector IRQ handler signature. The LAPIC EOI is sent by the IRQ
 /// dispatcher (not by individual handlers), so handlers should NOT EOI
 /// themselves — doing so twice loses an interrupt.

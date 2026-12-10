@@ -14,10 +14,15 @@
  * was passed, so 1-arg and 3-arg shapes share the slot table
  * without an ABI fork.
  *
- * Cross-process delivery is GAP: SYS_QUEUE_USER_APC requires the
- * target task's owning Process to match the caller. NtQueueApcThread
- * with a foreign thread handle returns -1 from ring 0 and the
- * caller is expected to fall through to its synchronous path.
+ * Cross-process delivery: a target that does not resolve inside the
+ * caller's process is accepted only from a kCapDebug holder (the gate
+ * NtOpenThread already applies to producing a foreign thread handle),
+ * either as a foreign thread handle (kWin32ForeignThreadBase + idx) or
+ * a raw live TID. The tuple is appended to the TARGET process's queue
+ * under that process's APC lock while a counted Process reference is
+ * held, and `pfn` is validated against the target's address-space
+ * mode (PE32 vs PE32+): like Win32, the routine address is
+ * interpreted in the target process.
  */
 
 #include "subsystems/win32/apc_syscall.h"
@@ -125,6 +130,49 @@ bool ResolveSameProcessTargetTid(core::Process* caller, u64 raw_target, u64 self
     return true;
 }
 
+u32 CompactApcSlotsLocked(core::Process* proc);
+
+// Resolve a target that is NOT in the caller's process: a foreign thread
+// handle the caller opened with NtOpenThread, or a raw live TID. Requires
+// kCapDebug (checked by the caller). Returns false for a stale handle or a
+// dead / kernel-only task.
+bool ResolveForeignTargetTid(core::Process* caller, u64 raw_target, u64* out_tid)
+{
+    using ::duetos::core::Process;
+    u64 tid = raw_target;
+    if (raw_target >= Process::kWin32ForeignThreadBase &&
+        raw_target < Process::kWin32ForeignThreadBase + Process::kWin32ForeignThreadCap)
+    {
+        const u64 slot =
+            util::MaskedIndex(raw_target - Process::kWin32ForeignThreadBase, Process::kWin32ForeignThreadCap);
+        sync::SpinLockGuard guard(caller->win32_thread_lock);
+        const auto& h = caller->win32_foreign_threads[slot];
+        tid = h.in_use ? h.tid : 0;
+    }
+    if (tid == 0 || tid == ~u64(0) || TidIsSelfSentinel(tid))
+        return false;
+    if (!sched::SchedThreadExistsByTid(tid))
+        return false;
+    *out_tid = tid;
+    return true;
+}
+
+// Append one APC tuple at the tail of `proc`'s queue. Returns false when
+// the 16-slot queue is full.
+bool AppendApcLocked(core::Process* proc, u64 target_tid, u64 pfn, u64 data, u64 arg1, u64 arg2)
+{
+    const u32 tail = CompactApcSlotsLocked(proc);
+    if (tail >= core::Process::kApcSlotCap)
+        return false;
+    proc->apc_slots[tail].target_tid = target_tid;
+    proc->apc_slots[tail].pfn = pfn;
+    proc->apc_slots[tail].data = data;
+    proc->apc_slots[tail].arg1 = arg1;
+    proc->apc_slots[tail].arg2 = arg2;
+    proc->apc_slots[tail].in_use = 1;
+    return true;
+}
+
 // Pack all live APC slots to the front `[0 .. live_count - 1]` preserving their
 // exact enqueue order, and zero vacated tail slots. Guarantees strict FIFO
 // ordering across interleaved multi-thread enqueues and drains without needing
@@ -191,8 +239,33 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     u64 target_tid = 0;
     if (!ResolveSameProcessTargetTid(caller, raw_target, self_tid, &target_tid))
     {
-        // Closed/dead handle, foreign-process TID, or kernel-only task — refuse.
-        frame->rax = kBadResult;
+        // Not a live thread of this process: cross-process delivery needs
+        // kCapDebug, exactly like opening the foreign thread handle did.
+        if (!core::ProcessHasCap(caller, core::kCapDebug))
+        {
+            ::duetos::core::RecordSandboxDenial(core::kCapDebug);
+            frame->rax = kBadResult;
+            return;
+        }
+        if (!ResolveForeignTargetTid(caller, raw_target, &target_tid))
+        {
+            frame->rax = kBadResult;
+            return;
+        }
+        Process* target = sched::SchedFindProcessByTidRetained(target_tid);
+        if (target == nullptr)
+        {
+            frame->rax = kBadResult;
+            return;
+        }
+        bool queued = false;
+        if (mm::IsUserAddressRangeForMode(pfn, 1, target->user_is_pe32))
+        {
+            ::duetos::sync::SpinLockGuard guard(ApcLockFor(target));
+            queued = AppendApcLocked(target, target_tid, pfn, data, arg1, arg2);
+        }
+        core::ProcessRelease(target);
+        frame->rax = queued ? 0 : kBadResult;
         return;
     }
 
@@ -201,15 +274,8 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     // multi-thread enqueues and drains.
     {
         ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
-        const u32 tail = CompactApcSlotsLocked(caller);
-        if (tail < Process::kApcSlotCap)
+        if (AppendApcLocked(caller, target_tid, pfn, data, arg1, arg2))
         {
-            caller->apc_slots[tail].target_tid = target_tid;
-            caller->apc_slots[tail].pfn = pfn;
-            caller->apc_slots[tail].data = data;
-            caller->apc_slots[tail].arg1 = arg1;
-            caller->apc_slots[tail].arg2 = arg2;
-            caller->apc_slots[tail].in_use = 1;
             frame->rax = 0;
             return;
         }

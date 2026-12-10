@@ -143,9 +143,15 @@ uint32_t DecodeAndApplyMmio(
 
     // Read-modify-write ALU forms (OP r/m32, r32): release codegen
     // folds the IOAPIC mask-all (`+=`) and unmask (`&= ~`, `|=`)
-    // sequences into these. EFLAGS are intentionally NOT updated —
-    // GAP: every MMIO consumer here branches on a separate CMP, never
-    // on the result of an MMIO RMW. Revisit if that ceases to hold.
+    // sequences into these. EFLAGS are NOT updated.
+    // GAP: correct today only because every MMIO consumer branches on a
+    // separate CMP, never on the flags of an MMIO RMW. Writing the
+    // architectural result flags (OF/SF/ZF/AF/PF/CF; ADD sets CF/OF/AF
+    // from the sum, OR/AND/XOR clear CF/OF) needs an RFLAGS accessor in
+    // the DecodeAndApplyMmio signature (mmio_emulator.h) and its WHP
+    // adapter binding WHvX64RegisterRflags (mmio_emulator.cpp); the
+    // getReg/setReg callbacks are GPR-indexed (SetGpr masks idx & 15,
+    // so no spare index can carry RFLAGS).
     case 0x01: // ADD
     case 0x09: // OR
     case 0x21: // AND

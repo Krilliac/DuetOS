@@ -76,21 +76,15 @@ static inline unsigned duet32_tid(void)
  * rdi = type (0 mutex / 1 event / 2 semaphore), rsi = name, rdx =
  * name cap, r10 = type-specific init word, r8 = open_only.
  *
- * i386 ABI LIMIT: the kernel reads `init` as a u64, and the
- * semaphore encoding packs initial in the low half and maximum in the
- * HIGH half. arg4 arrives from esi zero-extended, so the high half is
- * unconditionally zero from a 32-bit caller — a named semaphore
- * created through 185 would come back with max_count == 0 and reject
- * every release. Named semaphores therefore take the unnamed
- * SYS_SEM_CREATE (51) path and are registered in the process-local
- * table below instead.
- *
- * GAP: named semaphores are process-local on i386 - two processes
- * opening the same semaphore name get two distinct objects. Mutexes
- * and events (whose init word fits in 32 bits) do reach the kernel
- * namespace and are shared correctly. Revisit if the kernel grows a
- * 6-argument named-create that splits initial/maximum across two
- * slots.
+ * i386 ABI NOTE: type 2 packs the semaphore's initial count in the
+ * low half of r10 and its maximum in the HIGH half, which a 32-bit
+ * caller cannot set (esi -> r10 is zero-extended). Named semaphores
+ * therefore use type 3, the split-count form: r10 = initial, r9 (ebp,
+ * duet_syscall6's sixth slot) = maximum. They live in the same
+ * kernel namespace as every other named object, so two processes
+ * opening one name share one semaphore, exactly like mutexes and
+ * events. The process-local table below is only a by-name cache of
+ * handles this process already holds.
  * ------------------------------------------------------------------ */
 
 #define DUET32_NAME_LEN 32
@@ -285,16 +279,38 @@ __declspec(dllexport) BOOL __stdcall ResetEvent(HANDLE h)
  * Semaphores — SYS_SEM_CREATE 51 / RELEASE 52 / WAIT 53
  * ------------------------------------------------------------------ */
 
+/* Split-count named-semaphore create / open (SYS_NAMED_KOBJ_OPEN_OR_
+ * CREATE type 3; see the ABI note above). Open-only lookups use type 2
+ * because the counts are ignored when nothing is created. */
+static int duet32_named_sem(const char* name, unsigned initial, unsigned maximum, int open_only)
+{
+    if (open_only)
+        return duet32_named_kobj(DUET32_KIND_SEM, name, 0u, 1);
+    return duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, 3u /* split-count semaphore */,
+                         (unsigned)(unsigned long)name, DUET32_NAME_LEN, initial, 0u, maximum);
+}
+
 __declspec(dllexport) HANDLE __stdcall CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
 {
     (void)sec;
-    /* Named semaphores stay process-local — see the ABI note at the
-     * top of the named-object section. */
+    if (initial < 0 || maximum <= 0 || initial > maximum)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
     if (name != (const char*)0 && name[0] != 0)
     {
-        HANDLE local = duet32_name_lookup(DUET32_KIND_SEM, name);
-        if (local != (HANDLE)0)
-            return local;
+        const int rv = duet32_named_sem(name, (unsigned)initial, (unsigned)maximum, 0);
+        if (rv != -1)
+        {
+            HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
+            if (duet32_name_lookup(DUET32_KIND_SEM, name) == (HANDLE)0)
+                duet32_name_register(DUET32_KIND_SEM, name, h);
+            return h;
+        }
+        /* Kernel namespace full or name refused (e.g. a Global-prefixed name without
+         * the capability): fall through to an unnamed object so the
+         * caller still gets a working semaphore, as for mutexes. */
     }
     const int rv = duet_syscall2(51 /* SYS_SEM_CREATE */, (unsigned)initial, (unsigned)maximum);
     if (rv < 0)
@@ -331,7 +347,14 @@ __declspec(dllexport) HANDLE __stdcall OpenSemaphoreW(DWORD dwDesiredAccess, BOO
     duet32_name_w_to_a(name, a_name);
     if (a_name[0] == 0)
         return (HANDLE)0;
-    return duet32_name_lookup(DUET32_KIND_SEM, a_name);
+    HANDLE local = duet32_name_lookup(DUET32_KIND_SEM, a_name);
+    if (local != (HANDLE)0)
+        return local;
+    const int rv = duet32_named_sem(a_name, 0u, 0u, 1 /* open_only */);
+    if (rv == -1)
+        return (HANDLE)0;
+    duet32_name_register(DUET32_KIND_SEM, a_name, (HANDLE)(unsigned long)(unsigned)rv);
+    return (HANDLE)(unsigned long)(unsigned)rv;
 }
 
 /* ReleaseSemaphore — SYS_SEM_RELEASE returns the PREVIOUS count on

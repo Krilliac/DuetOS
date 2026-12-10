@@ -6,6 +6,10 @@
 #include "net/wireless/mlme.h"
 #include "net/wireless/wifi_diag.h"
 #include "time/tick.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "sched/sched.h"
+#include "sync/adaptive_mutex.h"
+#endif
 
 namespace duetos::net::wireless
 {
@@ -16,6 +20,28 @@ namespace
 constinit WirelessDevice g_devices[kWdevMaxDevices] = {};
 constinit u32 g_count = 0;
 constinit u32 g_next_id = 1;
+
+#if !defined(DUETOS_HOST_TEST)
+// Recursive MLME lock: `g_mlme_owner` is the holder's task id (atomic so a
+// non-holder can test "do I hold it?" without a data race), `g_mlme_depth`
+// is touched only by the holder. The sentinel can never equal a task id
+// (ids are assigned from 0 upward; ~0 is the pre-scheduler id).
+constexpr u64 kMlmeNoOwner = ~0ULL - 1ULL;
+constinit sync::AdaptiveMutex g_mlme_mutex{};
+constinit u64 g_mlme_owner = kMlmeNoOwner;
+constinit u32 g_mlme_depth = 0;
+
+bool MlmeLockHeldByMe(u64 me)
+{
+    return __atomic_load_n(&g_mlme_owner, __ATOMIC_ACQUIRE) == me;
+}
+
+void MlmeLockTakeOwnership(u64 me)
+{
+    __atomic_store_n(&g_mlme_owner, me, __ATOMIC_RELEASE);
+    g_mlme_depth = 1;
+}
+#endif
 
 void CopyBytes(u8* dst, const u8* src, u32 n)
 {
@@ -115,12 +141,59 @@ void WirelessSetState(WirelessDevice* wdev, WirelessOpState s)
     diag::RecordOk(diag::Layer::Wdev, "state-change", static_cast<u64>(prev), static_cast<u64>(s), wdev->wdev_id);
 }
 
+void WirelessMlmeLock()
+{
+#if !defined(DUETOS_HOST_TEST)
+    const u64 me = sched::CurrentTaskId();
+    if (MlmeLockHeldByMe(me))
+    {
+        ++g_mlme_depth;
+        return;
+    }
+    sync::AdaptiveMutexLock(g_mlme_mutex);
+    MlmeLockTakeOwnership(me);
+#endif
+}
+
+void WirelessMlmeUnlock()
+{
+#if !defined(DUETOS_HOST_TEST)
+    const u64 me = sched::CurrentTaskId();
+    if (!MlmeLockHeldByMe(me) || g_mlme_depth == 0)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "MLME unlock by non-owner ignored");
+        return;
+    }
+    if (--g_mlme_depth != 0)
+        return;
+    __atomic_store_n(&g_mlme_owner, kMlmeNoOwner, __ATOMIC_RELEASE);
+    sync::AdaptiveMutexUnlock(g_mlme_mutex);
+#endif
+}
+
+bool WirelessMlmeTryLock()
+{
+#if !defined(DUETOS_HOST_TEST)
+    const u64 me = sched::CurrentTaskId();
+    if (MlmeLockHeldByMe(me))
+    {
+        ++g_mlme_depth;
+        return true;
+    }
+    if (!sync::AdaptiveMutexTryLock(g_mlme_mutex))
+        return false;
+    MlmeLockTakeOwnership(me);
+#endif
+    return true;
+}
+
 void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
 {
     if (wdev == nullptr)
         return;
     const bool keep_fw_fail = preserve_failure_diag && (wdev->fw.state == FourWayState::Failed);
     const u32 saved_mic_failures = wdev->fw.mic_failures;
+    const u32 saved_ie_mismatches = wdev->fw.ie_mismatches;
     SaeWipe(wdev->sae);
     wdev->sae_active = false;
     duetos::crypto::VolatileZero(wdev->sae_pmkid, sizeof(wdev->sae_pmkid));
@@ -130,10 +203,30 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
     {
         wdev->fw.state = FourWayState::Failed;
         wdev->fw.mic_failures = saved_mic_failures;
+        wdev->fw.ie_mismatches = saved_ie_mismatches;
     }
     wdev->active_akm = EapolAkmSuite::None;
     duetos::crypto::VolatileZero(wdev->active_rsn_ie, sizeof(wdev->active_rsn_ie));
     wdev->active_rsn_ie_len = 0;
+    duetos::crypto::VolatileZero(wdev->bss_rsn_ie, sizeof(wdev->bss_rsn_ie));
+    wdev->bss_rsn_ie_len = 0;
+    duetos::crypto::VolatileZero(wdev->bss_rsnxe, sizeof(wdev->bss_rsnxe));
+    wdev->bss_rsnxe_len = 0;
+    wdev->peer_mfpc = false;
+    wdev->pmf_active = false;
+    // Timers belong to the security association / attempt being wiped.
+    wdev->sa_query_active = false;
+    wdev->sa_query_start_ms = 0;
+    wdev->sa_query_retry_ms = 0;
+    for (u32 i = 0; i < kWdevSaQueryMaxTransIds; ++i)
+        wdev->sa_query_trans_ids[i] = 0;
+    wdev->sa_query_trans_count = 0;
+    wdev->sae_t0_armed = false;
+    wdev->sae_t0_deadline_ms = 0;
+    wdev->sae_sync = 0;
+    wdev->assoc_comeback_pending = false;
+    wdev->assoc_comeback_deadline_ms = 0;
+    wdev->assoc_comeback_count = 0;
 }
 
 ::duetos::core::Result<void> WirelessDeliverBeacon(WirelessDevice* wdev, const WirelessFrameRx& f)
@@ -182,6 +275,7 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
 {
     if (wdev == nullptr || f.frame == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    WirelessMlmeLockGuard mlme_guard;
     diag::RecordOk(diag::Layer::Mlme, "mgmt-rx", f.frame_len, f.channel, wdev->wdev_id);
     return MlmeHandleMgmtFrame(wdev, f);
 }
@@ -190,14 +284,20 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
 {
     if (wdev == nullptr || f.frame == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    WirelessMlmeLockGuard mlme_guard;
     diag::RecordOk(diag::Layer::Eapol, "eapol-rx", f.frame_len, f.channel, wdev->wdev_id);
     const FourWayState state_before = wdev->fw.state;
+    const u32 ie_mismatches_before = wdev->fw.ie_mismatches;
     auto pr = FourWayProcessIncoming(wdev->fw, f.frame, f.frame_len);
     if (!pr.has_value())
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/wdev", "EAPOL incoming process failed",
                      static_cast<u64>(pr.error()));
         diag::RecordErr(diag::Layer::Eapol, "eapol-rx-err", static_cast<u32>(pr.error()), 0, 0, 0);
+        // FourWayProcessIncoming only moves to Failed after a MIC-verified M3
+        // fails a later check. Unauthenticated garbage (a bad M1, an M3 whose
+        // MIC does not verify, replays, wrong-state messages) is discarded
+        // with the state machine untouched, so it must not tear the link down.
         if (wdev->fw.state == FourWayState::Failed)
         {
             if (wdev->sae_active)
@@ -209,6 +309,16 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
                 duetos::crypto::VolatileZero(wdev->fw.pmk, sizeof(wdev->fw.pmk));
                 duetos::crypto::VolatileZero(wdev->fw.ptk, sizeof(wdev->fw.ptk));
                 duetos::crypto::VolatileZero(wdev->fw.gtk, sizeof(wdev->fw.gtk));
+            }
+            // M3's RSN element / RSNXE differed from the beacon: deauthenticate
+            // with reason 17 as wpa_supplicant does, so the AP drops the
+            // half-built association instead of waiting out the handshake.
+            if (wdev->fw.ie_mismatches != ie_mismatches_before && wdev->ops.Disconnect != nullptr)
+            {
+                auto dr = wdev->ops.Disconnect(wdev, kReasonIeMismatch);
+                if (!dr.has_value())
+                    diag::RecordErr(diag::Layer::Mlme, "ie-mismatch-deauth", static_cast<u32>(dr.error()), 0, 0,
+                                    wdev->wdev_id);
             }
             WirelessSetState(wdev, WirelessOpState::Failed);
         }
@@ -311,6 +421,16 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
                 diag::RecordOk(diag::Layer::KeyMgmt, "gtk-installed", gk.key_len, gk.key_index, wdev->wdev_id);
             }
         }
+        // Keys are in place: PMF is in effect iff both sides advertised MFPC
+        // (IEEE 802.11-2020 12.6.3) and the driver can verify protected
+        // management frames (WirelessDeviceOps::verifies_mgmt_protection).
+        // From here unprotected Deauth/Disassoc frames are dropped by
+        // MlmeHandleMgmtFrame.
+        u16 own_caps = 0;
+        wdev->pmf_active = wdev->ops.verifies_mgmt_protection && wdev->peer_mfpc &&
+                           MlmeRsnIeCapabilities(wdev->active_rsn_ie, wdev->active_rsn_ie_len, &own_caps) &&
+                           (own_caps & kRsnCapMfpc) != 0u;
+        diag::RecordOk(diag::Layer::KeyMgmt, "pmf-state", wdev->pmf_active ? 1u : 0u, own_caps, wdev->wdev_id);
     }
     // After processing M3 + installing keys, build and TX M4 to
     // ack the handshake to the AP. Then transition to Established
@@ -360,7 +480,11 @@ void WdevSelfTest()
                 "self-test: register + deliver-beacon + dedupe");
     // Register a fake device, deliver a synthetic beacon, verify
     // it lands in the scan-results table.
-    WirelessDevice proto{};
+    // ~11 KiB (32 scan results with their raw RSN element copies): keep it off
+    // the stack. Boot-time, single-threaded caller.
+    static WirelessDevice proto;
+    static_assert(__is_trivially_copyable(WirelessDevice), "WirelessDevice is zeroed bytewise");
+    duetos::crypto::VolatileZero(&proto, sizeof(proto));
     const char* nm = "wlan-test";
     for (u32 i = 0; nm[i] != '\0' && i < sizeof(proto.name) - 1; ++i)
         proto.name[i] = nm[i];

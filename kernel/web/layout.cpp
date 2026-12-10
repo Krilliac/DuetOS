@@ -29,9 +29,9 @@
  * `topCollapsedThrough` and the bottom-margin reporting near the return);
  * an empty borderless/paddingless zero-height block collapses its own top
  * and bottom margins through itself (`selfCollapses`). GAP: deeper-than-
- * one-level parent-child collapse-through hoisting, inline-box DECORATION
- * splitting (split fragments don't re-draw the inline element's
- * border/padding), floats, positioning — see layout.h.
+ * one-level parent-child collapse-through hoisting — see layout.h (which
+ * also lists what IS implemented: floats, positioning, flex, grid, tables,
+ * block-in-inline split decoration re-draw).
  */
 
 #include "web/layout.h"
@@ -410,14 +410,17 @@ void LayoutFloatedBox(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, 
     const i32 vPadBorder = SatAdd(SatAdd(pTop, pBot), rb.Vertical());
     const i32 hChrome = SatAdd(SatAdd(mLeft, mRight), hPadBorder);
 
-    const i32 minW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0));
-    const i32 maxW =
-        s.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx));
+    const i32 minW =
+        s.minWidth.IsAuto() ? 0 : ToContentBox(s, ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0)), hPadBorder);
+    const i32 maxW = s.maxWidth.IsAuto()
+                         ? kMaxLayoutPx
+                         : ToContentBox(s, ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx)), hPadBorder);
 
     i32 contentW = 0;
     if (!s.width.IsAuto())
     {
-        contentW = ClampMinMaxPx(ClampNonNegPx(ResolveLength(s.width, cbWidth, 0)), minW, maxW);
+        contentW =
+            ClampMinMaxPx(ToContentBox(s, ClampNonNegPx(ResolveLength(s.width, cbWidth, 0)), hPadBorder), minW, maxW);
     }
     else
     {
@@ -426,10 +429,14 @@ void LayoutFloatedBox(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, 
         contentW = ClampMinMaxPx(ClampMinMaxPx(intrinsic, 0, availInner), minW, maxW);
     }
 
-    const i32 minH = (s.minHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.minHeight.value) : 0;
-    const i32 maxH = (s.maxHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.maxHeight.value) : kMaxLayoutPx;
-    const i32 forcedH =
-        (s.height.kind == LengthKind::Px) ? ClampMinMaxPx(ClampNonNegPx(s.height.value), minH, maxH) : -1;
+    const i32 minH =
+        (s.minHeight.kind == LengthKind::Px) ? ToContentBox(s, ClampNonNegPx(s.minHeight.value), vPadBorder) : 0;
+    const i32 maxH = (s.maxHeight.kind == LengthKind::Px)
+                         ? ToContentBox(s, ClampNonNegPx(s.maxHeight.value), vPadBorder)
+                         : kMaxLayoutPx;
+    const i32 forcedH = (s.height.kind == LengthKind::Px)
+                            ? ClampMinMaxPx(ToContentBox(s, ClampNonNegPx(s.height.value), vPadBorder), minH, maxH)
+                            : -1;
 
     const i32 marginBoxW = SatAdd(contentW, hChrome);
 
@@ -694,19 +701,24 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
             const i32 hPadBorder = SatAdd(SatAdd(pLeft, pRight), rb.Horizontal());
             const i32 vPadBorder = SatAdd(SatAdd(pTop, pBot), rb.Vertical());
 
-            const i32 minW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbW, 0));
+            const i32 minW =
+                s.minWidth.IsAuto() ? 0 : ToContentBox(s, ClampNonNegPx(ResolveLength(s.minWidth, cbW, 0)), hPadBorder);
             const i32 maxW =
-                s.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(s.maxWidth, cbW, kMaxLayoutPx));
-            const i32 minH = (s.minHeight.kind == LengthKind::Px)
-                                 ? ClampNonNegPx(s.minHeight.value)
-                                 : ((s.minHeight.kind == LengthKind::Percent)
-                                        ? ClampNonNegPx(ResolvePercentPx(s.minHeight.value, cbH))
-                                        : 0);
-            const i32 maxH = (s.maxHeight.kind == LengthKind::Px)
-                                 ? ClampNonNegPx(s.maxHeight.value)
-                                 : ((s.maxHeight.kind == LengthKind::Percent)
-                                        ? ClampNonNegPx(ResolvePercentPx(s.maxHeight.value, cbH))
-                                        : kMaxLayoutPx);
+                s.maxWidth.IsAuto()
+                    ? kMaxLayoutPx
+                    : ToContentBox(s, ClampNonNegPx(ResolveLength(s.maxWidth, cbW, kMaxLayoutPx)), hPadBorder);
+            const i32 minH =
+                (s.minHeight.kind == LengthKind::Px)
+                    ? ToContentBox(s, ClampNonNegPx(s.minHeight.value), vPadBorder)
+                    : ((s.minHeight.kind == LengthKind::Percent)
+                           ? ToContentBox(s, ClampNonNegPx(ResolvePercentPx(s.minHeight.value, cbH)), vPadBorder)
+                           : 0);
+            const i32 maxH =
+                (s.maxHeight.kind == LengthKind::Px)
+                    ? ToContentBox(s, ClampNonNegPx(s.maxHeight.value), vPadBorder)
+                    : ((s.maxHeight.kind == LengthKind::Percent)
+                           ? ToContentBox(s, ClampNonNegPx(ResolvePercentPx(s.maxHeight.value, cbH)), vPadBorder)
+                           : kMaxLayoutPx);
 
             const bool hasL = !s.left.IsAuto();
             const bool hasR = !s.right.IsAuto();
@@ -720,7 +732,8 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
             i32 contentW = 0;
             if (!s.width.IsAuto())
             {
-                contentW = ClampMinMaxPx(ClampNonNegPx(ResolveLength(s.width, cbW, 0)), minW, maxW);
+                contentW = ClampMinMaxPx(ToContentBox(s, ClampNonNegPx(ResolveLength(s.width, cbW, 0)), hPadBorder),
+                                         minW, maxW);
             }
             else if (hasL && hasR)
             {
@@ -738,7 +751,8 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
             i32 forcedH = -1;
             if (!s.height.IsAuto())
             {
-                forcedH = ClampMinMaxPx(ClampNonNegPx(ResolveLength(s.height, cbH, 0)), minH, maxH);
+                forcedH = ClampMinMaxPx(ToContentBox(s, ClampNonNegPx(ResolveLength(s.height, cbH, 0)), vPadBorder),
+                                        minH, maxH);
             }
             else if (hasT && hasB)
             {
@@ -1050,10 +1064,16 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
     // min-width / max-width clamping.
     const i32 hChrome = SatAdd(SatAdd(nonAutoML, nonAutoMR), SatAdd(SatAdd(pLeft, pRight), rb.Horizontal()));
     const i32 autoContentW = ClampNonNegPx(SatSub(cbWidth, hChrome));
-    i32 contentW = ClampNonNegPx(ResolveLength(s.width, cbWidth, autoContentW));
-    const i32 minW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0));
+    const i32 hPadBorderW = SatAdd(SatAdd(pLeft, pRight), rb.Horizontal());
+    i32 contentW = s.width.IsAuto()
+                       ? autoContentW
+                       : ToContentBox(s, ClampNonNegPx(ResolveLength(s.width, cbWidth, autoContentW)), hPadBorderW);
+    const i32 minW =
+        s.minWidth.IsAuto() ? 0 : ToContentBox(s, ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0)), hPadBorderW);
     const i32 maxW =
-        s.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx));
+        s.maxWidth.IsAuto()
+            ? kMaxLayoutPx
+            : ToContentBox(s, ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx)), hPadBorderW);
     contentW = ClampMinMaxPx(contentW, minW, maxW);
 
     const i32 borderBoxW = SatAdd(SatAdd(contentW, SatAdd(pLeft, pRight)), rb.Horizontal());
@@ -1300,9 +1320,17 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
 
     // Resolved content height: explicit height wins, else measured, then clamp
     // by min-height / max-height.
-    i32 finalContentH = ClampNonNegPx(ResolveLength(s.height, (cbHeight >= 0 ? cbHeight : 0), contentHeight));
-    const i32 minH = (s.minHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.minHeight.value) : 0;
-    const i32 maxH = (s.maxHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.maxHeight.value) : kMaxLayoutPx;
+    const i32 vPadBorderH = SatAdd(SatAdd(pTop, pBot), rb.Vertical());
+    i32 finalContentH =
+        s.height.IsAuto()
+            ? contentHeight
+            : ToContentBox(s, ClampNonNegPx(ResolveLength(s.height, (cbHeight >= 0 ? cbHeight : 0), contentHeight)),
+                           vPadBorderH);
+    const i32 minH =
+        (s.minHeight.kind == LengthKind::Px) ? ToContentBox(s, ClampNonNegPx(s.minHeight.value), vPadBorderH) : 0;
+    const i32 maxH = (s.maxHeight.kind == LengthKind::Px)
+                         ? ToContentBox(s, ClampNonNegPx(s.maxHeight.value), vPadBorderH)
+                         : kMaxLayoutPx;
     finalContentH = ClampMinMaxPx(finalContentH, minH, maxH);
 
     const i32 paddingBoxX = SatAdd(borderX, rb.leftW);

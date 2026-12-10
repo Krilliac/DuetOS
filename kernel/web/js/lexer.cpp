@@ -68,6 +68,90 @@ int HexVal(char c)
     return c - 'A' + 10;
 }
 
+// Decode one UTF-8 sequence at sc.pos+off (no validation beyond shape).
+// Returns the byte length (0 if not a well-formed lead/continuation run).
+u32 DecodeAt(const Scanner& sc, u32 off, u32& cp)
+{
+    const u8 b0 = static_cast<u8>(sc.Peek(off));
+    if (b0 < 0x80u)
+    {
+        cp = b0;
+        return b0 ? 1u : 0u;
+    }
+    u32 need = 0;
+    if ((b0 & 0xE0u) == 0xC0u)
+    {
+        need = 1;
+        cp = b0 & 0x1Fu;
+    }
+    else if ((b0 & 0xF0u) == 0xE0u)
+    {
+        need = 2;
+        cp = b0 & 0x0Fu;
+    }
+    else if ((b0 & 0xF8u) == 0xF0u)
+    {
+        need = 3;
+        cp = b0 & 0x07u;
+    }
+    else
+        return 0;
+    for (u32 i = 1; i <= need; ++i)
+    {
+        const u8 b = static_cast<u8>(sc.Peek(off + i));
+        if ((b & 0xC0u) != 0x80u)
+            return 0;
+        cp = (cp << 6) | (b & 0x3Fu);
+    }
+    return need + 1;
+}
+
+// Unicode whitespace (Zs) plus BOM; the ASCII set is handled inline.
+bool IsUnicodeSpace(u32 cp)
+{
+    return cp == 0xA0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu ||
+           cp == 0x3000u || cp == 0xFEFFu;
+}
+
+// Approximate ID_Start/ID_Continue for non-ASCII code points: everything
+// except whitespace, line terminators and the punctuation / symbol blocks.
+// ZWNJ/ZWJ (U+200C/D) are ID_Continue. See lexer.h.
+bool IsUnicodeIdChar(u32 cp)
+{
+    if (cp < 0x80u || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
+        return false;
+    if (IsUnicodeSpace(cp) || cp == 0x2028u || cp == 0x2029u)
+        return false;
+    if (cp == 0x200Cu || cp == 0x200Du)
+        return true;
+    if (cp >= 0xA1u && cp <= 0xBFu)
+        return cp == 0xAAu || cp == 0xB5u || cp == 0xBAu;
+    if (cp == 0xD7u || cp == 0xF7u)
+        return false;
+    struct Range
+    {
+        u32 lo, hi;
+    };
+    static const Range kNonId[] = {
+        {0x2010u, 0x205Eu},   // general punctuation
+        {0x20A0u, 0x20CFu},   // currency symbols
+        {0x2100u, 0x214Fu},   // letterlike symbols (approximation: excluded)
+        {0x2190u, 0x2BFFu},   // arrows, math operators, technical, box drawing, shapes, dingbats
+        {0x2E00u, 0x2E7Fu},   // supplemental punctuation
+        {0x3000u, 0x3004u},   // CJK symbols and punctuation (head)
+        {0x3008u, 0x3020u},   // CJK brackets
+        {0xFE10u, 0xFE1Fu},   // vertical forms
+        {0xFE30u, 0xFE4Fu},   // CJK compatibility forms
+        {0xFF01u, 0xFF0Fu},   // fullwidth ASCII punctuation
+        {0xFFF0u, 0xFFFFu},   // specials
+        {0x1F000u, 0x1FAFFu}, // mahjong, cards, emoji, pictographs
+    };
+    for (const Range& r : kNonId)
+        if (cp >= r.lo && cp <= r.hi)
+            return false;
+    return true;
+}
+
 bool IsUtf8LineSep(const Scanner& sc)
 {
     return static_cast<u8>(sc.Peek(0)) == 0xE2u && static_cast<u8>(sc.Peek(1)) == 0x80u &&
@@ -107,6 +191,15 @@ bool SkipTrivia(Scanner& sc, const char*& err)
             sc.Adv();
             sc.Adv();
             sc.Adv();
+        }
+        else if (static_cast<u8>(c) >= 0x80u)
+        {
+            u32 cp = 0;
+            const u32 step = DecodeAt(sc, 0, cp);
+            if (step == 0 || !IsUnicodeSpace(cp))
+                break;
+            for (u32 i = 0; i < step; ++i)
+                sc.Adv();
         }
         else if (c == '/' && sc.Peek(1) == '/')
         {
@@ -199,6 +292,16 @@ Tok KeywordKind(const char* p, u32 len)
         {"catch", 5, Tok::KwCatch},
         {"finally", 7, Tok::KwFinally},
         {"throw", 5, Tok::KwThrow},
+        {"do", 2, Tok::KwDo},
+        {"switch", 6, Tok::KwSwitch},
+        {"case", 4, Tok::KwCase},
+        {"class", 5, Tok::KwClass},
+        {"extends", 7, Tok::KwExtends},
+        {"super", 5, Tok::KwSuper},
+        {"instanceof", 10, Tok::KwInstanceof},
+        {"void", 4, Tok::KwVoid},
+        {"delete", 6, Tok::KwDelete},
+        {"default", 7, Tok::KwDefault},
     };
     for (const KW& k : table)
     {
@@ -215,6 +318,196 @@ Tok KeywordKind(const char* p, u32 len)
             return k.t;
     }
     return Tok::Ident;
+}
+
+// Read a `\uXXXX` or `\u{X...}` escape starting at the backslash.
+bool ScanUnicodeEscape(Scanner& sc, u32& cp)
+{
+    if (sc.Peek() != '\\' || sc.Peek(1) != 'u')
+        return false;
+    sc.Adv();
+    sc.Adv();
+    cp = 0;
+    if (sc.Peek() == '{')
+    {
+        sc.Adv();
+        u32 digits = 0;
+        while (IsHex(sc.Peek()))
+        {
+            cp = (cp << 4) | static_cast<u32>(HexVal(sc.Adv()));
+            if (++digits > 6 || cp > 0x10FFFFu)
+                return false;
+        }
+        if (digits == 0 || sc.Peek() != '}')
+            return false;
+        sc.Adv();
+        return true;
+    }
+    for (u32 i = 0; i < 4; ++i)
+    {
+        if (!IsHex(sc.Peek()))
+            return false;
+        cp = (cp << 4) | static_cast<u32>(HexVal(sc.Adv()));
+    }
+    return true;
+}
+
+u32 EncodeCp(u32 cp, char* out)
+{
+    if (cp < 0x80u)
+    {
+        out[0] = static_cast<char>(cp);
+        return 1;
+    }
+    if (cp < 0x800u)
+    {
+        out[0] = static_cast<char>(0xC0u | (cp >> 6));
+        out[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u)
+    {
+        out[0] = static_cast<char>(0xE0u | (cp >> 12));
+        out[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = static_cast<char>(0xF0u | (cp >> 18));
+    out[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+// Cook the body of a string/template `\u` escape (the backslash and `u`
+// already consumed): `XXXX` or `{X...}`. A high surrogate followed by a
+// `\uXXXX` low surrogate fuses into one astral code point (4-byte UTF-8);
+// a lone half stays a 3-byte WTF-8 sequence (one UTF-16 code unit).
+// Never writes more bytes than the escape's source length.
+bool CookUnicodeEscape(Scanner& sc, char* buf, u32& out)
+{
+    u32 cp = 0;
+    if (sc.Peek() == '{')
+    {
+        sc.Adv();
+        u32 digits = 0;
+        while (IsHex(sc.Peek()))
+        {
+            cp = (cp << 4) | static_cast<u32>(HexVal(sc.Adv()));
+            if (++digits > 6 || cp > 0x10FFFFu)
+                return false;
+        }
+        if (digits == 0 || sc.Peek() != '}')
+            return false;
+        sc.Adv();
+    }
+    else
+    {
+        for (u32 i = 0; i < 4; ++i)
+        {
+            if (!IsHex(sc.Peek()))
+                return false;
+            cp = (cp << 4) | static_cast<u32>(HexVal(sc.Adv()));
+        }
+    }
+    if (cp >= 0xD800u && cp <= 0xDBFFu && sc.Peek() == '\\' && sc.Peek(1) == 'u' && IsHex(sc.Peek(2)) &&
+        IsHex(sc.Peek(3)) && IsHex(sc.Peek(4)) && IsHex(sc.Peek(5)))
+    {
+        const u32 lo = (static_cast<u32>(HexVal(sc.Peek(2))) << 12) | (static_cast<u32>(HexVal(sc.Peek(3))) << 8) |
+                       (static_cast<u32>(HexVal(sc.Peek(4))) << 4) | static_cast<u32>(HexVal(sc.Peek(5)));
+        if (lo >= 0xDC00u && lo <= 0xDFFFu)
+        {
+            for (u32 i = 0; i < 6; ++i)
+                sc.Adv();
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+        }
+    }
+    out += EncodeCp(cp, buf + out);
+    return true;
+}
+
+// Scan an IdentifierName at sc.pos: ASCII letters/digits/_/$, non-ASCII
+// ID characters (IsUnicodeIdChar) and \u escapes. Without escapes the
+// name is the source slice; with escapes it is decoded into the arena.
+bool ScanIdentifier(Scanner& sc, const char*& name, u32& nameLen, bool& escaped, const char*& err)
+{
+    const u32 begin = sc.pos;
+    escaped = false;
+    bool first = true;
+    for (;;)
+    {
+        const char c = sc.Peek();
+        if (first ? IsIdentStart(c) : IsIdentPart(c))
+        {
+            sc.Adv();
+        }
+        else if (c == '\\')
+        {
+            u32 cp = 0;
+            if (!ScanUnicodeEscape(sc, cp))
+            {
+                err = "invalid escape in identifier";
+                return false;
+            }
+            const bool ok = cp < 0x80u
+                                ? (first ? IsIdentStart(static_cast<char>(cp)) : IsIdentPart(static_cast<char>(cp)))
+                                : IsUnicodeIdChar(cp);
+            if (!ok)
+            {
+                err = "invalid identifier escape";
+                return false;
+            }
+            escaped = true;
+        }
+        else if (static_cast<u8>(c) >= 0x80u)
+        {
+            u32 cp = 0;
+            const u32 step = DecodeAt(sc, 0, cp);
+            if (step == 0 || !IsUnicodeIdChar(cp))
+                break;
+            for (u32 i = 0; i < step; ++i)
+                sc.Adv();
+        }
+        else
+            break;
+        first = false;
+    }
+    if (sc.pos == begin)
+    {
+        err = "unexpected character";
+        return false;
+    }
+    if (!escaped)
+    {
+        name = sc.s + begin;
+        nameLen = sc.pos - begin;
+        return true;
+    }
+    // Re-walk the slice decoding escapes (decoded text is never longer).
+    const u32 rawLen = sc.pos - begin;
+    char* buf = static_cast<char*>(sc.arena.Alloc(rawLen + 1, 1));
+    if (!buf)
+    {
+        err = "out of memory in identifier";
+        return false;
+    }
+    Scanner sub{sc.s, sc.pos, begin, sc.line, sc.arena, false, {}, 0};
+    u32 out = 0;
+    while (!sub.Eof())
+    {
+        if (sub.Peek() == '\\')
+        {
+            u32 cp = 0;
+            ScanUnicodeEscape(sub, cp);
+            out += EncodeCp(cp, buf + out);
+        }
+        else
+            buf[out++] = sub.Adv();
+    }
+    buf[out] = '\0';
+    name = buf;
+    nameLen = out;
+    return true;
 }
 
 // Parse a number starting at sc.pos. Fills the token's numeric fields.
@@ -397,27 +690,10 @@ bool ScanString(Scanner& sc, Token& t, const char*& err)
             }
             case 'u':
             {
-                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)) || !IsHex(sc.Peek(2)) || !IsHex(sc.Peek(3)))
+                if (!CookUnicodeEscape(sc, buf, out))
                 {
                     err = "invalid \\u escape";
                     return false;
-                }
-                u32 cp = (static_cast<u32>(HexVal(sc.Adv())) << 12) | (static_cast<u32>(HexVal(sc.Adv())) << 8) |
-                         (static_cast<u32>(HexVal(sc.Adv())) << 4) | static_cast<u32>(HexVal(sc.Adv()));
-                if (cp < 0x80)
-                {
-                    buf[out++] = static_cast<char>(cp);
-                }
-                else if (cp < 0x800)
-                {
-                    buf[out++] = static_cast<char>(0xC0u | (cp >> 6));
-                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                }
-                else
-                {
-                    buf[out++] = static_cast<char>(0xE0u | (cp >> 12));
-                    buf[out++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
                 }
                 break;
             }
@@ -543,27 +819,10 @@ TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
             }
             case 'u':
             {
-                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)) || !IsHex(sc.Peek(2)) || !IsHex(sc.Peek(3)))
+                if (!CookUnicodeEscape(sc, buf, out))
                 {
                     err = "invalid \\u escape";
                     return TmplStop::Error;
-                }
-                u32 cp = (static_cast<u32>(HexVal(sc.Adv())) << 12) | (static_cast<u32>(HexVal(sc.Adv())) << 8) |
-                         (static_cast<u32>(HexVal(sc.Adv())) << 4) | static_cast<u32>(HexVal(sc.Adv()));
-                if (cp < 0x80)
-                {
-                    buf[out++] = static_cast<char>(cp);
-                }
-                else if (cp < 0x800)
-                {
-                    buf[out++] = static_cast<char>(0xC0u | (cp >> 6));
-                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                }
-                else
-                {
-                    buf[out++] = static_cast<char>(0xE0u | (cp >> 12));
-                    buf[out++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
                 }
                 break;
             }
@@ -702,6 +961,12 @@ Tok ScanOperator(Scanner& sc)
     case ':':
         return Tok::Colon;
     case '.':
+        if (d == '.' && sc.Peek(1) == '.')
+        {
+            sc.Adv();
+            sc.Adv();
+            return Tok::Ellipsis;
+        }
         return Tok::Dot;
     case '?':
         return Tok::Question;
@@ -846,6 +1111,7 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
     {
         Token chunk{};
         const char* terr = nullptr;
+        const u32 rawStart = sc.pos;
         TmplStop stop = ScanTemplateChunk(sc, chunk, terr);
         if (stop == TmplStop::Error)
         {
@@ -854,7 +1120,10 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
             ts.errLine = sc.line;
             return false;
         }
-        Token* st = emitFn(Tok::TemplateStr, chunk.strData, chunk.strLen);
+        // start/len = the RAW source text of the chunk (for String.raw and
+        // tagged templates); strData/strLen = the cooked text.
+        const u32 rawEnd = sc.pos - (stop == TmplStop::Backtick ? 1u : 2u);
+        Token* st = emitFn(Tok::TemplateStr, sc.s + rawStart, rawEnd - rawStart);
         if (st)
         {
             st->strData = chunk.strData;
@@ -953,13 +1222,21 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
             if (!beginTemplate(emit))
                 return ts;
         }
-        else if (IsIdentStart(c))
+        else if (IsIdentStart(c) || (c == '\\' && sc.Peek(1) == 'u') || static_cast<u8>(c) >= 0x80u)
         {
-            while (IsIdentPart(sc.Peek()))
-                sc.Adv();
-            const char* p = sc.s + startPos;
-            u32 il = sc.pos - startPos;
-            emit(KeywordKind(p, il), p, il);
+            const char* ierr = nullptr;
+            const char* name = nullptr;
+            u32 nameLen = 0;
+            bool escaped = false;
+            if (!ScanIdentifier(sc, name, nameLen, escaped, ierr))
+            {
+                ts.ok = false;
+                ts.errMsg = ierr;
+                ts.errLine = sc.line;
+                return ts;
+            }
+            // An escaped identifier is never a keyword (ES2023 sec. 12.7.2).
+            emit(escaped ? Tok::Ident : KeywordKind(name, nameLen), name, nameLen);
         }
         else if (c == '/' && sc.Peek(1) != '=' && RegexAllowedAfter(count ? toks[count - 1].kind : Tok::Eof))
         {

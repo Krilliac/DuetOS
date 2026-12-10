@@ -911,26 +911,37 @@ bool IsRangeAcpiNvsOrReserved(const MemoryMapBuffer& mm, UINT64 base, UINT64 len
     const UINT64 target_end = base + len;
     UINT64 covered_until = base;
 
-    for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    // The UEFI map is not guaranteed sorted by PhysicalStart, so a single
+    // pass can miss a chain of adjacent NVS/Reserved descriptors listed out
+    // of order. Re-scan until a pass extends coverage no further; each
+    // productive pass advances covered_until, so this ends within
+    // (descriptor count + 1) passes.
+    bool progressed = true;
+    while (progressed)
     {
-        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
-        if ((d->Type != EfiACPIMemoryNVS && d->Type != EfiReservedMemoryType) || d->NumberOfPages == 0ULL)
+        progressed = false;
+        for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
         {
-            continue;
-        }
-        const UINT64 d_start = d->PhysicalStart;
-        const UINT64 d_bytes = d->NumberOfPages * kPageSize;
-        if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
-        {
-            continue;
-        }
-        const UINT64 d_end = d_start + d_bytes;
-        if (d_start <= covered_until && d_end > covered_until)
-        {
-            covered_until = d_end;
-            if (covered_until >= target_end)
+            const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+            if ((d->Type != EfiACPIMemoryNVS && d->Type != EfiReservedMemoryType) || d->NumberOfPages == 0ULL)
             {
-                return true;
+                continue;
+            }
+            const UINT64 d_start = d->PhysicalStart;
+            const UINT64 d_bytes = d->NumberOfPages * kPageSize;
+            if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
+            {
+                continue;
+            }
+            const UINT64 d_end = d_start + d_bytes;
+            if (d_start <= covered_until && d_end > covered_until)
+            {
+                covered_until = d_end;
+                progressed = true;
+                if (covered_until >= target_end)
+                {
+                    return true;
+                }
             }
         }
     }

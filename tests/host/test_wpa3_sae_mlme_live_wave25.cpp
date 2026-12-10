@@ -10,6 +10,12 @@
 //         -> PTK/GTK install -> Connected -> MlmeDisconnect key wipe
 //       * Negative tests: wrong passphrase (Failed + keys wiped), tampered Confirm MAC,
 //         replayed Confirm, tampered M1 PMKID KDE, Open/WPA2 downgrade refusal under require_wpa3=true
+//       * Silent discard: forged/invalid/reflected SAE Commit and forged Confirm keep the SAE
+//         instance and op_state; bad M1 (PMKID mismatch, KDV downgrade) and M3 with a bad MIC
+//         keep the 4-way state machine; the PMKID KDE is optional in M1
+//       * PMF: unprotected Deauth/Disassoc dropped + counted once keys are installed with
+//         MFPC on both sides; Protected Deauth still tears down; WPA2 (no MFPC) unaffected
+//       * Anti-clogging: H2E token container length byte honoured, retry cap (Overflow)
 //       * Backward compatibility with WPA2-PSK (FakeAp + HMAC-SHA1 4-way handshake)
 
 #include "host_test_helper.h"
@@ -142,6 +148,12 @@ namespace duetos::net::wireless
             parsed->ssid_length = n;
             parsed->hidden_ssid = (len == 0u);
         }
+        else if (id == kIeRsnx)
+        {
+            parsed->rsnxe_present = true;
+            parsed->rsnxe_raw_overflow = !BeaconCaptureRawElement(kIeRsnx, p, len, parsed->rsnxe_raw,
+                                                                  kRsnxeCaptureMaxBytes, &parsed->rsnxe_raw_len);
+        }
         else if (id == kIeDsParamSet && len >= 1u)
         {
             parsed->channel = p[0];
@@ -191,6 +203,8 @@ namespace duetos::net::wireless
                     parsed->rsn_akm_count = a_rec;
                     if (ro + 2u <= static_cast<u32>(len))
                         parsed->rsn_capabilities = ReadLe16(p, ro);
+                    parsed->rsn_ie_raw_overflow = !BeaconCaptureRawElement(
+                        kIeRsn, p, len, parsed->rsn_ie_raw, kRsnIeCaptureMaxBytes, &parsed->rsn_ie_raw_len);
                 }
             }
         }
@@ -424,6 +438,8 @@ void RunLiveWpa3Flow(SaePweMethod method, bool with_anti_clogging)
     EXPECT_TRUE(wdev.sae_active);
     EXPECT_TRUE(wdev.sae_pmkid_valid);
     EXPECT_EQ(wdev.fw.state, FourWayState::Established);
+    EXPECT_TRUE(wdev.peer_mfpc);
+    EXPECT_TRUE(wdev.pmf_active);
     EXPECT_TRUE(wdev.fw.sha256);
     EXPECT_TRUE(wdev.fw.aes_cmac);
     EXPECT_TRUE(wdev.fw.pmkid_verified);
@@ -463,6 +479,7 @@ void RunLiveWpa3Flow(SaePweMethod method, bool with_anti_clogging)
     // 4. MlmeDisconnect MUST wipe all sensitive SAE + 4-way key material cleanly.
     EXPECT_TRUE(MlmeDisconnect(&wdev, kReasonDeauthLeaving).has_value());
     EXPECT_EQ(wdev.op_state, WirelessOpState::Idle);
+    EXPECT_FALSE(wdev.pmf_active);
     EXPECT_FALSE(wdev.sae_active);
     EXPECT_FALSE(wdev.sae_pmkid_valid);
     EXPECT_EQ(wdev.active_akm, EapolAkmSuite::None);
@@ -565,7 +582,10 @@ void TestWpa3SaeNegativesAndSecurity()
         MockSaeApWipe(&ap);
     }
 
-    // 4c. Tampered M1 PMKID KDE: STA rejects M1 -> FourWay Failed, op_state Failed, keys wiped.
+    // 4c. Tampered M1 PMKID KDE: the STA discards that M1 (the 4-way itself does not fail;
+    //     see TestSilentDiscardFourWay). The mock AP treats the refused delivery as fatal
+    //     and reports it back through SendMgmtFrame, so the connect attempt fails, keys
+    //     are wiped and nothing was installed.
     {
         MockSaeAp ap{};
         EXPECT_TRUE(MockSaeApInit(&ap, ssid, good_pass, ap_mac, 44u, SaePweMethod::HashToElement).has_value());
@@ -590,8 +610,7 @@ void TestWpa3SaeNegativesAndSecurity()
         EXPECT_FALSE(res.has_value());
         EXPECT_EQ(res.error(), core::ErrorCode::Corrupt);
         EXPECT_EQ(wdev.op_state, WirelessOpState::Failed);
-        EXPECT_EQ(wdev.fw.state, FourWayState::Failed);
-        EXPECT_TRUE(wdev.fw.mic_failures >= 1u);
+        EXPECT_FALSE(wdev.pmf_active);
         EXPECT_EQ(ap.keys_installed, 0u);
         EXPECT_TRUE(crypto::ConstTimeIsZero(wdev.fw.pmk, 32u));
         EXPECT_TRUE(crypto::ConstTimeIsZero(wdev.fw.ptk, kPtkBytes));
@@ -669,6 +688,12 @@ struct Wpa2TestCtx
     u8 sta_gtk[32];
     u32 sta_gtk_len;
     u8 sta_gtk_idx;
+    // Captured by Wpa2OpAssociate / Wpa2OpDisconnect (section 6).
+    u8 assoc_rsn_ie[64];
+    u32 assoc_rsn_ie_len;
+    u32 assoc_calls;
+    u32 disconnect_calls;
+    u16 last_disconnect_reason;
 };
 
 ::duetos::core::Result<void> Wpa2OpSendEapol(WirelessDevice* wdev, const u8* frame, u32 frame_len)
@@ -764,11 +789,859 @@ void TestWpa2PskBackwardCompatibility()
     EXPECT_EQ(ctx.sta_gtk_len, 16u);
     EXPECT_EQ(std::memcmp(ctx.sta_gtk, test::FakeApInstalledGtk(&ctx.ap), 16u), 0);
 
+    // WPA2-PSK default RSN IE advertises no MFPC: PMF is off, so an
+    // unprotected Deauth from the AP still tears the link down.
+    EXPECT_FALSE(wdev.pmf_active);
+    {
+        u8 deauth[32] = {};
+        auto db = MlmeBuildDeauthFrame(sta_mac, ap_mac, kReasonDeauthLeaving, deauth, static_cast<u32>(sizeof(deauth)));
+        EXPECT_TRUE(db.has_value());
+        WirelessFrameRx drx{};
+        drx.frame = deauth;
+        drx.frame_len = db.value();
+        drx.channel = 6u;
+        EXPECT_TRUE(WirelessDeliverMgmt(&wdev, drx).has_value());
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Idle);
+        EXPECT_EQ(wdev.unprotected_mgmt_drops, 0u);
+    }
+
     EXPECT_TRUE(MlmeDisconnect(&wdev, kReasonDeauthLeaving).has_value());
     EXPECT_EQ(wdev.op_state, WirelessOpState::Idle);
     EXPECT_TRUE(crypto::ConstTimeIsZero(wdev.fw.ptk, kPtkBytes));
 }
 
+// ===========================================================================
+// 6. Silent discard of unauthenticated SAE / EAPOL-Key frames
+// ===========================================================================
+struct MgmtCapture
+{
+    u8 last[kMlmeAssocReqFrameMaxBytes];
+    u32 last_len;
+    u32 sends;
+};
+
+MgmtCapture g_mgmt_capture{};
+
+::duetos::core::Result<void> CaptureSendMgmt(WirelessDevice*, const u8* frame, u32 frame_len, u8)
+{
+    ++g_mgmt_capture.sends;
+    g_mgmt_capture.last_len = (frame_len <= sizeof(g_mgmt_capture.last)) ? frame_len : 0u;
+    if (g_mgmt_capture.last_len != 0u)
+        std::memcpy(g_mgmt_capture.last, frame, frame_len);
+    return ::duetos::core::Result<void>{};
+}
+
+// 802.11 Authentication frame header da <- sa (bssid = sa) followed by `body`.
+u32 BuildAuthFrame(const u8 da[6], const u8 sa[6], const u8* body, u32 body_len, u8* out)
+{
+    const u16 fc = static_cast<u16>((static_cast<u16>(FrameType::Management) << kFcTypeShift) |
+                                    (static_cast<u16>(MgmtSubtype::Authentication) << kFcSubtypeShift));
+    std::memset(out, 0, kFrameMacHeaderBytes);
+    WriteLe16(out, 0u, fc);
+    std::memcpy(out + 4u, da, 6u);
+    std::memcpy(out + 10u, sa, 6u);
+    std::memcpy(out + 16u, sa, 6u);
+    std::memcpy(out + kFrameMacHeaderBytes, body, body_len);
+    return kFrameMacHeaderBytes + body_len;
+}
+
+::duetos::core::Result<void> DeliverMgmt(WirelessDevice* wdev, const u8* frame, u32 len)
+{
+    WirelessFrameRx rx{};
+    rx.frame = frame;
+    rx.frame_len = len;
+    rx.channel = 36u;
+    return WirelessDeliverMgmt(wdev, rx);
+}
+
+void TestSilentDiscardSae()
+{
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x77};
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x77};
+    const u8 ssid[] = "DiscardNet";
+    const u8 pass[] = "discard-test-passphrase";
+
+    SaeConfig scfg{};
+    std::memcpy(scfg.own_mac, sta_mac, 6u);
+    std::memcpy(scfg.peer_mac, ap_mac, 6u);
+    scfg.ssid = ssid;
+    scfg.ssid_len = 10u;
+    scfg.password = pass;
+    scfg.password_len = 23u;
+    scfg.method = SaePweMethod::HuntingAndPecking;
+    SaeConfig acfg = scfg;
+    std::memcpy(acfg.own_mac, ap_mac, 6u);
+    std::memcpy(acfg.peer_mac, sta_mac, 6u);
+
+    g_mgmt_capture = MgmtCapture{};
+    WirelessDevice wdev{};
+    std::memcpy(wdev.mac, sta_mac, 6u);
+    std::memcpy(wdev.connected_bssid, ap_mac, 6u);
+    wdev.connected_ssid_len = 10u;
+    std::memcpy(wdev.connected_ssid, ssid, 10u);
+    wdev.connected_channel = 36u;
+    wdev.ops.SendMgmtFrame = CaptureSendMgmt;
+    EXPECT_TRUE(SaeInit(wdev.sae, scfg).has_value());
+    wdev.sae_active = true;
+    wdev.op_state = WirelessOpState::Authenticating;
+
+    u8 sta_commit[kMlmeSaeAuthFrameMaxBytes] = {};
+    auto sc = MlmeBuildAuthSaeCommitFrame(wdev.sae, sta_mac, ap_mac, sta_commit, static_cast<u32>(sizeof(sta_commit)));
+    EXPECT_TRUE(sc.has_value());
+    EXPECT_EQ(wdev.sae.state, SaeState::Committed);
+
+    SaeContext ap{};
+    EXPECT_TRUE(SaeInit(ap, acfg).has_value());
+    u8 ap_body[kMlmeSaeAuthFrameMaxBytes] = {};
+    u32 ap_body_len = 0u;
+    EXPECT_TRUE(
+        SaeBuildCommit(ap, nullptr, nullptr, ap_body, static_cast<u32>(sizeof(ap_body)), &ap_body_len).has_value());
+    SaeCommitAction ap_act = SaeCommitAction::None;
+    EXPECT_TRUE(SaeProcessCommit(ap, sta_commit + kFrameMacHeaderBytes, sc.value() - kFrameMacHeaderBytes, &ap_act)
+                    .has_value());
+    EXPECT_EQ(ap_act, SaeCommitAction::SendConfirm);
+
+    u8 frame[kMlmeAssocReqFrameMaxBytes] = {};
+
+    // (a) Forged Commit with scalar = 0 (fails SaeValidateScalar): discarded.
+    {
+        u8 forged[kMlmeSaeAuthFrameMaxBytes] = {};
+        std::memcpy(forged, ap_body, ap_body_len);
+        std::memset(forged + 8u, 0, kSaeScalarBytes);
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, forged, ap_body_len, frame);
+        auto r = DeliverMgmt(&wdev, frame, n);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+        EXPECT_EQ(wdev.sae.state, SaeState::Committed);
+        EXPECT_TRUE(wdev.sae_active);
+        EXPECT_TRUE(wdev.sae.own_commit_ready);
+        EXPECT_FALSE(crypto::ConstTimeIsZero(wdev.sae.own_rand, kSaeScalarBytes));
+    }
+
+    // (b) Reflected Commit (our own scalar/element sent back as the AP's): discarded.
+    {
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, sta_commit + kFrameMacHeaderBytes,
+                                     sc.value() - kFrameMacHeaderBytes, frame);
+        auto r = DeliverMgmt(&wdev, frame, n);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), core::ErrorCode::Corrupt);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+        EXPECT_EQ(wdev.sae.state, SaeState::Committed);
+        EXPECT_EQ(wdev.sae.reflection_rejects, 1u);
+        EXPECT_FALSE(wdev.sae.peer_commit_seen);
+    }
+
+    // (c) Genuine AP Commit: keys derived, STA transmits its Confirm.
+    {
+        const u32 sends_before = g_mgmt_capture.sends;
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, ap_body, ap_body_len, frame);
+        EXPECT_TRUE(DeliverMgmt(&wdev, frame, n).has_value());
+        EXPECT_EQ(wdev.sae.state, SaeState::Confirmed);
+        EXPECT_EQ(g_mgmt_capture.sends, sends_before + 1u);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+    }
+
+    // (d) The peer's Commit repeated in Confirmed (IEEE 802.11-2020
+    //     12.4.8.6.5): our Commit and Confirm are re-sent and Sync bumped; a
+    //     Commit that differs from the peer's is still discarded.
+    {
+        const u32 sends_before = g_mgmt_capture.sends;
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, ap_body, ap_body_len, frame);
+        EXPECT_TRUE(DeliverMgmt(&wdev, frame, n).has_value());
+        EXPECT_EQ(g_mgmt_capture.sends, sends_before + 2u);
+        EXPECT_EQ(wdev.sae_sync, 1u);
+        EXPECT_EQ(wdev.sae.state, SaeState::Confirmed);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+
+        frame[kFrameMacHeaderBytes + 8u] = static_cast<u8>(frame[kFrameMacHeaderBytes + 8u] ^ 0x01u);
+        auto r = DeliverMgmt(&wdev, frame, n);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(g_mgmt_capture.sends, sends_before + 2u);
+        EXPECT_EQ(wdev.sae_sync, 1u);
+        EXPECT_EQ(wdev.sae.state, SaeState::Confirmed);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+    }
+
+    u8 ap_confirm_body[64] = {};
+    u32 ap_confirm_len = 0u;
+    EXPECT_TRUE(
+        SaeBuildConfirm(ap, ap_confirm_body, static_cast<u32>(sizeof(ap_confirm_body)), &ap_confirm_len).has_value());
+
+    // (e) Forged Confirm (one MAC bit flipped): discarded, keys kept.
+    {
+        u8 forged[64] = {};
+        std::memcpy(forged, ap_confirm_body, ap_confirm_len);
+        forged[12] ^= 0x80u;
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, forged, ap_confirm_len, frame);
+        auto r = DeliverMgmt(&wdev, frame, n);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), core::ErrorCode::Corrupt);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+        EXPECT_EQ(wdev.sae.state, SaeState::Confirmed);
+        EXPECT_TRUE(wdev.sae.keys_derived);
+        EXPECT_FALSE(crypto::ConstTimeIsZero(wdev.sae.kck, kSaeKckBytes));
+        EXPECT_EQ(wdev.sae.confirm_failures, 1u);
+    }
+
+    // (f) Truncated Confirm (fails to parse): discarded.
+    {
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, ap_confirm_body, ap_confirm_len - 1u, frame);
+        EXPECT_FALSE(DeliverMgmt(&wdev, frame, n).has_value());
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Authenticating);
+        EXPECT_EQ(wdev.sae.state, SaeState::Confirmed);
+    }
+
+    // (g) Genuine Confirm still completes the exchange afterwards.
+    {
+        const u32 n = BuildAuthFrame(sta_mac, ap_mac, ap_confirm_body, ap_confirm_len, frame);
+        EXPECT_TRUE(DeliverMgmt(&wdev, frame, n).has_value());
+        EXPECT_EQ(wdev.sae.state, SaeState::Accepted);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Associating);
+        EXPECT_TRUE(wdev.sae_pmkid_valid);
+    }
+
+    WirelessWipeSecurityState(&wdev);
+    SaeWipe(ap);
+}
+
+void TestSilentDiscardFourWay()
+{
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x88};
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x88};
+    u8 pmk[32];
+    u8 pmkid[16];
+    for (u32 i = 0u; i < 32u; ++i)
+        pmk[i] = static_cast<u8>(0x40u + i);
+    for (u32 i = 0u; i < 16u; ++i)
+        pmkid[i] = static_cast<u8>(0x90u + i);
+
+    auto build_m1 = [&](const u8* kde_pmkid, u16 kdv, u8 replay, u8* out, u32* out_len)
+    {
+        u8 kde[32] = {};
+        u32 kde_len = 0u;
+        if (kde_pmkid != nullptr)
+            EXPECT_TRUE(EapolBuildPmkidKde(kde_pmkid, kde, static_cast<u32>(sizeof(kde)), &kde_len).has_value());
+        EapolKeyFrame m1{};
+        m1.version = 2u;
+        m1.packet_type = kEapolPacketTypeKey;
+        m1.descriptor_type = kEapolKeyDescriptorRsn;
+        m1.key_info = static_cast<u16>(kKiKeyType | kKiAck | kdv);
+        m1.key_length = 16u;
+        m1.replay_counter[7] = replay;
+        for (u32 i = 0u; i < 32u; ++i)
+            m1.key_nonce[i] = static_cast<u8>(0xC0u ^ i);
+        m1.key_data = (kde_len != 0u) ? kde : nullptr;
+        m1.key_data_len = static_cast<u16>(kde_len);
+        EXPECT_TRUE(EapolKeyBuild(m1, out, 256u, out_len).has_value());
+    };
+
+    FourWayContext fw{};
+    FourWayInit(fw, pmk, sta_mac, ap_mac, /*sha256=*/true, /*aes_cmac=*/true);
+    FourWaySetExpectedPmkid(fw, pmkid);
+
+    u8 buf[256] = {};
+    u32 len = 0u;
+
+    // M1 with a mismatching PMKID KDE: discarded, still awaiting M1.
+    u8 wrong_pmkid[16];
+    std::memcpy(wrong_pmkid, pmkid, 16u);
+    wrong_pmkid[0] ^= 0xFFu;
+    build_m1(wrong_pmkid, kKdvAesCmac, 1u, buf, &len);
+    EXPECT_FALSE(FourWayProcessIncoming(fw, buf, len).has_value());
+    EXPECT_EQ(fw.state, FourWayState::AwaitingM1);
+    EXPECT_EQ(fw.discarded_messages, 1u);
+    EXPECT_EQ(fw.mic_failures, 0u);
+    EXPECT_FALSE(fw.replay_seen);
+    EXPECT_FALSE(fw.ptk_valid);
+
+    // M1 with a KDV downgrade in AES-CMAC mode: discarded.
+    build_m1(pmkid, kKdvHmacSha1, 1u, buf, &len);
+    EXPECT_FALSE(FourWayProcessIncoming(fw, buf, len).has_value());
+    EXPECT_EQ(fw.state, FourWayState::AwaitingM1);
+    EXPECT_EQ(fw.discarded_messages, 2u);
+
+    // M1 without a PMKID KDE is accepted (the KDE is optional in M1).
+    build_m1(nullptr, kKdvAesCmac, 1u, buf, &len);
+    EXPECT_TRUE(FourWayProcessIncoming(fw, buf, len).has_value());
+    EXPECT_EQ(fw.state, FourWayState::AwaitingM3);
+    EXPECT_FALSE(fw.pmkid_verified);
+
+    // M3 whose MIC does not verify: discarded, the exchange is NOT failed.
+    {
+        EapolKeyFrame m3{};
+        m3.version = 2u;
+        m3.packet_type = kEapolPacketTypeKey;
+        m3.descriptor_type = kEapolKeyDescriptorRsn;
+        m3.key_info = static_cast<u16>(kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKdvAesCmac);
+        m3.key_length = 16u;
+        m3.replay_counter[7] = 2u;
+        std::memcpy(m3.key_nonce, fw.anonce, 32u);
+        u8 m3_buf[256] = {};
+        u32 m3_len = 0u;
+        EXPECT_TRUE(EapolKeyBuild(m3, m3_buf, static_cast<u32>(sizeof(m3_buf)), &m3_len).has_value());
+        u8 wrong_kck[kKckBytes];
+        std::memcpy(wrong_kck, FourWayKck(fw), kKckBytes);
+        wrong_kck[0] ^= 0x01u;
+        EXPECT_TRUE(EapolMicPatch(m3_buf, m3_len, wrong_kck, kKckBytes, kKdvAesCmac).has_value());
+        auto r = FourWayProcessIncoming(fw, m3_buf, m3_len);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(fw.state, FourWayState::AwaitingM3);
+        EXPECT_EQ(fw.mic_failures, 1u);
+        EXPECT_EQ(fw.discarded_messages, 3u);
+        EXPECT_TRUE(fw.ptk_valid);
+    }
+
+    // A matching PMKID KDE is verified.
+    FourWayContext fw2{};
+    FourWayInit(fw2, pmk, sta_mac, ap_mac, true, true);
+    FourWaySetExpectedPmkid(fw2, pmkid);
+    build_m1(pmkid, kKdvAesCmac, 1u, buf, &len);
+    EXPECT_TRUE(FourWayProcessIncoming(fw2, buf, len).has_value());
+    EXPECT_EQ(fw2.state, FourWayState::AwaitingM3);
+    EXPECT_TRUE(fw2.pmkid_verified);
+
+    // wdev reaction: a discarded EAPOL frame leaves the link up.
+    {
+        WirelessDevice wdev{};
+        std::memcpy(wdev.mac, sta_mac, 6u);
+        std::memcpy(wdev.connected_bssid, ap_mac, 6u);
+        wdev.op_state = WirelessOpState::Handshaking;
+        FourWayInit(wdev.fw, pmk, sta_mac, ap_mac, true, true);
+        FourWaySetExpectedPmkid(wdev.fw, pmkid);
+        build_m1(wrong_pmkid, kKdvAesCmac, 1u, buf, &len);
+        WirelessFrameRx rx{};
+        rx.frame = buf;
+        rx.frame_len = len;
+        EXPECT_FALSE(WirelessDeliverEapol(&wdev, rx).has_value());
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Handshaking);
+        EXPECT_EQ(wdev.fw.state, FourWayState::AwaitingM1);
+        EXPECT_FALSE(crypto::ConstTimeIsZero(wdev.fw.pmk, 32u));
+        WirelessWipeSecurityState(&wdev);
+    }
+
+    FourWayWipe(fw);
+    FourWayWipe(fw2);
+}
+
+// ===========================================================================
+// 7. PMF: unprotected Deauth/Disassoc dropped once keys are installed
+// ===========================================================================
+void TestPmfUnprotectedDeauthDropped()
+{
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x66};
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x66};
+    const char ssid[] = "DuetOS-WPA3-PMF";
+    const char pass[] = "protected-mgmt-frames-pass";
+
+    MockSaeAp ap{};
+    EXPECT_TRUE(MockSaeApInit(&ap, ssid, pass, ap_mac, 36u, SaePweMethod::HashToElement).has_value());
+    WirelessDevice wdev{};
+    std::memcpy(wdev.mac, sta_mac, 6u);
+    wdev.op_state = WirelessOpState::Idle;
+    MockSaeApAttachOps(&ap, &wdev);
+
+    WirelessScanRequest sr{};
+    EXPECT_TRUE(MlmeScanAndWait(&wdev, sr, 2u).has_value());
+    MlmeConnectRequest req{};
+    req.ssid_len = static_cast<u8>(std::strlen(ssid));
+    std::memcpy(req.ssid, ssid, req.ssid_len);
+    std::memcpy(req.passphrase, pass, std::strlen(pass));
+    req.require_wpa3 = true;
+    req.sae_method = SaePweMethod::HashToElement;
+    EXPECT_TRUE(MlmeConnect(&wdev, req).has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_TRUE(wdev.pmf_active);
+
+    u8 deauth[32] = {};
+    auto db = MlmeBuildDeauthFrame(sta_mac, ap_mac, kReasonUnspecified, deauth, static_cast<u32>(sizeof(deauth)));
+    EXPECT_TRUE(db.has_value());
+
+    // Unprotected Deauth: dropped and counted, link and keys stay up.
+    auto r1 = DeliverMgmt(&wdev, deauth, db.value());
+    EXPECT_FALSE(r1.has_value());
+    EXPECT_EQ(r1.error(), core::ErrorCode::PermissionDenied);
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_EQ(wdev.unprotected_mgmt_drops, 1u);
+    EXPECT_FALSE(crypto::ConstTimeIsZero(wdev.fw.ptk, kPtkBytes));
+
+    // Unprotected Disassociation: same.
+    u8 disassoc[32] = {};
+    std::memcpy(disassoc, deauth, db.value());
+    const u16 fc_disassoc = static_cast<u16>((static_cast<u16>(FrameType::Management) << kFcTypeShift) |
+                                             (static_cast<u16>(MgmtSubtype::Disassoc) << kFcSubtypeShift));
+    WriteLe16(disassoc, 0u, fc_disassoc);
+    auto r2 = DeliverMgmt(&wdev, disassoc, db.value());
+    EXPECT_FALSE(r2.has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_EQ(wdev.unprotected_mgmt_drops, 2u);
+
+    // Review S1: Protected bit set but NOT validated by the driver/crypto
+    // path (forged): dropped, association and keys intact.
+    WriteLe16(deauth, 0u, static_cast<u16>(ReadLe16(deauth, 0u) | kFcProtected));
+    auto forged = DeliverMgmt(&wdev, deauth, db.value());
+    EXPECT_FALSE(forged.has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_FALSE(crypto::ConstTimeIsZero(wdev.fw.ptk, kPtkBytes));
+    EXPECT_EQ(wdev.unverified_protected_mgmt_drops, 1u);
+
+    // Protected Deauth the driver validated (decrypt + MIC OK): honoured, keys wiped.
+    {
+        WirelessFrameRx vrx{};
+        vrx.frame = deauth;
+        vrx.frame_len = db.value();
+        vrx.channel = 36u;
+        vrx.protection_verified = true;
+        EXPECT_TRUE(WirelessDeliverMgmt(&wdev, vrx).has_value());
+    }
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Idle);
+    EXPECT_FALSE(wdev.pmf_active);
+    EXPECT_TRUE(crypto::ConstTimeIsZero(wdev.fw.ptk, kPtkBytes));
+    EXPECT_EQ(wdev.unprotected_mgmt_drops, 2u);
+
+    MockSaeApWipe(&ap);
+}
+
+// ===========================================================================
+// 8. Anti-clogging token container length + retry cap
+// ===========================================================================
+void TestAntiCloggingParsingAndRetryCap()
+{
+    u8 token[8];
+    for (u32 i = 0u; i < 8u; ++i)
+        token[i] = static_cast<u8>(0x70u + i);
+
+    u8 rej[64] = {};
+    u32 rej_len = 0u;
+    EXPECT_TRUE(SaeEncodeAntiCloggingRejection(kSaeGroupP256, token, 8u, /*h2e_container=*/true, rej,
+                                               static_cast<u32>(sizeof(rej)), &rej_len)
+                    .has_value());
+    EXPECT_EQ(rej_len, 8u + 3u + 8u);
+
+    SaeCommitFrame cf{};
+    EXPECT_TRUE(SaeDecodeCommit(rej, rej_len, &cf).has_value());
+    EXPECT_EQ(cf.anti_clogging_token_len, 8u);
+
+    // Trailing bytes after the container are not part of the token.
+    {
+        u8 trailing[64] = {};
+        std::memcpy(trailing, rej, rej_len);
+        trailing[rej_len + 0u] = 0xDDu;
+        trailing[rej_len + 1u] = 0x02u;
+        trailing[rej_len + 2u] = 0x01u;
+        trailing[rej_len + 3u] = 0x02u;
+        EXPECT_TRUE(SaeDecodeCommit(trailing, rej_len + 4u, &cf).has_value());
+        EXPECT_EQ(cf.anti_clogging_token_len, 8u);
+        EXPECT_EQ(std::memcmp(cf.anti_clogging_token, token, 8u), 0);
+    }
+
+    // Container length byte running past the frame, or leaving no token: Corrupt.
+    {
+        u8 bad[64] = {};
+        std::memcpy(bad, rej, rej_len);
+        bad[9] = static_cast<u8>(1u + 8u + 1u);
+        auto r = SaeDecodeCommit(bad, rej_len, &cf);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), core::ErrorCode::Corrupt);
+        bad[9] = 1u;
+        EXPECT_FALSE(SaeDecodeCommit(bad, rej_len, &cf).has_value());
+    }
+
+    // Retry cap: kSaeAntiCloggingMaxRetries rejections honoured, then Overflow.
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x55};
+    const u8 pass[] = "clog-cap-passphrase";
+    SaeConfig scfg{};
+    std::memcpy(scfg.own_mac, sta_mac, 6u);
+    std::memcpy(scfg.peer_mac, ap_mac, 6u);
+    scfg.password = pass;
+    scfg.password_len = 19u;
+    scfg.method = SaePweMethod::HuntingAndPecking;
+    SaeContext sta{};
+    EXPECT_TRUE(SaeInit(sta, scfg).has_value());
+    u8 commit[kMlmeSaeAuthFrameMaxBytes] = {};
+    u32 commit_len = 0u;
+    EXPECT_TRUE(
+        SaeBuildCommit(sta, nullptr, nullptr, commit, static_cast<u32>(sizeof(commit)), &commit_len).has_value());
+
+    u8 raw_rej[64] = {};
+    u32 raw_rej_len = 0u;
+    EXPECT_TRUE(SaeEncodeAntiCloggingRejection(kSaeGroupP256, token, 8u, false, raw_rej,
+                                               static_cast<u32>(sizeof(raw_rej)), &raw_rej_len)
+                    .has_value());
+    for (u32 i = 0u; i < kSaeAntiCloggingMaxRetries; ++i)
+    {
+        SaeCommitAction act = SaeCommitAction::None;
+        EXPECT_TRUE(SaeProcessCommit(sta, raw_rej, raw_rej_len, &act).has_value());
+        EXPECT_EQ(act, SaeCommitAction::RetryWithToken);
+    }
+    SaeCommitAction act = SaeCommitAction::None;
+    auto over = SaeProcessCommit(sta, raw_rej, raw_rej_len, &act);
+    EXPECT_FALSE(over.has_value());
+    EXPECT_EQ(over.error(), core::ErrorCode::Overflow);
+    EXPECT_EQ(act, SaeCommitAction::None);
+    EXPECT_EQ(sta.anti_clogging_retries, kSaeAntiCloggingMaxRetries);
+    EXPECT_EQ(sta.state, SaeState::Committed);
+    SaeWipe(sta);
+}
+
+
+// ===========================================================================
+// 6. WPA3 transition mode (SAE + PSK, MFPR=0) and the M3 RSN element check
+// ===========================================================================
+// RSN element of a WPA3 transition-mode BSS: CCMP-128, AKMs PSK + SAE,
+// capabilities MFPC (plus MFPR when `mfpr`).
+u32 BuildTransitionRsnIe(bool mfpr, u8* out)
+{
+    const u8 ie[26] = {kIeRsn, 24u,     0x01u, 0x00u, 0x00u,          0x0Fu,   0xACu, kCipherCcmp128, 0x01u,
+                       0x00u,  0x00u,   0x0Fu, 0xACu, kCipherCcmp128, 0x02u,   0x00u, 0x00u,          0x0Fu,
+                       0xACu,  kAkmPsk, 0x00u, 0x0Fu, 0xACu,          kAkmSae, 0x80u, 0x00u};
+    std::memcpy(out, ie, sizeof(ie));
+    if (mfpr)
+        out[24] = static_cast<u8>(out[24] | 0x40u);
+    return static_cast<u32>(sizeof(ie));
+}
+
+::duetos::core::Result<void> Wpa2OpAssociate(WirelessDevice* wdev, const WirelessAssocRequest& req)
+{
+    auto* ctx = static_cast<Wpa2TestCtx*>(wdev->ops.drv_ctx);
+    ++ctx->assoc_calls;
+    ctx->assoc_rsn_ie_len = req.rsn_ie_len <= sizeof(ctx->assoc_rsn_ie) ? req.rsn_ie_len : 0u;
+    std::memcpy(ctx->assoc_rsn_ie, req.rsn_ie, ctx->assoc_rsn_ie_len);
+    return ::duetos::core::Result<void>{};
+}
+
+::duetos::core::Result<void> Wpa2OpDisconnect(WirelessDevice* wdev, u16 reason)
+{
+    auto* ctx = static_cast<Wpa2TestCtx*>(wdev->ops.drv_ctx);
+    ++ctx->disconnect_calls;
+    ctx->last_disconnect_reason = reason;
+    return ::duetos::core::Result<void>{};
+}
+
+// FakeAp-backed STA: beacon advertising `beacon_rsn_ie`, then the AP's M3
+// carries `m3_rsn_ie` (they differ only in the forged-beacon test).
+void TransitionRigInit(Wpa2TestCtx* ctx, WirelessDevice* wdev, const char* ssid, const char* pass, const u8 ap_mac[6],
+                       const u8 sta_mac[6], bool driver_verifies_pmf)
+{
+    EXPECT_TRUE(test::FakeApInit(&ctx->ap, ssid, pass, ap_mac, 6u).has_value());
+    std::memcpy(wdev->mac, sta_mac, 6u);
+    wdev->op_state = WirelessOpState::Idle;
+    wdev->ops.drv_ctx = ctx;
+    wdev->ops.SendEapolFrame = Wpa2OpSendEapol;
+    wdev->ops.InstallKey = Wpa2OpInstallKey;
+    wdev->ops.Associate = Wpa2OpAssociate;
+    wdev->ops.Disconnect = Wpa2OpDisconnect;
+    wdev->ops.verifies_mgmt_protection = driver_verifies_pmf;
+}
+
+void DeliverFakeApBeacon(Wpa2TestCtx* ctx, WirelessDevice* wdev)
+{
+    u8 beacon[256] = {};
+    const u32 blen = test::FakeApBuildBeacon(&ctx->ap, beacon, static_cast<u32>(sizeof(beacon)));
+    EXPECT_TRUE(blen > 0u);
+    WirelessFrameRx brx{};
+    brx.frame = beacon;
+    brx.frame_len = blen;
+    brx.channel = 6u;
+    EXPECT_TRUE(WirelessDeliverBeacon(wdev, brx).has_value());
+}
+
+MlmeConnectRequest MakeConnectRequest(const char* ssid, const char* pass, bool require_wpa3)
+{
+    MlmeConnectRequest req{};
+    req.ssid_len = static_cast<u8>(std::strlen(ssid));
+    std::memcpy(req.ssid, ssid, req.ssid_len);
+    std::memcpy(req.passphrase, pass, std::strlen(pass));
+    req.require_wpa3 = require_wpa3;
+    req.sae_method = SaePweMethod::HashToElement;
+    return req;
+}
+
+core::Result<void> DeliverFakeApM1(Wpa2TestCtx* ctx, WirelessDevice* wdev, const u8 sta_mac[6])
+{
+    u8 m1[256] = {};
+    auto m1r = test::FakeApBuildM1(&ctx->ap, sta_mac, m1, static_cast<u32>(sizeof(m1)));
+    EXPECT_TRUE(m1r.has_value());
+    WirelessFrameRx m1rx{};
+    m1rx.frame = m1;
+    m1rx.frame_len = m1r.has_value() ? m1r.value() : 0u;
+    m1rx.channel = 6u;
+    return WirelessDeliverEapol(wdev, m1rx);
+}
+
+// A transition-mode BSS and a driver that cannot verify protected management
+// frames: no SAE, but WPA2-PSK with MFP off, advertising exactly AKM PSK.
+void TestTransitionModeIncapableDriverUsesPsk()
+{
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, 0x01};
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, 0x01};
+    const char ssid[] = "DuetOS-Transition";
+    const char pass[] = "transition-mode-passphrase";
+    static Wpa2TestCtx ctx;
+    ctx = {};
+    static WirelessDevice wdev;
+    wdev = {};
+    TransitionRigInit(&ctx, &wdev, ssid, pass, ap_mac, sta_mac, /*driver_verifies_pmf=*/false);
+    ctx.ap.rsn_ie_len = BuildTransitionRsnIe(/*mfpr=*/false, ctx.ap.rsn_ie);
+    DeliverFakeApBeacon(&ctx, &wdev);
+    EXPECT_EQ(wdev.scan_result_count, 1u);
+
+    auto r = MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, false));
+    EXPECT_TRUE(r.has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Handshaking);
+    EXPECT_EQ(wdev.active_akm, EapolAkmSuite::Psk);
+    EXPECT_EQ(wdev.connected_security, WirelessSecurity::Wpa2);
+    EXPECT_FALSE(wdev.sae_active);
+    // Association RSN IE: exactly one AKM (PSK) and RSN capabilities 0.
+    EXPECT_EQ(ctx.assoc_calls, 1u);
+    EXPECT_EQ(ctx.assoc_rsn_ie_len, 22u);
+    EXPECT_EQ(ReadLe16(ctx.assoc_rsn_ie, 14u), 1u);
+    EXPECT_EQ(ctx.assoc_rsn_ie[19], kAkmPsk);
+    EXPECT_EQ(ReadLe16(ctx.assoc_rsn_ie, 20u), 0u);
+    EXPECT_EQ(wdev.active_rsn_ie_len, 22u);
+    EXPECT_EQ(std::memcmp(wdev.active_rsn_ie, ctx.assoc_rsn_ie, 22u), 0);
+
+    EXPECT_TRUE(DeliverFakeApM1(&ctx, &wdev, sta_mac).has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_EQ(wdev.fw.state, FourWayState::Established);
+    EXPECT_EQ(wdev.fw.ie_mismatches, 0u);
+    EXPECT_EQ(ctx.ap.state, test::FakeApState::GotM4_Done);
+    EXPECT_EQ(ctx.sta_tk_len, kTkBytes);
+    EXPECT_EQ(std::memcmp(ctx.sta_tk, test::FakeApInstalledTk(&ctx.ap), kTkBytes), 0);
+    EXPECT_FALSE(wdev.pmf_active);
+    EXPECT_TRUE(MlmeDisconnect(&wdev, kReasonDeauthLeaving).has_value());
+}
+
+// The same transition-mode BSS with a PMF-verifying driver: SAE, never PSK.
+void TestTransitionModeCapableDriverUsesSae()
+{
+    const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, 0x02};
+    const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, 0x02};
+    const char ssid[] = "DuetOS-Transition-SAE";
+    const char pass[] = "transition-mode-passphrase";
+    static MockSaeAp ap;
+    ap = {};
+    EXPECT_TRUE(MockSaeApInit(&ap, ssid, pass, ap_mac, 36u, SaePweMethod::HashToElement).has_value());
+    ap.transition_mode = true;
+    static WirelessDevice wdev;
+    wdev = {};
+    std::memcpy(wdev.mac, sta_mac, 6u);
+    wdev.op_state = WirelessOpState::Idle;
+    MockSaeApAttachOps(&ap, &wdev);
+    EXPECT_TRUE(wdev.ops.verifies_mgmt_protection);
+
+    WirelessScanRequest sr{};
+    sr.active = true;
+    sr.dwell_ms_per_channel = 10u;
+    EXPECT_TRUE(MlmeScanAndWait(&wdev, sr, 2u).has_value());
+    EXPECT_EQ(wdev.scan_result_count, 1u);
+    EXPECT_TRUE(BeaconOffersAkm(wdev.scan_results[0], kAkmPsk));
+    EXPECT_TRUE(BeaconOffersAkm(wdev.scan_results[0], kAkmSae));
+
+    EXPECT_TRUE(MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, false)).has_value());
+    EXPECT_EQ(wdev.op_state, WirelessOpState::Connected);
+    EXPECT_EQ(ap.state, MockSaeApState::Established);
+    EXPECT_EQ(wdev.active_akm, EapolAkmSuite::Sae);
+    EXPECT_EQ(wdev.connected_security, WirelessSecurity::Wpa3);
+    EXPECT_EQ(ap.commits_rx, 1u);
+    EXPECT_EQ(wdev.active_rsn_ie[19], kAkmSae);
+    EXPECT_EQ(wdev.fw.state, FourWayState::Established);
+    EXPECT_EQ(wdev.fw.ie_mismatches, 0u);
+    EXPECT_TRUE(wdev.pmf_active);
+    EXPECT_TRUE(MlmeDisconnect(&wdev, kReasonDeauthLeaving).has_value());
+    MockSaeApWipe(&ap);
+}
+
+// WPA3-only BSSes stay refused (Unsupported) on a driver that cannot verify
+// protected management frames: SAE-only, transition AKMs with MFPR=1, and a
+// transition BSS when the caller requires WPA3.
+void TestWpa3OnlyRefusedOnIncapableDriver()
+{
+    const char ssid[] = "DuetOS-WPA3-Only";
+    const char pass[] = "wpa3-only-passphrase";
+    {
+        const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, 0x03};
+        const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, 0x03};
+        static MockSaeAp ap;
+        ap = {};
+        EXPECT_TRUE(MockSaeApInit(&ap, ssid, pass, ap_mac, 36u, SaePweMethod::HashToElement).has_value());
+        static WirelessDevice wdev;
+        wdev = {};
+        std::memcpy(wdev.mac, sta_mac, 6u);
+        wdev.op_state = WirelessOpState::Idle;
+        MockSaeApAttachOps(&ap, &wdev);
+        wdev.ops.verifies_mgmt_protection = false;
+        WirelessScanRequest sr{};
+        sr.active = true;
+        EXPECT_TRUE(MlmeScanAndWait(&wdev, sr, 2u).has_value());
+        auto r = MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, false));
+        EXPECT_FALSE(r.has_value());
+        if (!r.has_value())
+            EXPECT_EQ(r.error(), core::ErrorCode::Unsupported);
+        EXPECT_EQ(ap.commits_rx, 0u);
+        EXPECT_TRUE(wdev.op_state != WirelessOpState::Connected);
+        MockSaeApWipe(&ap);
+    }
+    for (u32 variant = 0; variant < 2u; ++variant)
+    {
+        const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, static_cast<u8>(0x04u + variant)};
+        const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, static_cast<u8>(0x04u + variant)};
+        static Wpa2TestCtx ctx;
+        ctx = {};
+        static WirelessDevice wdev;
+        wdev = {};
+        TransitionRigInit(&ctx, &wdev, ssid, pass, ap_mac, sta_mac, /*driver_verifies_pmf=*/false);
+        // variant 0: PSK + SAE with MFPR=1. variant 1: MFPR=0 but require_wpa3.
+        ctx.ap.rsn_ie_len = BuildTransitionRsnIe(/*mfpr=*/variant == 0u, ctx.ap.rsn_ie);
+        DeliverFakeApBeacon(&ctx, &wdev);
+        auto r = MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, /*require_wpa3=*/variant == 1u));
+        EXPECT_FALSE(r.has_value());
+        if (!r.has_value())
+            EXPECT_EQ(r.error(), core::ErrorCode::Unsupported);
+        EXPECT_EQ(ctx.assoc_calls, 0u);
+        EXPECT_EQ(wdev.active_akm, EapolAkmSuite::None);
+    }
+}
+
+// A MIC-verified M3 whose RSN element differs from the beacon aborts the
+// handshake (deauth reason 17, no keys installed): the AP itself changing
+// its RSN element (SAE), and a forged PSK-only beacon that hid a real
+// transition-mode AP's SAE AKM from a capable driver (PSK).
+void TestM3RsnIeMismatchAborts()
+{
+    const char ssid[] = "DuetOS-M3-Check";
+    const char pass[] = "m3-rsn-element-check";
+    {
+        const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, 0x10};
+        const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, 0x10};
+        static MockSaeAp ap;
+        ap = {};
+        EXPECT_TRUE(MockSaeApInit(&ap, ssid, pass, ap_mac, 36u, SaePweMethod::HashToElement).has_value());
+        ap.transition_mode = true;
+        ap.tamper_m3_rsn_ie = true;
+        static WirelessDevice wdev;
+        wdev = {};
+        std::memcpy(wdev.mac, sta_mac, 6u);
+        wdev.op_state = WirelessOpState::Idle;
+        MockSaeApAttachOps(&ap, &wdev);
+        WirelessScanRequest sr{};
+        sr.active = true;
+        EXPECT_TRUE(MlmeScanAndWait(&wdev, sr, 2u).has_value());
+        (void)MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, false));
+        EXPECT_EQ(ap.m3_tx, 1u);
+        EXPECT_TRUE(wdev.op_state != WirelessOpState::Connected);
+        EXPECT_EQ(wdev.fw.state, FourWayState::Failed);
+        EXPECT_EQ(wdev.fw.ie_mismatches, 1u);
+        EXPECT_EQ(ap.m4_rx_ok, 0u);
+        EXPECT_EQ(ap.keys_installed, 0u);
+        EXPECT_TRUE(ap.disconnect_calls >= 1u);
+        EXPECT_EQ(ap.last_disconnect_reason, kReasonIeMismatch);
+        MockSaeApWipe(&ap);
+    }
+    {
+        const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0x7E, 0x11};
+        const u8 sta_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x7E, 0x11};
+        static Wpa2TestCtx ctx;
+        ctx = {};
+        static WirelessDevice wdev;
+        wdev = {};
+        TransitionRigInit(&ctx, &wdev, ssid, pass, ap_mac, sta_mac, /*driver_verifies_pmf=*/true);
+        // Forged beacon: the default FakeAp RSN element, PSK only.
+        DeliverFakeApBeacon(&ctx, &wdev);
+        EXPECT_FALSE(BeaconOffersAkm(wdev.scan_results[0], kAkmSae));
+        auto r = MlmeConnect(&wdev, MakeConnectRequest(ssid, pass, false));
+        EXPECT_TRUE(r.has_value());
+        EXPECT_EQ(wdev.active_akm, EapolAkmSuite::Psk);
+        // The real AP is transition mode and says so in M3.
+        ctx.ap.rsn_ie_len = BuildTransitionRsnIe(/*mfpr=*/false, ctx.ap.rsn_ie);
+        auto m1 = DeliverFakeApM1(&ctx, &wdev, sta_mac);
+        EXPECT_FALSE(m1.has_value());
+        EXPECT_EQ(ctx.ap.m3_sent, 1u);
+        EXPECT_EQ(wdev.fw.state, FourWayState::Failed);
+        EXPECT_EQ(wdev.fw.ie_mismatches, 1u);
+        EXPECT_EQ(wdev.op_state, WirelessOpState::Failed);
+        EXPECT_EQ(ctx.ap.m4_received_ok, 0u);
+        EXPECT_EQ(ctx.sta_tk_len, 0u);
+        EXPECT_EQ(ctx.disconnect_calls, 1u);
+        EXPECT_EQ(ctx.last_disconnect_reason, kReasonIeMismatch);
+    }
+}
+
+// Direct checks of the selection and binding helpers added with section 6.
+void TestAkmSelectionAndIeBinding()
+{
+    BeaconParsed b{};
+    b.rsn_present = true;
+    auto add_akm = [&b](u8 type) { b.rsn_akm_suites[b.rsn_akm_count++] = 0x000FAC00u | type; };
+    add_akm(kAkmPskSha256);
+    // Cycle-3 F9: PSK-SHA256 (AKM 6) is used only with PMF; a BSS offering
+    // only AKM 6 is refused when PMF cannot be negotiated (MFPC=0 here).
+    auto r = MlmeSelectRsnAkm(b, false, false);
+    EXPECT_TRUE(!r.has_value() && r.error() == core::ErrorCode::Unsupported);
+    r = MlmeSelectRsnAkm(b, true, false);
+    EXPECT_TRUE(!r.has_value() && r.error() == core::ErrorCode::Unsupported);
+    add_akm(kAkmPsk);
+    r = MlmeSelectRsnAkm(b, true, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::Psk);
+    r = MlmeSelectRsnAkm(b, false, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::Psk);
+    // AP PMF-capable (MFPC) but optional: a PMF-capable driver negotiates PMF
+    // and takes AKM 6; an incapable one joins with AKM 2, MFP off.
+    b.rsn_capabilities = kRsnCapMfpc;
+    r = MlmeSelectRsnAkm(b, true, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::PskSha256);
+    r = MlmeSelectRsnAkm(b, false, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::Psk);
+    // AP requires PMF (MFPR=1): a PMF-capable driver joins (regression: it was
+    // refused), an incapable one is refused.
+    b.rsn_capabilities = kRsnCapMfpr | kRsnCapMfpc;
+    r = MlmeSelectRsnAkm(b, true, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::PskSha256);
+    r = MlmeSelectRsnAkm(b, false, false);
+    EXPECT_TRUE(!r.has_value() && r.error() == core::ErrorCode::Unsupported);
+    {
+        // MFPR=1 with only AKM 2 offered: PMF with AKM 2.
+        BeaconParsed psk_only{};
+        psk_only.rsn_present = true;
+        psk_only.rsn_akm_suites[psk_only.rsn_akm_count++] = 0x000FAC00u | kAkmPsk;
+        psk_only.rsn_capabilities = kRsnCapMfpr | kRsnCapMfpc;
+        auto rp = MlmeSelectRsnAkm(psk_only, true, false);
+        EXPECT_TRUE(rp.has_value() && rp.value() == EapolAkmSuite::Psk);
+    }
+    r = MlmeSelectRsnAkm(b, true, true);
+    EXPECT_TRUE(!r.has_value() && r.error() == core::ErrorCode::PermissionDenied);
+    add_akm(kAkmSae);
+    r = MlmeSelectRsnAkm(b, true, false);
+    EXPECT_TRUE(r.has_value() && r.value() == EapolAkmSuite::Sae);
+    // A suite with the right type byte but a vendor OUI is not SAE.
+    BeaconParsed v{};
+    v.rsn_present = true;
+    v.rsn_akm_suites[0] = 0x00506F08u;
+    v.rsn_akm_count = 1;
+    EXPECT_FALSE(BeaconOffersAkm(v, kAkmSae));
+    BeaconParsed none{};
+    r = MlmeSelectRsnAkm(none, true, false);
+    EXPECT_TRUE(!r.has_value() && r.error() == core::ErrorCode::InvalidArgument);
+
+    u8 ie[kRsnIeCaptureMaxBytes + 1u] = {};
+    // F9: a PMF-capable STA advertises MFPC (never MFPR) in its PSK RSN IE.
+    EXPECT_EQ(MlmeBuildPskRsnIe(EapolAkmSuite::Psk, ie, sizeof(ie), true), 22u);
+    u16 own_caps = 0;
+    EXPECT_TRUE(MlmeRsnIeCapabilities(ie, 22u, &own_caps));
+    EXPECT_EQ(own_caps, kRsnCapMfpc);
+    EXPECT_EQ(MlmeBuildPskRsnIe(EapolAkmSuite::Psk, ie, sizeof(ie), false), 22u);
+    EXPECT_TRUE(MlmeRsnIeCapabilities(ie, 22u, &own_caps));
+    EXPECT_EQ(own_caps, 0u);
+    EXPECT_EQ(MlmeBuildPskRsnIe(EapolAkmSuite::PskSha256, ie, sizeof(ie), false), 22u);
+    EXPECT_EQ(ie[19], kAkmPskSha256);
+    EXPECT_EQ(MlmeBuildPskRsnIe(EapolAkmSuite::Sae, ie, sizeof(ie), true), 0u);
+    FourWayContext fw{};
+    EXPECT_FALSE(FourWaySetExpectedApIes(fw, ie, kRsnIeCaptureMaxBytes + 1u, nullptr, 0u));
+    EXPECT_FALSE(FourWaySetExpectedApIes(fw, nullptr, 4u, nullptr, 0u));
+    EXPECT_FALSE(fw.ap_ies_bound);
+    EXPECT_TRUE(FourWaySetExpectedApIes(fw, ie, 22u, nullptr, 0u));
+    EXPECT_TRUE(fw.ap_ies_bound && fw.ap_rsn_ie_len == 22u && fw.ap_rsnxe_len == 0u);
+}
 } // namespace
 
 int main()
@@ -778,5 +1651,14 @@ int main()
     TestLiveWpa3SaeEndToEnd();
     TestWpa3SaeNegativesAndSecurity();
     TestWpa2PskBackwardCompatibility();
+    TestSilentDiscardSae();
+    TestSilentDiscardFourWay();
+    TestPmfUnprotectedDeauthDropped();
+    TestAntiCloggingParsingAndRetryCap();
+    TestTransitionModeIncapableDriverUsesPsk();
+    TestTransitionModeCapableDriverUsesSae();
+    TestWpa3OnlyRefusedOnIncapableDriver();
+    TestM3RsnIeMismatchAborts();
+    TestAkmSelectionAndIeBinding();
     return ::duetos_host_test::finish_main("test_wpa3_sae_mlme_live_wave25");
 }

@@ -377,8 +377,11 @@ __declspec(dllexport) INT shutdown(SOCKET s, INT how)
 }
 __declspec(dllexport) INT setsockopt(SOCKET s, INT lvl, INT opt, const void* v, INT vl)
 {
-    /* Kernel-side accept-and-ignore — return success without
-     * issuing a syscall. Sub-GAP: real options aren't honoured. */
+    /* Accept-and-ignore: return success without issuing a syscall.
+     * GAP (DEFERRED): SYS_SOCKET_OP has no option op (ops 1-18 cover
+     * create/bind/connect/listen/accept/send/recv/shutdown/close/names/
+     * resolve/poll/event binding/IOCP), so SO_* / TCP_* values have
+     * nowhere to go; needs a kernel socket-option op. */
     (void)s;
     (void)lvl;
     (void)opt;
@@ -396,17 +399,105 @@ __declspec(dllexport) INT getsockopt(SOCKET s, INT lvl, INT opt, void* v, INT* v
         *vl = 0;
     return 0;
 }
+/* select: readiness multiplex over kSockOpPollEvents (the same producer
+ * WSAPoll uses), with a 10 ms sleep cadence up to the timeout.
+ *
+ * fd_set (x64 mingw/MSVC layout): { u_int fd_count; <4 pad>; SOCKET
+ * fd_array[64]; } - fd_array at offset 8, 8-byte stride (the layout
+ * __WSAFDIsSet walks). timeval is { long tv_sec; long tv_usec; } with a
+ * 32-bit Windows long. A NULL timeval blocks until something is ready.
+ *
+ * Readable = FD_READ | FD_ACCEPT | FD_CLOSE (a closed peer makes recv
+ * return 0 immediately). Writable = FD_WRITE | FD_CONNECT. There is no
+ * out-of-band data path, so the exceptfds set always comes back empty.
+ * On return each set holds only the ready sockets; the return value is
+ * their total, 0 on timeout. All three sets empty is WSAEINVAL. */
+#define WS2_FDSET_MAX 64
+
+static unsigned int ws2_fdset_count(const void* set)
+{
+    if (set == (const void*)0)
+        return 0;
+    unsigned int n = *(const unsigned int*)set;
+    return n > WS2_FDSET_MAX ? WS2_FDSET_MAX : n;
+}
+
+/* Keep only the sockets whose bit is set in `ready_mask` per `probe`;
+ * returns how many were kept. `probe` holds one poll-events mask per
+ * original entry (index-aligned). */
+static INT ws2_fdset_filter(void* set, const long* probe, long want_mask)
+{
+    if (set == (void*)0)
+        return 0;
+    const unsigned int n = ws2_fdset_count(set);
+    unsigned long long* arr = (unsigned long long*)((unsigned char*)set + 8);
+    unsigned int kept = 0;
+    for (unsigned int i = 0; i < n; ++i)
+    {
+        if ((probe[i] & want_mask) != 0)
+            arr[kept++] = arr[i];
+    }
+    *(unsigned int*)set = kept;
+    return (INT)kept;
+}
+
 __declspec(dllexport) INT select(INT nfds, void* rfd, void* wfd, void* efd, const void* tv)
 {
-    /* No multiplex primitive in v0; return timeout (0) so callers
-     * busy-loop with their own polling. Sub-GAP: real select needs
-     * the epoll slice. */
-    (void)nfds;
-    (void)rfd;
-    (void)wfd;
-    (void)efd;
-    (void)tv;
-    return 0;
+    (void)nfds; /* Winsock ignores it */
+    const unsigned int nr = ws2_fdset_count(rfd);
+    const unsigned int nw = ws2_fdset_count(wfd);
+    if (nr + nw + ws2_fdset_count(efd) == 0)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return SOCKET_ERROR;
+    }
+    long long timeout_ms = -1; /* infinite */
+    if (tv != (const void*)0)
+    {
+        const long sec = *(const long*)tv;
+        const long usec = *((const long*)tv + 1);
+        timeout_ms = (long long)sec * 1000LL + (long long)(usec + 999) / 1000LL;
+        if (timeout_ms < 0)
+            timeout_ms = 0;
+    }
+
+    const long kReadMask = WS2_FD_READ | WS2_FD_ACCEPT | WS2_FD_CLOSE;
+    const long kWriteMask = WS2_FD_WRITE | WS2_FD_CONNECT;
+    long rprobe[WS2_FDSET_MAX];
+    long wprobe[WS2_FDSET_MAX];
+    long long elapsed_ms = 0;
+    for (;;)
+    {
+        INT ready = 0;
+        const unsigned long long* ra = rfd ? (const unsigned long long*)((const unsigned char*)rfd + 8) : 0;
+        const unsigned long long* wa = wfd ? (const unsigned long long*)((const unsigned char*)wfd + 8) : 0;
+        for (unsigned int i = 0; i < nr; ++i)
+        {
+            rprobe[i] = ws2_poll_events((SOCKET)ra[i]);
+            if (rprobe[i] & kReadMask)
+                ++ready;
+        }
+        for (unsigned int i = 0; i < nw; ++i)
+        {
+            wprobe[i] = ws2_poll_events((SOCKET)wa[i]);
+            if (wprobe[i] & kWriteMask)
+                ++ready;
+        }
+        if (ready > 0 || (timeout_ms >= 0 && elapsed_ms >= timeout_ms))
+        {
+            INT total = ws2_fdset_filter(rfd, rprobe, kReadMask) + ws2_fdset_filter(wfd, wprobe, kWriteMask);
+            if (efd != (void*)0)
+                *(unsigned int*)efd = 0;
+            return total;
+        }
+        long long step = 10LL;
+        if (timeout_ms >= 0 && timeout_ms - elapsed_ms < step)
+            step = timeout_ms - elapsed_ms;
+        long long rv;
+        __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19 /* SYS_SLEEP_MS */), "D"(step) : "memory");
+        (void)rv;
+        elapsed_ms += step;
+    }
 }
 
 /* Backing function for the FD_ISSET macro. mingw-w64's winsock2.h
@@ -1803,6 +1894,29 @@ __declspec(dllexport) INT WSAAsyncSelect(SOCKET s, void* hWnd, unsigned wMsg, lo
         return SOCKET_ERROR;
     }
 
+    /* Spawn the poller lazily on the first live registration BEFORE the
+     * slot is published, so a failed spawn leaves no registration behind
+     * and the socket's blocking mode untouched. Same SYS_THREAD_CREATE (45)
+     * path the CRT's _beginthread uses (rdi = start VA, rsi = arg,
+     * rdx = stack_size). The kernel returns a pseudo-handle on success or a
+     * negative errno on cap-deny / slot exhaustion. */
+    if (!g_wsa_async_thread_started)
+    {
+        long long h;
+        __asm__ volatile("int $0x80"
+                         : "=a"(h)
+                         : "a"((long long)45) /* SYS_THREAD_CREATE */,
+                           "D"((long long)(unsigned long long)&ws2_async_select_thread), "S"((long long)0),
+                           "d"((long long)0)
+                         : "memory");
+        if (h < 0)
+        {
+            g_wsa_last_error = 10055; /* WSAENOBUFS: no thread to service it */
+            return SOCKET_ERROR;
+        }
+        g_wsa_async_thread_started = 1;
+    }
+
     g_wsa_async[free_idx].socket = s;
     g_wsa_async[free_idx].hwnd = hWnd;
     g_wsa_async[free_idx].wMsg = wMsg;
@@ -1813,27 +1927,6 @@ __declspec(dllexport) INT WSAAsyncSelect(SOCKET s, void* hWnd, unsigned wMsg, lo
     /* Win32 contract: a successful WSAAsyncSelect puts the socket in
      * non-blocking mode as a side effect. */
     ws2_set_nonblocking(s, 1);
-
-    /* Spawn the poller lazily on the first live registration — same
-     * SYS_THREAD_CREATE (45) path the CRT's _beginthread uses (rdi = start
-     * VA, rsi = arg, rdx = stack_size). The kernel returns a pseudo-handle on
-     * success or a negative errno on cap-deny / slot exhaustion. */
-    if (!g_wsa_async_thread_started)
-    {
-        long long h;
-        __asm__ volatile("int $0x80"
-                         : "=a"(h)
-                         : "a"((long long)45) /* SYS_THREAD_CREATE */,
-                           "D"((long long)(unsigned long long)&ws2_async_select_thread), "S"((long long)0),
-                           "d"((long long)0)
-                         : "memory");
-        /* GAP: a failed spawn leaves the registration recorded but
-         *   unserviced; the next WSAAsyncSelect call retries the spawn. A
-         *   well-formed Win32 client with kCapSpawnThread never hits this.
-         *   — revisit if a no-thread cap tier appears. */
-        if (h >= 0)
-            g_wsa_async_thread_started = 1;
-    }
     return 0;
 }
 

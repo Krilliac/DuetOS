@@ -938,7 +938,8 @@ void _start(void)
     //   * LoadLibraryW(L"foo.dll") returns NULL (loading
     //     unsupported).
     //   * GetProcAddress(NULL, "X") returns NULL.
-    //   * FreeLibrary(NULL) returns TRUE (no-op).
+    //   * FreeLibrary(NULL) fails (FALSE): NULL is not a loaded module,
+    //     as on Windows (kernel32 reports ERROR_INVALID_PARAMETER).
     static const WCHAR kEtcVersion2[14] = {'/', 'e', 't', 'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0};
     HANDLE stat_h =
         CreateFileW(kEtcVersion2, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -980,7 +981,7 @@ void _start(void)
     const char stat_bad[] = "[file-stat] file stat / module lookup FAILED invariants\n";
     BOOL stat_pass = stat_h != INVALID_HANDLE_VALUE && stat_size_ok && stat_size.QuadPart == 25 && stat_n == 1 &&
                      stat_first == 'D' && stat_close_ok && stat_self != 0 && stat_named != 0 && stat_loaded == 0 &&
-                     stat_proc == 0 && stat_free_ok != 0;
+                     stat_proc == 0 && stat_free_ok == 0;
     DWORD stat_written = 0;
     if (stat_pass)
         WriteFile(out, stat_ok, sizeof(stat_ok) - 1, &stat_written, 0);
@@ -1256,48 +1257,56 @@ void _start(void)
     else
         WriteFile(out, astr_bad, sizeof(astr_bad) - 1, &astr_written, 0);
 
-    // Exercise — path-query stubs.
+    // Exercise — path queries (real kernel32: module path from argv[0],
+    // per-process current directory).
     //
-    // Invariants checked:
-    //   * GetModuleFileNameW(NULL, buf, 16) returns 3 and writes
-    //     L"X:\\" (the v0 fixed path) followed by NUL.
-    //   * GetModuleFileNameW(NULL, buf, 0) returns 3 without
-    //     writing (nSize == 0 suppresses the copy).
-    //   * GetCurrentDirectoryW(16, buf) returns 3 and writes
-    //     L"X:\\" + NUL.
-    //   * GetCurrentDirectoryW(2, buf) returns 4 (required size
-    //     including NUL) without writing — "buffer too small"
-    //     path.
-    //   * SetCurrentDirectoryW(any) returns TRUE.
-    WCHAR path_buf[16];
-    for (int i = 0; i < 16; ++i)
+    // Invariants checked (Win32 semantics):
+    //   * GetModuleFileNameW(NULL, buf, 260) returns the length n > 0 of a
+    //     drive-qualified path ("?:\\...") NUL-terminated at buf[n].
+    //   * GetModuleFileNameW(NULL, buf, 0) returns 0 and writes nothing.
+    //   * GetModuleFileNameW(NULL, buf, 4) truncates: returns nSize (4)
+    //     with buf[3] == NUL.
+    //   * GetCurrentDirectoryW(260, buf) returns the length n > 0 of a
+    //     drive-qualified path NUL-terminated at buf[n].
+    //   * GetCurrentDirectoryW(2, buf) (too small) returns n + 1 (the
+    //     required size including NUL) and writes nothing.
+    //   * SetCurrentDirectoryW(<the current directory>) returns TRUE and
+    //     leaves it unchanged.
+    static WCHAR path_buf[260]; // static: keep main's frame under the 4 KiB no-chkstk limit
+    for (int i = 0; i < 260; ++i)
         path_buf[i] = (WCHAR)0xAAAA;
-    DWORD path_mfn_ok = GetModuleFileNameW(0, path_buf, 16);
-    BOOL path_mfn_str = path_buf[0] == 'X' && path_buf[1] == ':' && path_buf[2] == '\\' && path_buf[3] == 0;
+    DWORD path_mfn_ok = GetModuleFileNameW(0, path_buf, 260);
+    BOOL path_mfn_str =
+        path_mfn_ok > 2 && path_mfn_ok < 260 && path_buf[1] == ':' && path_buf[2] == '\\' && path_buf[path_mfn_ok] == 0;
 
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 260; ++i)
         path_buf[i] = (WCHAR)0xAAAA;
     DWORD path_mfn_nosize = GetModuleFileNameW(0, path_buf, 0);
-    // With nSize = 0, buffer stays poison.
     BOOL path_mfn_unwritten = path_buf[0] == (WCHAR)0xAAAA;
+    DWORD path_mfn_trunc = GetModuleFileNameW(0, path_buf, 4);
+    BOOL path_mfn_trunc_ok = path_mfn_trunc == 4 && path_buf[3] == 0;
 
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 260; ++i)
         path_buf[i] = (WCHAR)0xAAAA;
-    DWORD path_cd_ok = GetCurrentDirectoryW(16, path_buf);
-    BOOL path_cd_str = path_buf[0] == 'X' && path_buf[1] == ':' && path_buf[2] == '\\' && path_buf[3] == 0;
+    DWORD path_cd_ok = GetCurrentDirectoryW(260, path_buf);
+    BOOL path_cd_str =
+        path_cd_ok > 2 && path_cd_ok < 260 && path_buf[1] == ':' && path_buf[2] == '\\' && path_buf[path_cd_ok] == 0;
 
-    for (int i = 0; i < 16; ++i)
-        path_buf[i] = (WCHAR)0xAAAA;
-    DWORD path_cd_small = GetCurrentDirectoryW(2, path_buf); // too small
-    BOOL path_cd_unwritten = path_buf[0] == (WCHAR)0xAAAA;
+    WCHAR path_small[2] = {(WCHAR)0xAAAA, (WCHAR)0xAAAA};
+    DWORD path_cd_small = GetCurrentDirectoryW(2, path_small); // too small
+    BOOL path_cd_unwritten = path_small[0] == (WCHAR)0xAAAA;
 
-    static const WCHAR kSomePath[] = {'C', ':', '\\', 0};
-    BOOL path_scd_ok = SetCurrentDirectoryW(kSomePath);
+    BOOL path_scd_ok = path_cd_str ? SetCurrentDirectoryW(path_buf) : 0;
+    static WCHAR path_after[260];
+    DWORD path_cd_after = GetCurrentDirectoryW(260, path_after);
+    BOOL path_cd_same = path_cd_after == path_cd_ok;
+    for (DWORD i = 0; path_cd_same && i < path_cd_ok; ++i)
+        path_cd_same = path_after[i] == path_buf[i];
 
     const char path_ok[] = "[path-query] GetModuleFileNameW + CurrentDir OK\n";
     const char path_bad[] = "[path-query] path-query stubs FAILED invariants\n";
-    BOOL path_pass = path_mfn_ok == 3 && path_mfn_str && path_mfn_nosize == 3 && path_mfn_unwritten &&
-                     path_cd_ok == 3 && path_cd_str && path_cd_small == 4 && path_cd_unwritten && path_scd_ok != 0;
+    BOOL path_pass = path_mfn_str && path_mfn_nosize == 0 && path_mfn_unwritten && path_mfn_trunc_ok && path_cd_str &&
+                     path_cd_small == path_cd_ok + 1 && path_cd_unwritten && path_scd_ok != 0 && path_cd_same;
     DWORD path_written = 0;
     if (path_pass)
         WriteFile(out, path_ok, sizeof(path_ok) - 1, &path_written, 0);
@@ -1350,7 +1359,8 @@ void _start(void)
     //   * GetUserNameW with a 2-char buffer returns FALSE and
     //     sets *size = 5 (required).
     //   * GetComputerNameW with a 16-char buffer returns TRUE,
-    //     writes L"DuetOS\0", and sets *size = 9.
+    //     writes L"DUETOS\0", and sets *size = 6 (characters copied,
+    //     excluding the NUL, per Win32).
     WCHAR ident_ubuf[16];
     for (int i = 0; i < 16; ++i)
         ident_ubuf[i] = (WCHAR)0xAAAA;
@@ -1367,14 +1377,13 @@ void _start(void)
         ident_cbuf[i] = (WCHAR)0xAAAA;
     DWORD ident_csize = 16;
     BOOL ident_c_ok = GetComputerNameW(ident_cbuf, &ident_csize);
-    BOOL ident_c_str = ident_cbuf[0] == 'C' && ident_cbuf[1] == 'u' && ident_cbuf[2] == 's' && ident_cbuf[3] == 't' &&
-                       ident_cbuf[4] == 'o' && ident_cbuf[5] == 'm' && ident_cbuf[6] == 'O' && ident_cbuf[7] == 'S' &&
-                       ident_cbuf[8] == 0;
+    BOOL ident_c_str = ident_cbuf[0] == 'D' && ident_cbuf[1] == 'U' && ident_cbuf[2] == 'E' && ident_cbuf[3] == 'T' &&
+                       ident_cbuf[4] == 'O' && ident_cbuf[5] == 'S' && ident_cbuf[6] == 0;
 
     const char ident_ok[] = "[identity] GetUserNameW + GetComputerNameW OK\n";
     const char ident_bad[] = "[identity] identity queries FAILED invariants\n";
     BOOL ident_pass = ident_u_ok && ident_usize == 5 && ident_u_str && !ident_u_fail && ident_usmall == 5 &&
-                      ident_c_ok && ident_csize == 9 && ident_c_str;
+                      ident_c_ok && ident_csize == 6 && ident_c_str;
     DWORD ident_written = 0;
     if (ident_pass)
         WriteFile(out, ident_ok, sizeof(ident_ok) - 1, &ident_written, 0);

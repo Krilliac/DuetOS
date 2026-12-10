@@ -860,6 +860,9 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
                     v.read_only = want_read_only;
                     g_volume_locks[slot].alloc_rover = 2;
                     Fat32InvalidateFatCache(&v);
+                    // Fresh mount: fresh slot-generation base (no identity
+                    // from an earlier mount in this slot can match).
+                    Fat32SlotGenerationReset(&v);
                     if (!WalkRootIntoSnapshot(v, v.root_cluster))
                     {
                         VZero(&v, sizeof(v));
@@ -1049,6 +1052,9 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                     v.read_only = true;
                     g_volume_locks[slot].alloc_rover = 2;
                     Fat32InvalidateFatCache(&v);
+                    // Fresh mount: fresh slot-generation base (no identity
+                    // from an earlier mount in this slot can match).
+                    Fat32SlotGenerationReset(&v);
                     if (!WalkRootIntoSnapshot(v, v.root_cluster))
                     {
                         VZero(&v, sizeof(v));
@@ -1147,6 +1153,7 @@ bool Fat32ForgetVolume(u32 block_handle)
             VolumeSlotGuard slot_guard(i);
             Fat32InvalidateFatCache(&g_volumes[i]);
             Fat32InvalidatePathCache(&g_volumes[i]);
+            Fat32SlotGenerationReset(&g_volumes[i]);
             g_volume_locks[i].alloc_rover = 2;
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
             RecomputeVolumeHighWater();
@@ -1170,6 +1177,7 @@ bool Fat32ForgetVolume(u32 block_handle)
             VolumeSlotGuard slot_guard(i);
             Fat32InvalidateFatCache(&g_volumes[i]);
             Fat32InvalidatePathCache(&g_volumes[i]);
+            Fat32SlotGenerationReset(&g_volumes[i]);
             g_volume_locks[i].alloc_rover = 2;
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
         }

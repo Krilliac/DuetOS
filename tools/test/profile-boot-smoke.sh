@@ -246,6 +246,10 @@ case "${PROFILE}" in
             "[cxxeh] cross-function-rethrow: PASS"
             "[cxxeh] throw-from-catch: PASS"
             "[cxxeh] rethrow-caught-in-catch: PASS"
+            "[cxxeh] exception-object-dtor: PASS"
+            "[cxxeh] rethrow-object-dtor-once: PASS"
+            "[cxxeh] throw-from-catch-object-order: PASS"
+            "[cxxeh] pointer-base-adjust: PASS"
             "[cxxeh] RESULT PASS"
             # PE loader directories 9 (TLS) and 13 (delay-load). Same
             # reasoning as the EH block above, and verified the hard

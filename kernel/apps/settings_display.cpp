@@ -611,10 +611,10 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
     using duetos::drivers::video::FramebufferFillRoundRect;
 
     const BacklightSnapshot snap = BacklightSnapshotRead();
-    const bool available = (snap.status == BacklightStatus::AvailableAcpi);
+    const bool available = BacklightIsAvailable(snap.status);
     const u32 usable_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : 0U;
 
-    // Header row: live percentage readout + honest ACPI source pill.
+    // Header row: live percentage readout + honest source pill.
     const i64 hdr_y_s = static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessVirtualY) - static_cast<i64>(scroll_y);
     if (hdr_y_s >= static_cast<i64>(body_y0) && hdr_y_s + 14 <= static_cast<i64>(body_y1))
     {
@@ -639,7 +639,7 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
         const u32 lbl_fg = available ? surf.header_fg : surf.fg_muted;
         ChromeTextDraw(ChromeTextRole::Body, x, hdr_y, lbl, lbl_fg, surf.bg);
 
-        const char* pill_txt = available ? "ACPI _BCL" : "No ACPI _BCL";
+        const char* pill_txt = available ? BacklightStatusName(snap.status) : "No backlight";
         const u32 lbl_w = ChromeTextMeasure(ChromeTextRole::Body, lbl);
         const u32 pill_txt_w = ChromeTextMeasure(ChromeTextRole::Caption, pill_txt);
         constexpr u32 kPillPadX = 5U;
@@ -737,7 +737,7 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
     if (hint_y_s >= static_cast<i64>(body_y0) && hint_y_s + 12 <= static_cast<i64>(body_y1))
     {
         const char* hint =
-            available ? "[ / ] or - / + : brightness  Ctrl+Alt+F5/F6" : "Unavailable (no ACPI _BCL)   Ctrl+Alt+F5/F6";
+            available ? "[ / ] or - / + : brightness  Ctrl+Alt+F5/F6" : "Unavailable (no backlight)   Ctrl+Alt+F5/F6";
         ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(hint_y_s), hint, surf.fg_muted, surf.bg);
     }
 }
@@ -1172,7 +1172,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         else if (hit_bar && lay.valid)
         {
             const BacklightSnapshot snap = BacklightSnapshotRead();
-            if (snap.status == BacklightStatus::AvailableAcpi)
+            if (BacklightIsAvailable(snap.status))
             {
                 g_bright_bar_dragging = true;
                 const u8 pct = BacklightPercentFromBarX(cx, lay.bar_x, lay.bar_w);
@@ -1194,7 +1194,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
     if (g_bright_bar_dragging && left_down && !press_edge && lay.valid && lay.bar_w > 0U)
     {
         const BacklightSnapshot snap = BacklightSnapshotRead();
-        if (snap.status == BacklightStatus::AvailableAcpi)
+        if (BacklightIsAvailable(snap.status))
         {
             const u8 pct = BacklightPercentFromBarX(cx, lay.bar_x, lay.bar_w);
             const u8 snapped = BacklightSnapToLevel(snap.table, static_cast<i32>(pct));

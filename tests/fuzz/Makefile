@@ -600,6 +600,7 @@ $(BIN)/libduetos_hci_fuzz.a: host_shim/hci_rust_fuzz_shim.rs \
 
 $(BIN)/fuzz_bt_hci: fuzz_bt_hci.cpp \
 		$(NET)/bluetooth/hci.cpp $(NET)/bluetooth/hid.cpp \
+		$(NET)/bluetooth/hid_report_desc.cpp \
 		$(KERNEL)/drivers/input/hid_keyboard.cpp \
 		host_shim/bt_hci_stubs.cpp \
 		$(BIN)/libduetos_hci_fuzz.a | $(BIN)

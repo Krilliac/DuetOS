@@ -83,14 +83,31 @@ enum class BootIntegrity : u8
 /// persistent store lands, it becomes an additional baseline source
 /// rather than a redesign.
 ///
-/// GAP (closed in Wave 25 via `TpmVerifySealedBaseline`): pinning a raw
-/// baseline on the command line only works where editing the boot
-/// configuration leaves the boot IMAGE byte-identical, because PCR 4
-/// measures that image, and shares storage with the measured cmdline.
-/// Use `TpmSealGoldenBaseline` / `TpmVerifySealedBaseline` with
-/// `TpmReplayEventLogToPcr` to bind golden manifests to hardware/immutable
-/// PCR policy digests and TPM-sealed key material isolated from untrusted
-/// mutable disk storage.
+/// Pinning a raw baseline on the command line only works where editing the
+/// boot configuration leaves the boot IMAGE byte-identical (PCR 4 measures
+/// it), and the pin shares storage with the measured cmdline, so anyone who
+/// can edit the boot config can re-pin it. The isolated alternative is the
+/// sealed baseline (`drivers/tpm/tpm_baseline_store.h`): a manifest + a
+/// `TpmSeal`ed key stored in TPMBASE.DAT on the DuetOS-owned FAT32 volume,
+/// checked after the volume mounts (initcall `drivers/tpm.sealed-baseline`,
+/// Phase::Userland) against a live 24-PCR readback, a PCR-policy `TpmUnseal`
+/// of the key and the firmware TCG2 event log; its verdict is folded in by
+/// `TpmApplySealedBaselineOutcome`, and it is provisioned with the cmdline
+/// token `tpm.baseline=seal`.
+/// Once provisioned, boot with `tpm.baseline=require`: a missing TPMBASE.DAT
+/// is then StoreMissing -> Changed. That flag lives in the command line and
+/// is measured into PCR 11 (sealed with the baseline): `seal` is measured as
+/// `require`, so the provisioning boot seals the PCRs of the `require` boots
+/// that follow, and deleting `require` changes PCR 11 -> Mismatch rather
+/// than silently downgrading the check. Only a `tpm.baseline=<digest>` pin is
+/// excluded from the measurement.
+/// GAP: the TPM driver's command allow-list (tpm_wire.h) has no TPM2_NV_*
+/// commands, so no NV index anchors "this machine was provisioned" or the
+/// manifest's policy epoch. Without `tpm.baseline=require`, deleting
+/// TPMBASE.DAT (and re-provisioning) is not detected as rollback: the verdict
+/// falls back to Unpinned / the cmdline pin, with a loud warning; the
+/// UEFI final-events table (events logged after ExitBootServices) is not
+/// read; neither path has run against a physical TPM or firmware log.
 ///
 /// Safe to call with a nullptr cmdline and safe with no TPM.
 void TpmMeasureBoot(const char* cmdline);
@@ -106,9 +123,38 @@ bool TpmBootDigest(u8 out[32]);
 /// Human-readable form of `TpmBootIntegrity`, for the shell.
 const char* BootIntegrityName(BootIntegrity state);
 
+/// Verdict of the boot-time sealed-baseline check (tpm_baseline_store.h).
+enum class TpmSealedBaselineOutcome : u8
+{
+    NotChecked = 0,   // check has not run (no TPM, or before the volume mounts)
+    NoStore = 1,      // no TPMBASE.DAT and provisioning not requested
+    Verified = 2,     // manifest, unsealed key, live PCRs and event log agree
+    Provisioned = 3,  // no store existed; a new one was sealed to this boot
+    Mismatch = 4,     // PCR policy / manifest / event log disagree with this boot
+    StoreCorrupt = 5, // TPMBASE.DAT exists but does not decode
+    Error = 6,        // TPM or storage I/O failure while checking
+    StoreMissing = 7, // tpm.baseline=require (machine was provisioned) but TPMBASE.DAT is gone
+};
+
+/// Human-readable form of `TpmSealedBaselineOutcome`.
+const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome);
+
+/// Fold the sealed-baseline verdict into `TpmBootIntegrity()`. Fail closed:
+/// Mismatch / StoreCorrupt / StoreMissing / Error report Changed (unless no
+/// TPM was ever measured); Verified reports Match unless the cmdline pin
+/// already said Changed; NoStore / Provisioned / NotChecked leave the cmdline
+/// verdict (NoStore additionally warns loudly: without `tpm.baseline=require`
+/// a deleted TPMBASE.DAT is indistinguishable from a never-provisioned
+/// machine, so the verdict stays Unpinned rather than Match).
+void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome);
+
+/// Last value passed to `TpmApplySealedBaselineOutcome` (NotChecked if none).
+TpmSealedBaselineOutcome TpmSealedBaselineLastOutcome();
+
 // ---------------------------------------------------------------------------
-// Baseline-isolation closure: SHA-256 PCR event-log replay & PCR-bound
-// HMAC-SHA256 sealed golden manifest verification.
+// Baseline isolation: SHA-256 PCR event-log replay & PCR-bound HMAC-SHA256
+// sealed golden manifest verification (pure logic; the boot-path caller is
+// tpm_baseline_store.h's TpmRunSealedBaselineCheck).
 // ---------------------------------------------------------------------------
 
 inline constexpr u32 kTpmMeasurePcrCount = 24u;
@@ -159,8 +205,20 @@ enum class TpmReplayStatus : u8
 /// Human-readable form of `TpmReplayStatus`.
 const char* TpmReplayStatusName(TpmReplayStatus status);
 
+/// First and last PCR whose platform-reset value is all-0xFF rather than
+/// all-zero: the DRTM PCRs 17-22 (TCG PC Client Platform TPM Profile; they
+/// are reset to zero only by a locality-4 dynamic launch). Every other PCR
+/// in the 24-PCR bank resets to all-zero.
+inline constexpr u32 kTpmDrtmPcrFirst = 17u;
+inline constexpr u32 kTpmDrtmPcrLast = 22u;
+
 /// Freestanding SHA-256 PCR extend-chain replay verifier:
-///   PCR_new = SHA256(PCR_old || entry.digest) starting from all-zero PCRs.
+///   PCR_new = SHA256(PCR_old || entry.digest) starting from the platform-reset
+///   values (all-0xFF for PCRs 17-22, all-zero otherwise). No dynamic launch
+///   is modelled, so DRTM PCRs replay from their pre-launch value. PCR 0
+///   starts with its last byte = `pcr0_startup_locality` (the TCG
+///   StartupLocality event: 0, 3 or 4; anything above 4 is InvalidArgument).
+///   H-CRTM (locality-4 sequence) starts are not modelled.
 /// Fails closed on null outputs, truncated/mismatched entry counts
 /// (`entry_count != expected_entry_count` or `expected_entry_count == 0`),
 /// out-of-range PCR indices (`>= 24`), or any single-bit divergence against
@@ -169,7 +227,7 @@ const char* TpmReplayStatusName(TpmReplayStatus status);
 TpmReplayStatus TpmReplayEventLogToPcr(const TpmEventLogEntry* entries, u32 entry_count, u32 expected_entry_count,
                                        TpmPcrBankSnapshot* out_bank,
                                        const u8 (*hardware_pcrs)[kTpmMeasureDigestBytes] = nullptr,
-                                       u32 verify_pcr_mask = 0u);
+                                       u32 verify_pcr_mask = 0u, u8 pcr0_startup_locality = 0u);
 
 /// Parse and replay a big-endian wire-serialized event log (`DTEL` header +
 /// fixed 44-byte SHA-256 entries), failing closed on truncated or trailing bytes.

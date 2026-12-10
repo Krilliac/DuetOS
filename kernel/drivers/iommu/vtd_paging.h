@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/iommu/iommu.h"
+#include "drivers/iommu/vtd.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -92,6 +93,10 @@ struct VtdDeviceDomain
     u32 unity_count = 0;
     UnityRange unity_regions[kMaxDeviceUnityRegions]{};
     u32 mapped_page_count = 0;
+    // Context-entry transition that attached this domain (old DID / P bit /
+    // root split), kept so an idempotent re-assign can re-issue the exact
+    // invalidation after a failed flush.
+    VtdContextChange attach_change{};
 };
 
 /// Build VT-d root/context/SLPT tables using caller-supplied `PageTableMemOps`.
@@ -114,11 +119,17 @@ struct VtdDeviceDomain
 
 /// Assign `(segment, bus:dev.func)` to a dedicated isolated VT-d domain,
 /// cloning its bus's context table if still shared and pre-mapping every
-/// matching RMRR/critical unity region before switching the CTE.
+/// matching RMRR/critical unity region before switching the CTE. The CTE is
+/// switched without ever exposing a torn entry (P cleared, then the high
+/// qword with the new DID, then the present low qword; VT-d rev 4.1
+/// Sec. 6.2.2.1). `change_out` (optional) receives the transition (old DID,
+/// old P bit, root split) the caller must flush with
+/// VtdFlushContextChangeAllIommus; an idempotent call reports the transition
+/// recorded when the domain was created.
 ::duetos::core::Result<u16> VtdAssignDeviceDomainWithOps(const PageTableMemOps& ops, VtdPagingState& state,
                                                          VtdDeviceDomain* domains, u32 max_domains, u16 segment, u8 bus,
                                                          u8 dev, u8 func, const UnityRange* all_unity,
-                                                         u32 all_unity_count);
+                                                         u32 all_unity_count, VtdContextChange* change_out = nullptr);
 
 /// Map `page_count` contiguous 4 KiB pages `[iova -> phys]` inside an isolated
 /// VT-d device domain. Fails closed with `PermissionDenied` if `[iova, end)`
