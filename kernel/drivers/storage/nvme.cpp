@@ -489,37 +489,91 @@ bool QueueInit(Queue& q, u32 entries, u32 id)
 
 constinit bool g_panic_write_active = false;
 
+// Set by ResumeController while it re-creates the I/O queues on S3 resume.
+// That runs with IF=0 and every other task frozen (one may be frozen holding a
+// queue lock), so its admin commands are polled and take no queue mutex. Kept
+// apart from g_panic_write_active: the resume bypass must not depend on
+// arch::PanicInProgress().
+constinit bool g_resume_polled_active = false;
+
+// Set when a NvmeLockWait::TryOnly acquire in the panic writer's I/O path
+// found its staging or queue lock held. Written only by the panic writers,
+// whose callers serialise them (minidump emit flag / real panic).
+constinit bool g_panic_write_lock_busy = false;
+
 struct PanicWriteScope
 {
     PanicWriteScope() { g_panic_write_active = true; }
     ~PanicWriteScope() { g_panic_write_active = false; }
 };
 
-// The panic writers set g_panic_write_active. Queue/staging locks are bypassed
-// only when that happens inside a real kernel panic (arch::PanicInProgress():
-// the panic CPU NMI-halts the others, which may have died holding a lock). A
-// ring-3 crash minidump runs the same writers on a live system, so then every
-// CPU, the writer included, keeps taking the locks like normal I/O.
+struct ResumePolledScope
+{
+    ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, true, __ATOMIC_RELEASE); }
+    ~ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, false, __ATOMIC_RELEASE); }
+    ResumePolledScope(const ResumePolledScope&) = delete;
+    ResumePolledScope& operator=(const ResumePolledScope&) = delete;
+};
+
+// Queue/staging locks are bypassed in two cases only:
+//   * the panic writers (g_panic_write_active) inside a real kernel panic
+//     (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may
+//     have died holding a lock);
+//   * S3 resume re-creating the queues (g_resume_polled_active).
+// A ring-3 crash minidump runs the panic writers on a live system: every
+// other CPU keeps taking the locks like normal I/O, and the writer itself
+// only try-locks them (NvmeLockWait::TryOnly) because it runs in trap context
+// with IF=0 and must never sleep.
 bool NvmePanicBypassLocks()
 {
-    return __atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress();
+    return (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress()) ||
+           __atomic_load_n(&g_resume_polled_active, __ATOMIC_ACQUIRE);
+}
+
+// How a command path waits for a contended queue/staging lock.
+enum class NvmeLockWait : u8
+{
+    Block,   // normal I/O, task context: sleep on the mutex
+    TryOnly, // panic writer outside a real panic (ring-3 crash dump, IF=0): never sleep
+};
+
+enum class NvmeLockTake : u8
+{
+    Bypassed, // NvmePanicBypassLocks(): proceed without the lock
+    Held,     // caller owns the mutex and must unlock it
+    Busy,     // TryOnly and the mutex is held elsewhere: do not touch the queue
+};
+
+NvmeLockTake NvmeTakeQueueLock(sched::Mutex* m, NvmeLockWait wait)
+{
+    if (NvmePanicBypassLocks())
+    {
+        return NvmeLockTake::Bypassed;
+    }
+    if (wait == NvmeLockWait::TryOnly)
+    {
+        return sched::MutexTryLock(m) ? NvmeLockTake::Held : NvmeLockTake::Busy;
+    }
+    sched::MutexLock(m);
+    return NvmeLockTake::Held;
 }
 
 struct QueueSubmitScope
 {
     sched::Mutex* m;
-    bool held;
+    NvmeLockTake take;
 
-    explicit QueueSubmitScope(sched::Mutex& mu) : m(&mu), held(!NvmePanicBypassLocks())
+    explicit QueueSubmitScope(sched::Mutex& mu, NvmeLockWait wait = NvmeLockWait::Block)
+        : m(&mu), take(NvmeTakeQueueLock(&mu, wait))
     {
-        if (held)
-            sched::MutexLock(m);
     }
     ~QueueSubmitScope()
     {
-        if (held)
+        if (take == NvmeLockTake::Held)
             sched::MutexUnlock(m);
     }
+    // False only for a TryOnly acquire that found the lock held.
+    bool Acquired() const { return take != NvmeLockTake::Busy; }
     QueueSubmitScope(const QueueSubmitScope&) = delete;
     QueueSubmitScope& operator=(const QueueSubmitScope&) = delete;
 };
@@ -825,15 +879,16 @@ void QuiesceController(Controller& ctrl, const char* why)
 //      out, or the aborted command never completed): QuiesceController.
 // Caller holds q.lock; the Abort takes admin.lock, which follows io.lock in
 // the driver's lock order (it is never issued for an admin-queue timeout).
-void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms)
+// With NvmeLockWait::TryOnly a held admin.lock counts as a failed Abort.
+void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, NvmeLockWait wait)
 {
     if (q.id != 0u && !NvmePanicBypassLocks())
     {
         bool aborted = false;
         {
-            QueueSubmitScope admin_guard(ctrl.admin.lock);
-            if (!__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) && ctrl.admin.sq != nullptr &&
-                ctrl.admin.cq != nullptr && ctrl.admin.entries != 0u)
+            QueueSubmitScope admin_guard(ctrl.admin.lock, wait);
+            if (admin_guard.Acquired() && !__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) &&
+                ctrl.admin.sq != nullptr && ctrl.admin.cq != nullptr && ctrl.admin.entries != 0u)
             {
                 SqEntry abort_cmd{};
                 abort_cmd.cdw0 = kAdminOpAbort;
@@ -869,10 +924,17 @@ void RecoverTimedOutCommand(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms)
 // false the command no longer owns any buffer: it completed with an error, was
 // reclaimed with Abort, or the controller was quiesced (ctrl.faulted). The one
 // exception is ctrl.dma_quiesce_failed, which callers that free a per-command
-// DMA page must check (see SubmitDsmTrimInternal).
-bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_specific = nullptr)
+// DMA page must check (see SubmitDsmTrimInternal). With NvmeLockWait::TryOnly
+// a held q.lock returns false before anything is posted.
+bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_specific = nullptr,
+                   NvmeLockWait wait = NvmeLockWait::Block)
 {
-    QueueSubmitScope guard(q.lock);
+    QueueSubmitScope guard(q.lock, wait);
+    if (!guard.Acquired())
+    {
+        __atomic_store_n(&g_panic_write_lock_busy, true, __ATOMIC_RELEASE);
+        return false;
+    }
 
     if (q.sq == nullptr || q.cq == nullptr || q.entries == 0u || ctrl.mmio == nullptr ||
         __atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE) ||
@@ -903,7 +965,7 @@ bool SubmitAndWait(Controller& ctrl, Queue& q, SqEntry entry, u32* out_cmd_speci
         QuiesceController(ctrl, "fatal-status");
         return false;
     }
-    RecoverTimedOutCommand(ctrl, q, cid, budget_ms);
+    RecoverTimedOutCommand(ctrl, q, cid, budget_ms, wait);
     return false;
 }
 
@@ -1424,7 +1486,7 @@ bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out
 // out only that many. The panic writers pass a payload whose tail is not
 // sector-sized and must never read past it.
 i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf,
-                    u64 user_bytes)
+                    u64 user_bytes, NvmeLockWait wait = NvmeLockWait::Block)
 {
     if (write && !NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
@@ -1471,7 +1533,12 @@ i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u
         return -1;
     }
 
-    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    QueueSubmitScope staging_guard(ctrl.staging_lock, wait);
+    if (!staging_guard.Acquired())
+    {
+        __atomic_store_n(&g_panic_write_lock_busy, true, __ATOMIC_RELEASE);
+        return -1;
+    }
     if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.io_buf_virt == nullptr ||
         ctrl.prp_list_virt == nullptr)
     {
@@ -1499,7 +1566,7 @@ i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u
     e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
     e.cdw12 = (count - 1u) & 0xFFFFu;
 
-    if (!SubmitAndWait(ctrl, ctrl.io, e))
+    if (!SubmitAndWait(ctrl, ctrl.io, e, nullptr, wait))
     {
         return -1;
     }
@@ -2012,6 +2079,7 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
     PanicWriteScope panic_scope;
     g_panic_last_ok = false;
     g_panic_last_bytes = 0;
+    __atomic_store_n(&g_panic_write_lock_busy, false, __ATOMIC_RELEASE);
     if (!NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
     {
         return 0;
@@ -2077,11 +2145,19 @@ u64 PanicWriteChunked(u64 base_lba, const u8* bytes, u64 len)
         }
         // Copies exactly chunk_bytes from the payload into the staging buffer
         // and zero-fills the rest of the last sector: nothing past `len` is
-        // read or written to the media.
+        // read or written to the media. TryOnly: outside a real panic (ring-3
+        // crash dump in trap context, IF=0) a held staging/queue lock skips
+        // the persist instead of sleeping; in a real panic the locks are
+        // bypassed anyway.
         const i32 rc = NvmeDoIoBounded(ctrl, ctrl.namespaces[0], /*write=*/true, cur_lba, sectors,
-                                       const_cast<u8*>(bytes + written), chunk_bytes);
+                                       const_cast<u8*>(bytes + written), chunk_bytes, NvmeLockWait::TryOnly);
         if (rc != 0)
         {
+            if (__atomic_load_n(&g_panic_write_lock_busy, __ATOMIC_ACQUIRE))
+            {
+                core::LogWithValue(core::LogLevel::Warn, "drivers/nvme", "dump persist skipped: device busy; bytes",
+                                   written);
+            }
             g_panic_last_bytes = written;
             return written;
         }
@@ -2549,9 +2625,11 @@ void ResumeController(Controller& ctrl)
         pci::PciMsixFunctionUnmask(ctrl.pci_addr);
     }
 
-    // S3 resume runs with interrupts disabled: use PanicWriteScope so Admin
-    // commands stay strictly polled without taking sleeping mutexes.
-    PanicWriteScope polled_scope;
+    // S3 resume runs with interrupts disabled and every other task frozen:
+    // ResumePolledScope makes the admin commands below bypass the queue
+    // mutexes (NvmePanicBypassLocks) instead of sleeping on one a frozen task
+    // may hold. Admin completions are always polled (WaitForCqe).
+    ResumePolledScope polled_scope;
     ConfigurePowerAndQueues(ctrl);
 
     const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;

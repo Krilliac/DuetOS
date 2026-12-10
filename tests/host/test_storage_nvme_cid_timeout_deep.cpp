@@ -9,6 +9,10 @@
 //       path must not free its range page while the controller may still own it.
 //   S8  The panic writer must never read (and persist) bytes past the end of
 //       the caller's payload when the payload is not sector-sized.
+//   Review r1: S3 resume (IF=0, tasks frozen) re-creates the I/O queues
+//       without taking any queue mutex, and a ring-3 crash dump (trap
+//       context, IF=0) only try-locks the staging/queue locks: when one is
+//       held it skips the persist and never blocks on it.
 //
 // The production functions are compiled verbatim from kernel/drivers/storage/
 // nvme.cpp via host_kernel_function (SubmitAndWait and its helpers,
@@ -25,6 +29,7 @@
 
 #include "host_test_helper.h"
 
+#include "arch/x86_64/lapic.h"
 #include "diag/fma/ereport.h"
 #include "drivers/pci/pci.h"
 #include "drivers/storage/nvme.h"
@@ -32,6 +37,7 @@
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -48,14 +54,32 @@ int g_mutex_depth = 0;
 int g_mutex_acquires = 0;
 bool g_panic_in_progress = false;
 std::vector<duetos::u64> g_freed_frames;
+// Mutexes another (frozen / preempted) task holds. MutexLock on one of them
+// would sleep in the kernel: counted in g_blocked_on_held, never acquired.
+std::vector<const duetos::sched::Mutex*> g_held_elsewhere;
+int g_blocked_on_held = 0;
+bool HeldElsewhere(const duetos::sched::Mutex* m)
+{
+    return std::find(g_held_elsewhere.begin(), g_held_elsewhere.end(), m) != g_held_elsewhere.end();
+}
 } // namespace
 
 namespace duetos::sched
 {
-void MutexLock(Mutex*)
+void MutexLock(Mutex* m)
 {
+    if (HeldElsewhere(m))
+        ++g_blocked_on_held;
     ++g_mutex_depth;
     ++g_mutex_acquires;
+}
+bool MutexTryLock(Mutex* m)
+{
+    if (HeldElsewhere(m))
+        return false;
+    ++g_mutex_depth;
+    ++g_mutex_acquires;
+    return true;
 }
 void MutexUnlock(Mutex*)
 {
@@ -88,6 +112,10 @@ namespace duetos::arch
 {
 void Cli() {}
 void Sti() {}
+u32 LapicRead(u64)
+{
+    return 0;
+}
 bool IsEmulator()
 {
     return false;
@@ -136,6 +164,10 @@ void PciConfigWrite32(DeviceAddress, u8 offset, u32 value)
     if (offset == 0x04)
         g_pci_cmd = value;
 }
+void PciMsixSetEntry(volatile void*, u16, u16, u8, u8) {}
+void PciMsixUnmaskEntry(volatile void*, u16, u16) {}
+void PciMsixEnable(DeviceAddress) {}
+void PciMsixFunctionUnmask(DeviceAddress) {}
 } // namespace duetos::drivers::pci
 
 namespace duetos::drivers::storage
@@ -157,13 +189,21 @@ u64 NvmeDumpReservedLba()
     return 100u;
 }
 
-void ModelTick(); // fake controller step (defined below)
+void ModelTick();              // fake controller step (defined below)
+void ModelQueueReset();        // controller (re-)enable: queue state back to empty
+void ModelZeroFrame(u64 phys); // ZeroFrame on one of the test's queue arrays
 
 namespace
 {
 // ---- mirrored constants / types from nvme.cpp -----------------------------
 constexpr u64 kRegCc = 0x14;
 constexpr u64 kRegCsts = 0x1C;
+constexpr u64 kRegAqa = 0x24;
+constexpr u64 kRegAsq = 0x28;
+constexpr u64 kRegAcq = 0x30;
+constexpr u32 kHostMpsEncoding = 0;
+constexpr u8 kAdminOpCreateSq = 0x01;
+constexpr u8 kAdminOpCreateCq = 0x05;
 constexpr u64 kDoorbellBase = 0x1000;
 constexpr u32 kCcEnable = 1U << 0;
 constexpr u32 kCstsReady = 1U << 0;
@@ -222,6 +262,8 @@ struct Controller
     u32 index;
     volatile u8* mmio;
     u64 cap_to_ms;
+    u32 admin_queue_entries;
+    u32 io_queue_entries;
     u32 doorbell_stride_bytes;
     u32 mdts_max_bytes;
     Queue admin;
@@ -247,10 +289,15 @@ struct Controller
     bool pending_detach;
     bool faulted;
     bool dma_quiesce_failed;
+    pci::MsixRoute msix_route;
+    bool suspended;
+    bool suspended_online;
 };
 
 Controller g_ctrls[1];
 constinit bool g_panic_write_active = false;
+constinit bool g_resume_polled_active = false;
+constinit bool g_panic_write_lock_busy = false;
 constinit bool g_panic_last_ok = false;
 constinit u64 g_panic_last_bytes = 0;
 constinit u32 g_nvme_in_flight = 0;
@@ -259,6 +306,12 @@ struct PanicWriteScope
 {
     PanicWriteScope() { g_panic_write_active = true; }
     ~PanicWriteScope() { g_panic_write_active = false; }
+};
+// Mirror of the production ResumePolledScope (absent before review r1).
+struct ResumePolledScope
+{
+    ResumePolledScope() { g_resume_polled_active = true; }
+    ~ResumePolledScope() { g_resume_polled_active = false; }
 };
 
 // Pre-fix lock-bypass rule (HEAD QueueSubmitScope: held = !g_panic_write_active),
@@ -270,21 +323,45 @@ template <int = 0> bool NvmePanicBypassLocks()
 }
 #include "nvc_panic_bypass.inc"
 
-// Mirror of the production QueueSubmitScope (lock skipped iff bypass).
+// Mirrored enums (production nvme.cpp, review r1).
+enum class NvmeLockWait : u8
+{
+    Block,
+    TryOnly,
+};
+enum class NvmeLockTake : u8
+{
+    Bypassed,
+    Held,
+    Busy,
+};
+// Pre-r1 acquire rule (always sleep unless bypassed), used only when the
+// production NvmeTakeQueueLock is absent from the source.
+template <int = 0> NvmeLockTake NvmeTakeQueueLock(sched::Mutex* m, NvmeLockWait)
+{
+    if (NvmePanicBypassLocks())
+        return NvmeLockTake::Bypassed;
+    sched::MutexLock(m);
+    return NvmeLockTake::Held;
+}
+#include "nvc_take_queue_lock.inc"
+
+// Mirror of the production QueueSubmitScope; the acquire decision itself is
+// the production NvmeTakeQueueLock.
 struct QueueSubmitScope
 {
     sched::Mutex* m;
-    bool held;
-    explicit QueueSubmitScope(sched::Mutex& mu) : m(&mu), held(!NvmePanicBypassLocks())
+    NvmeLockTake take;
+    explicit QueueSubmitScope(sched::Mutex& mu, NvmeLockWait wait = NvmeLockWait::Block)
+        : m(&mu), take(NvmeTakeQueueLock(&mu, wait))
     {
-        if (held)
-            sched::MutexLock(m);
     }
     ~QueueSubmitScope()
     {
-        if (held)
+        if (take == NvmeLockTake::Held)
             sched::MutexUnlock(m);
     }
+    bool Acquired() const { return take != NvmeLockTake::Busy; }
 };
 
 struct NvmeIoFlightScope
@@ -306,6 +383,10 @@ volatile u32* CqHeadDoorbell(Controller& ctrl, u32 qid)
 inline volatile u32& Reg32(Controller& ctrl, u64 offset)
 {
     return *reinterpret_cast<volatile u32*>(ctrl.mmio + offset);
+}
+inline volatile u64& Reg64(Controller& ctrl, u64 offset)
+{
+    return *reinterpret_cast<volatile u64*>(ctrl.mmio + offset);
 }
 void CpuPause()
 {
@@ -346,6 +427,34 @@ mm::PhysAddr AllocZeroedPage()
     ++g_dsm_page_allocs;
     std::memset(g_dsm_page, 0, sizeof(g_dsm_page));
     return reinterpret_cast<mm::PhysAddr>(g_dsm_page);
+}
+
+// ---- ResumeController dependencies ------------------------------------------
+struct CachedNvmeCtrl
+{
+    u32 unused;
+};
+CachedNvmeCtrl g_cached_ctrls[1];
+void RestoreCachedBar0(Controller&, const CachedNvmeCtrl&) {}
+void EnablePciBusMaster(pci::DeviceAddress) {}
+void ZeroFrame(mm::PhysAddr phys)
+{
+    ModelZeroFrame(phys);
+}
+// CC.EN transitions complete at once; enabling resets the model's queues the
+// way a controller reset does.
+bool WaitReady(Controller& ctrl, u32 expected)
+{
+    Reg32(ctrl, kRegCsts) = (Reg32(ctrl, kRegCsts) & ~kCstsReady) | expected;
+    if (expected == kCstsReady)
+        ModelQueueReset();
+    return true;
+}
+// The Set Features commands are not under test; CreateCq/CreateSq are.
+u32 g_configure_calls = 0;
+void ConfigurePowerAndQueues(Controller&)
+{
+    ++g_configure_calls;
 }
 } // namespace
 } // namespace duetos::drivers::storage
@@ -389,6 +498,7 @@ enum class CqeWait : u8
 #include "nvc_do_io_bounded.inc"
 #include "nvc_do_io.inc"
 #include "nvc_panic_write_chunked.inc"
+#include "nvc_resume_controller.inc"
 } // namespace
 
 // ---- fake controller --------------------------------------------------------
@@ -591,6 +701,10 @@ u64 TPanic(u64 lba, const u8* bytes, u64 len)
 {
     return PanicWriteChunked(lba, bytes, len);
 }
+void TResume()
+{
+    ResumeController(C());
+}
 i32 TDoIo(bool write, u64 lba, u32 count, void* buf)
 {
     return NvmeDoIo(C(), C().namespaces[0], write, lba, count, buf);
@@ -633,6 +747,10 @@ void Setup(u32 ss)
     g_clock_ms = 0;
     g_dsm_page_allocs = 0;
     g_panic_write_active = false;
+    g_resume_polled_active = false;
+    g_panic_write_lock_busy = false;
+    g_held_elsewhere.clear();
+    g_blocked_on_held = 0;
     g_m = Model{};
     g_m.ss = ss;
     g_m.media.assign(static_cast<size_t>(512u) * ss, 0);
@@ -672,6 +790,39 @@ void Setup(u32 ss)
     Reg32(c, kRegCc) = kCcEnable;
     Reg32(c, kRegCsts) = kCstsReady;
 }
+
+} // namespace
+
+namespace duetos::drivers::storage
+{
+void ModelQueueReset()
+{
+    for (u32 qid = 0; qid < 2u; ++qid)
+    {
+        g_m.sq_head[qid] = 0;
+        g_m.cq_tail[qid] = 0;
+        g_m.phase[qid] = 1;
+    }
+    g_m.pending.clear();
+}
+void ModelZeroFrame(u64 phys)
+{
+    void* p = reinterpret_cast<void*>(phys);
+    if (p == static_cast<void*>(g_admin_sq))
+        std::memset(p, 0, sizeof(g_admin_sq));
+    else if (p == static_cast<void*>(g_admin_cq))
+        std::memset(p, 0, sizeof(g_admin_cq));
+    else if (p == static_cast<void*>(g_io_sq))
+        std::memset(p, 0, sizeof(g_io_sq));
+    else if (p == static_cast<void*>(g_io_cq))
+        std::memset(p, 0, sizeof(g_io_cq));
+}
+} // namespace duetos::drivers::storage
+
+namespace
+{
+using namespace duetos;
+using namespace duetos::drivers::storage;
 
 SqEntry ReadCmd(u64 lba, u8* buf)
 {
@@ -897,10 +1048,101 @@ void TestRealPanicWriteBypassesQueueLocks()
     EXPECT_EQ(g_mutex_acquires, 0);
     g_panic_in_progress = false;
 }
+
+// Review r1 (BLOCKING 1): S3 resume runs with IF=0 and every other task
+// frozen, possibly holding a queue lock. Re-creating the I/O queues must not
+// take (and so never sleep on) any queue mutex. Before the fix the resume
+// relied on PanicWriteScope, whose bypass now also needs PanicInProgress().
+void TestS3ResumeTakesNoQueueMutex()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    Controller& c = C();
+    c.admin.sq_phys = reinterpret_cast<u64>(g_admin_sq);
+    c.admin.cq_phys = reinterpret_cast<u64>(g_admin_cq);
+    c.io.sq_phys = reinterpret_cast<u64>(g_io_sq);
+    c.io.cq_phys = reinterpret_cast<u64>(g_io_cq);
+    c.admin_queue_entries = 8;
+    c.io_queue_entries = 64;
+    c.has_pci_addr = true;
+    c.online = false;
+    c.suspended = true;
+    c.suspended_online = true;
+    g_configure_calls = 0;
+    g_held_elsewhere = {&c.admin.lock, &c.io.lock, &c.staging_lock};
+    g_mutex_acquires = 0;
+    TResume();
+    EXPECT_EQ(g_blocked_on_held, 0);
+    EXPECT_EQ(g_mutex_acquires, 0);
+    EXPECT_EQ(g_mutex_depth, 0);
+    EXPECT_EQ(g_configure_calls, 1u);
+    bool saw_create_cq = false;
+    bool saw_create_sq = false;
+    for (const auto& a : g_m.admin_seen)
+    {
+        saw_create_cq = saw_create_cq || (a.cdw0 & 0xFFu) == kAdminOpCreateCq;
+        saw_create_sq = saw_create_sq || (a.cdw0 & 0xFFu) == kAdminOpCreateSq;
+    }
+    EXPECT_TRUE(saw_create_cq);
+    EXPECT_TRUE(saw_create_sq);
+    EXPECT_TRUE(c.online);
+    EXPECT_FALSE(c.faulted);
+    EXPECT_FALSE(g_resume_polled_active);
+
+    // Once resumed, live I/O takes the queue lock again.
+    g_held_elsewhere.clear();
+    g_mutex_acquires = 0;
+    EXPECT_TRUE(TSubmit(c.io, ReadCmd(3, g_buf_a)));
+    EXPECT_TRUE(BufIsLba(g_buf_a, 3));
+    EXPECT_EQ(g_mutex_acquires, 1);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// Review r1 (IMPORTANT 2): a ring-3 crash dump runs the panic writer in trap
+// context with IF=0. When the staging lock is held elsewhere the writer skips
+// the persist: nothing is posted and the lock is never blocked on.
+void TestRing3DumpSkipsPersistWhenStagingBusy()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    g_held_elsewhere = {&C().staging_lock};
+    std::vector<u8> src(1024u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_FALSE(g_panic_last_ok);
+    EXPECT_EQ(g_blocked_on_held, 0);
+    EXPECT_TRUE(g_m.io_seen.empty());
+    EXPECT_TRUE(g_panic_write_lock_busy);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
+// Same, with the I/O queue lock held: the staging lock is released again and
+// no SQE reaches the controller.
+void TestRing3DumpSkipsPersistWhenQueueBusy()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    g_held_elsewhere = {&C().io.lock};
+    std::vector<u8> src(1024u, 0x5Au);
+    EXPECT_EQ(TPanic(100u, src.data(), src.size()), 0u);
+    EXPECT_FALSE(g_panic_last_ok);
+    EXPECT_EQ(g_blocked_on_held, 0);
+    EXPECT_TRUE(g_m.io_seen.empty());
+    EXPECT_TRUE(g_panic_write_lock_busy);
+    EXPECT_EQ(g_mutex_depth, 0);
+
+    // Normal I/O on the same controller still sleeps on the lock (Block).
+    g_held_elsewhere.clear();
+    g_mutex_acquires = 0;
+    EXPECT_TRUE(TSubmit(C().io, ReadCmd(5, g_buf_b)));
+    EXPECT_EQ(g_mutex_acquires, 1);
+}
 } // namespace
 
 int main()
 {
+    TestS3ResumeTakesNoQueueMutex();
+    TestRing3DumpSkipsPersistWhenStagingBusy();
+    TestRing3DumpSkipsPersistWhenQueueBusy();
     TestRing3MinidumpWriteStillTakesQueueLocks();
     TestRealPanicWriteBypassesQueueLocks();
     TestRegularIoRoundTrip();

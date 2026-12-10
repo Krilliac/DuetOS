@@ -5204,7 +5204,9 @@ host_kernel_function(fs_duetfs_link_generation_wave26 fs/duetfs.cpp "u32 DuetFsR
 # Deep pass C-S2/C-S8 (NVMe): SubmitAndWait matches completions by CID/SQID,
 # discards stale CQEs, reclaims a timed-out command (Abort, else CC.EN=0
 # reset) before failing; DSM keeps its range page while the controller may
-# own it; the panic writer never persists bytes past the payload. Production
+# own it; the panic writer never persists bytes past the payload. Review r1:
+# S3 resume takes no queue mutex; a ring-3 crash dump only try-locks the
+# staging/queue locks and skips the persist when one is held. Production
 # functions compiled verbatim against a fake controller.
 add_host_test(storage_nvme_cid_timeout_deep)
 target_compile_definitions(test_storage_nvme_cid_timeout_deep PRIVATE DUETOS_HOST_TEST=1)
@@ -5217,17 +5219,20 @@ host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme
 host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void QuiesceController" nvc_quiesce_controller)
 host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void RecoverTimedOutCommand" nvc_recover_timed_out)
 host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmePanicBypassLocks" nvc_panic_bypass)
+host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "NvmeLockTake NvmeTakeQueueLock" nvc_take_queue_lock)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool SubmitAndWait" nvc_submit_and_wait)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool SubmitDsmTrimInternal" nvc_dsm_trim)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void BuildPrp" nvc_build_prp)
 host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIoBounded" nvc_do_io_bounded)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIo" nvc_do_io)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "u64 PanicWriteChunked" nvc_panic_write_chunked)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void ResumeController" nvc_resume_controller)
 
 # Deep pass C-S3/C-S8 (AHCI): IssueSlot0 runs AHCI 1.3.1 sec 6.2.2.1 recovery
 # (ST=0, CR=0, clear errors, COMRESET when needed) before failing, and the
 # panic writer DMAs only from a zero-padded bounce page. Production functions
-# compiled verbatim against a fake HBA.
+# compiled verbatim against a fake HBA. Review r1: a ring-3 crash dump only
+# try-locks the port lock and skips the persist when it is held.
 add_host_test(storage_ahci_slot0_recovery_deep)
 target_compile_definitions(test_storage_ahci_slot0_recovery_deep PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPollMmio" asr_poll_mmio)
@@ -5238,9 +5243,20 @@ host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "Slot0Recovery Slot0RecoverLocked" asr_slot0_recover)
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void Slot0FailedLocked" asr_slot0_failed)
 host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool AhciPanicBypassLocks" asr_panic_bypass)
+host_kernel_function_optional(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "PanicPortLock AhciPanicTakePortLock" asr_panic_take_port_lock)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool IssueSlot0" asr_issue_slot0)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void BuildCmd" asr_build_cmd)
 host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "u64 PanicWriteChunked" asr_panic_write_chunked)
+
+# Review r1: minidump.cpp builds every dump into one static buffer; a second
+# ring-3 crash while a dump is being persisted is skipped instead of rebuilding
+# the buffer under the writer (a real kernel panic still takes it over).
+add_host_test(diag_minidump_emit_serialise)
+target_compile_definitions(test_diag_minidump_emit_serialise PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(diag_minidump_emit_serialise diag/minidump.cpp "bool MinidumpEmitClaim" mde_emit_claim)
+host_kernel_function_optional(diag_minidump_emit_serialise diag/minidump.cpp "void MinidumpEmitRelease" mde_emit_release)
+host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMinidump" mde_emit_minidump)
+host_kernel_function(diag_minidump_emit_serialise diag/minidump.cpp "void EmitMinidumpFromTrapFrame" mde_emit_from_trap_frame)
 
 # Deep-pass L3 (D-S3, D-S13, D-S7, B-S5 socket half): native socket handles
 # resolve only for their owning process, a process-exit sweep drops only the

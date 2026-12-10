@@ -261,31 +261,45 @@ struct AhciPanicWriteScope
 // True only while the panic writer runs inside a real kernel panic
 // (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may have
 // died holding p.lock or p.irq_lock). A ring-3 crash minidump runs the same
-// writer on a live system, so it and every other CPU keep taking the locks.
+// writer on a live system, so every other CPU keeps taking the locks and the
+// writer itself only try-locks p.lock (trap context, IF=0: it must not sleep).
 bool AhciPanicBypassLocks()
 {
     return __atomic_load_n(&g_ahci_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress();
 }
 
-// Port lock taken unless `take` is false (a real kernel panic, see
-// AhciPanicBypassLocks).
-struct OptionalPortLockScope
+enum class PanicPortLock : u8
+{
+    Bypassed, // real kernel panic: proceed without p.lock
+    Held,     // writer owns p.lock and must unlock it
+    Busy,     // p.lock is held elsewhere: skip the persist
+};
+
+// Panic writer's port lock: skipped inside a real kernel panic (see
+// AhciPanicBypassLocks), otherwise try-locked only, never slept on.
+PanicPortLock AhciPanicTakePortLock(sched::Mutex* m)
+{
+    if (AhciPanicBypassLocks())
+    {
+        return PanicPortLock::Bypassed;
+    }
+    return sched::MutexTryLock(m) ? PanicPortLock::Held : PanicPortLock::Busy;
+}
+
+struct PanicPortLockScope
 {
     sched::Mutex* m;
-    bool held;
+    PanicPortLock take;
 
-    OptionalPortLockScope(sched::Mutex& mu, bool take) : m(&mu), held(take)
+    explicit PanicPortLockScope(sched::Mutex& mu) : m(&mu), take(AhciPanicTakePortLock(&mu)) {}
+    ~PanicPortLockScope()
     {
-        if (held)
-            sched::MutexLock(m);
-    }
-    ~OptionalPortLockScope()
-    {
-        if (held)
+        if (take == PanicPortLock::Held)
             sched::MutexUnlock(m);
     }
-    OptionalPortLockScope(const OptionalPortLockScope&) = delete;
-    OptionalPortLockScope& operator=(const OptionalPortLockScope&) = delete;
+    bool Acquired() const { return take != PanicPortLock::Busy; }
+    PanicPortLockScope(const PanicPortLockScope&) = delete;
+    PanicPortLockScope& operator=(const PanicPortLockScope&) = delete;
 };
 
 struct PortLockScope
@@ -2373,7 +2387,14 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
     // Slot 0, the command table and the bounce page are shared with live I/O
     // unless this is a real kernel panic (ring-3 crash minidumps run here on a
     // live system): serialise on the port lock like every other command path.
-    OptionalPortLockScope port_guard(p.lock, !AhciPanicBypassLocks());
+    // A ring-3 dump runs in trap context with IF=0, so it only try-locks and
+    // skips the persist when the port is busy.
+    PanicPortLockScope port_guard(p.lock);
+    if (!port_guard.Acquired())
+    {
+        core::LogWithValue(core::LogLevel::Warn, "drivers/ahci", "dump persist skipped: device busy; port", p.port_idx);
+        return 0;
+    }
     if (!__atomic_load_n(&p.online, __ATOMIC_ACQUIRE))
     {
         return 0;

@@ -11,6 +11,9 @@
 //       command rewrote slot 0 while the HBA could still run the old one.
 //   S8  The panic writer must DMA from a zeroed, sector-sized bounce buffer:
 //       never bytes past the caller's payload.
+//   Review r1: a ring-3 crash dump runs the panic writer in trap context with
+//       IF=0. It only try-locks the port lock and skips the persist when the
+//       lock is held: it must never block on it.
 //
 // IssueSlot0, the recovery helpers, BuildCmd, PortStart, AhciPollMmio,
 // AhciPortVanished, ClearPortSerrRw1c, VolatileZero and PanicWriteChunked are
@@ -46,14 +49,28 @@ int g_mutex_depth = 0;
 int g_mutex_acquires = 0;
 int g_irq_lock_acquires = 0;
 bool g_panic_in_progress = false;
+// A mutex another task holds: MutexLock on it would sleep in the kernel
+// (counted in g_blocked_on_held); MutexTryLock fails.
+const duetos::sched::Mutex* g_held_elsewhere = nullptr;
+int g_blocked_on_held = 0;
 } // namespace
 
 namespace duetos::sched
 {
-void MutexLock(Mutex*)
+void MutexLock(Mutex* m)
 {
+    if (m == g_held_elsewhere)
+        ++g_blocked_on_held;
     ++g_mutex_depth;
     ++g_mutex_acquires;
+}
+bool MutexTryLock(Mutex* m)
+{
+    if (m == g_held_elsewhere)
+        return false;
+    ++g_mutex_depth;
+    ++g_mutex_acquires;
+    return true;
 }
 void MutexUnlock(Mutex*)
 {
@@ -220,7 +237,38 @@ template <int = 0> bool AhciPanicBypassLocks()
 }
 #include "asr_panic_bypass.inc"
 
-// Mirror of the production OptionalPortLockScope.
+// Mirror of the production PanicPortLockScope (review r1); the acquire
+// decision itself is the production AhciPanicTakePortLock.
+enum class PanicPortLock : u8
+{
+    Bypassed,
+    Held,
+    Busy,
+};
+// Pre-r1 rule (sleep on p.lock unless bypassed), used only when the
+// production AhciPanicTakePortLock is absent from the source.
+template <int = 0> PanicPortLock AhciPanicTakePortLock(sched::Mutex* m)
+{
+    if (AhciPanicBypassLocks())
+        return PanicPortLock::Bypassed;
+    sched::MutexLock(m);
+    return PanicPortLock::Held;
+}
+#include "asr_panic_take_port_lock.inc"
+struct PanicPortLockScope
+{
+    sched::Mutex* m;
+    PanicPortLock take;
+    explicit PanicPortLockScope(sched::Mutex& mu) : m(&mu), take(AhciPanicTakePortLock(&mu)) {}
+    ~PanicPortLockScope()
+    {
+        if (take == PanicPortLock::Held)
+            sched::MutexUnlock(m);
+    }
+    bool Acquired() const { return take != PanicPortLock::Busy; }
+};
+
+// Mirror of the pre-r1 production OptionalPortLockScope.
 struct OptionalPortLockScope
 {
     sched::Mutex* m;
@@ -503,6 +551,8 @@ void Setup(u32 ss, HbaMode mode)
     g_detaches = 0;
     g_comreset_frees_engine = true;
     g_ahci_panic_write_active = false;
+    g_held_elsewhere = nullptr;
+    g_blocked_on_held = 0;
     std::memset(static_cast<void*>(&g_port), 0, sizeof(g_port));
     g_port.regs = g_regs;
     g_port.scratch_virt = g_scratch;
@@ -663,6 +713,26 @@ void TestRealPanicWriteBypassesPortLock()
     EXPECT_EQ(g_irq_lock_acquires, 0);
     g_panic_in_progress = false;
 }
+
+// Review r1: the port lock is held by live I/O when a ring-3 crash dump runs
+// (trap context, IF=0). The writer skips the persist without blocking on the
+// lock and without touching slot 0.
+void TestRing3DumpSkipsPersistWhenPortBusy()
+{
+    Setup(512, HbaMode::Normal);
+    g_panic_in_progress = false;
+    g_held_elsewhere = &g_port.lock;
+    std::vector<u8> src(1024u, 0x5Au);
+    g_mutex_acquires = 0;
+    EXPECT_EQ(TPanic(g_port, 100u, src.data(), src.size()), 0u);
+    EXPECT_FALSE(g_panic_last_ok);
+    EXPECT_EQ(g_blocked_on_held, 0);
+    EXPECT_EQ(g_mutex_acquires, 0);
+    EXPECT_EQ(Raw(g_regs, kPortRegCi), 0u);
+    EXPECT_TRUE(g_hba.prdt_bytes.empty());
+    EXPECT_EQ(g_mutex_depth, 0);
+    EXPECT_TRUE(g_port.online);
+}
 } // namespace
 
 int main()
@@ -675,5 +745,6 @@ int main()
     TestPanicWriterNoOverread4096();
     TestRing3MinidumpWriteTakesPortLock();
     TestRealPanicWriteBypassesPortLock();
+    TestRing3DumpSkipsPersistWhenPortBusy();
     return ::duetos_host_test::finish_main("storage_ahci_slot0_recovery_deep");
 }
