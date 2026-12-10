@@ -200,4 +200,14 @@ bool UserAsidRolloverSelfTest();
 /// fork/exec/wait and process teardown lines.
 bool UserProcSelfTest();
 
+/// Runs /bin/proctest in exec-race mode: 24 forked children each start 2
+/// threads that exit at once and retry execve until the siblings are out,
+/// so the execve races their final switch-out. Checks that every execve
+/// saw both siblings exited, that none published its exit with the old
+/// root still in its CPU's TTBR0 (ExitThread's retirement ordering), the
+/// fork/exec/reap counts, and that frames, kernel stacks and open file
+/// descriptions return to their baseline. Prints the [el0] exec vs
+/// exiting sibling line.
+bool UserExecRaceSelfTest();
+
 } // namespace duetos::arch::aarch64::hw

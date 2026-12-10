@@ -6,6 +6,8 @@
  * "X1;" through <fd>, a descriptor inherited across fork and execve, prints
  * one line and exits (plain exit: its only thread is the last one) with
  * 42, or 1 if the arguments or the write were wrong.
+ * With argv = {"/bin/child", "race"} (proctest exec-race) it exits 43 at
+ * once, silently.
  */
 
 #include "../lib/ulib.h"
@@ -14,6 +16,10 @@ void init_main(u64* sp)
 {
     const u64 argc = sp[0];
     char** argv = (char**)(sp + 1);
+    if (argc == 2 && streq(argv[1], "race"))
+    {
+        (void)sys(kSysExit, 43, 0, 0, 0);
+    }
     i64 fd = -1;
     if (argc == 3 && argv[1][0] >= '0' && argv[1][0] <= '9' && argv[1][1] == '\0' && streq(argv[2], "via-exec"))
     {

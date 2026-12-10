@@ -11,6 +11,7 @@
 #include "arch/aarch64/hw/timer.h"
 #include "arch/aarch64/hw/traps.h"
 #include "arch/aarch64/hw/kstack.h"
+#include "arch/aarch64/hw/mmu.h"
 #include "arch/aarch64/hw/vfs.h"
 #include "arch/aarch64/mmu_arm64.h"
 #include "arch/arch_serial.h"
@@ -127,6 +128,11 @@ u32 g_next_pid = 1; // pids and tids share one number space (a main thread's tid
 u32 g_forks = 0;
 u32 g_execs = 0;
 u32 g_reaped = 0;
+u32 g_exec_exited_siblings = 0; // exited sibling threads execve found in the thread table
+u32 g_exec_sibling_waits = 0;   // ...of which were still switching out (execve blocked on them)
+u32 g_exec_ttbr0_stale = 0;     // ...of which published their exit with the old root in TTBR0 (must stay 0)
+u32 g_fork_copy_windows = 0;    // interrupt windows opened by fork copies
+u32 g_fork_copy_restarts = 0;   // fork copies restarted after a sibling changed the mappings
 
 bool AsidUsed(u64 asid)
 {
@@ -456,6 +462,7 @@ struct UThread
     bool exited;  // ExitThread bookkeeping done (proc->lock)
     bool claimed; // a thread_join owns this slot (proc->lock)
     i64 exit_code;
+    u64 ttbr0_at_exit;    // this CPU's TTBR0_EL1 when the exit was published (proc->lock); see ExitThread
     Thread* join_waiter;  // thread blocked in thread_join on this one (proc->lock)
     Arm64TrapFrame start; // copied into the kernel-stack trap frame slot at first entry
 };
@@ -466,7 +473,7 @@ struct Process
     u32 cpu; // CPU the first thread was created on
     AddressSpace as;
     IrqSpinLock lock;    // threads[], live, zombie, exit state, children, waiters, fds[], output
-    IrqSpinLock mm_lock; // the page tables of `as`, brk_*, mmap_next
+    IrqSpinLock mm_lock; // the page tables of `as`, brk_*, mmap_next, mm_seq
     Process* parent;
     Process* children; // unreaped children, linked through `sibling` (lock)
     Process* sibling;
@@ -486,6 +493,7 @@ struct Process
     u64 brk_cur;    // current break (exact)
     u64 brk_mapped; // pages are mapped up to here
     u64 mmap_next;
+    u32 mm_seq; // bumped under mm_lock by every change to the mappings (fork's copy restarts on it)
     i64 exit_code;
     bool killed;
     bool started;
@@ -564,15 +572,44 @@ void UserThreadEntry(void* arg)
 // zombie and wakes whoever waits for it (kernel waiter, parent in wait4).
 // Every Wake happens under the lock that also guards the waiter's
 // registration, so the woken thread cannot have been freed in between.
+//
+// TTBR0 retirement. Once `live` drops, a sibling's execve (live == 1) or
+// the reaper may TLBI the process's ASID and free its page tables. This
+// CPU must not walk them after that, speculatively or not (TCR_EL1.EPD0 is
+// clear), and must not refill the TLB under the ASID from them. So, before
+// the decrement is published, this CPU switches to the kernel TTBR0 (the
+// empty root, ASID 0) and synchronises:
+//   - MSR TTBR0_EL1 + ISB: every later instruction on this CPU, including
+//     the store of `live` and the store-release that unlocks p->lock,
+//     executes with the new root; stores are never made visible to other
+//     observers before they execute, so a CPU that reads the decremented
+//     `live` (acquire, under p->lock) knows this CPU already left the old
+//     root.
+//   - Walks of the old root that were still in flight from before the
+//     ISB, and TLB entries this CPU holds under the ASID, are removed by
+//     the remover's broadcast TLBI ASIDE1IS + DSB ISH, which it issues
+//     after reading `live` and before freeing a frame (the same rule
+//     AsDestroy relies on for ReapProcess).
+// The kernel never reaches user memory through TTBR0 (CopyFromUser and
+// CopyToUser walk the tables in software and use the direct map), so no
+// explicit access is left behind on the old root.
+// IRQs stay masked from here to the final switch-out: a preemption in
+// between would switch this thread back in through UserSwitchTtbr0 and
+// reinstall the process's (possibly about to be freed) root.
 [[noreturn]] void ExitThread(Process* p, i64 code)
 {
     Thread* me = CurrentThread();
     auto* ut = static_cast<UThread*>(me->arg);
+    (void)IrqSaveDisable(); // never restored: ThreadExit does not return
     const u64 daif = p->lock.LockIrqSave();
     ut->exit_code = code;
     ut->exited = true;
     p->preemptions += me->preempted;
     Wake(ut->join_waiter);
+    DUETOS_A64_WRITE_SYSREG(ttbr0_el1, MmuKernelTtbr0());
+    Isb();
+    // Read back after the ISB: what execve checks (g_exec_ttbr0_stale).
+    ut->ttbr0_at_exit = DUETOS_A64_READ_SYSREG(ttbr0_el1);
     const bool last = --p->live == 0;
     if (last)
     {
@@ -1324,6 +1361,7 @@ u64 SysMmap(Process* p, u64 /*hint*/, u64 len, u64 prot, u64 flags)
         return kErrNomem;
     }
     const u64 va = p->mmap_next;
+    ++p->mm_seq;
     for (u64 i = 0; i < pages; ++i)
     {
         if (AsMapNewPage(&p->as, va + i * kPageSize, attrs) == 0)
@@ -1345,6 +1383,10 @@ u64 SysBrk(Process* p, u64 addr)
         return p->brk_cur;
     }
     const u64 want = PageUp(addr);
+    if (p->brk_mapped < want)
+    {
+        ++p->mm_seq;
+    }
     while (p->brk_mapped < want)
     {
         if (AsMapNewPage(&p->as, p->brk_mapped, UserData()) == 0)
@@ -1485,11 +1527,45 @@ u64 SysThreadJoin(Process* p, u64 tid)
     return static_cast<u64>(code);
 }
 
-// Eager fork copy: every EL0 page of `src` gets a fresh frame in `dst`
-// with the same contents and the same descriptor (attributes, AP, nG,
-// PXN/UXN). The caller holds the source's mm_lock.
-bool AsCopy(AddressSpace* dst, const AddressSpace& src)
+// Pages copied between two interrupt windows of fork's address-space copy.
+constexpr u32 kForkCopyWindowPages = 16;
+// Windowed copy attempts before the last one holds mm_lock throughout.
+constexpr u32 kForkCopyAttempts = 4;
+
+enum class CopyStatus : u8
 {
+    kOk,
+    kNoMem,
+    kRaced, // a sibling changed the mappings during an interrupt window
+};
+
+// Syscalls run with normal IRQs masked: let pending interrupts in (and the
+// scheduler preempt this thread) for a moment. No lock may be held.
+void SyscallIrqWindow()
+{
+    const u64 flags = IrqSaveDisable();
+    IrqEnable();
+    Isb(); // context synchronisation: a pending, now unmasked IRQ is taken by here
+    IrqRestore(flags);
+}
+
+// Eager fork copy into `dst` (a fresh root only): every EL0 page of
+// `src` gets a fresh frame in `dst` with the same contents and the same
+// descriptor (attributes, AP, nG, PXN/UXN). The caller holds the source's
+// mm_lock (`*daif` from its LockIrqSave). With `windows`, every
+// kForkCopyWindowPages pages the lock is dropped for an interrupt window
+// (SyscallIrqWindow) and retaken; if the mappings changed meanwhile
+// (mm_seq != `seq`) the copy stops with kRaced and the caller starts again
+// on a fresh `dst`, so the child always gets one consistent snapshot. The
+// table pointers held across a window stay valid even then: tables are
+// only ever added while the process lives (there is no munmap) and freed
+// by execve (needs live == 1, and the forking thread is a live one that is
+// busy here) or by the reaper (after every thread exited). The lock is
+// held again on every return.
+CopyStatus AsCopy(AddressSpace* dst, Process* src_proc, u32 seq, bool windows, u64* daif)
+{
+    const AddressSpace& src = src_proc->as;
+    u32 since_window = 0;
     const u64* l0 = TableVa(src.root_pa);
     for (u64 i0 = 0; i0 < kArm64EntriesPerTable; ++i0)
     {
@@ -1523,7 +1599,7 @@ bool AsCopy(AddressSpace* dst, const AddressSpace& src)
                     u64 pa = 0;
                     if (!AsNewFrame(dst, &pa))
                     {
-                        return false;
+                        return CopyStatus::kNoMem;
                     }
                     const auto* s = static_cast<const u64*>(PhysToVirt(leaf & kArm64TableOaMask));
                     auto* d = static_cast<u64*>(PhysToVirt(pa));
@@ -1537,13 +1613,60 @@ bool AsCopy(AddressSpace* dst, const AddressSpace& src)
                     }
                     if (!AsMapDesc(dst, va, (leaf & ~kArm64TableOaMask) | pa))
                     {
-                        return false;
+                        return CopyStatus::kNoMem;
+                    }
+                    if (windows && ++since_window == kForkCopyWindowPages)
+                    {
+                        since_window = 0;
+                        src_proc->mm_lock.UnlockIrqRestore(*daif);
+                        SyscallIrqWindow();
+                        __atomic_fetch_add(&g_fork_copy_windows, 1u, __ATOMIC_RELAXED);
+                        *daif = src_proc->mm_lock.LockIrqSave();
+                        if (src_proc->mm_seq != seq)
+                        {
+                            return CopyStatus::kRaced;
+                        }
                     }
                 }
             }
         }
     }
-    return true;
+    return CopyStatus::kOk;
+}
+
+// The child's address space and memory cursors: a consistent snapshot of
+// the parent's. Up to kForkCopyAttempts - 1 windowed copies (each restarted
+// from a fresh root when a sibling's mmap/brk raced it), then one copy
+// under a single mm_lock hold. False on OOM (the caller discards `c`).
+bool ForkCopyAs(Process* c, Process* p)
+{
+    for (u32 attempt = 0; attempt < kForkCopyAttempts; ++attempt)
+    {
+        u64 daif = p->mm_lock.LockIrqSave();
+        const u32 seq = p->mm_seq;
+        const CopyStatus st = AsCopy(&c->as, p, seq, attempt + 1 < kForkCopyAttempts, &daif);
+        if (st == CopyStatus::kOk)
+        {
+            c->brk_start = p->brk_start;
+            c->brk_cur = p->brk_cur;
+            c->brk_mapped = p->brk_mapped;
+            c->mmap_next = p->mmap_next;
+            c->entry_pc = p->entry_pc;
+        }
+        p->mm_lock.UnlockIrqRestore(daif);
+        if (st != CopyStatus::kRaced)
+        {
+            return st == CopyStatus::kOk;
+        }
+        __atomic_fetch_add(&g_fork_copy_restarts, 1u, __ATOMIC_RELAXED);
+        // The child never ran: no TLB entries to drop.
+        AsDestroy(&c->as, false);
+        if (!AsNewFrame(&c->as, &c->as.root_pa))
+        {
+            return false;
+        }
+    }
+    return false; // not reached: the last attempt has no windows, so it cannot race
 }
 
 // fork(): a child process with an eager copy of the address space, the
@@ -1559,16 +1682,7 @@ u64 SysFork(Process* p, const Arm64TrapFrame* frame)
         return kErrNomem;
     }
     c->parent = p;
-    bool ok = false;
-    {
-        IrqSpinGuard guard(p->mm_lock);
-        ok = AsCopy(&c->as, p->as);
-        c->brk_start = p->brk_start;
-        c->brk_cur = p->brk_cur;
-        c->brk_mapped = p->brk_mapped;
-        c->mmap_next = p->mmap_next;
-        c->entry_pc = p->entry_pc;
-    }
+    bool ok = ForkCopyAs(c, p);
     if (ok)
     {
         IrqSpinGuard guard(p->lock);
@@ -1672,11 +1786,38 @@ u64 SysExecve(Process* p, Arm64TrapFrame* frame, u64 upath, u64 uargv)
         }
         argv[argc] = args[argc];
     }
+    // Only this thread may be live. Exited siblings may still be switching
+    // out on other CPUs: each published its exit only after leaving this
+    // process's TTBR0 (ExitThread), which is checked here, and execve also
+    // waits until each is off its CPU before the old tables go (below).
+    // Their Thread objects stay valid: only thread_join (from a live
+    // thread: this one) and the reaper (after this thread exits) free them.
+    Thread* exited[kMaxThreads] = {};
+    u32 n_exited = 0;
     {
         IrqSpinGuard guard(p->lock);
         if (p->live != 1)
         {
             return kErrBusy;
+        }
+        for (UThread* sib : p->threads)
+        {
+            if (sib != nullptr && sib->exited && sib->t != nullptr)
+            {
+                exited[n_exited++] = sib->t;
+                if ((sib->ttbr0_at_exit & kArm64TableOaMask) == p->as.root_pa)
+                {
+                    __atomic_fetch_add(&g_exec_ttbr0_stale, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+    for (u32 i = 0; i < n_exited; ++i)
+    {
+        __atomic_fetch_add(&g_exec_exited_siblings, 1u, __ATOMIC_RELAXED);
+        if (ThreadWaitDead(exited[i]) != 0)
+        {
+            __atomic_fetch_add(&g_exec_sibling_waits, 1u, __ATOMIC_RELAXED);
         }
     }
     auto* nas = static_cast<AddressSpace*>(HeapAlloc(sizeof(AddressSpace)));
@@ -1703,6 +1844,7 @@ u64 SysExecve(Process* p, Arm64TrapFrame* frame, u64 upath, u64 uargv)
     {
         IrqSpinGuard guard(p->mm_lock);
         SwapAsTables(&p->as, nas); // nas now holds the old image's tables
+        ++p->mm_seq;
         p->brk_start = top;
         p->brk_cur = top;
         p->brk_mapped = top;
@@ -2334,7 +2476,12 @@ bool UserProcSelfTest()
     ConsoleWriteDec(execs);
     ConsoleWrite(" execve of an embedded ELF, ");
     ConsoleWriteDec(reaped);
-    ConsoleWrite(" process(es) reaped (3 by wait4)\n");
+    ConsoleWrite(" process(es) reaped (3 by wait4); fork copies since boot: ");
+    ConsoleWriteDec(__atomic_load_n(&g_fork_copy_windows, __ATOMIC_RELAXED));
+    ConsoleWrite(" interrupt window(s), ");
+    ConsoleWriteDec(__atomic_load_n(&g_fork_copy_restarts, __ATOMIC_RELAXED));
+    ConsoleWrite(" restart(s) after a racing mmap/brk");
+    ConsoleWrite("\n");
 
     ConsoleWrite(clean ? "[el0] process teardown PASS: " : "[el0] process teardown FAIL: ");
     ConsoleWrite("frames ");
@@ -2351,6 +2498,62 @@ bool UserProcSelfTest()
     ConsoleWriteDec(open0);
     ConsoleWrite(" (now/before)\n");
     return mt_ok && fx_ok && clean;
+}
+
+bool UserExecRaceSelfTest()
+{
+    // Keep in sync with kRaceRounds / kRacers in hw/user/proctest/proctest.c.
+    constexpr u32 kExecRaceRounds = 24;
+    constexpr u32 kExecRaceRacers = 2;
+    const u64 frames0 = mm::FreeFramesCount();
+    const u32 stacks0 = KstackInUse();
+    const u32 open0 = VfsOpenCount();
+    const u32 forks0 = __atomic_load_n(&g_forks, __ATOMIC_RELAXED);
+    const u32 execs0 = __atomic_load_n(&g_execs, __ATOMIC_RELAXED);
+    const u32 reaped0 = __atomic_load_n(&g_reaped, __ATOMIC_RELAXED);
+    const u32 exited0 = __atomic_load_n(&g_exec_exited_siblings, __ATOMIC_RELAXED);
+    const u32 waits0 = __atomic_load_n(&g_exec_sibling_waits, __ATOMIC_RELAXED);
+    const u32 stale0 = __atomic_load_n(&g_exec_ttbr0_stale, __ATOMIC_RELAXED);
+    const u32 ncpu = CpuCountOnline();
+    static const char* const kArgv[] = {"/bin/proctest", "exec-race"};
+    const u64 bytes = static_cast<u64>(__el0_proctest_elf_end - __el0_proctest_elf_start);
+    Process* p = ProcessCreateElf(__el0_proctest_elf_start, bytes, kArgv, 2, 0);
+    if (p == nullptr)
+    {
+        ConsoleWrite("[el0] exec vs exiting sibling FAIL: /bin/proctest did not load\n");
+        return false;
+    }
+    ThreadSetMigratable(p->threads[0]->t, true);
+    ProcessStart(p);
+    ProcessResult r{};
+    ProcessWait(p, &r);
+    const u32 forks = __atomic_load_n(&g_forks, __ATOMIC_RELAXED) - forks0;
+    const u32 execs = __atomic_load_n(&g_execs, __ATOMIC_RELAXED) - execs0;
+    const u32 reaped = __atomic_load_n(&g_reaped, __ATOMIC_RELAXED) - reaped0;
+    const u32 exited = __atomic_load_n(&g_exec_exited_siblings, __ATOMIC_RELAXED) - exited0;
+    const u32 waits = __atomic_load_n(&g_exec_sibling_waits, __ATOMIC_RELAXED) - waits0;
+    const u32 stale = __atomic_load_n(&g_exec_ttbr0_stale, __ATOMIC_RELAXED) - stale0;
+    const bool clean = mm::FreeFramesCount() == frames0 && KstackInUse() == stacks0 && VfsOpenCount() == open0;
+    // Every round: one fork, one execve that saw both racers exited, the
+    // child reaped by wait4 (+ proctest itself); no exiting CPU still had
+    // the old root in TTBR0 when it published its exit.
+    const bool ok = !r.killed && r.exit_code == 0 && forks == kExecRaceRounds && execs == kExecRaceRounds &&
+                    reaped == kExecRaceRounds + 1 && exited == kExecRaceRounds * kExecRaceRacers && stale == 0 && clean;
+    ConsoleWrite(ok ? "[el0] exec vs exiting sibling PASS: " : "[el0] exec vs exiting sibling FAIL: ");
+    ConsoleWriteDec(execs);
+    ConsoleWrite(" execve(s) right after ");
+    ConsoleWriteDec(exited);
+    ConsoleWrite(" sibling thread exit(s), ");
+    ConsoleWriteDec(stale);
+    ConsoleWrite(" exit(s) published with the old root still in TTBR0; execve waited for ");
+    ConsoleWriteDec(waits);
+    ConsoleWrite(" sibling(s) still switching out on ");
+    ConsoleWriteDec(ncpu);
+    ConsoleWrite(" CPU(s); exit ");
+    ConsoleWriteDec(static_cast<u64>(r.exit_code));
+    ConsoleWrite(clean ? ", frames/kernel stacks/open files back to baseline\n"
+                       : ", frames/kernel stacks/open files LEAKED\n");
+    return ok;
 }
 
 } // namespace duetos::arch::aarch64::hw

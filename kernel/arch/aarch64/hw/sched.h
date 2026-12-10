@@ -148,6 +148,13 @@ void Wake(Thread* t);
 /// `t` is detached or already joined.
 bool Join(Thread* t);
 
+/// Block until the non-detached thread `t` is kDead (switched out for the
+/// last time: its CPU has installed the next thread's TTBR0 and left its
+/// stack) without freeing it; a later Join frees it. Returns how many
+/// times the caller blocked (0: already dead, detached, or `t` is the
+/// caller). The caller must keep `t` alive (no concurrent Join).
+u32 ThreadWaitDead(Thread* t);
+
 /// Kernel-stack overflow (exceptions.S -> traps.cpp, on the CPU's overflow
 /// stack, IRQs masked): `frame_sp` is the SP the trap frame would have
 /// used. Kills the current thread if the SP is in the guard of its own

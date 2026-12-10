@@ -61,9 +61,11 @@ bool ItsInit(const PlatformInfo& info);
 
 /// Map (device_id, event_id) to a fresh LPI delivered to `cpu`; `fn(ctx,
 /// lpi)` runs in IRQ context for each message. Returns the LPI INTID (0 on
-/// failure: ITS down, DeviceID beyond the device table, EventID beyond the
-/// ITT, the kGicMaxLpis handler slots used up, a command error) and the
-/// doorbell PA to program as the MSI address (the MSI data is event_id).
+/// failure: ITS down, `cpu` without a mapped collection (only CPUs online
+/// at ItsInit have one), DeviceID beyond the device table or GITS_TYPER.
+/// Devbits, EventID beyond the ITT, the kGicMaxLpis handler slots used up,
+/// a command error) and the doorbell PA to program as the MSI address (the
+/// MSI data is event_id).
 u32 ItsMapMsi(u32 device_id, u32 event_id, u32 cpu, IrqHandler fn, void* ctx, u64* out_doorbell_pa);
 
 ItsInfo ItsGetInfo();

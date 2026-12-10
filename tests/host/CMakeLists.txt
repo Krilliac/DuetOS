@@ -4888,6 +4888,7 @@ target_compile_definitions(test_linux_file_mmap_live_size_wave26 PRIVATE DUETOS_
 host_kernel_function_optional(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "bool LiveFat32Entry" lfm_live_fat32_entry)
 host_kernel_function(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxRead" lfm_file_ctx_read)
 host_kernel_function(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxWrite" lfm_file_ctx_write)
+host_kernel_function(linux_file_mmap_live_size_wave26 subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" lfm_file_ctx_destroy)
 
 # Wave 26 review fixes K3/K4: standard-signal coalescing is atomic with the
 # pending-bit publication; rollback never drops another signal's siginfo.

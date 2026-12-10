@@ -538,7 +538,7 @@ extern "C" [[noreturn]] __attribute__((no_stack_protector)) void KernelMainAArch
     }
     if (!SchedSelfTest() || !KstackSelfTest() || !SmpSelfTest() || !SchedBalanceSelfTest() || !HeapSmpSelfTest() ||
         !UserSelfTest() || !FpSelfTest() || !UserElfSelfTest() || !UserAsidRolloverSelfTest() || !UserProcSelfTest() ||
-        !NmiSelfTest())
+        !UserExecRaceSelfTest() || !NmiSelfTest())
     {
         Finish(false);
     }

@@ -1148,12 +1148,18 @@ bool Fat32ForgetVolume(u32 block_handle)
         // (`kLockClassFat32Mount -> kLockClassFat32`) to drain any in-flight
         // Fat32VolumeGuard holder before invalidating caches and zeroing
         // g_volumes[i].
+        //
+        // Reap before invalidating: freeing unreferenced orphan chains
+        // (Fat32SlotGenerationReset with unmount) reads and writes FAT
+        // entries through the FAT cache, so invalidating first would let
+        // the reap refill the cache for a slot about to be zeroed and
+        // reused by the next mount.
         AtomicStoreRelease(&g_volume_used[i], false);
         {
             VolumeSlotGuard slot_guard(i);
+            Fat32SlotGenerationReset(&g_volumes[i], /*unmount=*/true);
             Fat32InvalidateFatCache(&g_volumes[i]);
             Fat32InvalidatePathCache(&g_volumes[i]);
-            Fat32SlotGenerationReset(&g_volumes[i], /*unmount=*/true);
             g_volume_locks[i].alloc_rover = 2;
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
             RecomputeVolumeHighWater();

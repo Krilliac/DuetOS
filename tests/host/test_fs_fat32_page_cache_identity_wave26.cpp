@@ -1042,6 +1042,16 @@ u16 TestOpenDescription(const fat32::DirEntry& e, u8 backing)
 // be freed once the last reference is gone. Before the fix only close(2) of
 // fd >= 3 reaped, so the chain stayed allocated until some unrelated close /
 // unlink / rename on the volume.
+//
+// Why the funnel and not the real exit teardown: process exit closes each fd
+// through ProcessRelease -> LinuxFdClose -> LinuxFdUnbind /
+// LinuxFdDetachSlotLocked -> LinuxFdDetachedRelease, which also releases the
+// fd's KObject handle (ipc handle table), devpts and POSIX message-queue
+// state before it reaches LinuxFdReleaseOfd (a one-line call of
+// ofdpool::OfdReleaseAndReap on the kernel-wide pool). None of those
+// subsystems has a host fake, and no host test compiles process.cpp whole, so
+// this test drives the shared header implementation every release path ends
+// in (proc/linux_ofd_pool.h) with the real FAT32 code underneath.
 void TestProcessExitWithoutCloseFreesUnlinkedChain()
 {
     EXPECT_TRUE(fat32::Fat32RegisterIdentityProbe(&TestOfdProbe));

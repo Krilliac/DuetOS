@@ -1392,6 +1392,14 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
     // its live chain, bounded by its live size; a file that is gone fails.
     // Only an entry without a slot identity (slot_pos == 0) trusts the
     // snapshot.
+    //
+    // GAP (ledger FL-61): when another holder truncated the file below
+    // `offset + len` since the snapshot, the bound check below fails the
+    // whole write (-1; the Linux write path reports EIO). Linux would
+    // instead write at `offset` and extend the file (zero-filling any hole
+    // up to it), as for any write past EOF. Extending here needs the
+    // append/extend path to run under this same guard hold against the
+    // live entry, which this in-place writer does not do.
     DirEntry live{};
     if (e->slot_pos != 0)
     {

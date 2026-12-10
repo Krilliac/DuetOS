@@ -116,8 +116,16 @@ probe, PSCI SYSTEM_OFF.
   `UThread`s, each a scheduler `Thread` with its own kernel stack and trap
   frame. `exit` ends the calling thread; `exit_group` and fatal faults set
   a group-exit flag that every thread checks at syscall exit, IRQ return
-  to EL0 and first entry. fork copies every user page eagerly (4-level
-  walk, descriptor bits kept) and the FP state; execve builds the new
+  to EL0 and first entry. A thread leaving (`ExitThread`) switches its
+  CPU to the kernel TTBR0 (empty root, ASID 0) + ISB before it publishes
+  the drop of the live-thread count, with IRQs masked until its last
+  switch-out, so whoever then frees the tables (execve, the reaper) knows
+  that CPU no longer walks them. fork copies every user page eagerly
+  (4-level walk, descriptor bits kept) and the FP state, opening an
+  interrupt window every 16 pages (restarting on a fresh root if a
+  sibling's mmap/brk changed the mappings meanwhile, the last of 4
+  attempts without windows); execve (-EBUSY while another thread is
+  live) waits until exited siblings are off their CPUs, builds the new
   address space first and swaps it in only on success (new TTBR0, then
   TLBI ASIDE1IS of the old ASID, then the old frames are freed). wait4
   returns Linux-encoded status (code << 8, 9 for a killed child); the
@@ -193,8 +201,10 @@ security/stack_canary.cpp (cpuid, rdrand).
 - Pseudo-NMI: only SGIs 2 and 3 are NMI class (no PMU / watchdog NMI
   source yet). On GICv2 a CPU spinning with IRQs masked still cannot take
   the panic stop SGI; the panic reports it as not answering.
-- ITS: flat one-page device table (DeviceIDs < 512 with 8-byte entries)
-  and one-page ITTs (up to 256 events); LPIs are never unmapped (no
+- ITS: flat one-page device table (DeviceIDs < 512 with 8-byte entries,
+  and below 2^GITS_TYPER.Devbits) and one-page ITTs (up to 256 events);
+  collections exist only for the CPUs online at ItsInit (no CPU comes
+  online later today; ItsMapMsi refuses a CPU without one); LPIs are never unmapped (no
   DISCARD / MAPD V=0), at most 64 LPIs have handler slots; no GICv4
   vLPIs; a command error marks the ITS down (no GITS_CWRITER.Retry).
 - virtio: net sends one TX frame at a time and has no socket layer (the

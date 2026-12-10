@@ -678,12 +678,13 @@ void Wake(Thread* t)
     core::Panic("sched/aarch64", "an exited thread was scheduled again");
 }
 
-bool Join(Thread* t)
+u32 ThreadWaitDead(Thread* t)
 {
     if (t == nullptr || t->detached || t == CurrentThread())
     {
-        return false;
+        return 0;
     }
+    u32 blocks = 0;
     for (;;)
     {
         u64 daif = 0;
@@ -691,12 +692,22 @@ bool Join(Thread* t)
         if (t->state == ThreadState::kDead)
         {
             tc->rq_lock.UnlockIrqRestore(daif);
-            break;
+            return blocks;
         }
         t->join_waiter = CurrentThread();
         tc->rq_lock.UnlockIrqRestore(daif);
+        ++blocks;
         Block();
     }
+}
+
+bool Join(Thread* t)
+{
+    if (t == nullptr || t->detached || t == CurrentThread())
+    {
+        return false;
+    }
+    (void)ThreadWaitDead(t);
     FreeThread(t);
     return true;
 }

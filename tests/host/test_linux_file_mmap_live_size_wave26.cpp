@@ -5,14 +5,21 @@
 // bytes of the file as it is NOW -- grown by write(2) after the mmap,
 // truncated, or replaced -- never clamp to the size snapshotted at mmap,
 // and never touch clusters that no longer belong to the mapped file.
+// FileCtxDestroy (the page cache's teardown after the last munmap) is a
+// FAT32 reap point: a mapping holds its file, so dropping the last one
+// must reap the volume (fs/fat32 Fat32ReapUnreferenced) after the context
+// is gone.
 
 #include "host_test_helper.h"
 
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "mm/kheap.h"
 #include "proc/process.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 using namespace duetos;
@@ -43,7 +50,28 @@ struct FakeRamVol
     std::vector<u8> data;
 };
 FakeRamVol g_ramvol;
+
+// FileCtxDestroy's two effects, in order.
+struct DestroyLog
+{
+    int frees = 0;
+    const void* last_freed = nullptr;
+    int reaps = 0;
+    const duetos::fs::fat32::Volume* reaped = nullptr;
+    int frees_at_reap = -1; // frees already done when the reap ran
+};
+DestroyLog g_destroy;
 } // namespace
+
+namespace duetos::mm
+{
+void KFree(void* ptr)
+{
+    ++g_destroy.frees;
+    g_destroy.last_freed = ptr;
+    std::free(ptr);
+}
+} // namespace duetos::mm
 
 namespace duetos::fs::fat32
 {
@@ -85,6 +113,12 @@ i64 Fat32ReadAt(const Volume*, const DirEntry* e, u64 offset, void* out, u64 len
     const u64 n = (e->size_bytes - offset < len) ? (e->size_bytes - offset) : len;
     std::memcpy(out, g_fat.data.data() + offset, n);
     return static_cast<i64>(n);
+}
+void Fat32ReapUnreferenced(const Volume* v)
+{
+    ++g_destroy.reaps;
+    g_destroy.reaped = v;
+    g_destroy.frees_at_reap = g_destroy.frees;
 }
 i64 Fat32WriteInPlace(const Volume*, const DirEntry* e, u64 offset, const void* buf, u64 len)
 {
@@ -174,6 +208,7 @@ bool DuetFsDevice(const core::Process::LinuxFd&, ::duetos::fs::duetfs::Device*)
 #include "lfm_live_fat32_entry.inc"
 #include "lfm_file_ctx_read.inc"
 #include "lfm_file_ctx_write.inc"
+#include "lfm_file_ctx_destroy.inc"
 
 } // namespace
 
@@ -183,6 +218,7 @@ namespace
 {
 
 using duetos::subsystems::linux::internal::FileCtx;
+using duetos::subsystems::linux::internal::FileCtxDestroy;
 using duetos::subsystems::linux::internal::FileCtxRead;
 using duetos::subsystems::linux::internal::FileCtxWrite;
 
@@ -305,6 +341,52 @@ void TestRamVolWritebackNeverRegrowsTruncatedFile()
     EXPECT_EQ(g_ramvol.data.size(), 10u);
 }
 
+// The page cache owns the context as a heap block (KMalloc) and hands it to
+// FileCtxDestroy once the file object is off its list.
+FileCtx* HeapCtx(const FileCtx& init)
+{
+    void* mem = std::malloc(sizeof(FileCtx));
+    return new (mem) FileCtx(init);
+}
+
+// Review NIT (munmap reap path): unmapping the last mapping of a FAT32 file
+// that was unlinked while mapped must free its orphan chain then and there.
+// The context is freed first, so the reap's holder probe no longer sees the
+// mapping; a mapping without a slot identity, another backing, or no
+// context at all reaps nothing.
+void TestLastFat32MunmapReapsVolume()
+{
+    g_fat = FakeFat{};
+    g_destroy = DestroyLog{};
+    FileCtx init = MakeFatCtx(4096);
+    init.snap.vfs_object = g_fat.slot_pos;
+    init.snap.vfs_generation = g_fat.slot_gen;
+    FileCtx* ctx = HeapCtx(init);
+    FileCtxDestroy(ctx);
+    EXPECT_EQ(g_destroy.frees, 1);
+    EXPECT_TRUE(g_destroy.last_freed == ctx);
+    EXPECT_EQ(g_destroy.reaps, 1);
+    EXPECT_TRUE(g_destroy.reaped == &g_fat.vol);
+    EXPECT_EQ(g_destroy.frees_at_reap, 1);
+
+    g_destroy = DestroyLog{};
+    FileCtxDestroy(HeapCtx(MakeFatCtx(4096))); // no slot identity: not a tracked holder
+    EXPECT_EQ(g_destroy.frees, 1);
+    EXPECT_EQ(g_destroy.reaps, 0);
+
+    g_destroy = DestroyLog{};
+    FileCtx ram{};
+    ram.snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    ram.snap.vfs_object = 5;
+    FileCtxDestroy(HeapCtx(ram));
+    EXPECT_EQ(g_destroy.frees, 1);
+    EXPECT_EQ(g_destroy.reaps, 0);
+
+    g_destroy = DestroyLog{};
+    FileCtxDestroy(nullptr);
+    EXPECT_EQ(g_destroy.reaps, 0);
+}
+
 } // namespace
 
 int main()
@@ -314,5 +396,6 @@ int main()
     TestFat32TruncatedOrReplacedFileIsNotTouched();
     TestRamVolWritebackNeverRegrowsTruncatedFile();
     TestFat32MappingFollowsFileByIdentity();
+    TestLastFat32MunmapReapsVolume();
     return duetos_host_test::finish_main("linux_file_mmap_live_size_wave26");
 }

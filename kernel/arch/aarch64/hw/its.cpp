@@ -98,6 +98,7 @@ struct ItsState
     u64 device_table_entries;
     u32 itt_event_bits;      // EventID bits per device ITT
     u32 cpu_count;           // collections 0 .. cpu_count - 1
+    u32 collections_mapped;  // bit n: MAPC + SYNC of collection n (-> CPU n) completed
     u64 rd_target[kMaxCpus]; // MAPC/SYNC RDbase field, per collection
     ItsDevice devices[kMaxDevices];
     u32 device_count;
@@ -237,6 +238,18 @@ bool ItsInit(const PlatformInfo& info)
 
     // Redistributors of the online CPUs, all able to take LPIs, none
     // with LPIs already on (PROPBASER/PENDBASER are fixed once they are).
+    // Every registered CPU must be online already: collections (MAPC) and
+    // LPI tables are set up here only, so a CPU coming up later would have
+    // neither. SmpBootSecondaries (main.cpp, before this) waits for each
+    // CPU it starts or panics, and there is no later CPU_ON path; a future
+    // one must give the CPU's redistributor its LPI tables and MAPC + SYNC
+    // a collection for it before ItsMapMsi may target it (ItsMapMsi only
+    // accepts CPUs whose collection is in collections_mapped).
+    if (CpuCountOnline() != CpuCountConfigured())
+    {
+        ConsoleWrite("[its] a registered CPU is not online yet: it would get no collection\n");
+        return false;
+    }
     const u32 ncpu = CpuCountOnline() < kMaxCpus ? CpuCountOnline() : kMaxCpus;
     for (u32 i = 0; i < ncpu; ++i)
     {
@@ -393,7 +406,10 @@ bool ItsInit(const PlatformInfo& info)
         IrqSpinGuard guard(g_its.lock);
         for (u32 i = 0; i < ncpu && inf.up; ++i)
         {
-            (void)(ItsCommand(kCmdMapc, 0, kBaserValid | g_its.rd_target[i] | i) && ItsSync(i));
+            if (ItsCommand(kCmdMapc, 0, kBaserValid | g_its.rd_target[i] | i) && ItsSync(i))
+            {
+                g_its.collections_mapped |= 1u << i;
+            }
         }
     }
     if (!inf.up)
@@ -430,7 +446,12 @@ u32 ItsMapMsi(u32 device_id, u32 event_id, u32 cpu, IrqHandler fn, void* ctx, u6
 {
     IrqSpinGuard guard(g_its.lock);
     ItsInfo& inf = g_its.info;
-    if (!inf.up || cpu >= g_its.cpu_count || device_id >= g_its.device_table_entries ||
+    // DeviceID: inside the flat device table and below 2^GITS_TYPER.Devbits
+    // (a wider one is out of range for the ITS: its MAPD would stall the
+    // queue with a command error, which marks this ITS down). The target
+    // CPU must have a mapped collection.
+    if (!inf.up || cpu >= g_its.cpu_count || (g_its.collections_mapped & (1u << cpu)) == 0 ||
+        device_id >= g_its.device_table_entries || static_cast<u64>(device_id) >= (1ULL << inf.devbits) ||
         event_id >= (1u << g_its.itt_event_bits) || g_its.next_lpi >= kGicLpiBase + kGicMaxLpis)
     {
         return 0;

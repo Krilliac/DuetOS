@@ -21,6 +21,13 @@
  *  6. the file must read back "P1;P2;C1;X1;P3;".
  * Prints three lines and exits (exit_group) with a bitmask of the failed
  * checks; any failure adds the word FAIL to the last line.
+ *
+ * With argv[1] = "exec-race" (UserExecRaceSelfTest) it runs only this:
+ * kRaceRounds times, fork a child that starts kRacers threads which exit
+ * at once and retries execve("/bin/child", {"/bin/child", "race"}) while
+ * it is -EBUSY, so the execve lands while the siblings are still leaving
+ * their CPUs; /bin/child then exits 43. One line, exit_group(rounds that
+ * did not end in status 43).
  */
 
 #include "../lib/ulib.h"
@@ -40,6 +47,10 @@ enum
     kFailKill = 1u << 7,
     kFailEchild = 1u << 8,
     kFailFile = 1u << 9,
+    kRaceRounds = 24, /* keep in sync with kExecRaceRounds in hw/user.cpp */
+    kRacers = 2,      /* keep in sync with kExecRaceRacers in hw/user.cpp */
+    kRaceBusyMs = 2000,
+    kEbusy = 16,
 };
 
 static volatile u64 g_counter;
@@ -117,9 +128,77 @@ static void child_group_exit(void)
     (void)sys(kSysExitGroup, 7, 0, 0, 0);
 }
 
+static void racer(u64 arg)
+{
+    (void)arg;
+    (void)sys(kSysExit, 0, 0, 0, 0);
+    for (;;)
+    {
+    }
+}
+
+static void exec_race_child(void)
+{
+    const i64 stacks =
+        sys(kSysMmap, 0, kRacers * kWorkerStackBytes, kProtRead | kProtWrite, kMapPrivate | kMapAnonymous);
+    if (stacks <= 0)
+    {
+        (void)sys(kSysExit, 96, 0, 0, 0);
+    }
+    for (u32 i = 0; i < kRacers; ++i)
+    {
+        if (sys(kSysThreadCreate, (i64)(u64)racer, stacks + (i64)(i + 1) * kWorkerStackBytes, i, 0) <= 0)
+        {
+            (void)sys(kSysExit, 95, 0, 0, 0);
+        }
+    }
+    const char* argv[3] = {"/bin/child", "race", (const char*)0};
+    const u64 end = now_ms() + kRaceBusyMs;
+    /* Returns only on failure: -EBUSY until both racers are out. */
+    while (sys(kSysExecve, (i64) "/bin/child", (i64)argv, 0, 0) == -kEbusy && now_ms() < end)
+    {
+    }
+    (void)sys(kSysExit, 97, 0, 0, 0);
+}
+
+static void exec_race_main(void)
+{
+    u32 won = 0;
+    for (u32 r = 0; r < kRaceRounds; ++r)
+    {
+        const i64 c = sys(kSysFork, 0, 0, 0, 0);
+        if (c == 0)
+        {
+            exec_race_child();
+        }
+        u32 st = 0;
+        if (c > 0 && wait_for(c, &st) == c && st == (43u << 8))
+        {
+            ++won;
+        }
+    }
+    struct Line line = {{0}, 0};
+    put(&line, "proctest exec-race: ");
+    putd(&line, won);
+    put(&line, "/");
+    putd(&line, kRaceRounds);
+    put(&line, " forked children execve'd /bin/child while ");
+    putd(&line, kRacers);
+    put(&line, " sibling threads exited, status 43");
+    put(&line, won == kRaceRounds ? "" : " FAIL");
+    flush(&line);
+    (void)sys(kSysExitGroup, (i64)(kRaceRounds - won), 0, 0, 0);
+    for (;;)
+    {
+    }
+}
+
 void init_main(u64* sp)
 {
-    (void)sp;
+    if (sp[0] == 2 && streq(((char**)(sp + 1))[1], "exec-race"))
+    {
+        exec_race_main();
+    }
     u32 fails = 0;
     struct Line line = {{0}, 0};
 
